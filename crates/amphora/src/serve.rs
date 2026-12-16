@@ -944,18 +944,26 @@ impl PeerLink {
                     queued_in_turn: false,
                 },
             )
-            && old.queue.bytes > 0
         {
-            old.group_room.give(old.queue.bytes);
+            if old.queued_in_turn {
+                guard.turn.retain(|&id| id != group_id);
+            }
+            if old.queue.bytes > 0 {
+                old.group_room.give(old.queue.bytes);
+            }
         }
     }
 
     fn unregister_group(&self, group_id: GroupId) {
         if let Ok(mut guard) = self.state.lock()
             && let Some(old) = guard.groups.remove(&group_id)
-            && old.queue.bytes > 0
         {
-            old.group_room.give(old.queue.bytes);
+            if old.queued_in_turn {
+                guard.turn.retain(|&id| id != group_id);
+            }
+            if old.queue.bytes > 0 {
+                old.group_room.give(old.queue.bytes);
+            }
         }
     }
 
@@ -1883,18 +1891,22 @@ fn connection(shared: &Shared, s: TcpStream) -> anyhow::Result<()> {
             }
             impl Drop for MuxPeerLinkGuard<'_> {
                 fn drop(&mut self) {
-                    let still_current = self.shared.links.lock().ok().is_some_and(|mut links| {
-                        if links
-                            .get(&(self.from, self.kind))
-                            .is_some_and(|(id, _)| *id == self.conn_id)
-                        {
-                            links.remove(&(self.from, self.kind));
-                            true
-                        } else {
-                            false
-                        }
-                    });
-                    if matches!(self.kind, MUX_RECORDS | MUX_SNAPSHOT) && still_current {
+                    let notify_disconnect =
+                        self.shared.links.lock().ok().is_some_and(|mut links| {
+                            if links
+                                .get(&(self.from, self.kind))
+                                .is_some_and(|(id, _)| *id == self.conn_id)
+                            {
+                                links.remove(&(self.from, self.kind));
+                                self.kind == MUX_RECORDS
+                                    || (self.kind == MUX_SNAPSHOT
+                                        && !links.contains_key(&(self.from, MUX_RECORDS))
+                                        && !links.contains_key(&(self.from, MUX_CONTROL)))
+                            } else {
+                                false
+                            }
+                        });
+                    if notify_disconnect {
                         let _ = self.handle.peer_disconnected(self.from);
                     }
                 }
@@ -6730,5 +6742,42 @@ mod tests {
         // Release snapshot batch and verify accounting returns to zero cleanly.
         links[&(2, Route::Snapshot)].finish_batch(&mut stuck_snap, true);
         assert_eq!(room.held(), 0);
+    }
+
+    #[test]
+    fn w48a_4b_unregister_group_prunes_turn_queue_without_duplicates() {
+        let link = PeerLink::new();
+        let peer_room = Arc::new(PeerRoom::default());
+        let group_room = GroupRoom::new(&peer_room);
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let bound = OutgoingBound {
+            messages: 16,
+            bytes: 64 * 1024,
+        };
+
+        link.register_group(GroupId(2), group_room.clone(), Arc::clone(&wake));
+        assert!(matches!(
+            link.try_push_classified(GroupId(2), b"one".to_vec(), true, bound, 64 * 1024),
+            PeerPushOutcome::Queued { .. }
+        ));
+        assert_eq!(link.state.lock().unwrap().turn.len(), 1);
+
+        link.unregister_group(GroupId(2));
+        assert!(
+            link.state.lock().unwrap().turn.is_empty(),
+            "unregister_group must prune removed group from LinkState::turn"
+        );
+        assert_eq!(peer_room.held(), 0);
+
+        link.register_group(GroupId(2), group_room, wake);
+        assert!(matches!(
+            link.try_push_classified(GroupId(2), b"two".to_vec(), true, bound, 64 * 1024),
+            PeerPushOutcome::Queued { .. }
+        ));
+        assert_eq!(
+            link.state.lock().unwrap().turn.len(),
+            1,
+            "re-registering and queuing must not duplicate GroupId in LinkState::turn"
+        );
     }
 }

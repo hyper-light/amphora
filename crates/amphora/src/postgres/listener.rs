@@ -22,7 +22,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::{Arc, LazyLock, OnceLock, RwLock, Weak};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -40,8 +40,9 @@ use hyper_tls::pki_types::{CertificateDer, PrivateKeyDer};
 use hyper_tls::{ServerConfig, ServerConnection};
 use sha2::{Digest, Sha256};
 
+use super::catalog::CONTROL_GROUP_ID;
 use super::coalesce::{Coalescer, has_non_default_startup_gucs};
-use super::databases::PgDatabases;
+use super::databases::{EvictionFuture, PgDatabase, PgDatabases};
 use super::execute::{Committer, Database, Executor, SessionRole};
 use super::runtime::PgRuntime;
 use super::scram::{self, Binding, ScramSecret};
@@ -1238,12 +1239,17 @@ pub(crate) struct PgSessionPolicy {
     pub(crate) auth_deadline: Option<Duration>,
 }
 
+/// Lock-free post-auth slot populated once a session binds to a non-control database (`GroupId(2+)`)
+/// so `serve_pg_session` wakes idle sockets immediately on `PgDatabase::evict()`.
+pub(crate) type EvictionSlot = Arc<OnceLock<Weak<PgDatabase>>>;
+
 /// Shared backend resources used to open a PostgreSQL 19 [`Executor`] for an authenticated session.
 pub(crate) struct PgExecutorContext<'a> {
     pub(crate) databases: &'a Arc<PgDatabases>,
     pub(crate) roles: &'a StoredRoles,
     pub(crate) time_zone: &'a str,
     pub(crate) budget: Arc<Budget>,
+    pub(crate) evict_slot: Option<&'a OnceLock<Weak<PgDatabase>>>,
 }
 
 /// Single shared constructor wiring a PostgreSQL 19 [`Executor`] onto the session's bound
@@ -1259,6 +1265,11 @@ pub(crate) fn open_pg_executor(
     process_id: i32,
 ) -> Result<Executor, PgError> {
     let target = ctx.databases.bind_login(&startup.database, &startup.user)?;
+    if target.row().home != CONTROL_GROUP_ID
+        && let Some(slot) = ctx.evict_slot
+    {
+        let _ = slot.set(Arc::downgrade(target.database()));
+    }
     let role = SessionRole {
         name: &startup.user,
         superuser: ctx
@@ -1315,6 +1326,9 @@ pub(crate) struct PgConnection {
     pub(crate) tls_material: Option<Arc<PgTlsMaterial>>,
     /// Named in its log lines.
     pub(crate) peer: Option<SocketAddr>,
+    /// Populated once authenticated onto a non-control database so `DROP DATABASE ... WITH (FORCE)`
+    /// or isolated group failure wakes idle sockets immediately (`57P01`).
+    pub(crate) evict_slot: Option<EvictionSlot>,
     /// None where what opens its executor admits it, as the daemon's gate does.
     pub(crate) _admitted: Option<Admitted>,
 }
@@ -1333,14 +1347,17 @@ impl Listener {
         let db = Arc::new(database);
         let commits = Committer::new(max_connections);
         let coalescer = Coalescer::new(&db, commits.clone(), Arc::clone(&budget), max_connections);
-        let databases = PgDatabases::standalone(PgRuntime {
-            db,
-            commits: Some(commits),
-            coalescer: Some(coalescer.clone()),
-            replica: None,
-            require_tls: false,
-            _descriptor: None,
-        });
+        let databases = PgDatabases::standalone(
+            PgRuntime {
+                db,
+                commits: Some(commits),
+                coalescer: Some(coalescer.clone()),
+                replica: None,
+                require_tls: false,
+                _descriptor: None,
+            },
+            Duration::from_secs(10),
+        );
         Ok(Self {
             config: Config {
                 tls: None,
@@ -1383,14 +1400,18 @@ impl Listener {
             self.max_connections,
         );
         self.coalescer = coalescer.clone();
-        self.databases = PgDatabases::standalone(PgRuntime {
-            db,
-            commits: Some(commits),
-            coalescer: Some(coalescer),
-            replica: None,
-            require_tls: false,
-            _descriptor: None,
-        });
+        let deadline = self.databases.deadline();
+        self.databases = PgDatabases::standalone(
+            PgRuntime {
+                db,
+                commits: Some(commits),
+                coalescer: Some(coalescer),
+                replica: None,
+                require_tls: false,
+                _descriptor: None,
+            },
+            deadline,
+        );
         self
     }
 
@@ -1544,6 +1565,8 @@ impl Listener {
         let process_id = seed.process_id;
         let superusers = Arc::clone(&self.roles);
         let budget = Arc::clone(&self.budget);
+        let evict_slot: EvictionSlot = Arc::new(OnceLock::new());
+        let open_evict_slot = Arc::clone(&evict_slot);
         let mut session = Session::new(config, seed).with_database(Box::new(move |startup| {
             let executor = open_pg_executor(
                 PgExecutorContext {
@@ -1551,6 +1574,7 @@ impl Listener {
                     roles: &superusers,
                     time_zone: &time_zone,
                     budget,
+                    evict_slot: Some(&open_evict_slot),
                 },
                 startup,
                 process_id,
@@ -1577,6 +1601,7 @@ impl Listener {
             },
             tls_material,
             peer,
+            evict_slot: Some(evict_slot),
             _admitted: admitted,
         })
     }
@@ -1628,27 +1653,78 @@ fn map_tls_err(err: TlsIoError) -> Ended {
     }
 }
 
-async fn race_auth_deadline<F, T>(
+enum AwaitRead<T> {
+    Io(T),
+    AuthTimeout,
+    Evicted,
+}
+
+async fn race_await_read<F, T>(
     fut: F,
     timer: &mut Option<std::pin::Pin<Box<hyper_rt::futures::Sleep>>>,
-) -> Option<T>
+    evict_slot: Option<&EvictionSlot>,
+) -> AwaitRead<T>
 where
     F: Future<Output = T>,
 {
-    let Some(auth_timer) = timer.as_mut() else {
-        return Some(fut.await);
-    };
+    let evict_db = evict_slot.and_then(|slot| slot.get().cloned());
+    if timer.is_none() && evict_db.is_none() {
+        return AwaitRead::Io(fut.await);
+    }
     let mut fut = std::pin::pin!(fut);
+    let mut evict_fut = evict_db.map(EvictionFuture::new);
     std::future::poll_fn(|cx| {
-        if let Poll::Ready(value) = fut.as_mut().poll(cx) {
-            return Poll::Ready(Some(value));
+        if let Some(ev) = evict_fut.as_mut()
+            && std::pin::Pin::new(ev).poll(cx).is_ready()
+        {
+            return Poll::Ready(AwaitRead::Evicted);
         }
-        if auth_timer.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(None);
+        if let Poll::Ready(value) = fut.as_mut().poll(cx) {
+            return Poll::Ready(AwaitRead::Io(value));
+        }
+        if let Some(auth_timer) = timer.as_mut()
+            && auth_timer.as_mut().poll(cx).is_ready()
+        {
+            return Poll::Ready(AwaitRead::AuthTimeout);
         }
         Poll::Pending
     })
     .await
+}
+
+async fn race_wait_or_evict<F, T>(fut: F, evict_slot: Option<&EvictionSlot>) -> Option<T>
+where
+    F: Future<Output = T>,
+{
+    let Some(evict_db) = evict_slot.and_then(|slot| slot.get().cloned()) else {
+        return Some(fut.await);
+    };
+    let mut fut = std::pin::pin!(fut);
+    let mut evict_fut = EvictionFuture::new(evict_db);
+    std::future::poll_fn(|cx| {
+        if std::pin::Pin::new(&mut evict_fut).poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        if let Poll::Ready(value) = fut.as_mut().poll(cx) {
+            return Poll::Ready(Some(value));
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+async fn terminate_evicted(conn: &mut PgTransport, out: &mut Vec<u8>) -> Ended {
+    out.clear();
+    let err = PgError::fatal(
+        super::catalog::ADMIN_SHUTDOWN,
+        "terminating connection due to administrator command",
+    );
+    if let Err(unwritable) = wire::error_response(out, &err) {
+        return Ended::Unwritable(unwritable);
+    }
+    let _ = conn.write(out).await;
+    let _ = conn.shutdown(0).await;
+    Ended::Logged(err)
 }
 
 /// Serves `connection` over `transport` to its end, and logs why it ended. Each time the session waits for its
@@ -1747,9 +1823,11 @@ async fn drive_pg_session(
         budget,
         policy,
         tls_material,
+        evict_slot,
         ..
     } = connection;
-    let (roles, budget, tls_material) = (&**roles, &*budget, &*tls_material);
+    let (roles, budget, tls_material, evict_slot) =
+        (&**roles, &*budget, &*tls_material, evict_slot.as_ref());
     let mut request = Request::new(transport_init.placement());
     let mut transport = Some(transport_init);
     let mut inbox = Inbox::default();
@@ -1771,19 +1849,20 @@ async fn drive_pg_session(
             let Some(conn) = transport.as_mut() else {
                 return Err(Ended::Tls("missing transport".to_owned()));
             };
-            match race_auth_deadline(
+            match race_await_read(
                 conn.wait_readable(inbox.peek_buf(), &mut request),
                 &mut auth_timer,
+                evict_slot,
             )
             .await
             {
-                Some(Ok(WakeRead::Ready)) => {}
-                Some(Ok(WakeRead::Eof)) => {
+                AwaitRead::Io(Ok(WakeRead::Ready)) => {}
+                AwaitRead::Io(Ok(WakeRead::Eof)) => {
                     return Err(Ended::PeerClosed {
                         partial: !inbox.is_empty(),
                     });
                 }
-                Some(Ok(WakeRead::Buf(buf, n))) => {
+                AwaitRead::Io(Ok(WakeRead::Buf(buf, n))) => {
                     if inbox.is_empty() && n < WAKE_PEEK_BYTES {
                         inbox.fill_inline_from(buf.get(..n).unwrap_or_default());
                         return_shard_recv_buf(buf);
@@ -1821,7 +1900,7 @@ async fn drive_pg_session(
                         }
                     }
                 }
-                Some(Ok(WakeRead::Peek(n))) => {
+                AwaitRead::Io(Ok(WakeRead::Peek(n))) => {
                     if inbox.is_empty() && n < WAKE_PEEK_BYTES {
                         inbox.filled_inline(n);
                         last_read_short = true;
@@ -1870,8 +1949,9 @@ async fn drive_pg_session(
                         }
                     }
                 }
-                Some(Err(error)) => return Err(map_tls_err(error)),
-                None => return Err(Ended::AuthTimeout),
+                AwaitRead::Io(Err(error)) => return Err(map_tls_err(error)),
+                AwaitRead::AuthTimeout => return Err(Ended::AuthTimeout),
+                AwaitRead::Evicted => return Err(terminate_evicted(conn, &mut out).await),
             }
         }
         if out.capacity() == 0 && !inbox.is_empty() {
@@ -2015,10 +2095,21 @@ async fn drive_pg_session(
                         session,
                     );
                 }
-                request
-                    .run_await(waited_out(session))
+                match request
+                    .run_await(race_wait_or_evict(waited_out(session), evict_slot))
                     .await
-                    .map_err(Ended::Socket)?;
+                {
+                    Some(res) => res.map_err(Ended::Socket)?,
+                    None => {
+                        if let Some(conn) = transport.as_mut() {
+                            return Err(terminate_evicted(conn, &mut out).await);
+                        }
+                        return Err(Ended::Logged(PgError::fatal(
+                            super::catalog::ADMIN_SHUTDOWN,
+                            "terminating connection due to administrator command",
+                        )));
+                    }
+                }
                 drive = Drive::ResumeWait;
             }
             // An in-flight durable commit runs off `LocalRuntime` and wakes this task via its
@@ -2339,13 +2430,14 @@ async fn drive_pg_session(
                     }
                 }
                 let initial = if direct { inbox.take() } else { Vec::new() };
-                match race_auth_deadline(
+                match race_await_read(
                     AsyncTlsStream::accept(plain, material, &initial, direct),
                     &mut auth_timer,
+                    None,
                 )
                 .await
                 {
-                    Some(Ok((tls_stream, trailing))) => {
+                    AwaitRead::Io(Ok((tls_stream, trailing))) => {
                         let conn = transport.insert(PgTransport::Tls(Box::new(tls_stream)));
                         let len = inbox.wanted(inbox.len().saturating_add(trailing.len()), 0);
                         if policy.charge_frames
@@ -2369,8 +2461,8 @@ async fn drive_pg_session(
                         }
                         inbox.push(&trailing);
                     }
-                    Some(Err(error)) => return Err(map_tls_err(error)),
-                    None => return Err(Ended::AuthTimeout),
+                    AwaitRead::Io(Err(error)) => return Err(map_tls_err(error)),
+                    AwaitRead::AuthTimeout | AwaitRead::Evicted => return Err(Ended::AuthTimeout),
                 }
             }
             Next::Cancel { process_id, .. } => return Err(Ended::Cancel { process_id }),
@@ -3821,6 +3913,7 @@ mod tests {
                         },
                         tls_material: None,
                         peer: None,
+                        evict_slot: None,
                         _admitted: None,
                     };
                     hyper_rt::futures::spawn_detached(async move {

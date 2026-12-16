@@ -1286,9 +1286,14 @@ pub(super) struct Prepared {
     /// verify exact `(sql, requested_types)` matches in [`PreparedStore::by_spec`].
     requested_types: RequestedTypes,
     /// Parse tree retained only when execution or re-analysis reads it (`None` for `Empty`/`Txn`).
+    /// For `catalog_dependent` statements this retains the pre-rewrite tree so re-analysis on a
+    /// newer [`PgCatalog::epoch`] re-rewrites cleanly from scratch.
     tree: Option<Arc<Tree>>,
     /// Its raw statement: none for an empty query string.
     statement: Option<NodeId>,
+    /// True when `may_need_catalog_rewrite(sql)` matched at `Parse` time so cached analysis and
+    /// compiled programs invalidate whenever [`PgCatalog::epoch`] advances.
+    catalog_dependent: bool,
     what: What,
     /// `$n`'s resolved types, `$1` first.
     params: Box<[u32]>,
@@ -1358,6 +1363,7 @@ fn build_single_int_select_spec(
 /// schema and never repeats, so the analysis holds exactly while it is unchanged).
 struct Analyzed {
     generation: u64,
+    catalog_epoch: Option<u64>,
     query: Query,
     /// Its result's columns and pre-encoded `RowDescription` bytes as that schema has them.
     meta: Option<Arc<WireResultMeta>>,
@@ -1406,10 +1412,18 @@ enum CompiledKey {
 /// SQL fallback, or `CompiledKey::Template` for `Analyzed::template` at `generation`. A Bind
 /// matching the same key at the same generation runs it rather than compiling its own; the engine
 /// recompiles a program whose connection settings changed (its `PrepareContext`).
+struct PreparedTemplate {
+    statement: Box<Statement>,
+    held: Option<Charge>,
+    generation: u64,
+    catalog_epoch: Option<u64>,
+}
+
 pub(super) struct Compiled {
     statement: Box<Statement>,
     key: CompiledKey,
     generation: u64,
+    catalog_epoch: Option<u64>,
     held: Option<Charge>,
 }
 
@@ -1429,6 +1443,7 @@ enum Sent {
 pub(super) struct Keep {
     pub(super) home: PreparedId,
     generation: u64,
+    catalog_epoch: Option<u64>,
     held: Option<Charge>,
 }
 
@@ -1457,6 +1472,7 @@ impl Keep {
                 statement,
                 key: source.key(),
                 generation: self.generation,
+                catalog_epoch: self.catalog_epoch,
                 held: self.held,
             });
         }
@@ -1495,6 +1511,7 @@ impl Keep {
                 statement,
                 key: CompiledKey::Template,
                 generation: self.generation,
+                catalog_epoch: self.catalog_epoch,
                 held: self.held,
             });
         }
@@ -1525,9 +1542,11 @@ impl Prepared {
         &self,
         source: &StmtSource,
         generation: u64,
+        catalog_epoch: Option<u64>,
     ) -> Option<(Box<Statement>, Option<Charge>)> {
         let kept = self.compiled.try_borrow_mut().ok()?.take()?;
         let matches = kept.generation == generation
+            && kept.catalog_epoch == catalog_epoch
             && match (&kept.key, source) {
                 (CompiledKey::Bridged(a), StmtSource::Bridged { stmt: b, .. }) => {
                     Arc::ptr_eq(a, b) || a == b
@@ -1544,9 +1563,16 @@ impl Prepared {
 
     /// Its kept template program, taken to run as an 8-byte `Box<Statement>` move (zero multi-KiB
     /// `Statement` `memmove`), where it was compiled from [`WireTemplatePlan`] at `generation`.
-    fn take_template_compiled(&self, generation: u64) -> Option<(Box<Statement>, Option<Charge>)> {
+    fn take_template_compiled(
+        &self,
+        generation: u64,
+        catalog_epoch: Option<u64>,
+    ) -> Option<(Box<Statement>, Option<Charge>)> {
         let kept = self.compiled.try_borrow_mut().ok()?.take()?;
-        if kept.generation == generation && kept.key == CompiledKey::Template {
+        if kept.generation == generation
+            && kept.catalog_epoch == catalog_epoch
+            && kept.key == CompiledKey::Template
+        {
             Some((kept.statement, kept.held))
         } else {
             None
@@ -3179,6 +3205,7 @@ impl Executor {
     fn build_analyzed(
         &self,
         generation: u64,
+        catalog_epoch: Option<u64>,
         tree: &Tree,
         query: Query,
         node: &Node,
@@ -3206,6 +3233,7 @@ impl Executor {
         ))?;
         Ok(Analyzed {
             generation,
+            catalog_epoch,
             query,
             meta,
             template,
@@ -3218,7 +3246,7 @@ impl Executor {
     fn analyzed(
         &mut self,
         sql: &str,
-        mut tree: Tree,
+        tree: Tree,
         statement: Option<NodeId>,
         types: &[u32],
     ) -> Result<(Prepared, Option<u64>), PgError> {
@@ -3228,6 +3256,10 @@ impl Executor {
         let mut fused = None;
         let mut pending_analyzed = None;
         let mut parsed_generation = None;
+        let catalog_dependent =
+            statement.is_some() && super::catalog::may_need_catalog_rewrite(sql);
+        let mut catalog_epoch = None;
+        let mut rewritten_tree: Option<Tree> = None;
         if let Some(id) = statement {
             {
                 let node = raw(&tree, id)?;
@@ -3237,14 +3269,21 @@ impl Executor {
                 return Err(aborted());
             }
             refuse_reserved_amphora_names(&tree, id)?;
-            self.rewrite_catalog_stmt(sql, &mut tree, id)?;
-            let node = raw(&tree, id)?;
+            if catalog_dependent {
+                let catalog = self.catalog_snapshot();
+                catalog_epoch = Some(catalog.epoch);
+                let mut cloned = tree.clone();
+                self.rewrite_catalog_stmt_with(sql, &mut cloned, id, &catalog)?;
+                rewritten_tree = Some(cloned);
+            }
+            let eval_tree: &Tree = rewritten_tree.as_ref().unwrap_or(&tree);
+            let node = raw(eval_tree, id)?;
             match (what, node) {
                 (What::Optimizable(_), _) => {
                     self.take_snapshot()?;
                     let generation = self.schema_generation_now()?;
                     self.analyses.set(self.analyses.get().saturating_add(1));
-                    let query = analyze(&tree, id, &self.analysis(None), types)
+                    let query = analyze(eval_tree, id, &self.analysis(None), types)
                         .map_err(|e| refusal(e, sql))?;
                     if query.command == Command::Select {
                         let cols = Arc::from(fields(&query).map_err(|e| refusal(e, sql))?);
@@ -3311,8 +3350,16 @@ impl Executor {
         let held = self.lease_scoped(held_bytes.into_iter().fold(0, usize::saturating_add))?;
         let analyzed = match pending_analyzed {
             Some((generation, query, id)) => {
-                let node = raw(&tree, id)?;
-                Some(self.build_analyzed(generation, &tree, query, node, meta.clone())?)
+                let eval_tree = rewritten_tree.as_ref().unwrap_or(&tree);
+                let node = raw(eval_tree, id)?;
+                Some(self.build_analyzed(
+                    generation,
+                    catalog_epoch,
+                    eval_tree,
+                    query,
+                    node,
+                    meta.clone(),
+                )?)
             }
             None => None,
         };
@@ -3322,6 +3369,7 @@ impl Executor {
                 requested_types,
                 tree: keep_tree.then(|| Arc::new(tree)),
                 statement,
+                catalog_dependent,
                 what,
                 params,
                 meta,
@@ -3707,6 +3755,9 @@ impl Executor {
 
         let outcome = {
             let prepared = self.prepared_entry(prepared_id)?;
+            if prepared.catalog_dependent {
+                return Ok(None);
+            }
             let Ok(analyzed_ref) = prepared.analyzed.try_borrow() else {
                 return Ok(None);
             };
@@ -5115,31 +5166,47 @@ impl Executor {
         generation: u64,
     ) -> Result<Option<Analyzed>, PgError> {
         let prepared = self.prepared_entry(prepared_id)?;
+        let (catalog_snap, catalog_epoch) = if prepared.catalog_dependent {
+            let snap = self.catalog_snapshot();
+            let epoch = snap.epoch;
+            (Some(snap), Some(epoch))
+        } else {
+            (None, None)
+        };
         if let Ok(mut kept) = prepared.analyzed.try_borrow_mut() {
-            if kept
-                .as_ref()
-                .is_some_and(|kept| kept.generation == generation)
-            {
+            if kept.as_ref().is_some_and(|kept| {
+                kept.generation == generation && kept.catalog_epoch == catalog_epoch
+            }) {
                 return Ok(None);
             }
-            // Schema moved (or nothing kept): drop stale analysis and refund its charge before
-            // charging the replacement so old and new are never double-held and a refusal leaves
-            // no stale entry cached.
+            // Schema or live `PgCatalog` epoch moved (or nothing kept): drop stale analysis and
+            // refund its charge before charging the replacement so old and new are never
+            // double-held and a refusal leaves no stale entry cached.
             if let Some(old) = kept.take() {
                 old.drop_and_refund(self.lease.as_ref());
             }
         }
         if let Ok(mut kept) = prepared.compiled.try_borrow_mut()
-            && kept.as_ref().is_some_and(|c| c.generation != generation)
+            && kept
+                .as_ref()
+                .is_some_and(|c| c.generation != generation || c.catalog_epoch != catalog_epoch)
         {
             *kept = None;
         }
         let sql = prepared.sql.as_ref();
-        let tree = prepared.tree.as_deref().ok_or_else(|| {
+        let base_tree = prepared.tree.as_deref().ok_or_else(|| {
             engine(LimboError::InternalError(
                 "missing prepared parse tree".to_owned(),
             ))
         })?;
+        let rewritten_tree: Option<Tree> = if let Some(catalog) = catalog_snap.as_deref() {
+            let mut cloned = base_tree.clone();
+            self.rewrite_catalog_stmt_with(sql, &mut cloned, id, catalog)?;
+            Some(cloned)
+        } else {
+            None
+        };
+        let tree: &Tree = rewritten_tree.as_ref().unwrap_or(base_tree);
         self.analyses.set(self.analyses.get().saturating_add(1));
         let query = analyze(tree, id, session, &prepared.params).map_err(|e| refusal(e, sql))?;
         let meta = match query.command {
@@ -5160,7 +5227,7 @@ impl Executor {
         }
         let node = raw(tree, id)?;
         if self.schema_generation_now()? == generation {
-            let built = self.build_analyzed(generation, tree, query, node, meta)?;
+            let built = self.build_analyzed(generation, catalog_epoch, tree, query, node, meta)?;
             if let Ok(mut kept) = prepared.analyzed.try_borrow_mut() {
                 if let Some(old) = kept.replace(built) {
                     old.drop_and_refund(self.lease.as_ref());
@@ -5185,6 +5252,7 @@ impl Executor {
         );
         Ok(Some(Analyzed {
             generation,
+            catalog_epoch,
             query,
             meta,
             template,
@@ -5320,18 +5388,24 @@ impl Executor {
     ) -> Result<(Box<Statement>, Keep), PgError> {
         let home = self.prepared_entry(home_id)?;
         let now = self.schema_generation_now()?;
-        let (mut statement, held, generation) = match home.take_compiled(&lowered.source, now) {
-            Some((statement, held)) => (statement, held, now),
-            None => {
-                self.compiles.set(self.compiles.get().saturating_add(1));
-                let conn = self.conn()?;
-                let statement = Box::new(lowered.source.prepare(conn).map_err(engine)?);
-                let held = self.charge(compiled_bytes(&statement, lowered))?;
-                // The schema the program was compiled against: `prepare` takes up one another
-                // connection committed since `now`.
-                (statement, held, conn.schema_generation())
-            }
+        let catalog_epoch = if home.catalog_dependent {
+            Some(self.catalog_snapshot().epoch)
+        } else {
+            None
         };
+        let (mut statement, held, generation) =
+            match home.take_compiled(&lowered.source, now, catalog_epoch) {
+                Some((statement, held)) => (statement, held, now),
+                None => {
+                    self.compiles.set(self.compiles.get().saturating_add(1));
+                    let conn = self.conn()?;
+                    let statement = Box::new(lowered.source.prepare(conn).map_err(engine)?);
+                    let held = self.charge(compiled_bytes(&statement, lowered))?;
+                    // The schema the program was compiled against: `prepare` takes up one another
+                    // connection committed since `now`.
+                    (statement, held, conn.schema_generation())
+                }
+            };
         if let Err(error) = bind_lowered(&mut statement, lowered) {
             // The program goes before the charge it is counted in.
             drop(statement);
@@ -5341,6 +5415,7 @@ impl Executor {
         let keep = Keep {
             home: home_id,
             generation,
+            catalog_epoch,
             held,
         };
         Ok((statement, keep))
@@ -5350,7 +5425,7 @@ impl Executor {
         &self,
         home: &Prepared,
         source: &StmtSource,
-    ) -> Result<(Box<Statement>, Option<Charge>, u64), PgError> {
+    ) -> Result<PreparedTemplate, PgError> {
         let now = self.schema_generation_now()?;
         self.take_or_prepare_template_at_gen(home, source, now)
     }
@@ -5360,15 +5435,30 @@ impl Executor {
         home: &Prepared,
         source: &StmtSource,
         now: u64,
-    ) -> Result<(Box<Statement>, Option<Charge>, u64), PgError> {
-        match home.take_template_compiled(now) {
-            Some((statement, held)) => Ok((statement, held, now)),
+    ) -> Result<PreparedTemplate, PgError> {
+        let catalog_epoch = if home.catalog_dependent {
+            Some(self.catalog_snapshot().epoch)
+        } else {
+            None
+        };
+        match home.take_template_compiled(now, catalog_epoch) {
+            Some((statement, held)) => Ok(PreparedTemplate {
+                statement,
+                held,
+                generation: now,
+                catalog_epoch,
+            }),
             None => {
                 self.compiles.set(self.compiles.get().saturating_add(1));
                 let conn = self.conn()?;
                 let statement = Box::new(source.prepare(conn).map_err(engine)?);
                 let held = self.charge(compiled_template_bytes(&statement, source))?;
-                Ok((statement, held, conn.schema_generation()))
+                Ok(PreparedTemplate {
+                    statement,
+                    held,
+                    generation: conn.schema_generation(),
+                    catalog_epoch,
+                })
             }
         }
     }
@@ -5380,8 +5470,12 @@ impl Executor {
         tpl: &WireTemplatePlan,
         now: u64,
     ) -> Result<(Box<Statement>, Keep), PgError> {
-        let (mut statement, held, generation) =
-            self.take_or_prepare_template_at_gen(home, &tpl.source, now)?;
+        let PreparedTemplate {
+            mut statement,
+            held,
+            generation,
+            catalog_epoch,
+        } = self.take_or_prepare_template_at_gen(home, &tpl.source, now)?;
         let bound = {
             let scratch = self.stored_scratch.try_borrow().map_err(|_| {
                 PgError::error(
@@ -5401,6 +5495,7 @@ impl Executor {
             Keep {
                 home: home_id,
                 generation,
+                catalog_epoch,
                 held,
             },
         ))
@@ -5414,8 +5509,12 @@ impl Executor {
         params: &[Option<Value>],
         now: u64,
     ) -> Result<(Box<Statement>, Keep), PgError> {
-        let (mut statement, held, generation) =
-            self.take_or_prepare_template_at_gen(home, &tpl.source, now)?;
+        let PreparedTemplate {
+            mut statement,
+            held,
+            generation,
+            catalog_epoch,
+        } = self.take_or_prepare_template_at_gen(home, &tpl.source, now)?;
         if let Err(error) =
             tpl.bind_from_values(&mut statement, params, self.began, &self.time_zone)
         {
@@ -5428,6 +5527,7 @@ impl Executor {
             Keep {
                 home: home_id,
                 generation,
+                catalog_epoch,
                 held,
             },
         ))
@@ -5463,7 +5563,12 @@ impl Executor {
         values: &[Stored],
     ) -> Result<(Box<Statement>, Keep), PgError> {
         let home = self.prepared_entry(home_id)?;
-        let (mut statement, held, generation) = self.take_or_prepare_template(home, source)?;
+        let PreparedTemplate {
+            mut statement,
+            held,
+            generation,
+            catalog_epoch,
+        } = self.take_or_prepare_template(home, source)?;
         if let Err(error) = bind_stored_slice(&mut statement, values) {
             drop(statement);
             drop(held);
@@ -5474,6 +5579,7 @@ impl Executor {
             Keep {
                 home: home_id,
                 generation,
+                catalog_epoch,
                 held,
             },
         ))
@@ -5692,9 +5798,17 @@ impl Executor {
                 {
                     if let Ok(generation) = self.schema_generation_now() {
                         let cached = self.prepared.get(prepared_id).and_then(|prepared| {
+                            let expected_epoch = if prepared.catalog_dependent {
+                                Some(self.catalog_snapshot().epoch)
+                            } else {
+                                None
+                            };
                             prepared.analyzed.try_borrow().ok().and_then(|kept| {
                                 kept.as_ref()
-                                    .filter(|a| a.generation == generation)
+                                    .filter(|a| {
+                                        a.generation == generation
+                                            && a.catalog_epoch == expected_epoch
+                                    })
                                     .and_then(|a| a.meta.clone())
                             })
                         });
@@ -5926,12 +6040,24 @@ impl Executor {
             Run::Refused(error) => Err(error.into()),
             Run::Utility(prepared_id) => {
                 let utility = self.prepared.get(prepared_id).and_then(|p| {
-                    p.statement
-                        .zip(p.tree.as_ref())
-                        .map(|(id, tree)| (Arc::clone(&p.sql), Arc::clone(tree), id))
+                    p.statement.zip(p.tree.as_ref()).map(|(id, tree)| {
+                        (
+                            Arc::clone(&p.sql),
+                            Arc::clone(tree),
+                            id,
+                            p.catalog_dependent,
+                        )
+                    })
                 });
                 let ran = match utility {
-                    Some((sql, tree, id)) => self.statement(&sql, &tree, id, out),
+                    Some((sql, tree, id, true)) => {
+                        let mut rewritten = (*tree).clone();
+                        match self.rewrite_catalog_stmt(&sql, &mut rewritten, id) {
+                            Ok(()) => self.statement(&sql, &rewritten, id, out),
+                            Err(err) => Err(err.into()),
+                        }
+                    }
+                    Some((sql, tree, id, false)) => self.statement(&sql, &tree, id, out),
                     None => Ok(()),
                 };
                 self.unpin_prepared(prepared_id);
@@ -6366,7 +6492,12 @@ impl Executor {
             if columns.is_empty() {
                 return Ok(false);
             }
-            let (statement, held, generation) = match ctx.schema_gen {
+            let PreparedTemplate {
+                statement,
+                held,
+                generation,
+                catalog_epoch,
+            } = match ctx.schema_gen {
                 Some(schema_gen) => {
                     exec.take_or_prepare_template_at_gen(prepared, &any.point_source, schema_gen)?
                 }
@@ -6375,6 +6506,7 @@ impl Executor {
             let keep = Keep {
                 home: prepared_id,
                 generation,
+                catalog_epoch,
                 held,
             };
             if any.eligible.get().is_none() {
@@ -6539,11 +6671,16 @@ impl Executor {
         if columns.is_empty() {
             return Ok(None);
         }
-        let (mut statement, held, generation) =
-            self.take_or_prepare_template(prepared, &any.point_source)?;
+        let PreparedTemplate {
+            mut statement,
+            held,
+            generation,
+            catalog_epoch,
+        } = self.take_or_prepare_template(prepared, &any.point_source)?;
         let keep = Keep {
             home: prepared_id,
             generation,
+            catalog_epoch,
             held,
         };
         if any.eligible.get().is_none() {
@@ -6916,10 +7053,14 @@ impl Executor {
             None
         };
 
-        let Ok((mut statement, held, compiled_gen)) =
-            exec.prepared_entry(prepared_id).and_then(|prepared| {
-                exec.take_or_prepare_template_at_gen(prepared, &tpl_source, generation)
-            })
+        let Ok(PreparedTemplate {
+            mut statement,
+            held,
+            generation: compiled_gen,
+            catalog_epoch,
+        }) = exec.prepared_entry(prepared_id).and_then(|prepared| {
+            exec.take_or_prepare_template_at_gen(prepared, &tpl_source, generation)
+        })
         else {
             if let Some(charge) = last_portal_charge.take() {
                 exec.refund(charge);
@@ -6929,6 +7070,7 @@ impl Executor {
         let keep = Keep {
             home: prepared_id,
             generation: compiled_gen,
+            catalog_epoch,
             held,
         };
         if !statement.is_point_select_batch_eligible() {

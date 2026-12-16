@@ -155,6 +155,10 @@ pub enum HostAction {
 
 /// Pure sans-IO reconciler (`R48 §4.2`, `CLAUDE.md §9`): same `(want, have)` always produces the
 /// exact same ordered list of [`HostAction`]s with zero I/O or hidden state.
+///
+/// Emits `Close` / `Remove` actions (for absent and confirmed/`FORCE`-dropping groups) BEFORE any
+/// `Open` actions so freed `SharedPgLog` group slots, file descriptors, and memory are reclaimed
+/// before opening replacement databases (`safe-to-rerun`).
 #[must_use]
 pub fn reconcile(want: &PgCatalog, have: &BTreeMap<GroupId, Held>) -> Vec<HostAction> {
     let mut actions = Vec::new();
@@ -165,6 +169,61 @@ pub fn reconcile(want: &PgCatalog, have: &BTreeMap<GroupId, Held>) -> Vec<HostAc
         }
     }
 
+    // Pass 1: any non-control group present locally on disk/WAL or open that is absent from `want`
+    // was dropped (including while this member was stopped); close and remove all local traces
+    // first so its shared WAL slot and descriptors are reclaimed before any `Open`.
+    for (&group, held) in have {
+        if group == CONTROL_GROUP_ID || wanted.contains_key(&group) {
+            continue;
+        }
+        match held {
+            Held::Open { .. } => {
+                actions.push(HostAction::Close(group));
+                actions.push(HostAction::Remove(group));
+            }
+            Held::Failed { .. } | Held::Stale { .. } => {
+                actions.push(HostAction::Remove(group));
+            }
+            Held::Cleared { .. } | Held::Dropped { .. } => {}
+        }
+    }
+
+    // Pass 2: confirmed / `FORCE`-dropping groups close and remove BEFORE any `Open`.
+    for (&group, row) in &wanted {
+        let DatabaseState::Dropping { op, force: true } = row.state else {
+            continue;
+        };
+        let held = have.get(&group);
+        match held {
+            Some(Held::Open { .. }) => {
+                actions.push(HostAction::Close(group));
+                actions.push(HostAction::Remove(group));
+                actions.push(HostAction::Report(Seen::DropRemoved {
+                    database: row.name.clone(),
+                    group,
+                    op,
+                }));
+            }
+            Some(Held::Failed { .. } | Held::Stale { .. }) => {
+                actions.push(HostAction::Remove(group));
+                actions.push(HostAction::Report(Seen::DropRemoved {
+                    database: row.name.clone(),
+                    group,
+                    op,
+                }));
+            }
+            Some(Held::Dropped { op: done }) if *done == op => {}
+            None | Some(Held::Cleared { .. } | Held::Dropped { .. }) => {
+                actions.push(HostAction::Report(Seen::DropRemoved {
+                    database: row.name.clone(),
+                    group,
+                    op,
+                }));
+            }
+        }
+    }
+
+    // Pass 3: open/reconcile `Creating`, `Ready`, and non-`FORCE` `Dropping` groups.
     for (&group, row) in &wanted {
         let held = have.get(&group);
         match row.state {
@@ -307,51 +366,7 @@ pub fn reconcile(want: &PgCatalog, have: &BTreeMap<GroupId, Held>) -> Vec<HostAc
                     }));
                 }
             },
-            DatabaseState::Dropping { op, force: true } => match held {
-                Some(Held::Open { .. }) => {
-                    actions.push(HostAction::Close(group));
-                    actions.push(HostAction::Remove(group));
-                    actions.push(HostAction::Report(Seen::DropRemoved {
-                        database: row.name.clone(),
-                        group,
-                        op,
-                    }));
-                }
-                Some(Held::Failed { .. } | Held::Stale { .. }) => {
-                    actions.push(HostAction::Remove(group));
-                    actions.push(HostAction::Report(Seen::DropRemoved {
-                        database: row.name.clone(),
-                        group,
-                        op,
-                    }));
-                }
-                Some(Held::Dropped { op: done }) if *done == op => {}
-                None | Some(Held::Cleared { .. } | Held::Dropped { .. }) => {
-                    actions.push(HostAction::Report(Seen::DropRemoved {
-                        database: row.name.clone(),
-                        group,
-                        op,
-                    }));
-                }
-            },
-        }
-    }
-
-    // Any non-control group present locally on disk/WAL or open that is absent from `want` was
-    // dropped (including while this member was stopped); close and remove all local traces.
-    for (&group, held) in have {
-        if group == CONTROL_GROUP_ID || wanted.contains_key(&group) {
-            continue;
-        }
-        match held {
-            Held::Open { .. } => {
-                actions.push(HostAction::Close(group));
-                actions.push(HostAction::Remove(group));
-            }
-            Held::Failed { .. } | Held::Stale { .. } => {
-                actions.push(HostAction::Remove(group));
-            }
-            Held::Cleared { .. } | Held::Dropped { .. } => {}
+            DatabaseState::Dropping { force: true, .. } => {}
         }
     }
 
@@ -693,8 +708,9 @@ where
                 databases.wake_host();
                 return Ok((next, val));
             }
-            Err(Refusal::Conflict { .. }) => {
-                // Concurrent catalog write won: re-read linearizably and re-evaluate `f`.
+            Err(Refusal::Conflict { .. } | Refusal::Serialization { .. }) => {
+                // Concurrent catalog write or control-group commit advanced `applied_index`:
+                // re-read linearizably (`read_index_pg`) and re-evaluate `f`.
                 continue;
             }
             Err(Refusal::NotLeader { .. } | Refusal::Unavailable(_)) => {
@@ -767,9 +783,14 @@ pub(crate) fn run_create_database(
     .map_err(|e| e.to_pg_error())?;
 
     let target_group = created_row.home;
+    let created_op = match created_row.state {
+        DatabaseState::Creating { op } => op,
+        _ => 0,
+    };
+    let is_standalone = control_replica.is_none();
     databases.wake_host();
 
-    databases.wait_catalog_until(until, |cat| match cat.databases.get(name) {
+    let wait_res = databases.wait_catalog_until(until, |cat| match cat.databases.get(name) {
         Some(row) if row.home == target_group && row.state == DatabaseState::Ready => {
             if databases.is_group_open(target_group) {
                 Some(Ok(DatabaseOpDone::Created))
@@ -777,12 +798,65 @@ pub(crate) fn run_create_database(
                 None
             }
         }
-        Some(row) if row.home == target_group => None,
+        Some(row) if row.home == target_group => {
+            if matches!(row.state, DatabaseState::Dropping { .. }) {
+                return Some(Err(PgError::error(
+                    crate::postgres::catalog::OBJECT_IN_USE,
+                    format!("database \"{name}\" was dropped while being created"),
+                )));
+            }
+            if is_standalone && let Some(reason) = databases.group_open_failure(target_group) {
+                return Some(Err(PgError::error(
+                    SqlState::INTERNAL_ERROR,
+                    format!("creating database \"{name}\" failed: {reason}"),
+                )));
+            }
+            None
+        }
         _ => Some(Err(PgError::error(
             SqlState::INTERNAL_ERROR,
             format!("database \"{name}\" disappeared while being created"),
         ))),
-    })
+    });
+
+    let wait_err = match wait_res {
+        Ok(done) => return Ok(done),
+        Err(err) => err,
+    };
+
+    // Roll back any still-`Creating` row for this exact `op` so failed opens (storage fault,
+    // EMFILE, capacity) never leave an undeletable zombie `Creating` row behind (`safe-to-rerun`).
+    if created_op != 0 {
+        let cleanup_until = Instant::now()
+            .checked_add(databases.deadline())
+            .unwrap_or_else(Instant::now);
+        match mutate_persisted_catalog(databases, cleanup_until, |cat| {
+            match cat.abort_create(name, created_op) {
+                Some(next) => Ok(CatalogStep::Write(next, true)),
+                None => Ok(CatalogStep::NoOp(false)),
+            }
+        }) {
+            Ok((_, true)) => {
+                databases.wake_host();
+                if let Some(reason) = databases.take_group_open_failure(target_group) {
+                    return Err(PgError::error(
+                        SqlState::INTERNAL_ERROR,
+                        format!("creating database \"{name}\" failed: {reason}"),
+                    ));
+                }
+            }
+            Ok((cat, false)) => {
+                if cat.databases.get(name).is_some_and(|row| {
+                    row.home == target_group && row.state == DatabaseState::Ready
+                }) && databases.is_group_open(target_group)
+                {
+                    return Ok(DatabaseOpDone::Created);
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    Err(wait_err)
 }
 
 /// Executes `DROP DATABASE` end-to-end (standalone OR replicated), enforcing every SQLSTATE
@@ -926,6 +1000,11 @@ struct FailedGroupEntry {
     database: String,
     reason: String,
     recovery_tried: bool,
+    /// `true` only for terminal quarantine/fencing (`SharedPgLog::is_group_damaged` or
+    /// `is_terminal_group_end`), which must never spin-reopen automatically; `false` for
+    /// transient/capacity open failures that should retry once slots/resources free or catalog
+    /// state changes.
+    terminal: bool,
     reported_clear_op: Option<u64>,
 }
 
@@ -1370,9 +1449,20 @@ impl HostRunner {
                     database,
                     reason: reason_text,
                     recovery_tried: hard_fail,
+                    terminal: hard_fail,
                     reported_clear_op,
                 }),
             );
+        }
+    }
+
+    fn reset_retryable_open_failures(&mut self) {
+        for entry in self.local.values_mut() {
+            if let LocalGroup::Failed(failed) = entry
+                && !failed.terminal
+            {
+                failed.recovery_tried = false;
+            }
         }
     }
 
@@ -1549,6 +1639,10 @@ impl HostRunner {
                             true,
                         ),
                     };
+                    // Dekker ordering against `PgDatabases::bind_login`: `set_catalog` published
+                    // `Dropping` before this fence, so reading `sessions()` here observes any
+                    // racing login that did not see `Dropping`.
+                    std::sync::atomic::fence(Ordering::SeqCst);
                     Held::Open {
                         database: open.database.clone(),
                         sessions: open.db.sessions(),
@@ -1587,6 +1681,7 @@ impl HostRunner {
             let want = self.reload_control_catalog();
             if want.epoch != self.last_catalog_epoch {
                 self.last_catalog_epoch = want.epoch;
+                self.reset_retryable_open_failures();
             }
             self.maybe_advance_drops_on_leader(&want);
             let want = self.databases.catalog();
@@ -1680,6 +1775,7 @@ impl HostRunner {
     fn exec_open(&mut self, spec: GroupSpec) -> bool {
         let group = spec.group;
         let db_path = group_db_path(&self.data_dir, group);
+        let dir_existed = db_path.parent().is_some_and(Path::exists);
         let until = Instant::now()
             .checked_add(self.deadline)
             .unwrap_or_else(Instant::now);
@@ -1722,7 +1818,12 @@ impl HostRunner {
             if let Some(parent) = db_path.parent()
                 && let Err(err) = std::fs::create_dir_all(parent)
             {
-                self.record_open_failure(group, &spec.database, format!("mkdir failed: {err}"));
+                self.record_open_failure(
+                    group,
+                    &spec.database,
+                    format!("mkdir failed: {err}"),
+                    false,
+                );
                 return false;
             }
             PgRuntime::open(&db_path, &self.budget, self.session_limit, self.require_tls)
@@ -1732,7 +1833,14 @@ impl HostRunner {
         let (runtime, join) = match opened {
             Ok(pair) => pair,
             Err(err) => {
-                self.record_open_failure(group, &spec.database, err.to_string());
+                if !dir_existed && let Some(parent) = db_path.parent() {
+                    let _ = std::fs::remove_dir(parent);
+                }
+                let terminal = self
+                    .databases
+                    .shared_log()
+                    .is_some_and(|log| log.is_group_damaged(group));
+                self.record_open_failure(group, &spec.database, err.to_string(), terminal);
                 return false;
             }
         };
@@ -1763,6 +1871,7 @@ impl HostRunner {
                     group,
                     &spec.database,
                     format!("attaching mux sink: {err}"),
+                    false,
                 );
                 return false;
             }
@@ -1792,14 +1901,23 @@ impl HostRunner {
         true
     }
 
-    fn record_open_failure(&mut self, group: GroupId, database: &str, reason: String) {
+    fn record_open_failure(
+        &mut self,
+        group: GroupId,
+        database: &str,
+        reason: String,
+        terminal: bool,
+    ) {
         self.databases.mark_group_unavailable(group);
+        self.databases
+            .record_group_open_failure(group, reason.clone());
         tracing::warn!(
             target: TARGET,
             event = "group.open_failed",
             group = group.0,
             database = %database,
             reason = %reason,
+            terminal,
             "refusing unavailable PostgreSQL database group (57P03); other databases unaffected"
         );
         self.local.insert(
@@ -1808,6 +1926,7 @@ impl HostRunner {
                 database: database.to_owned(),
                 reason,
                 recovery_tried: true,
+                terminal,
                 reported_clear_op: None,
             }),
         );
@@ -1837,6 +1956,7 @@ impl HostRunner {
                     reported_clear_op: None,
                 },
             );
+            self.reset_retryable_open_failures();
             tracing::info!(
                 target: TARGET,
                 event = "group.closed",
@@ -1855,31 +1975,45 @@ impl HostRunner {
         }
         self.databases.unregister_open(group);
 
+        let mut ok = true;
         let dir = group_dir(&self.data_dir, group);
         if dir.exists()
             && let Err(err) = std::fs::remove_dir_all(&dir)
         {
+            ok = false;
             tracing::warn!(
                 target: TARGET,
                 event = "group.remove_dir_failed",
                 group = group.0,
                 path = %dir.display(),
                 error = %err,
-                "failed removing dropped database group directory"
+                "failed removing dropped database group directory; keeping group stale for retry"
             );
         }
         if let Some(shared_log) = self.databases.shared_log()
             && let Err(err) = shared_log.remove_group(group)
         {
+            ok = false;
             tracing::warn!(
                 target: TARGET,
                 event = "group.remove_log_failed",
                 group = group.0,
                 error = %err,
-                "failed removing dropped database group from shared WAL"
+                "failed removing dropped database group from shared WAL; keeping group stale for retry"
             );
         }
+        if !ok {
+            self.local.insert(
+                group,
+                LocalGroup::Stale {
+                    reported_clear_op: None,
+                },
+            );
+            return false;
+        }
+        self.databases.clear_group_open_failure(group);
         self.local.remove(&group);
+        self.reset_retryable_open_failures();
         tracing::info!(
             target: TARGET,
             event = "group.removed",
@@ -2002,6 +2136,12 @@ impl HostRunner {
                 group,
                 op,
             } => {
+                if matches!(
+                    self.local.get(&group),
+                    Some(LocalGroup::Open(_) | LocalGroup::Failed(_) | LocalGroup::Stale { .. })
+                ) {
+                    return false;
+                }
                 let res = mutate_persisted_catalog(&self.databases, until, |cat| {
                     match cat.record_drop_report(
                         &database,
@@ -2289,7 +2429,7 @@ mod tests {
         // then drop everything (crash before group dir or runtime exists).
         {
             let rt = PgRuntime::open(&pg_path, &budget, 4, false).unwrap();
-            let dbs = PgDatabases::standalone(rt);
+            let dbs = PgDatabases::standalone(rt, Duration::from_secs(10));
             mutate_persisted_catalog(&dbs, until, |cat| {
                 let (next, row) = cat.begin_create("cut1", "alice", NodeId(1), None)?;
                 Ok(CatalogStep::Write(next, row))
@@ -2301,7 +2441,7 @@ mod tests {
         // Restart with GroupHost -> Cut 1 recovers cleanly to Ready and creates `<data_dir>/pg/2/`.
         {
             let rt = PgRuntime::open(&pg_path, &budget, 4, false).unwrap();
-            let dbs = PgDatabases::standalone(rt);
+            let dbs = PgDatabases::standalone(rt, Duration::from_secs(10));
             let mut host = GroupHost::start(GroupHostConfig {
                 data_dir: dir.path().to_path_buf(),
                 databases: Arc::clone(&dbs),
@@ -2325,7 +2465,7 @@ mod tests {
         // disk while row stays `Creating`, then crash before `Creating -> Ready` commits.
         {
             let rt = PgRuntime::open(&pg_path, &budget, 4, false).unwrap();
-            let dbs = PgDatabases::standalone(rt);
+            let dbs = PgDatabases::standalone(rt, Duration::from_secs(10));
             mutate_persisted_catalog(&dbs, until, |cat| {
                 let (next, row) = cat.begin_create("cut2", "bob", NodeId(1), None)?;
                 Ok(CatalogStep::Write(next, row))
@@ -2340,7 +2480,7 @@ mod tests {
         // Restart with GroupHost -> Cut 2 reopens existing Group 3 and converges cleanly to Ready.
         {
             let rt = PgRuntime::open(&pg_path, &budget, 4, false).unwrap();
-            let dbs = PgDatabases::standalone(rt);
+            let dbs = PgDatabases::standalone(rt, Duration::from_secs(10));
             let mut host = GroupHost::start(GroupHostConfig {
                 data_dir: dir.path().to_path_buf(),
                 databases: Arc::clone(&dbs),
@@ -2398,7 +2538,7 @@ mod tests {
             .unwrap();
             match replica.propose_pg_prepared_sync(prepared, 0, until) {
                 Ok(_) => return,
-                Err(Refusal::Conflict { .. }) => continue,
+                Err(Refusal::Conflict { .. } | Refusal::Serialization { .. }) => continue,
                 Err(err) => panic!("propose_pg_prepared_sync `{sql}` failed: {err}"),
             }
         }
@@ -2597,7 +2737,7 @@ mod tests {
         //    keeps it `Parked`; `stop_and_join()` exits cleanly without spawning a thread.
         {
             let rt = PgRuntime::open(&pg_path, &budget, 4, false).unwrap();
-            let dbs = PgDatabases::standalone(rt);
+            let dbs = PgDatabases::standalone(rt, Duration::from_secs(10));
             assert!(
                 !dbs.control()
                     .home()
@@ -2635,7 +2775,7 @@ mod tests {
         //    via `schema_cookie`, and a single wake transitions `Parked -> Running` and converges.
         {
             let rt = PgRuntime::open(&pg_path, &budget, 4, false).unwrap();
-            let dbs = PgDatabases::standalone(rt);
+            let dbs = PgDatabases::standalone(rt, Duration::from_secs(10));
             let mut host = GroupHost::start(GroupHostConfig {
                 data_dir: dir.path().to_path_buf(),
                 databases: Arc::clone(&dbs),
@@ -2689,7 +2829,7 @@ mod tests {
         let pg_path2 = dir2.path().join("postgres.db");
         {
             let rt = PgRuntime::open(&pg_path2, &budget, 4, false).unwrap();
-            let dbs = PgDatabases::standalone(rt);
+            let dbs = PgDatabases::standalone(rt, Duration::from_secs(10));
             let mut host = GroupHost::start(GroupHostConfig {
                 data_dir: dir2.path().to_path_buf(),
                 databases: Arc::clone(&dbs),
@@ -2716,7 +2856,7 @@ mod tests {
 
         {
             let rt = PgRuntime::open(&pg_path2, &budget, 4, false).unwrap();
-            let dbs = PgDatabases::standalone(rt);
+            let dbs = PgDatabases::standalone(rt, Duration::from_secs(10));
             assert!(
                 dbs.control()
                     .home()
@@ -2961,5 +3101,108 @@ mod tests {
                 op: 7,
             })]
         );
+    }
+
+    #[test]
+    fn w48a_4b_reconcile_emits_close_and_remove_before_open() {
+        let mut cat = PgCatalog::initial(NodeId(1));
+        let dropping_row = row(
+            16385,
+            "old_drop",
+            DatabaseState::Dropping { op: 2, force: true },
+            3,
+        );
+        let new_ready = row(16386, "c_new", DatabaseState::Ready, 42);
+        let new_creating = row(16387, "c_making", DatabaseState::Creating { op: 3 }, 43);
+        cat.databases
+            .insert("old_drop".to_owned(), Arc::clone(&dropping_row));
+        cat.databases
+            .insert("c_new".to_owned(), Arc::clone(&new_ready));
+        cat.databases
+            .insert("c_making".to_owned(), Arc::clone(&new_creating));
+
+        let mut have = BTreeMap::new();
+        have.insert(
+            GroupId(2),
+            Held::Stale {
+                reported_clear_op: None,
+            },
+        );
+        have.insert(
+            GroupId(3),
+            Held::Open {
+                database: "old_drop".to_owned(),
+                sessions: 0,
+                leadership: GroupLeadership::Follower,
+                committed: true,
+                reported_clear_op: None,
+            },
+        );
+
+        let actions = reconcile(&cat, &have);
+        let first_open = actions
+            .iter()
+            .position(|a| matches!(a, HostAction::Open(_)))
+            .expect("expected Open actions");
+        let last_cleanup = actions
+            .iter()
+            .rposition(|a| matches!(a, HostAction::Close(_) | HostAction::Remove(_)))
+            .expect("expected Close/Remove actions");
+        assert!(
+            last_cleanup < first_open,
+            "every Close/Remove must precede every Open so WAL/FD slots are freed first: {actions:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w48a_4b_standalone_failed_create_rolls_back_promptly_without_zombie() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pg_root = dir.path().join("pg");
+        std::fs::create_dir_all(&pg_root).unwrap();
+        let pg_path = dir.path().join("postgres.db");
+        let budget = crate::memory::process();
+        let rt = PgRuntime::open(&pg_path, &budget, 4, false).unwrap();
+        let dbs = PgDatabases::standalone(rt, Duration::from_secs(10));
+        let mut host = GroupHost::start(GroupHostConfig {
+            data_dir: dir.path().to_path_buf(),
+            databases: Arc::clone(&dbs),
+            budget: Arc::clone(&budget),
+            session_limit: 4,
+            require_tls: false,
+            deadline: Duration::from_secs(10),
+            replicated: None,
+        })
+        .unwrap();
+
+        // Make `<data_dir>/pg` read-only so opening Group 2 fails immediately.
+        std::fs::set_permissions(&pg_root, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        let err = run_create_database(&dbs, "doomed_db", "alice", until)
+            .expect_err("failed storage open must return an error");
+        assert_ne!(
+            err.code.code(),
+            "57014",
+            "standalone failed open must abort immediately instead of timing out"
+        );
+        assert!(
+            !dbs.catalog().databases.contains_key("doomed_db"),
+            "failed CREATE DATABASE must roll back its Creating row completely"
+        );
+
+        // Once permissions recover, creating the same database name succeeds cleanly.
+        std::fs::set_permissions(&pg_root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            run_create_database(&dbs, "doomed_db", "alice", until).unwrap(),
+            DatabaseOpDone::Created
+        );
+        assert_eq!(
+            dbs.catalog().databases["doomed_db"].state,
+            DatabaseState::Ready
+        );
+
+        host.stop_and_join();
     }
 }

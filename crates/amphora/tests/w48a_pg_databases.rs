@@ -126,16 +126,20 @@ mod w48a_pg_databases_tests {
             }
         }
 
-        fn send(&mut self, bytes: &[u8]) {
+        fn try_send(&mut self, bytes: &[u8]) -> Result<(), ShmError> {
             let max = self.ch.max_message_bytes();
             let mut off = 0;
             while off < bytes.len() {
                 let end = (off + max).min(bytes.len());
                 self.ch
-                    .send_blocking(&bytes[off..end], Some(Duration::from_secs(10)))
-                    .unwrap();
+                    .send_blocking(&bytes[off..end], Some(Duration::from_secs(10)))?;
                 off = end;
             }
+            Ok(())
+        }
+
+        fn send(&mut self, bytes: &[u8]) {
+            self.try_send(bytes).unwrap();
         }
 
         fn recv(&mut self) -> (u8, Vec<u8>) {
@@ -225,7 +229,10 @@ mod w48a_pg_databases_tests {
         fn query_result(&mut self, sql: &str) -> Result<ShmQueryOutput, String> {
             let mut body = sql.as_bytes().to_vec();
             body.push(0);
-            self.send(&frontend(b'Q', &body));
+            match self.try_send(&frontend(b'Q', &body)) {
+                Ok(()) | Err(ShmError::PeerDisconnected) => {}
+                Err(err) => panic!("shm send error: {err}"),
+            }
             let mut rows = Vec::new();
             let mut tags = Vec::new();
             let mut notices = Vec::new();

@@ -87,8 +87,9 @@ use crate::postgres::execute::SessionRole;
 use crate::postgres::extended::{Message as ExtMessage, Paired as PgPaired};
 use crate::postgres::host::{GroupHost, GroupHostConfig, ReplicatedHostConfig};
 use crate::postgres::listener::{
-    PgConnection, PgExecutorContext, PgSessionPolicy, PgTls, PgTlsMaterial, PgTransport,
-    StoredRoles, log_ended, open_pg_executor, pg_seed, serve_pg_session, session_bytes,
+    EvictionSlot, PgConnection, PgExecutorContext, PgSessionPolicy, PgTls, PgTlsMaterial,
+    PgTransport, StoredRoles, log_ended, open_pg_executor, pg_seed, serve_pg_session,
+    session_bytes,
 };
 use crate::postgres::runtime::{
     PgRuntime, ReplicatedPgOpen, check_versioned_dir_accessible, resolve_standalone_pg_path,
@@ -1965,6 +1966,9 @@ async fn handle_pg_transport(
     let time_zone = ctx.time_zone.clone();
     let process_id = seed.process_id;
 
+    let evict_slot: EvictionSlot = Arc::new(std::sync::OnceLock::new());
+    let open_evict_slot = Arc::clone(&evict_slot);
+
     // Defer `SessionGate::try_admit` until authentication completes so unauthenticated TCP
     // squatters occupy zero session slots and are reaped at `ctx.deadline`.
     let mut session = PgSession::new(config, seed).with_database(Box::new(move |startup| {
@@ -1977,6 +1981,7 @@ async fn handle_pg_transport(
                 roles: &pg_roles,
                 time_zone: &time_zone,
                 budget,
+                evict_slot: Some(&open_evict_slot),
             },
             startup,
             process_id,
@@ -2007,6 +2012,7 @@ async fn handle_pg_transport(
         },
         tls_material,
         peer,
+        evict_slot: Some(evict_slot),
         _admitted: None,
     };
     serve_pg_session(transport, connection).await;
@@ -2908,15 +2914,18 @@ async fn run_mux_peer_loop(
     }
     impl Drop for MuxPeerLinkGuard<'_> {
         fn drop(&mut self) {
-            let still_current = self.ctx.peer_links.lock().ok().is_some_and(|mut links| {
+            let notify_disconnect = self.ctx.peer_links.lock().ok().is_some_and(|mut links| {
                 if links.get(&(self.from, self.kind)) == Some(&self.conn_id) {
                     links.remove(&(self.from, self.kind));
-                    true
+                    self.kind == MUX_RECORDS
+                        || (self.kind == MUX_SNAPSHOT
+                            && !links.contains_key(&(self.from, MUX_RECORDS))
+                            && !links.contains_key(&(self.from, MUX_CONTROL)))
                 } else {
                     false
                 }
             });
-            if matches!(self.kind, MUX_RECORDS | MUX_SNAPSHOT) && still_current {
+            if notify_disconnect {
                 self.hub.peer_disconnected_all(self.from);
             }
         }
@@ -4253,12 +4262,10 @@ impl<S> Daemon<S> {
                 }
                 ClusterMode::SingleVoterLocal => {
                     startup_cleanup.record_versioned_db(&path);
-                    PgDatabases::standalone(PgRuntime::open(
-                        &path,
-                        &budget,
-                        session_limit,
-                        require_tls,
-                    )?)
+                    PgDatabases::standalone(
+                        PgRuntime::open(&path, &budget, session_limit, require_tls)?,
+                        spec.deadline,
+                    )
                 }
             };
             (Some(databases), Some(path))

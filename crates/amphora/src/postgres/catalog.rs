@@ -633,8 +633,26 @@ impl PgCatalog {
         Some(next)
     }
 
-    /// Pure transition: `Ready -> Dropping { op, force }` enforcing `55006` (built-in `postgres`,
-    /// session's current DB, or non-`Ready` DB) and `3D000` / `IF EXISTS` notice (`R48 §4.3`).
+    /// Pure idempotent rollback: `Creating { op } -> [*]` when opening a newly created group fails
+    /// or times out without reaching `Ready`, preserving monotonic `next_group_id` / `next_db_oid`
+    /// / `next_op` (`R48 §4.3`, `safe-to-rerun`).
+    #[must_use]
+    pub fn abort_create(&self, name: &str, op: u64) -> Option<Self> {
+        let row = self.databases.get(name)?;
+        if row.state != (DatabaseState::Creating { op }) {
+            return None;
+        }
+        let epoch = self.epoch.checked_add(1)?;
+        let mut next = self.clone();
+        next.epoch = epoch;
+        next.databases.remove(name);
+        Some(next)
+    }
+
+    /// Pure transition: `Ready -> Dropping { op, force }` (and `Creating -> Dropping { op, force: true }`
+    /// when `WITH (FORCE)` is requested to clean up a stuck creation), enforcing `55006` (built-in
+    /// `postgres`, session's current DB, or non-`Ready` DB without `FORCE`) and `3D000` /
+    /// `IF EXISTS` notice (`R48 §4.3`).
     pub fn begin_drop(
         &self,
         name: &str,
@@ -665,6 +683,7 @@ impl PgCatalog {
         };
         match row.state {
             DatabaseState::Ready => {}
+            DatabaseState::Creating { .. } if force => {}
             DatabaseState::Creating { .. } | DatabaseState::Dropping { .. } => {
                 return Err(CatalogError::ObjectInUse {
                     message: format!("database \"{name}\" is being accessed by other users"),
@@ -1272,6 +1291,41 @@ fn column_ref_targets_pg_database(
     }
 }
 
+/// Returns whether `col_id` is a 3-part `ColumnRef` (`pg_catalog.pg_database.<col_or_star>`)
+/// resolving to a rewritten unaliased `pg_catalog.pg_database` CTE alias in `scopes[scope_idx]`.
+fn three_part_targets_pg_database(
+    tree: &Tree,
+    col_id: ParseNodeId,
+    scopes: &[QueryScope],
+    scope_idx: usize,
+) -> bool {
+    let Ok(Node::ColumnRef { fields, .. }) = tree.get(col_id) else {
+        return false;
+    };
+    let [schema, rel, _] = fields.as_slice() else {
+        return false;
+    };
+    if node_string(tree, *schema) != Some("pg_catalog")
+        || node_string(tree, *rel) != Some("pg_database")
+    {
+        return false;
+    }
+    let mut cur = Some(scope_idx);
+    while let Some(idx) = cur {
+        let Some(scope) = scopes.get(idx) else {
+            return false;
+        };
+        if scope.other_aliases.iter().any(|a| a == "pg_database") {
+            return false;
+        }
+        if scope.pg_db_aliases.iter().any(|a| a == "pg_database") {
+            return true;
+        }
+        cur = scope.parent;
+    }
+    false
+}
+
 fn push_cast_expr(
     tree: &mut Tree,
     arg: ParseNodeId,
@@ -1285,33 +1339,35 @@ fn push_cast_expr(
     })
 }
 
-/// Builds `CASE WHEN <cast_arg> IS NULL THEN NULL::name ELSE <fallback>::name END` so
-/// `pg_encoding_to_char` and `pg_get_userbyid` obey PostgreSQL 19 `STRICT` (`NULL -> NULL`).
-fn push_strict_else(
+/// Evaluates `arg` strictly ONCE via `COALESCE((arg::<input_type>)::int8, <sentinel>::int8)` where
+/// `sentinel` lies strictly outside the valid range of `input_type` (`-1` for `oid`, `2147483648`
+/// for `int4`) so simple `CASE` preserves PostgreSQL 19 `STRICT` (`NULL -> NULL`) without
+/// duplicating `arg` in the AST.
+fn push_single_eval_int8_coalesce(
     tree: &mut Tree,
-    cast_arg: ParseNodeId,
-    fallback: &str,
-) -> Result<ParseNodeId, TreeFault> {
-    let is_null = tree.push(Node::NullTest {
-        arg: Some(cast_arg),
-        nulltesttype: 0,
-        argisrow: false,
+    arg: ParseNodeId,
+    input_type: &str,
+    null_sentinel: &str,
+) -> Result<(ParseNodeId, ParseNodeId), TreeFault> {
+    let typed_arg = push_cast_expr(tree, arg, input_type)?;
+    let widened = push_cast_expr(tree, typed_arg, "int8")?;
+    let sentinel = push_cast_const(
+        tree,
+        Some(Val::String(null_sentinel.to_owned())),
+        "int8",
+        false,
+    )?;
+    let coalesced = tree.push(Node::CoalesceExpr {
+        args: vec![widened, sentinel],
         location: -1,
     })?;
-    let null_name = push_cast_const(tree, None, "name", false)?;
-    let null_when = tree.push(Node::CaseWhen {
-        expr: Some(is_null),
-        result: Some(null_name),
-        location: -1,
-    })?;
-    let fallback_name =
-        push_cast_const(tree, Some(Val::String(fallback.to_owned())), "name", false)?;
-    tree.push(Node::CaseExpr {
-        arg: None,
-        args: vec![null_when],
-        defresult: Some(fallback_name),
-        location: -1,
-    })
+    let sentinel_when_val = push_cast_const(
+        tree,
+        Some(Val::String(null_sentinel.to_owned())),
+        "int8",
+        false,
+    )?;
+    Ok((coalesced, sentinel_when_val))
 }
 
 fn push_type_name(
@@ -1549,15 +1605,23 @@ fn build_owner_case(
     arg: ParseNodeId,
     catalog: &PgCatalog,
 ) -> Result<Node, TreeFault> {
-    let cast_arg = push_cast_expr(tree, arg, "oid")?;
+    // Every `oid` widens to `0..=4294967295` in `int8` (`oidtoi8`), so `-1` is disjoint and
+    // uniquely identifies `NULL` while evaluating `arg` strictly once.
+    let (case_arg, null_sentinel) = push_single_eval_int8_coalesce(tree, arg, "oid", "-1")?;
     let mut owners: BTreeMap<u32, &str> = BTreeMap::new();
     owners.insert(BOOTSTRAP_SUPERUSER_OID, POSTGRES_DB_NAME);
     for row in catalog.databases.values() {
         owners.insert(row.owner_oid(), row.owner.as_str());
     }
-    let mut whens = Vec::with_capacity(owners.len());
+    let mut whens = Vec::with_capacity(owners.len().saturating_add(1));
+    let null_name = push_cast_const(tree, None, "name", false)?;
+    whens.push(tree.push(Node::CaseWhen {
+        expr: Some(null_sentinel),
+        result: Some(null_name),
+        location: -1,
+    })?);
     for (oid, owner) in owners {
-        let when_expr = push_cast_const(tree, Some(Val::String(oid.to_string())), "oid", false)?;
+        let when_expr = push_cast_const(tree, Some(Val::String(oid.to_string())), "int8", false)?;
         let result = push_cast_const(tree, Some(Val::String(owner.to_owned())), "name", false)?;
         whens.push(tree.push(Node::CaseWhen {
             expr: Some(when_expr),
@@ -1565,9 +1629,9 @@ fn build_owner_case(
             location: -1,
         })?);
     }
-    let defresult = push_strict_else(tree, cast_arg, "unknown")?;
+    let defresult = push_cast_const(tree, Some(Val::String("unknown".to_owned())), "name", false)?;
     Ok(Node::CaseExpr {
-        arg: Some(cast_arg),
+        arg: Some(case_arg),
         args: whens,
         defresult: Some(defresult),
         location: -1,
@@ -1575,21 +1639,30 @@ fn build_owner_case(
 }
 
 fn build_encoding_case(tree: &mut Tree, arg: ParseNodeId) -> Result<Node, TreeFault> {
-    let cast_arg = push_cast_expr(tree, arg, "int4")?;
-    let utf8_code = tree.push(Node::AConst {
-        val: Val::Integer(PG_UTF8_ENCODING),
+    // Every `int4` widens to `-2147483648..=2147483647` in `int8` (`int48`), so `2147483648`
+    // (`i64::from(i32::MAX) + 1`) is disjoint and uniquely identifies `NULL` while evaluating
+    // `arg` strictly once.
+    let (case_arg, null_sentinel) =
+        push_single_eval_int8_coalesce(tree, arg, "int4", "2147483648")?;
+    let null_name = push_cast_const(tree, None, "name", false)?;
+    let w_null = tree.push(Node::CaseWhen {
+        expr: Some(null_sentinel),
+        result: Some(null_name),
         location: -1,
     })?;
+    let utf8_code = push_cast_const(
+        tree,
+        Some(Val::String(PG_UTF8_ENCODING.to_string())),
+        "int8",
+        false,
+    )?;
     let utf8_name = push_cast_const(tree, Some(Val::String("UTF8".to_owned())), "name", false)?;
     let w1 = tree.push(Node::CaseWhen {
         expr: Some(utf8_code),
         result: Some(utf8_name),
         location: -1,
     })?;
-    let ascii_code = tree.push(Node::AConst {
-        val: Val::Integer(0),
-        location: -1,
-    })?;
+    let ascii_code = push_cast_const(tree, Some(Val::String("0".to_owned())), "int8", false)?;
     let ascii_name = push_cast_const(
         tree,
         Some(Val::String("SQL_ASCII".to_owned())),
@@ -1603,10 +1676,10 @@ fn build_encoding_case(tree: &mut Tree, arg: ParseNodeId) -> Result<Node, TreeFa
     })?;
     // PostgreSQL 19 `pg_encoding_to_char` returns `''` for unknown encoding IDs
     // (`vendor/postgres/src/test/regress/sql/opr_sanity.sql:528`) and `NULL` for `NULL` (`strict`).
-    let defresult = push_strict_else(tree, cast_arg, "")?;
+    let defresult = push_cast_const(tree, Some(Val::String(String::new())), "name", false)?;
     Ok(Node::CaseExpr {
-        arg: Some(cast_arg),
-        args: vec![w1, w2],
+        arg: Some(case_arg),
+        args: vec![w_null, w1, w2],
         defresult: Some(defresult),
         location: -1,
     })
@@ -2398,6 +2471,16 @@ pub fn rewrite_catalog_queries(
             *col = "datlocale".to_owned();
         }
 
+        // `process_from_items` rewrites `FROM pg_catalog.pg_database` into the unqualified CTE
+        // alias `pg_database`; strip the leading `"pg_catalog"` qualifier from 3-part ColumnRefs
+        // targeting that rewritten relation (`pg_catalog.pg_database.<col>` or `.*`).
+        if three_part_targets_pg_database(tree, id, &scopes, scope_idx)
+            && let Node::ColumnRef { fields, .. } = tree.get_mut(id)?
+            && fields.len() == 3
+        {
+            fields.remove(0);
+        }
+
         // Rewrite `current_database()` and `psql \l` catalog helper calls.
         let func_action = match tree.get(id)? {
             Node::FuncCall(fc) => match pg_catalog_func_name(tree, &fc.funcname) {
@@ -2953,5 +3036,113 @@ mod tests {
             after_drop_rebal.databases["db5"].lead, dropping_lead_before,
             "Dropping database must not have its lead mutated"
         );
+    }
+
+    #[test]
+    fn w48a_4b_abort_create_and_force_drop_on_creating_are_idempotent_and_monotonic() {
+        let base = PgCatalog::initial(NodeId(1));
+        let (creating, row) = base
+            .begin_create("doomed", "alice", NodeId(1), None)
+            .unwrap();
+        let DatabaseState::Creating { op } = row.state else {
+            panic!("expected Creating state");
+        };
+
+        // Non-FORCE drop of Creating refuses 55006; FORCE drop transitions Creating -> Dropping(force=true).
+        assert!(matches!(
+            creating.begin_drop("doomed", "postgres", false, false),
+            Err(CatalogError::ObjectInUse { .. })
+        ));
+        let DropStart::Started {
+            next: force_dropping,
+            row: force_row,
+            ..
+        } = creating
+            .begin_drop("doomed", "postgres", false, true)
+            .unwrap()
+        else {
+            panic!("expected FORCE drop to start on Creating row");
+        };
+        assert!(matches!(
+            force_row.state,
+            DatabaseState::Dropping { force: true, .. }
+        ));
+        assert!(force_dropping.abort_create("doomed", op).is_none());
+
+        // `abort_create` deletes the Creating row, advances epoch, preserves monotonic allocators,
+        // and is idempotent on repeat or mismatched op.
+        assert!(creating.abort_create("doomed", op + 1).is_none());
+        let aborted = creating.abort_create("doomed", op).unwrap();
+        assert!(!aborted.databases.contains_key("doomed"));
+        assert_eq!(aborted.epoch, creating.epoch + 1);
+        assert_eq!(aborted.next_group_id, creating.next_group_id);
+        assert_eq!(aborted.next_db_oid, creating.next_db_oid);
+        assert_eq!(aborted.next_op, creating.next_op);
+        assert!(aborted.abort_create("doomed", op).is_none());
+
+        // Re-creating the same name allocates a fresh monotonic GroupId and OID.
+        let (_, recreated) = aborted
+            .begin_create("doomed", "alice", NodeId(1), None)
+            .unwrap();
+        assert_eq!(recreated.home.0, row.home.0 + 1);
+        assert_eq!(recreated.oid, row.oid + 1);
+    }
+
+    #[test]
+    fn w48a_4b_three_part_pg_database_colref_and_single_eval_helpers() {
+        let catalog = PgCatalog::initial(NodeId(1));
+
+        // 3-part `pg_catalog.pg_database.<col>` and `.*` strip leading `"pg_catalog"`.
+        let sql = "SELECT pg_catalog.pg_database.datname, pg_catalog.pg_database.daticulocale, pg_catalog.pg_database.* FROM pg_catalog.pg_database";
+        let (mut tree, stmts) = amphora_pg_parser::gram::parse(sql.as_bytes()).unwrap();
+        let raw_id = stmts[0];
+        rewrite_catalog_queries(sql, &mut tree, raw_id, "postgres", &catalog, || false).unwrap();
+        let rendered = tree.to_text(&[raw_id]).unwrap();
+        assert!(
+            !rendered.contains(":fields (\"pg_catalog\" \"pg_database\""),
+            "3-part pg_catalog.pg_database ColumnRef must strip leading pg_catalog: {rendered}"
+        );
+        assert!(rendered.contains(":fields (\"pg_database\" \"datname\")"));
+        assert!(rendered.contains(":fields (\"pg_database\" \"datlocale\")"));
+        assert!(rendered.contains(":fields (\"pg_database\" {A_STAR})"));
+
+        // Aliased `FROM pg_catalog.pg_database AS d` must NOT rewrite `pg_catalog.pg_database.datname`.
+        let aliased_sql = "SELECT pg_catalog.pg_database.datname FROM pg_catalog.pg_database AS d";
+        let (mut aliased_tree, aliased_stmts) =
+            amphora_pg_parser::gram::parse(aliased_sql.as_bytes()).unwrap();
+        let aliased_raw = aliased_stmts[0];
+        rewrite_catalog_queries(
+            aliased_sql,
+            &mut aliased_tree,
+            aliased_raw,
+            "postgres",
+            &catalog,
+            || false,
+        )
+        .unwrap();
+        let aliased_rendered = aliased_tree.to_text(&[aliased_raw]).unwrap();
+        assert!(
+            aliased_rendered.contains(":fields (\"pg_catalog\" \"pg_database\" \"datname\")"),
+            "aliased pg_database must not rewrite invalid pg_catalog.pg_database.datname: {aliased_rendered}"
+        );
+
+        // `build_owner_case` and `build_encoding_case` must reference their argument expression
+        // strictly ONCE in the rewritten AST (zero double-evaluation of volatile/expensive args).
+        for helper_sql in [
+            "SELECT pg_get_userbyid(volatile_probe_fn())",
+            "SELECT pg_encoding_to_char(volatile_probe_fn())",
+        ] {
+            let (mut htree, hstmts) =
+                amphora_pg_parser::gram::parse(helper_sql.as_bytes()).unwrap();
+            let hraw = hstmts[0];
+            rewrite_catalog_queries(helper_sql, &mut htree, hraw, "postgres", &catalog, || false)
+                .unwrap();
+            let hrendered = htree.to_text(&[hraw]).unwrap();
+            assert_eq!(
+                hrendered.matches("volatile_probe_fn").count(),
+                1,
+                "helper rewrite must evaluate argument strictly once: {hrendered}"
+            );
+        }
     }
 }

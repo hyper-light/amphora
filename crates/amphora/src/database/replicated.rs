@@ -3898,6 +3898,15 @@ impl ReplicaHandle {
         let Ok(mut inbox) = self.shared.mux_inbox.lock() else {
             return MuxIntake::Closed;
         };
+        // Re-check under the `mux_inbox` lock to close the TOCTOU window against
+        // `Actor::end` / `drain_mux_inbox`, so no `QueuedMuxRecord` holding a `Reservation`
+        // can be pushed after the actor exits.
+        if self.shared.superseded.load(Ordering::Acquire)
+            || self.shared.fenced.load(Ordering::Acquire)
+            || self.shared.room.line.ending.reason().is_some()
+        {
+            return MuxIntake::Closed;
+        }
         if let Some(reservation) = Room::record_place(&self.shared.room, charge) {
             inbox.push_back(QueuedMuxRecord {
                 from,

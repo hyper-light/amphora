@@ -8,18 +8,84 @@
 //! open replicas release their group handles).
 
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use crate::database::replicated::SharedPgLog;
-use crate::postgres::catalog::{CANNOT_CONNECT_NOW, DatabaseRow, PgCatalog};
+use crate::postgres::catalog::{CANNOT_CONNECT_NOW, DatabaseRow, DatabaseState, PgCatalog};
 use crate::postgres::host::{DatabaseOpDone, run_create_database, run_drop_database};
 use crate::postgres::runtime::{PgRuntime, ReplicatedPgOpen};
 use crate::postgres::wire::{PgError, SqlState};
 use crate::replication::ReplicaHandle;
 use crate::reshard::{GroupId, NodeId};
+
+#[derive(Default)]
+struct EvictWaiters {
+    next_id: u64,
+    wakers: BTreeMap<u64, Waker>,
+}
+
+/// Event-driven future resolving as soon as its target [`PgDatabase`] is evicted (`DROP DATABASE
+/// ... WITH (FORCE)` or isolated group failure) so idle sessions close immediately without polling.
+pub(crate) struct EvictionFuture {
+    db: Weak<PgDatabase>,
+    slot: Option<u64>,
+}
+
+impl EvictionFuture {
+    pub(crate) fn new(db: Weak<PgDatabase>) -> Self {
+        Self { db, slot: None }
+    }
+}
+
+impl Future for EvictionFuture {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let Some(db) = self.db.upgrade() else {
+            return Poll::Ready(());
+        };
+        if db.is_evicted() {
+            return Poll::Ready(());
+        }
+        let mut guard = db
+            .evict_waiters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if db.is_evicted() {
+            return Poll::Ready(());
+        }
+        let id = match self.slot {
+            Some(id) => id,
+            None => {
+                guard.next_id = guard.next_id.wrapping_add(1);
+                let id = guard.next_id;
+                self.slot = Some(id);
+                id
+            }
+        };
+        guard.wakers.insert(id, cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+impl Drop for EvictionFuture {
+    fn drop(&mut self) {
+        if let Some(id) = self.slot.take()
+            && let Some(db) = self.db.upgrade()
+        {
+            let mut guard = db
+                .evict_waiters
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.wakers.remove(&id);
+        }
+    }
+}
 
 /// One hosted PostgreSQL database on this node: its catalog row, its home [`PgRuntime`], and an
 /// exact atomic count of live client sessions bound to it (`R48 §4.2`).
@@ -30,6 +96,9 @@ pub struct PgDatabase {
     /// Set when `DROP DATABASE ... WITH (FORCE)` or isolated group failure retires this runtime so
     /// already-bound sessions immediately terminate cleanly (`57P01` / `57P03`).
     evicted: AtomicBool,
+    /// Event-driven wakers for idle client sessions waiting on this database (`0` heap bytes when
+    /// empty, never populated for the built-in `postgres` control database).
+    evict_waiters: Mutex<EvictWaiters>,
 }
 
 impl PgDatabase {
@@ -41,12 +110,24 @@ impl PgDatabase {
             home,
             sessions: AtomicUsize::new(0),
             evicted: AtomicBool::new(false),
+            evict_waiters: Mutex::new(EvictWaiters::default()),
         })
     }
 
-    /// Marks this database handle evicted so active sessions fail closed on their next statement.
+    /// Marks this database handle evicted and wakes every parked session immediately so
+    /// `DROP DATABASE ... WITH (FORCE)` releases threads, storage, and descriptors promptly.
     pub fn evict(&self) {
         self.evicted.store(true, Ordering::Release);
+        let wakers = {
+            let mut guard = self
+                .evict_waiters
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut guard.wakers)
+        };
+        for (_, waker) in wakers {
+            waker.wake();
+        }
     }
 
     /// Returns `true` once this database was force-dropped or evicted due to an isolated failure.
@@ -207,16 +288,20 @@ pub struct PgDatabases {
     host_wake: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Cumulative non-control group failures drained and isolated by [`GroupHost`].
     isolated_failures_drained: AtomicU64,
+    /// Latest local open failure reason per non-control group so failed `CREATE DATABASE`
+    /// surfaces the concrete cause and rolls back without leaking a zombie `Creating` row.
+    open_failures: Mutex<BTreeMap<GroupId, String>>,
     /// Shared multi-group `postgres-raft.log` in replicated mode (`None` in standalone mode).
     /// Declared last so `control` and `open` release their group handles before the log closes.
     shared_log: Option<SharedPgLog>,
 }
 
 impl PgDatabases {
-    /// Creates a standalone registry holding only the `postgres` control database.
+    /// Creates a standalone registry holding only the `postgres` control database, honoring the
+    /// configured operation `deadline` (`--deadline-ms`).
     #[must_use]
-    pub fn standalone(runtime: PgRuntime) -> Arc<Self> {
-        Self::new_inner(NodeId(1), NodeId(1), Duration::from_secs(30), runtime, None)
+    pub fn standalone(runtime: PgRuntime, deadline: Duration) -> Arc<Self> {
+        Self::new_inner(NodeId(1), NodeId(1), deadline, runtime, None)
     }
 
     /// Opens the replicated `postgres` control database (`GroupId(1)`) on the node's shared
@@ -269,8 +354,15 @@ impl PgDatabases {
             deadline,
             host_wake: RwLock::new(None),
             isolated_failures_drained: AtomicU64::new(0),
+            open_failures: Mutex::new(BTreeMap::new()),
             shared_log,
         })
+    }
+
+    /// Configured operation deadline (`--deadline-ms`) for catalog consensus and lifecycle waits.
+    #[must_use]
+    pub(crate) fn deadline(&self) -> Duration {
+        self.deadline
     }
 
     /// Direct reference to the `postgres` control database (`GroupId(1)`).
@@ -395,14 +487,65 @@ impl PgDatabases {
         Arc::clone(&self.catalog.read().unwrap_or_else(PoisonError::into_inner))
     }
 
-    /// Replaces the live [`PgCatalog`] snapshot and notifies any waiting `CREATE`/`DROP` sessions.
+    /// Replaces the live [`PgCatalog`] snapshot monotonically (never regressing to an older epoch)
+    /// and notifies any waiting `CREATE`/`DROP` sessions.
     pub fn set_catalog(&self, catalog: Arc<PgCatalog>) {
-        *self.catalog.write().unwrap_or_else(PoisonError::into_inner) = catalog;
+        let updated = {
+            let mut guard = self.catalog.write().unwrap_or_else(PoisonError::into_inner);
+            if catalog.epoch > guard.epoch || (catalog.epoch == guard.epoch && *catalog != **guard)
+            {
+                *guard = catalog;
+                true
+            } else {
+                false
+            }
+        };
+        if updated {
+            // Establish Dekker store-load ordering against `bind_login`'s increment-then-recheck.
+            std::sync::atomic::fence(Ordering::SeqCst);
+            self.notify_catalog_waiters();
+        }
+    }
+
+    /// Records a local `GroupHost::exec_open` failure reason for `group` and wakes waiters.
+    pub(crate) fn record_group_open_failure(&self, group: GroupId, reason: String) {
+        self.open_failures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(group, reason);
         self.notify_catalog_waiters();
+    }
+
+    /// Clears any cached local open failure reason for `group`.
+    pub(crate) fn clear_group_open_failure(&self, group: GroupId) {
+        self.open_failures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&group);
+    }
+
+    /// Returns the latest local open failure reason for `group`, if any.
+    #[must_use]
+    pub(crate) fn group_open_failure(&self, group: GroupId) -> Option<String> {
+        self.open_failures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&group)
+            .cloned()
+    }
+
+    /// Takes and clears the latest local open failure reason for `group`, if any.
+    #[must_use]
+    pub(crate) fn take_group_open_failure(&self, group: GroupId) -> Option<String> {
+        self.open_failures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&group)
     }
 
     /// Registers an opened database group on this node and notifies waiters.
     pub fn register_open(&self, db: Arc<PgDatabase>) {
+        self.clear_group_open_failure(db.row.home);
         self.open
             .write()
             .unwrap_or_else(PoisonError::into_inner)
@@ -581,13 +724,41 @@ impl PgDatabases {
             .unwrap_or_else(PoisonError::into_inner)
             .get(&row.home)
             .cloned();
-        match open {
-            Some(db) if !db.is_evicted() => Ok(db.bind()),
-            Some(_) | None => Err(PgError::fatal(
+        let Some(db) = open else {
+            return Err(PgError::fatal(
                 CANNOT_CONNECT_NOW,
                 format!("database \"{}\" is not open on this node yet", row.name),
-            )),
+            ));
+        };
+        // Dekker bind-then-recheck (`no-shared-writes`): increment `db.sessions` FIRST and then
+        // re-read `db.is_evicted()` and `self.catalog()` across a `SeqCst` fence so a concurrent
+        // non-`FORCE` `DROP DATABASE` (which publishes `Dropping` before reading `db.sessions()`)
+        // cannot observe `sessions == 0` while this login proceeds to bind.
+        let target = db.bind();
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if db.is_evicted() {
+            drop(target);
+            return Err(PgError::fatal(
+                CANNOT_CONNECT_NOW,
+                format!("database \"{}\" is not open on this node yet", row.name),
+            ));
         }
+        let latest = self.catalog();
+        let still_ready = latest
+            .databases
+            .get(&row.name)
+            .is_some_and(|cur| cur.home == row.home && cur.state == DatabaseState::Ready);
+        if !still_ready {
+            drop(target);
+            return Err(PgError::fatal(
+                CANNOT_CONNECT_NOW,
+                format!(
+                    "database \"{}\" is not currently accepting connections",
+                    row.name
+                ),
+            ));
+        }
+        Ok(target)
     }
 }
 
@@ -605,7 +776,10 @@ mod tests {
     #[test]
     fn w48a_1_databases_bind_login_and_raii_session_refcount() {
         let dir = tempfile::tempdir().unwrap();
-        let dbs = PgDatabases::standalone(standalone_runtime(dir.path(), "postgres.db"));
+        let dbs = PgDatabases::standalone(
+            standalone_runtime(dir.path(), "postgres.db"),
+            Duration::from_secs(10),
+        );
         assert_eq!(dbs.control().sessions(), 0);
 
         // Exact match + role fallback both bind `postgres` and track exact live session count.
@@ -636,7 +810,10 @@ mod tests {
     #[test]
     fn w48a_1_databases_bind_login_routes_second_database_and_refuses_3d000_57p03() {
         let dir = tempfile::tempdir().unwrap();
-        let dbs = PgDatabases::standalone(standalone_runtime(dir.path(), "postgres.db"));
+        let dbs = PgDatabases::standalone(
+            standalone_runtime(dir.path(), "postgres.db"),
+            Duration::from_secs(10),
+        );
 
         // Unknown DB -> 3D000.
         let err = dbs.bind_login("ghost", "alice").err().unwrap();
@@ -709,5 +886,54 @@ mod tests {
         assert_eq!(dbs.sessions_for(GroupId(1)), 0);
         drop(bound);
         assert_eq!(dbs.sessions_for(GroupId(2)), 0);
+    }
+
+    #[test]
+    fn w48a_4b_set_catalog_monotonic_deadline_and_eviction_waker() {
+        let dir = tempfile::tempdir().unwrap();
+        let custom_deadline = Duration::from_millis(1750);
+        let dbs = PgDatabases::standalone(
+            standalone_runtime(dir.path(), "postgres.db"),
+            custom_deadline,
+        );
+        assert_eq!(dbs.deadline(), custom_deadline);
+
+        // Monotonic `set_catalog`: advancing epoch succeeds, older epoch is ignored.
+        let (e1, row1) = dbs
+            .catalog()
+            .begin_create("alpha", "alice", NodeId(1), None)
+            .unwrap();
+        let e2 = e1.finish_create("alpha", 1).unwrap();
+        dbs.set_catalog(Arc::new(e2.clone()));
+        assert_eq!(dbs.catalog().epoch, e2.epoch);
+        dbs.set_catalog(Arc::new(e1));
+        assert_eq!(
+            dbs.catalog().epoch,
+            e2.epoch,
+            "stale lower-epoch catalog snapshot must never regress live snapshot"
+        );
+        assert_eq!(dbs.catalog().databases["alpha"].state, DatabaseState::Ready);
+
+        // `EvictionFuture` parks until `PgDatabase::evict()` fires and wakes immediately.
+        let app_db = PgDatabase::new(row1, standalone_runtime(dir.path(), "alpha.db"));
+        let woken = Arc::new(AtomicBool::new(false));
+        struct FlagWake(Arc<AtomicBool>);
+        impl std::task::Wake for FlagWake {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let waker = Waker::from(Arc::new(FlagWake(Arc::clone(&woken))));
+        let mut cx = Context::from_waker(&waker);
+        let mut ev_fut = EvictionFuture::new(Arc::downgrade(&app_db));
+        assert_eq!(Pin::new(&mut ev_fut).poll(&mut cx), Poll::Pending);
+        assert!(!woken.load(Ordering::Acquire));
+
+        app_db.evict();
+        assert!(
+            woken.load(Ordering::Acquire),
+            "PgDatabase::evict must wake parked session immediately"
+        );
+        assert_eq!(Pin::new(&mut ev_fut).poll(&mut cx), Poll::Ready(()));
     }
 }

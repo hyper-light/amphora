@@ -600,12 +600,41 @@ fn reserved_name_error(name: &str) -> PgError {
     )
 }
 
-/// Parses `CREATE DATABASE ... [WITH] options` (`REL_19_0 src/backend/commands/dbcommands.c`),
-/// returning the effective owner role name.
+/// Parses a PostgreSQL boolean option argument per `defGetBoolean`
+/// (`REL_19_0 src/backend/commands/define.c`), returning `22023` on any non-boolean value.
+fn parse_pg_bool(opt_name: &str, arg: Option<&Node>, default: bool) -> Result<bool, PgError> {
+    match arg {
+        None => Ok(default),
+        Some(Node::Integer(0)) => Ok(false),
+        Some(Node::Integer(1)) => Ok(true),
+        Some(Node::String(s)) => {
+            if s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("on") || s == "1" {
+                Ok(true)
+            } else if s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off") || s == "0" {
+                Ok(false)
+            } else {
+                Err(PgError::error(
+                    SqlState::INVALID_PARAMETER_VALUE,
+                    format!("{opt_name} requires a Boolean value"),
+                ))
+            }
+        }
+        Some(_) => Err(PgError::error(
+            SqlState::INVALID_PARAMETER_VALUE,
+            format!("{opt_name} requires a Boolean value"),
+        )),
+    }
+}
+
+/// Parses and validates every `CREATE DATABASE ... [WITH] options` clause at the boundary
+/// (`REL_19_0 src/backend/commands/dbcommands.c`, `CLAUDE.md §3`, `check-your-boundaries`),
+/// returning the effective owner role name or refusing invalid (`22023`/`42601`) and unsupported
+/// non-default (`0A000`) options with zero silent drops.
 fn parse_createdb_options(
     tree: &Tree,
     options: &[NodeId],
     default_owner: &str,
+    catalog: &PgCatalog,
 ) -> Result<String, PgError> {
     let mut owner = default_owner.to_owned();
     let mut seen = BTreeSet::new();
@@ -633,7 +662,7 @@ fn parse_createdb_options(
         match key.as_str() {
             "owner" => match arg_node {
                 None => owner = default_owner.to_owned(),
-                Some(Node::String(s)) => owner.clone_from(s),
+                Some(Node::String(s)) if !s.is_empty() => owner.clone_from(s),
                 Some(_) => {
                     return Err(PgError::error(
                         SqlState::SYNTAX_ERROR,
@@ -646,17 +675,24 @@ fn parse_createdb_options(
                 Some(Node::String(s))
                     if s.eq_ignore_ascii_case("UTF8")
                         || s.eq_ignore_ascii_case("UTF-8")
-                        || s.eq_ignore_ascii_case("SQL_ASCII") => {}
+                        || s.eq_ignore_ascii_case("UNICODE") => {}
+                Some(Node::Integer(n)) if *n == super::catalog::PG_UTF8_ENCODING => {}
                 Some(Node::String(s)) => {
                     return Err(PgError::error(
-                        SqlState::INVALID_PARAMETER_VALUE,
+                        SqlState::FEATURE_NOT_SUPPORTED,
                         format!("unsupported encoding \"{s}\"; Amphora supports UTF8"),
+                    ));
+                }
+                Some(Node::Integer(n)) => {
+                    return Err(PgError::error(
+                        SqlState::FEATURE_NOT_SUPPORTED,
+                        format!("unsupported encoding code {n}; Amphora supports UTF8 (6)"),
                     ));
                 }
                 Some(_) => {
                     return Err(PgError::error(
                         SqlState::INVALID_PARAMETER_VALUE,
-                        "ENCODING requires a string value or DEFAULT",
+                        "ENCODING requires a string or integer value or DEFAULT",
                     ));
                 }
             },
@@ -664,8 +700,15 @@ fn parse_createdb_options(
                 None => {}
                 Some(Node::String(s))
                     if s.eq_ignore_ascii_case("template0")
-                        || s.eq_ignore_ascii_case("template1")
-                        || s.eq_ignore_ascii_case("postgres") => {}
+                        || s.eq_ignore_ascii_case("template1") => {}
+                Some(Node::String(s)) if catalog.databases.contains_key(s.as_str()) => {
+                    return Err(PgError::error(
+                        SqlState::FEATURE_NOT_SUPPORTED,
+                        format!(
+                            "creating a database from template \"{s}\" is not supported; use template0 or template1"
+                        ),
+                    ));
+                }
                 Some(Node::String(s)) => {
                     return Err(PgError::error(
                         SqlState::INVALID_CATALOG_NAME,
@@ -680,8 +723,13 @@ fn parse_createdb_options(
                 }
             },
             "connection_limit" => match arg_node {
-                None => {}
-                Some(Node::Integer(n)) if *n >= -1 => {}
+                None | Some(Node::Integer(-1)) => {}
+                Some(Node::Integer(n)) if *n >= 0 => {
+                    return Err(PgError::error(
+                        SqlState::FEATURE_NOT_SUPPORTED,
+                        "non-unlimited CONNECTION LIMIT is not supported; use -1 or DEFAULT",
+                    ));
+                }
                 Some(_) => {
                     return Err(PgError::error(
                         SqlState::INVALID_PARAMETER_VALUE,
@@ -705,8 +753,98 @@ fn parse_createdb_options(
                     ));
                 }
             },
-            "lc_collate" | "lc_ctype" | "locale" | "locale_provider" | "allow_connections"
-            | "is_template" | "icu_locale" | "icu_rules" | "strategy" => {}
+            "allow_connections" => {
+                if !parse_pg_bool("ALLOW_CONNECTIONS", arg_node, true)? {
+                    return Err(PgError::error(
+                        SqlState::FEATURE_NOT_SUPPORTED,
+                        "ALLOW_CONNECTIONS = false is not supported",
+                    ));
+                }
+            }
+            "is_template" => {
+                if parse_pg_bool("IS_TEMPLATE", arg_node, false)? {
+                    return Err(PgError::error(
+                        SqlState::FEATURE_NOT_SUPPORTED,
+                        "IS_TEMPLATE = true is not supported",
+                    ));
+                }
+            }
+            "lc_collate" | "lc_ctype" | "locale" => match arg_node {
+                None => {}
+                Some(Node::String(s))
+                    if s.eq_ignore_ascii_case("C") || s.eq_ignore_ascii_case("POSIX") => {}
+                Some(Node::String(s)) => {
+                    return Err(PgError::error(
+                        SqlState::FEATURE_NOT_SUPPORTED,
+                        format!("unsupported {key} \"{s}\"; Amphora supports \"C\""),
+                    ));
+                }
+                Some(_) => {
+                    return Err(PgError::error(
+                        SqlState::INVALID_PARAMETER_VALUE,
+                        format!("{key} requires a string value or DEFAULT"),
+                    ));
+                }
+            },
+            "locale_provider" => match arg_node {
+                None => {}
+                Some(Node::String(s)) if s.eq_ignore_ascii_case("libc") => {}
+                Some(Node::String(s))
+                    if s.eq_ignore_ascii_case("icu") || s.eq_ignore_ascii_case("builtin") =>
+                {
+                    return Err(PgError::error(
+                        SqlState::FEATURE_NOT_SUPPORTED,
+                        format!(
+                            "LOCALE_PROVIDER \"{s}\" is not supported; Amphora supports \"libc\""
+                        ),
+                    ));
+                }
+                Some(Node::String(s)) => {
+                    return Err(PgError::error(
+                        SqlState::INVALID_PARAMETER_VALUE,
+                        format!("unrecognized locale provider: \"{s}\""),
+                    ));
+                }
+                Some(_) => {
+                    return Err(PgError::error(
+                        SqlState::INVALID_PARAMETER_VALUE,
+                        "LOCALE_PROVIDER requires a string value or DEFAULT",
+                    ));
+                }
+            },
+            "icu_locale" | "icu_rules" => match arg_node {
+                None => {}
+                Some(Node::String(_)) => {
+                    return Err(PgError::error(
+                        SqlState::FEATURE_NOT_SUPPORTED,
+                        format!("{key} is not supported; Amphora uses libc \"C\" locale"),
+                    ));
+                }
+                Some(_) => {
+                    return Err(PgError::error(
+                        SqlState::INVALID_PARAMETER_VALUE,
+                        format!("{key} requires a string value or DEFAULT"),
+                    ));
+                }
+            },
+            "strategy" => match arg_node {
+                None => {}
+                Some(Node::String(s))
+                    if s.eq_ignore_ascii_case("wal_log") || s.eq_ignore_ascii_case("file_copy") => {
+                }
+                Some(Node::String(s)) => {
+                    return Err(PgError::error(
+                        SqlState::INVALID_PARAMETER_VALUE,
+                        format!("invalid create database strategy \"{s}\""),
+                    ));
+                }
+                Some(_) => {
+                    return Err(PgError::error(
+                        SqlState::INVALID_PARAMETER_VALUE,
+                        "STRATEGY requires a string value or DEFAULT",
+                    ));
+                }
+            },
             _ => {
                 return Err(PgError::error(
                     SqlState::SYNTAX_ERROR,
@@ -3353,14 +3491,24 @@ impl Executor {
             return Ok(());
         }
         let catalog = self.catalog_snapshot();
-        rewrite_catalog_queries(
-            sql,
-            tree,
-            id,
-            self.session_database_name(),
-            &catalog,
-            || self.shadows_pg_database(),
-        )
+        self.rewrite_catalog_stmt_with(sql, tree, id, &catalog)
+    }
+
+    /// Rewrites `current_database()` and `pg_catalog.pg_database` references in `tree` against
+    /// one pinned [`PgCatalog`] snapshot so callers record the exact `catalog.epoch` used.
+    pub(super) fn rewrite_catalog_stmt_with(
+        &self,
+        sql: &str,
+        tree: &mut Tree,
+        id: NodeId,
+        catalog: &PgCatalog,
+    ) -> Result<(), PgError> {
+        if !super::catalog::may_need_catalog_rewrite(sql) {
+            return Ok(());
+        }
+        rewrite_catalog_queries(sql, tree, id, self.session_database_name(), catalog, || {
+            self.shadows_pg_database()
+        })
         .map_err(|_| internal("a parse tree node is missing"))
     }
 
@@ -4630,14 +4778,16 @@ impl Executor {
             _ => {}
         }
         if let Node::CreatedbStmt { dbname, options } = top {
-            if !matches!(self.block, Block::None) {
+            if !matches!(self.block, Block::None | Block::Started) {
                 return Err(PgError::error(
                     ACTIVE_SQL_TRANSACTION,
                     "CREATE DATABASE cannot run inside a transaction block",
                 )
                 .into());
             }
-            let owner = parse_createdb_options(tree, options, &self.role)?;
+            self.writable("CREATE DATABASE")?;
+            let catalog = self.catalog_snapshot();
+            let owner = parse_createdb_options(tree, options, &self.role, &catalog)?;
             let Some(databases) = self.databases.clone() else {
                 return Err(PgError::error(
                     SqlState::FEATURE_NOT_SUPPORTED,
@@ -4654,13 +4804,14 @@ impl Executor {
             options,
         } = top
         {
-            if !matches!(self.block, Block::None) {
+            if !matches!(self.block, Block::None | Block::Started) {
                 return Err(PgError::error(
                     ACTIVE_SQL_TRANSACTION,
                     "DROP DATABASE cannot run inside a transaction block",
                 )
                 .into());
             }
+            self.writable("DROP DATABASE")?;
             let force = parse_dropdb_options(tree, options)?;
             let Some(databases) = self.databases.clone() else {
                 return Err(PgError::error(
@@ -6737,6 +6888,9 @@ impl Executor {
                 Ok(flow_on_done)
             }
             AfterCommit::DatabaseOp { query } => {
+                if self.block == Block::Started {
+                    self.end();
+                }
                 wire::error_response(out, &error)?;
                 Ok(if query.is_some() {
                     Flow::Done
@@ -12180,7 +12334,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let budget = crate::memory::process();
         let rt = PgRuntime::open(&dir.path().join("postgres.db"), &budget, 4, false).unwrap();
-        let dbs = PgDatabases::standalone(rt);
+        let dbs = PgDatabases::standalone(rt, Duration::from_secs(10));
         let role = SessionRole {
             name: "postgres",
             superuser: true,
@@ -12424,7 +12578,7 @@ ORDER BY 1";
         let dir = tempfile::tempdir().unwrap();
         let budget = crate::memory::process();
         let rt = PgRuntime::open(&dir.path().join("postgres.db"), &budget, 4, false).unwrap();
-        let dbs = PgDatabases::standalone(rt);
+        let dbs = PgDatabases::standalone(rt, Duration::from_secs(10));
         let role = SessionRole {
             name: "postgres",
             superuser: true,
@@ -12632,5 +12786,237 @@ ORDER BY 1";
             parse_wire_rows(&ran(&mut exec, "SELECT datname FROM pg_database")).unwrap(),
             vec![vec![Some("postgres".to_owned())]]
         );
+    }
+
+    #[test]
+    fn w48a_4b_createdb_options_strict_boundary_three_part_prepared_and_single_eval() {
+        use super::super::catalog::{DatabaseRow, DatabaseState, RangeMap};
+        use super::super::databases::PgDatabases;
+        use super::super::extended::Values;
+        use super::super::runtime::PgRuntime;
+        use super::super::session::Statements;
+        use crate::reshard::{GroupId, NodeId};
+
+        fn parse_wire_rows(buf: &[u8]) -> Result<Vec<Vec<Option<String>>>, String> {
+            let mut rows = Vec::new();
+            let mut off = 0usize;
+            while off + 5 <= buf.len() {
+                let tag = buf[off];
+                let len =
+                    u32::from_be_bytes([buf[off + 1], buf[off + 2], buf[off + 3], buf[off + 4]])
+                        as usize;
+                let body = &buf[off + 5..off + 1 + len];
+                off += 1 + len;
+                match tag {
+                    b'E' => {
+                        let code = body
+                            .split(|&b| b == 0)
+                            .find_map(|f| f.strip_prefix(b"C"))
+                            .map(|c| String::from_utf8_lossy(c).into_owned())
+                            .unwrap_or_default();
+                        return Err(code);
+                    }
+                    b'D' => {
+                        let ncols = u16::from_be_bytes([body[0], body[1]]) as usize;
+                        let mut p = 2usize;
+                        let mut row = Vec::with_capacity(ncols);
+                        for _ in 0..ncols {
+                            let flen = i32::from_be_bytes([
+                                body[p],
+                                body[p + 1],
+                                body[p + 2],
+                                body[p + 3],
+                            ]);
+                            p += 4;
+                            if flen < 0 {
+                                row.push(None);
+                            } else {
+                                let n = usize::try_from(flen).unwrap();
+                                row.push(Some(String::from_utf8(body[p..p + n].to_vec()).unwrap()));
+                                p += n;
+                            }
+                        }
+                        rows.push(row);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(rows)
+        }
+
+        // 1. Strict CREATE DATABASE option validation at boundary (P2 #6).
+        let catalog = PgCatalog::initial(NodeId(1));
+        for (sql, want_state) in [
+            (
+                "CREATE DATABASE db_bad WITH ALLOW_CONNECTIONS = 'not_a_bool'",
+                "22023",
+            ),
+            ("CREATE DATABASE db_bad WITH IS_TEMPLATE = 99999", "22023"),
+            ("CREATE DATABASE db_bad WITH STRATEGY = 'bogus'", "22023"),
+            (
+                "CREATE DATABASE db_nc WITH ALLOW_CONNECTIONS = false",
+                "0A000",
+            ),
+            ("CREATE DATABASE db_lim WITH CONNECTION LIMIT = 0", "0A000"),
+            ("CREATE DATABASE db_tpl WITH IS_TEMPLATE = true", "0A000"),
+            (
+                "CREATE DATABASE db_asc WITH ENCODING = 'SQL_ASCII'",
+                "0A000",
+            ),
+            ("CREATE DATABASE db_pg WITH TEMPLATE = postgres", "0A000"),
+            (
+                "CREATE DATABASE db_loc WITH LOCALE = 'en_US.UTF-8'",
+                "0A000",
+            ),
+            (
+                "CREATE DATABASE db_icu WITH LOCALE_PROVIDER = 'icu'",
+                "0A000",
+            ),
+            ("CREATE DATABASE db_ir WITH ICU_LOCALE = 'en-US'", "0A000"),
+        ] {
+            let (tree, stmts) = amphora_pg_parser::gram::parse(sql.as_bytes()).unwrap();
+            let raw_id = stmts[0];
+            let Node::RawStmt { stmt: Some(s), .. } = tree.get(raw_id).unwrap() else {
+                panic!("expected RawStmt");
+            };
+            let Node::CreatedbStmt { options, .. } = tree.get(*s).unwrap() else {
+                panic!("expected CreatedbStmt");
+            };
+            let err = parse_createdb_options(&tree, options, "postgres", &catalog).expect_err(sql);
+            assert_eq!(err.code.code(), want_state, "{sql}");
+        }
+        let ok_sql = "CREATE DATABASE db_ok WITH OWNER = alice ENCODING = 'UTF8' \
+                      TEMPLATE = template0 TABLESPACE = pg_default CONNECTION LIMIT = -1 \
+                      ALLOW_CONNECTIONS = true IS_TEMPLATE = false LC_COLLATE = 'C' \
+                      LC_CTYPE = 'C' LOCALE_PROVIDER = 'libc' STRATEGY = 'wal_log'";
+        let (ok_tree, ok_stmts) = amphora_pg_parser::gram::parse(ok_sql.as_bytes()).unwrap();
+        let Node::RawStmt { stmt: Some(s), .. } = ok_tree.get(ok_stmts[0]).unwrap() else {
+            panic!("expected RawStmt");
+        };
+        let Node::CreatedbStmt { options, .. } = ok_tree.get(*s).unwrap() else {
+            panic!("expected CreatedbStmt");
+        };
+        assert_eq!(
+            parse_createdb_options(&ok_tree, options, "postgres", &catalog).unwrap(),
+            "alice"
+        );
+
+        // 2. Prepared `SELECT ... FROM pg_database` invalidates on live `PgCatalog::epoch` (P2 #5),
+        //    3-part `pg_catalog.pg_database.<col>` succeeds (P2 #7), and helpers evaluate volatile
+        //    arguments strictly once (P3 #12).
+        let dir = tempfile::tempdir().unwrap();
+        let budget = crate::memory::process();
+        let rt = PgRuntime::open(&dir.path().join("postgres.db"), &budget, 4, false).unwrap();
+        let dbs = PgDatabases::standalone(rt, Duration::from_secs(10));
+        let role = SessionRole {
+            name: "postgres",
+            superuser: true,
+        };
+        let target = dbs.bind_login("postgres", "postgres").unwrap();
+        let mut exec = dbs
+            .control()
+            .home()
+            .db
+            .session(role, "UTC", 1)
+            .unwrap()
+            .with_database(target, Arc::clone(&dbs));
+
+        // 3-part qualified columns.
+        assert_eq!(
+            parse_wire_rows(&ran(
+                &mut exec,
+                "SELECT pg_catalog.pg_database.datname, pg_catalog.pg_database.daticulocale FROM pg_catalog.pg_database"
+            ))
+            .unwrap(),
+            vec![vec![Some("postgres".to_owned()), None]]
+        );
+
+        // Prepared statement tracks live catalog epoch across CREATE and DROP.
+        let empty_values = [0u8, 0, 0, 0, 0, 0];
+        let mut out = Vec::new();
+        exec.parse(
+            "s_pgdb",
+            "SELECT datname FROM pg_database ORDER BY datname",
+            &[],
+            &mut out,
+        )
+        .unwrap();
+        exec.bind("", "s_pgdb", Values::from_bytes(&empty_values), &mut out)
+            .unwrap();
+        assert!(exec.execute("", 0, &mut out).is_ok());
+        exec.sync(&mut out).unwrap();
+        assert_eq!(
+            parse_wire_rows(&out).unwrap(),
+            vec![vec![Some("postgres".to_owned())]]
+        );
+
+        let mut next = (*dbs.catalog()).clone();
+        next.epoch = next.epoch.saturating_add(1);
+        next.databases.insert(
+            "fresh_db".to_owned(),
+            Arc::new(DatabaseRow {
+                oid: 16384,
+                name: "fresh_db".to_owned(),
+                owner: "postgres".to_owned(),
+                state: DatabaseState::Ready,
+                home: GroupId(2),
+                lead: NodeId(1),
+                ranges: RangeMap::default(),
+            }),
+        );
+        dbs.set_catalog(Arc::new(next));
+
+        out.clear();
+        exec.bind("", "s_pgdb", Values::from_bytes(&empty_values), &mut out)
+            .unwrap();
+        assert!(exec.execute("", 0, &mut out).is_ok());
+        exec.sync(&mut out).unwrap();
+        assert_eq!(
+            parse_wire_rows(&out).unwrap(),
+            vec![
+                vec![Some("fresh_db".to_owned())],
+                vec![Some("postgres".to_owned())],
+            ]
+        );
+
+        // Boundary & STRICT semantics of single-eval `pg_encoding_to_char` and `pg_get_userbyid`
+        // across full `int4` (`-2147483648..=2147483647`) and `oid` (`0..=4294967295`) ranges.
+        for (sql, want) in [
+            ("SELECT pg_encoding_to_char(NULL::int4)", None),
+            ("SELECT pg_encoding_to_char(-2147483648)", Some("")),
+            ("SELECT pg_encoding_to_char(-1)", Some("")),
+            ("SELECT pg_encoding_to_char(0)", Some("SQL_ASCII")),
+            ("SELECT pg_encoding_to_char(6)", Some("UTF8")),
+            ("SELECT pg_encoding_to_char(2147483647)", Some("")),
+            ("SELECT pg_get_userbyid(NULL::oid)", None),
+            ("SELECT pg_get_userbyid(0::oid)", Some("unknown")),
+            ("SELECT pg_get_userbyid(10::oid)", Some("postgres")),
+            ("SELECT pg_get_userbyid(4294967295::oid)", Some("unknown")),
+        ] {
+            assert_eq!(
+                parse_wire_rows(&ran(&mut exec, sql)).unwrap(),
+                vec![vec![want.map(str::to_owned)]],
+                "{sql}"
+            );
+        }
+
+        // Read-only transaction / session enforcement (`25006`) on CREATE/DROP DATABASE (P3 #14).
+        exec.read_only = true;
+        let mut ro_out = Vec::new();
+        assert_eq!(
+            exec.simple_query("CREATE DATABASE ro_db", &mut ro_out)
+                .unwrap(),
+            Flow::Done
+        );
+        assert_eq!(parse_wire_rows(&ro_out).unwrap_err(), "25006");
+        exec.read_only = true;
+        ro_out.clear();
+        assert_eq!(
+            exec.simple_query("DROP DATABASE ro_db", &mut ro_out)
+                .unwrap(),
+            Flow::Done
+        );
+        assert_eq!(parse_wire_rows(&ro_out).unwrap_err(), "25006");
+        exec.read_only = false;
     }
 }
