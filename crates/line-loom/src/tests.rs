@@ -1,7 +1,8 @@
 use super::*;
-use line::{Reservation, Room, Turn};
+use line::{Reservation, Room, TaskTurn, Turn};
 use loom::thread;
 use std::sync::atomic::Ordering;
+use std::task::{Poll, Wake, Waker};
 
 /// A deadline no test's clock reaches, and one a test's clock passes.
 const FAR: Instant = Instant(u64::MAX);
@@ -46,6 +47,55 @@ fn call<T: 'static>(
     let room = Arc::clone(room);
     thread::spawn(move || then(Room::place_by(&room, CALL, until)))
 }
+/// A session's task, which runs again only as it is woken.
+struct Task(Arc<Bell>);
+impl Wake for Task {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.0.ring();
+    }
+}
+/// A task's call of `CALL` bytes: it looks, and looks again at each wake, until it has its place, which
+/// `sent` is told of before it leaves the line, or why it has none. It gives up where `gives_up` says
+/// so as it would wait: its client went.
+fn task(
+    room: &Arc<Room>,
+    until: Instant,
+    gives_up: impl Fn() -> bool + 'static,
+    sent: impl FnOnce() + 'static,
+) -> thread::JoinHandle<Option<Result<(), Refusal>>> {
+    let room = Arc::clone(room);
+    thread::spawn(move || looks(&room, until, gives_up, sent))
+}
+/// What [`task`]'s thread does.
+fn looks(
+    room: &Arc<Room>,
+    until: Instant,
+    gives_up: impl Fn() -> bool,
+    sent: impl FnOnce(),
+) -> Option<Result<(), Refusal>> {
+    let bell = Bell::new();
+    let waker = Waker::from(std::sync::Arc::new(Task(Arc::clone(&bell))));
+    let mut turn: Option<TaskTurn> = None;
+    loop {
+        match Room::poll_call(room, &mut turn, CALL, until, Instant::now(), &waker) {
+            Poll::Ready(Ok(place)) => {
+                sent();
+                drop(turn);
+                drop(place);
+                return Some(Ok(()));
+            }
+            Poll::Ready(Err(refusal)) => return Some(Err(refusal)),
+            Poll::Pending if gives_up() => return None,
+            // Its waker alone wakes it: the model's clock, which wakes whatever waits with a time,
+            // never ends this.
+            Poll::Pending => while !bell.wait(Duration::from_nanos(u64::MAX)).unwrap() {},
+        }
+    }
+}
+fn stays() -> bool {
+    false
+}
+
 /// The queue holds nothing and nothing waits for it.
 fn holds_nothing(room: &Arc<Room>) {
     for (what, held) in [
@@ -58,6 +108,135 @@ fn holds_nothing(room: &Arc<Room>) {
     ] {
         assert_eq!(held.load(Ordering::SeqCst), 0, "{what}");
     }
+}
+
+/// T-QB.1.19 (replication.md, "Decision (W47C)"): no wake of a session's task is lost. Do: while the one
+/// place calls may take is held, a task's call comes as it is given back; or as the bounds are learned
+/// again with room for one more. Expect: the call admitted on every interleaving.
+#[test]
+fn w47c_room_that_comes_reaches_the_task_that_waits_for_it() {
+    every(None, || {
+        let room = queue(2);
+        let held = Room::place(&room, CALL, true).unwrap();
+        let waited = task(&room, FAR, stays, || ());
+        drop(held);
+        assert_eq!(waited.join().unwrap(), Some(Ok(())));
+        holds_nothing(&room);
+    });
+    every(None, || {
+        let room = queue(2);
+        let held = Room::place(&room, CALL, true).unwrap();
+        let waited = task(&room, FAR, stays, || ());
+        room.command_bound.store(3, Ordering::SeqCst);
+        room.line.room_came();
+        assert_eq!(waited.join().unwrap(), Some(Ok(())));
+        drop(held);
+        holds_nothing(&room);
+    });
+}
+
+/// T-QB.1.19 (replication.md, "Decision (W47C)"): tasks and threads stand in one line. Do: with the one
+/// place held, a task's call stands in line, then a thread's; and the other way about; the place is
+/// given back. Expect: the first in line admitted and sent first, on every interleaving, and none
+/// left.
+#[test]
+fn w47c_a_task_and_a_thread_are_admitted_in_the_order_they_came() {
+    for task_first in [true, false] {
+        every(Some(3), move || {
+            let room = queue(2);
+            let held = Room::place(&room, CALL, true).unwrap();
+            let order = Arc::new(Mutex::new(Vec::new()));
+            let sends = |who: &'static str| {
+                let order = Arc::clone(&order);
+                move || order.lock().unwrap().push(who)
+            };
+            let threads = |sent: Box<dyn FnOnce()>| {
+                call(&room, FAR, move |placed| {
+                    let (place, turn) = placed.unwrap();
+                    sent();
+                    drop(turn);
+                    drop(place);
+                })
+            };
+            if task_first {
+                let first = task(&room, FAR, stays, sends("task"));
+                in_line(&room, 1);
+                let second = threads(Box::new(sends("thread")));
+                drop(held);
+                assert_eq!(first.join().unwrap(), Some(Ok(())));
+                second.join().unwrap();
+                assert_eq!(*order.lock().unwrap(), ["task", "thread"]);
+            } else {
+                let first = threads(Box::new(sends("thread")));
+                in_line(&room, 1);
+                let second = task(&room, FAR, stays, sends("task"));
+                drop(held);
+                first.join().unwrap();
+                assert_eq!(second.join().unwrap(), Some(Ok(())));
+                assert_eq!(*order.lock().unwrap(), ["thread", "task"]);
+            }
+            holds_nothing(&room);
+        });
+    }
+}
+
+/// T-QB.1.19 (replication.md, "Decision (W47C)"): a task whose client goes while it waits leaves the
+/// line, and the wake it took with it. Do: with the one place held, a task's call in line whose client
+/// goes as it waits, and a call behind it, as the place is given back. Expect: the one behind admitted
+/// on every interleaving, whether the place came before the first went or after.
+#[test]
+fn w47c_a_task_that_goes_leaves_its_wake_to_the_next() {
+    every(Some(3), || {
+        let room = queue(2);
+        let held = Room::place(&room, CALL, true).unwrap();
+        let goes = task(&room, FAR, || true, || ());
+        let behind = task(&room, FAR, stays, || ());
+        drop(held);
+        assert!(matches!(goes.join().unwrap(), None | Some(Ok(()))));
+        assert_eq!(behind.join().unwrap(), Some(Ok(())));
+        holds_nothing(&room);
+    });
+}
+
+/// T-QB.1.19 (replication.md, "Decision (W47C)"): the owner's tick ends a task's wait at its deadline,
+/// and the owner's end ends it at any time. Do: with the one place held and kept, a task's call as the
+/// clock passes its deadline, the owner ticking on as it does; or as the owner ends, once. Expect:
+/// `Full` at the inputs' bound; the owner's reason; nothing held after.
+#[test]
+fn w47c_a_deadline_and_the_owners_end_reach_a_task_that_waits() {
+    every(None, || {
+        let room = queue(2);
+        let held = Room::place(&room, CALL, true).unwrap();
+        let ended = Arc::new(loom::sync::atomic::AtomicBool::new(false));
+        let waited = {
+            let (room, ended) = (Arc::clone(&room), Arc::clone(&ended));
+            thread::spawn(move || {
+                let refused = looks(&room, SOON, stays, || ());
+                ended.store(true, Ordering::SeqCst);
+                refused
+            })
+        };
+        CLOCK.pass(1);
+        while !ended.load(Ordering::SeqCst) {
+            room.line.overdue(Instant::now());
+            thread::yield_now();
+        }
+        assert_eq!(
+            waited.join().unwrap(),
+            Some(Err(Refusal::Full { limit: 2 }))
+        );
+        drop(held);
+        holds_nothing(&room);
+    });
+    every(None, || {
+        let room = queue(2);
+        let held = Room::place(&room, CALL, true).unwrap();
+        let waited = task(&room, FAR, stays, || ());
+        room.line.end(&reason());
+        assert_eq!(waited.join().unwrap(), Some(Err(reason())));
+        drop(held);
+        holds_nothing(&room);
+    });
 }
 
 /// T-QB.1.19: no wake is lost and nothing is left held. Do: while the one place calls may take is

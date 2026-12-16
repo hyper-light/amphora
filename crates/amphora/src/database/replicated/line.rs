@@ -126,7 +126,7 @@ impl Room {
             // Looked at before it is taken: a place taken in part and given back would ring this
             // call again, and it would look without end.
             let past = room.past(bytes);
-            if turn.first()?
+            if line.first(turn.turn)?
                 && past.is_none()
                 && let Ok(place) = Self::place(room, bytes, true)
             {
@@ -162,6 +162,52 @@ impl Room {
             return Some(Refusal::Full { limit: queued });
         }
         None
+    }
+
+    /// A call's place for a session's task, which never blocks: [`Room::place_by`]'s wait a look at a
+    /// time, in the same line. `Pending` leaves the task there with `waker`, woken as the first in
+    /// line, past its deadline `until` by the owner's clock `now` ([`Line::overdue`]), and at the
+    /// owner's end. `turn` is what it holds of the line between looks: kept with the place until the
+    /// call is sent, as a thread keeps its own, and dropped, it leaves the line to the next.
+    pub(super) fn poll_call(
+        room: &Arc<Self>,
+        turn: &mut Option<TaskTurn>,
+        bytes: usize,
+        until: Instant,
+        now: Instant,
+        waker: &Waker,
+    ) -> Poll<Result<Reservation, Refusal>> {
+        let alone = room.alone.load(Ordering::Acquire);
+        api::bound("replica command queue bytes", bytes, alone)?;
+        let own = match turn.take() {
+            Some(own) => {
+                own.wakes(waker)?;
+                own
+            }
+            None => {
+                if room.line.waiting.load(Ordering::Acquire) == 0
+                    && let Ok(place) = Self::place(room, bytes, true)
+                {
+                    return Poll::Ready(Ok(place));
+                }
+                TaskTurn::join(room, waker, until)?
+            }
+        };
+        let own = turn.insert(own);
+        // Looked at before it is taken, as `place_by` does.
+        let past = room.past(bytes);
+        if room.line.first(own.turn)?
+            && past.is_none()
+            && let Ok(place) = Self::place(room, bytes, true)
+        {
+            return Poll::Ready(Ok(place));
+        }
+        if now >= until {
+            return Poll::Ready(Err(past.unwrap_or(Refusal::Full {
+                limit: room.applications.load(Ordering::Acquire),
+            })));
+        }
+        Poll::Pending
     }
 
     /// A wire record's place, or `Pending` while the queue has no room for its `bytes`: each event
@@ -331,11 +377,11 @@ impl Drop for Reservation {
         self.room.line.room_came();
     }
 }
-/// The calls waiting for the command queue's room ([`Room::place_by`]; QB.1, lane perf-A26), first
-/// come, first served: one entry a waiting caller's thread, gone by that caller's deadline. Only the
-/// first looks for room, rung by each event that may make some (a place given back, bytes given back,
-/// the bounds learned again), and the next is rung as the first leaves, so an event wakes one thread
-/// however many wait.
+/// The calls waiting for the command queue's room ([`Room::place_by`] for a thread,
+/// [`Room::poll_call`] for a session's task; QB.1, lane perf-A26), first come, first served: one entry
+/// a waiting caller, gone by that caller's deadline. Only the first looks for room, woken by each event
+/// that may make some (a place given back, bytes given back, the bounds learned again), and the next is
+/// woken as the first leaves, so an event wakes one caller however many wait.
 pub(super) struct Line {
     /// The calls in line: read without the lock by what makes room, so that room made with none
     /// waiting takes no lock.
@@ -351,9 +397,32 @@ pub(super) struct Line {
     pub(super) ending: crate::memory::Ending,
 }
 struct Turns {
-    /// Each waiting call's bell by its turn, the first in line first.
-    line: std::collections::BTreeMap<u64, Arc<Bell>>,
+    /// Each waiting caller by its turn, the first in line first.
+    line: std::collections::BTreeMap<u64, Caller>,
     next: u64,
+}
+/// Who stands in line: a thread on its bell, or a session's task by its waker.
+enum Caller {
+    Thread(Arc<Bell>),
+    /// Its deadline passes on the owner's clock, whose tick wakes it ([`Line::overdue`]).
+    Task {
+        waker: Waker,
+        until: Instant,
+    },
+}
+impl Caller {
+    /// Rings a thread's bell. A task's waker is the caller's to wake, once it let go of the line's
+    /// lock: it may hold its task's last reference, whose end drops the task's turn, which takes
+    /// that lock.
+    fn call(&self) -> Option<Waker> {
+        match self {
+            Self::Thread(bell) => {
+                bell.ring();
+                None
+            }
+            Self::Task { waker, .. } => Some(waker.clone()),
+        }
+    }
 }
 impl Line {
     fn new() -> Self {
@@ -380,10 +449,35 @@ impl Line {
             return;
         }
         // A poisoned line is heard by its own calls, each of whose looks fails on the poison.
-        if let Ok(turns) = self.turns.lock()
-            && let Some(first) = turns.line.values().next()
-        {
-            first.ring();
+        let task = match self.turns.lock() {
+            Ok(turns) => turns.line.values().next().and_then(Caller::call),
+            Err(_) => None,
+        };
+        if let Some(task) = task {
+            task.wake();
+        }
+    }
+    /// Wakes each task in line whose deadline `now`, the owner's clock, is past. A thread's wait ends
+    /// on its own.
+    pub(super) fn overdue(&self, now: Instant) {
+        if self.waiting.load(Ordering::SeqCst) != 0 {
+            self.rouse(|caller| matches!(caller, Caller::Task { until, .. } if *until <= now));
+        }
+    }
+    /// Wakes each caller in line that is `called`.
+    fn rouse(&self, called: impl Fn(&Caller) -> bool) {
+        let Ok(turns) = self.turns.lock() else {
+            return;
+        };
+        let tasks: Vec<Waker> = turns
+            .line
+            .values()
+            .filter(|caller| called(caller))
+            .filter_map(Caller::call)
+            .collect();
+        drop(turns);
+        for task in tasks {
+            task.wake();
         }
     }
     /// `waker` is woken at the next event that may make room.
@@ -409,37 +503,64 @@ impl Line {
             link.wake();
         }
     }
-    /// A call joins the line, last.
+    /// A thread's call joins the line, last.
     fn join(&self) -> Result<Turn<'_>, Refusal> {
         let bell = Bell::new();
-        let mut turns = locked(&self.turns)?;
-        let turn = turns.next;
-        turns.next = turn
-            .checked_add(1)
-            .ok_or_else(|| unavailable("the queue's line ran out of turns"))?;
-        turns.line.insert(turn, Arc::clone(&bell));
-        self.waiting.fetch_add(1, Ordering::SeqCst);
-        drop(turns);
-        fence(Ordering::SeqCst);
+        let turn = self.enter(Caller::Thread(Arc::clone(&bell)))?;
         Ok(Turn {
             line: self,
             turn,
             bell,
         })
     }
+    /// `caller` joins the line, last: its turn. The room is looked at after this and never before, by
+    /// the fence's pairing with [`Line::room_came`].
+    fn enter(&self, caller: Caller) -> Result<u64, Refusal> {
+        let mut turns = locked(&self.turns)?;
+        let turn = turns.next;
+        turns.next = turn
+            .checked_add(1)
+            .ok_or_else(|| unavailable("the queue's line ran out of turns"))?;
+        turns.line.insert(turn, caller);
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        drop(turns);
+        fence(Ordering::SeqCst);
+        Ok(turn)
+    }
+    /// Whether `turn` is the first in line, or the owner's reason once it ended.
+    fn first(&self, turn: u64) -> Result<bool, Refusal> {
+        let turns = locked(&self.turns)?;
+        match self.ending.reason() {
+            Some(reason) => Err(reason),
+            None => Ok(turns.line.keys().next() == Some(&turn)),
+        }
+    }
+    /// The caller of `turn` leaves the line, and the first behind it looks.
+    fn leave(&self, turn: u64) {
+        let Ok(mut turns) = self.turns.lock() else {
+            return;
+        };
+        let left = match turns.line.remove(&turn) {
+            Some(Caller::Task { waker, .. }) => Some(waker),
+            Some(Caller::Thread(_)) | None => None,
+        };
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
+        let first = turns.line.values().next().and_then(Caller::call);
+        drop(turns);
+        drop(left);
+        if let Some(first) = first {
+            first.wake();
+        }
+    }
     /// The owner ended: every link that waits, every call in line, each that waits for the memory
     /// budget's room, and each that comes after, is refused with `reason`.
     pub(super) fn end(&self, reason: &Refusal) {
         self.ending.end(reason);
         self.wake_links();
-        if let Ok(turns) = self.turns.lock() {
-            for bell in turns.line.values() {
-                bell.ring();
-            }
-        }
+        self.rouse(|_| true);
     }
 }
-/// A call's turn in the line; it leaves the line as this drops, and the first behind it looks. Kept
+/// A thread's turn in the line; it leaves the line as this drops, and the first behind it looks. Kept
 /// by a call with its place until it sent what the place is for, so that calls come to the owner in
 /// the order they stood in line.
 pub(super) struct Turn<'a> {
@@ -447,25 +568,47 @@ pub(super) struct Turn<'a> {
     turn: u64,
     bell: Arc<Bell>,
 }
-impl Turn<'_> {
-    /// Whether this call is the first in line, or the owner's reason once it ended.
-    fn first(&self) -> Result<bool, Refusal> {
-        let turns = locked(&self.line.turns)?;
-        match self.line.ending.reason() {
-            Some(reason) => Err(reason),
-            None => Ok(turns.line.keys().next() == Some(&self.turn)),
-        }
-    }
-}
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
-        if let Ok(mut turns) = self.line.turns.lock() {
-            turns.line.remove(&self.turn);
-            self.line.waiting.fetch_sub(1, Ordering::SeqCst);
-            if let Some(first) = turns.line.values().next() {
-                first.ring();
+        self.line.leave(self.turn);
+    }
+}
+/// A task's turn in the line, as a thread's [`Turn`] is: its waiter holds it between looks, so it owns
+/// the room it waits for.
+pub(super) struct TaskTurn {
+    room: Arc<Room>,
+    turn: u64,
+}
+impl TaskTurn {
+    /// A task's call joins the line, last, to be woken by `waker`.
+    fn join(room: &Arc<Room>, waker: &Waker, until: Instant) -> Result<Self, Refusal> {
+        let turn = room.line.enter(Caller::Task {
+            waker: waker.clone(),
+            until,
+        })?;
+        Ok(Self {
+            room: Arc::clone(room),
+            turn,
+        })
+    }
+    /// The task is woken by `waker` from here on. What came before this is seen by the look after it,
+    /// as both took the line's lock.
+    fn wakes(&self, waker: &Waker) -> Result<(), Refusal> {
+        let mut turns = locked(&self.room.line.turns)?;
+        let before = match turns.line.get_mut(&self.turn) {
+            Some(Caller::Task { waker: kept, .. }) if !kept.will_wake(waker) => {
+                Some(std::mem::replace(kept, waker.clone()))
             }
-        }
+            _ => None,
+        };
+        drop(turns);
+        drop(before);
+        Ok(())
+    }
+}
+impl Drop for TaskTurn {
+    fn drop(&mut self) {
+        self.room.line.leave(self.turn);
     }
 }
 /// What the calls' bytes hold with `bytes` more, within their `limit`; holding none, they take one

@@ -289,18 +289,21 @@ impl From<Write> for Wrote {
     }
 }
 
+/// The bytes of every slot `held` has allocated, filled or not.
+fn slots_bytes<T>(held: &Vec<T>) -> usize {
+    held.capacity().saturating_mul(std::mem::size_of::<T>())
+}
+
 /// The bytes `ops` hold in memory.
-fn ops_bytes(ops: &[Op]) -> usize {
-    ops.iter().fold(0, |bytes, op| {
+fn ops_bytes(ops: &Vec<Op>) -> usize {
+    ops.iter().fold(slots_bytes(ops), |bytes, op| {
         let held = match op {
             Op::Put { key, value, .. } => key.capacity().saturating_add(value.capacity()),
             Op::Remove { key, .. } | Op::EscrowAdd { key, .. } => key.capacity(),
             Op::Ordered { order, .. } => order.capacity(),
             Op::Made { .. } | Op::Dropped { .. } | Op::Header(_) | Op::EpochSeal { .. } => 0,
         };
-        bytes
-            .saturating_add(std::mem::size_of::<Op>())
-            .saturating_add(held)
+        bytes.saturating_add(held)
     })
 }
 
@@ -406,37 +409,35 @@ impl Write {
             })
     }
 
-    /// The bytes it holds in memory.
+    /// The bytes it holds in memory: the slots its vectors have allocated, as splitting a step off and
+    /// filtering its reads leave some of them free, and what is in them.
     pub(crate) fn held_bytes(&self) -> usize {
+        let own = std::mem::size_of::<Self>().saturating_add(slots_bytes(&self.later));
         std::iter::once(self)
             .chain(&self.later)
-            .fold(0, |bytes, step| {
-                let keys = step
-                    .read_set
+            .fold(own, |bytes, step| {
+                let reads = &step.read_set;
+                let keys = reads
                     .read_keys
                     .iter()
-                    .fold(0usize, |bytes, (_, key)| {
-                        bytes
-                            .saturating_add(std::mem::size_of::<(u64, Vec<u8>)>())
-                            .saturating_add(key.capacity())
+                    .fold(slots_bytes(&reads.read_keys), |bytes, (_, key)| {
+                        bytes.saturating_add(key.capacity())
                     });
-                let ranges = step
-                    .read_set
-                    .read_ranges
-                    .iter()
-                    .fold(0usize, |bytes, range| {
+                let ranges = reads.read_ranges.iter().fold(
+                    slots_bytes(&reads.read_ranges),
+                    |bytes, range| {
                         bytes
-                            .saturating_add(std::mem::size_of::<WireReadRange>())
                             .saturating_add(range.start.as_ref().map_or(0, Vec::capacity))
                             .saturating_add(range.end.as_ref().map_or(0, Vec::capacity))
+                    },
+                );
+                let specs = step
+                    .escrow_specs
+                    .iter()
+                    .fold(slots_bytes(&step.escrow_specs), |bytes, spec| {
+                        bytes.saturating_add(spec.key.capacity())
                     });
-                let specs = step.escrow_specs.iter().fold(0usize, |bytes, spec| {
-                    bytes
-                        .saturating_add(std::mem::size_of::<EscrowSpec>())
-                        .saturating_add(spec.key.capacity())
-                });
                 bytes
-                    .saturating_add(std::mem::size_of::<Self>())
                     .saturating_add(ops_bytes(&step.ops))
                     .saturating_add(keys)
                     .saturating_add(ranges)
@@ -1553,6 +1554,40 @@ mod tests {
         let mut later = own(Some("same"));
         later.ops = vec![put(21, &entry(Some("same"), 4), b"")];
         assert!(lands(later, &[(2, made)]));
+    }
+
+    /// REV-MAIN-L146-L148 P2 (QB.1, MB.1): a sealed write is charged for what it holds, and a vector
+    /// holds what it allocated, however little of it is filled. Do: seal a write of 1 operation and
+    /// then 99 on a later snapshot, the second step's reads filtered from 100 keys to one. Expect: at
+    /// least the first step's 100 slots, the second's 99, and the 100 keys'.
+    #[test]
+    fn w47c_a_split_write_is_charged_for_what_it_holds() {
+        let ops: Vec<Op> = (0..100u8).map(|n| put(10, &[n], b"v")).collect();
+        let mut reads = LogicalReadSet {
+            read_keys: (0..100).map(|n: u64| (n, Vec::new())).collect(),
+            ..LogicalReadSet::default()
+        };
+        reads.read_keys.retain(|(tree, _)| *tree == 0);
+        let prepared = super::super::Prepared {
+            later: vec![Step {
+                base_index: 2,
+                ops: 99,
+                read_set: reads,
+            }],
+            ..super::super::Prepared::for_test(
+                Point { index: 1, term: 1 },
+                ops,
+                Some(LogicalReadSet::default()),
+            )
+        };
+        let write = Write::of(prepared, 0).unwrap();
+        assert_eq!((write.ops.len(), write.later[0].ops.len()), (1, 99));
+        let slots = 199 * std::mem::size_of::<Op>() + 100 * std::mem::size_of::<(u64, Vec<u8>)>();
+        assert!(
+            write.held_bytes() >= slots,
+            "{} charged for {slots} bytes of slots",
+            write.held_bytes()
+        );
     }
 
     /// Do: rebase a delta of two steps, the second on a snapshot that covers entry 2, over a write of

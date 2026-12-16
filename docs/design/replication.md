@@ -582,14 +582,14 @@ in its Grafana overview (deploy/grafana/dashboards/kiln-overview.json):
 | panel | PromQL | kiln |
 |---|---|---|
 | Flush backlog (entries) | `max by (instance, db) (amphora_replica_flush_backlog_entries)` | `max:amphora_replica_flush_backlog_entries{$host} by {host,db}` |
-| Flush seconds p50 / p99 | `histogram_quantile(0.5 / 0.99, sum by (le, db) (rate(amphora_replica_flush_seconds_bucket[5m])))` | `p50:` and `p99:amphora_replica_flush_seconds{$host} by {db}` |
+| Flush seconds p50 / p99 | `histogram_quantile(0.5, sum by (le, db) (rate(amphora_replica_flush_seconds_bucket[5m])))` and `histogram_quantile(0.99, sum by (le, db) (rate(amphora_replica_flush_seconds_bucket[5m])))` | `p50:` and `p99:amphora_replica_flush_seconds{$host} by {db}` |
 | Commits by quorum, stacked: the held share is the bars' proportion | `sum by (quorum) (rate(amphora_replica_commits_total[5m]))` | `sum:amphora_replica_commits_total{$host} by {quorum}.as_count()` |
 | Quorum patience (seconds), the leader's ("The leader's quorum patience") | `max by (instance, db) (amphora_replica_quorum_patience_seconds)` | `max:amphora_replica_quorum_patience_seconds{$host} by {host,db}` |
 | Answer gaps refused for the patience, their voter suspected | `sum by (db) (rate(amphora_replica_quorum_patience_refused_total[5m]))` | `sum:amphora_replica_quorum_patience_refused_total{$host} by {db}.as_count()` |
 | Proposed batch size (writes) p50 / p99 | `histogram_quantile(0.5, sum by (le, db) (rate(amphora_replica_batch_writes_bucket[5m])))` and `histogram_quantile(0.99, sum by (le, db) (rate(amphora_replica_batch_writes_bucket[5m])))` | `p50:` and `p99:amphora_replica_batch_writes{$host} by {db}` |
 | Proposed batches/s | `sum by (db) (rate(amphora_replica_batch_writes_count[5m]))` | `count:amphora_replica_batch_writes{$host} by {db}` |
-| A PostgreSQL wave's parts, seconds p50 / p99 | `histogram_quantile(0.5 / 0.99, sum by (le, db, part) (rate(amphora_replica_wave_seconds_bucket[5m])))` | `p50:` and `p99:amphora_replica_wave_seconds{$host} by {db,part}` |
-| A peer's record waiting for the owner, seconds p50 / p99 | `histogram_quantile(0.5 / 0.99, sum by (le, db) (rate(amphora_replica_record_wait_seconds_bucket[5m])))` | `p50:` and `p99:amphora_replica_record_wait_seconds{$host} by {db}` |
+| A PostgreSQL wave's parts, seconds p50 / p99 | `histogram_quantile(0.5, sum by (le, db, part) (rate(amphora_replica_wave_seconds_bucket[5m])))` and `histogram_quantile(0.99, sum by (le, db, part) (rate(amphora_replica_wave_seconds_bucket[5m])))` | `p50:` and `p99:amphora_replica_wave_seconds{$host} by {db,part}` |
+| A peer's record waiting for the owner, seconds p50 / p99 | `histogram_quantile(0.5, sum by (le, db) (rate(amphora_replica_record_wait_seconds_bucket[5m])))` and `histogram_quantile(0.99, sum by (le, db) (rate(amphora_replica_record_wait_seconds_bucket[5m])))` | `p50:` and `p99:amphora_replica_record_wait_seconds{$host} by {db}` |
 | Applies stopped for a record, a second | `sum by (db) (rate(amphora_replica_apply_yields_total[5m]))` | `sum:amphora_replica_apply_yields_total{$host} by {db}.as_count()` |
 | Raft log filled, the share of its entries and of its bytes | `max by (instance, db) (amphora_replica_raft_log_entries / amphora_replica_raft_log_limit_entries)` and the same of `amphora_replica_raft_log_bytes` | `max:amphora_replica_raft_log_entries{$host} by {host,db}` over its limit's, and the bytes' |
 | Raft log stalled (seconds a second), 0 on a healthy group | `max by (instance, db) (rate(amphora_replica_raft_log_stalled_seconds_total[5m]))` | `max:amphora_replica_raft_log_stalled_seconds_total{$host} by {host,db}.as_count()` |
@@ -6192,6 +6192,78 @@ an owner looked at what its queues held before it asked to be rung, so the drain
 - A beat still owed, with room for it and no ring to come
   (`an_owner_that_asked_is_rung_as_the_last_batch_is_finished` in `serve.rs`,
   `an_owner_hears_the_drain_behind_its_look_and_is_fenced_past_the_room` in `replicated.rs`).
+
+## Decision (W47C): a session's call waits its turn, and what is held is charged (2026-12-16, CP-T1.8, AC-T1.8.5, QB.1, MB.1, T-QB.1.19; hyper-raft patch 0055)
+
+### What was wrong
+
+- **A PostgreSQL session's call was refused at the first moment the queue had no place** (`53000`, "replicated queue full
+  for 4"; REV-MAIN-L146-L148, P2). A thread's call waits in line for a place until its deadline (QB.1, "The calls' line").
+  A session's asked once, since it may not block its shard. It took no notice of the line either, so it could take a
+  place that a waiting thread was next for. The bound on inputs is low after a long apply, and calls may not take the
+  last place: `pgbench -i` failed about once in 50 loads, at the `ALTER TABLE` behind its `COPY`.
+- **A sealed write was charged for the operations it has, not for the slots it holds.** `Vec::split_off` leaves the first
+  vector its whole allocation: a write of one operation and then 99 on a later snapshot held 199 slots, charged as 100.
+- **What a wave's checks remember of the log** (`Checked`) gave its charge back on being forgotten and kept its memory, and
+  grew uncharged where the log refused the writes it was read for.
+- **Records dropped for one that was then refused** were neither counted nor sent again before the next heartbeat.
+- **An apply could take a change of configuration, or a witness a whole batch, with its owner's stop unasked.**
+
+### The decision
+
+**One line, for threads and tasks** (`line.rs`). A caller in line is a thread on its bell or a session's task by its waker.
+The first in line alone is woken, and wakes the next as it leaves, whichever either is. `Room::poll_call` is a look of a
+task's: it joins the line, or takes the waker it is given now, and then looks at the room. That order, against the room
+changing and then the line being looked at, is `Line::room_came`'s, so a wake is not lost.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Sent: a place, and none in line
+  [*] --> Parked: no place, or others in line
+  [*] --> Refused: more than one call may ever hold
+  Parked --> Parked: woken, still no place
+  Parked --> Sent: first in line, and a place
+  Parked --> Floor: refused, its CREATE took OIDs
+  Parked --> Refused: deadline, or the owner's end
+  Parked --> [*]: the client went, the next is woken
+  Floor --> Refused: the floor is kept
+  Sent --> Answered: the owner's answer
+```
+
+| What has to hold | How |
+|---|---|
+| First come, first served | One line. A write asks for a place past the line only where none waits; a read or an OID floor, which carry next to nothing, first try for a place that is free now, as a thread's do |
+| Its own deadline | Each of the owner's ticks wakes the tasks in line whose deadline its clock is past (`Line::overdue`): refused `Full`, naming the bound, with nothing sent |
+| A peer's record finds a place | Unchanged: no call takes the last one |
+| Its memory is charged | To the sessions' (`Use::Sessions`) while it is in line, and to the queues' once the owner has it |
+| No OID is given out twice | The owner keeps the floor of a write it refuses. One refused in line it never saw, so the waiter sends that floor in the write's place, and answers the refusal once it is kept (`Parked::floor_of`) |
+| A client that goes | Its turn is dropped with it, and the next is woken |
+
+A wake is never made under the line's lock: a waker may be its task's last holder, whose end drops a turn in that line.
+
+**A vector is charged for what it has allocated** (`readsets.rs`, `Checked::charged`), and `Checked` lets its memory go with
+its charge.
+
+**A refusal says what was dropped for it** (`PeerPushOutcome::Full { evicted }`): the peer is named and a beat is owed, as
+for a record that was queued.
+
+**The owner's stop is asked between the entries applied and a change right behind them, and by a witness before each entry
+but the first** (hyper-raft 0055).
+
+### Evidence
+
+- T-QB.1.19's models, four of them a task's: a place, bytes or bounds that come, a task and a thread in either order, a
+  client that goes, a deadline and the owner's end; 2.5 million interleavings, none with a wake lost
+  (`crates/line-loom`).
+
+### Falsified by
+
+- A call of a session refused `Full` before its deadline (`w47c_a_call_with_no_room_waits_its_turn`), sent after one that
+  came later (`w47c_tasks_and_threads_stand_in_one_line`), or in the log though refused in line
+  (`w47c_a_call_in_line_past_its_deadline_was_never_sent`).
+- An OID given out twice after a `CREATE` refused in line (`w47c_a_write_refused_in_line_keeps_its_spent_oid`).
+- A vector that holds more than it is charged for (`w47c_a_split_write_is_charged_for_what_it_holds`,
+  `w47c_a_waves_memory_of_the_log_is_charged_for_its_slots`).
 
 ## Decision (W47B): a log bounded by what it costs, compacted before it is full (2026-12-16, CP-T1.8, AC-T1.8.5, MB.1, QB.1; hyper-raft patches 0053 and 0054)
 
