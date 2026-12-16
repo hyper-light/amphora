@@ -111,6 +111,8 @@ mod w48a_pg_databases_tests {
             .unwrap_or_default()
     }
 
+    type ShmQueryOutput = (Vec<Vec<Option<String>>>, Vec<String>, Vec<String>);
+
     struct ShmWire {
         ch: ShmChannel,
         buf: Vec<u8>,
@@ -220,10 +222,7 @@ mod w48a_pg_databases_tests {
             rows
         }
 
-        fn query_result(
-            &mut self,
-            sql: &str,
-        ) -> Result<(Vec<Vec<Option<String>>>, Vec<String>, Vec<String>), String> {
+        fn query_result(&mut self, sql: &str) -> Result<ShmQueryOutput, String> {
             let mut body = sql.as_bytes().to_vec();
             body.push(0);
             self.send(&frontend(b'Q', &body));
@@ -1341,11 +1340,25 @@ mod w48a_pg_databases_tests {
             ("postgres", "after-g2-loss-pg"),
             ("db_three", "after-g2-loss-g3"),
         ] {
-            let sql = format!("INSERT INTO kv VALUES (2, '{val}'); SELECT v FROM kv ORDER BY k;");
-            let out = run_psql(psql, "127.0.0.1", port, db, &["-At", "-c", &sql]);
+            let ins_sql = format!("INSERT INTO kv VALUES (2, '{val}');");
+            let ins = run_psql(psql, "127.0.0.1", port, db, &["-At", "-c", &ins_sql]);
+            assert!(
+                ins.status.success(),
+                "{db} INSERT should succeed after Group 2 loss: {}",
+                String::from_utf8_lossy(&ins.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&ins.stdout).trim(), "INSERT 0 1");
+
+            let out = run_psql(
+                psql,
+                "127.0.0.1",
+                port,
+                db,
+                &["-At", "-c", "SELECT v FROM kv ORDER BY k;"],
+            );
             assert!(
                 out.status.success(),
-                "{db} should keep serving after Group 2 loss: {}",
+                "{db} SELECT should keep serving after Group 2 loss: {}",
                 String::from_utf8_lossy(&out.stderr)
             );
             assert_eq!(
@@ -1442,7 +1455,8 @@ mod w48a_pg_databases_tests {
         // Follower-forwarded write commits bal = 300.
         s_wr.query("UPDATE accounts SET bal = 300 WHERE id = 1;");
 
-        // REPEATABLE READ still sees 150; READ COMMITTED sees 300; concurrent RR update gets 40001!
+        // REPEATABLE READ still sees 150; READ COMMITTED sees 300; concurrent RR write aborts with
+        // 40001 at COMMIT leaving bal = 300 intact!
         assert_eq!(
             s_rr.query("SELECT bal FROM accounts WHERE id = 1;"),
             vec![vec![Some("150".to_owned())]]
@@ -1451,13 +1465,13 @@ mod w48a_pg_databases_tests {
             s_rc.query("SELECT bal FROM accounts WHERE id = 1;"),
             vec![vec![Some("300".to_owned())]]
         );
-        assert_eq!(
-            s_rr.query_result("UPDATE accounts SET bal = 999 WHERE id = 1;")
-                .unwrap_err(),
-            "40001"
-        );
-        s_rr.query("ROLLBACK;");
+        s_rr.query("UPDATE accounts SET bal = 999 WHERE id = 1;");
+        assert_eq!(s_rr.query_result("COMMIT;").unwrap_err(), "40001");
         s_rc.query("COMMIT;");
+        assert_eq!(
+            s_wr.query("SELECT bal FROM accounts WHERE id = 1;"),
+            vec![vec![Some("300".to_owned())]]
+        );
         drop(s_rr);
         drop(s_rc);
         drop(s_wr);

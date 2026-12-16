@@ -8,7 +8,7 @@
 //! open replicas release their group handles).
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -205,6 +205,8 @@ pub struct PgDatabases {
     deadline: Duration,
     /// Event-driven wake bell into the dedicated [`crate::postgres::host::GroupHost`] thread.
     host_wake: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Cumulative non-control group failures drained and isolated by [`GroupHost`].
+    isolated_failures_drained: AtomicU64,
     /// Shared multi-group `postgres-raft.log` in replicated mode (`None` in standalone mode).
     /// Declared last so `control` and `open` release their group handles before the log closes.
     shared_log: Option<SharedPgLog>,
@@ -266,6 +268,7 @@ impl PgDatabases {
             node_id,
             deadline,
             host_wake: RwLock::new(None),
+            isolated_failures_drained: AtomicU64::new(0),
             shared_log,
         })
     }
@@ -434,6 +437,23 @@ impl PgDatabases {
             db.evict();
         }
         self.notify_catalog_waiters();
+    }
+
+    /// Records that [`crate::postgres::host::GroupHost`] finished draining an isolated non-control
+    /// group failure (`R48 §4.2`), returning the cumulative count and waking catalog waiters.
+    pub(crate) fn record_isolated_failure_drained(&self) -> u64 {
+        let count = self
+            .isolated_failures_drained
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
+        self.notify_catalog_waiters();
+        count
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn isolated_failures_drained(&self) -> u64 {
+        self.isolated_failures_drained.load(Ordering::Acquire)
     }
 
     /// Returns `true` when `group` is currently open on this node.

@@ -828,6 +828,7 @@ pub(crate) struct ReplicatedHostConfig {
 }
 
 struct OpenGroupEntry {
+    instance_id: u64,
     database: String,
     db: Arc<PgDatabase>,
     join: Option<std::thread::JoinHandle<()>>,
@@ -876,7 +877,8 @@ impl GroupHost {
         };
         cfg.databases.set_host_wake(Arc::clone(&wake_fn));
 
-        let fenced_inbox: Arc<Mutex<Vec<(GroupId, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let fenced_inbox: Arc<Mutex<Vec<(GroupId, u64, Refusal)>>> =
+            Arc::new(Mutex::new(Vec::new()));
         let mut runner = HostRunner::new(cfg, Arc::clone(&wake), Arc::clone(&fenced_inbox));
         runner.seed_existing_local_groups();
 
@@ -934,16 +936,51 @@ struct HostRunner {
     deadline: Duration,
     replicated: Option<ReplicatedHostConfig>,
     wake: Arc<HostWake>,
-    fenced_inbox: Arc<Mutex<Vec<(GroupId, String)>>>,
+    fenced_inbox: Arc<Mutex<Vec<(GroupId, u64, Refusal)>>>,
     local: BTreeMap<GroupId, LocalGroup>,
+    next_instance_id: u64,
     last_catalog_epoch: u64,
+}
+
+/// Builds the per-database `MuxGroupSink::on_ended` callback for non-control groups (`GroupId(2+)`,
+/// `R48 §4.2`): marks ONLY `group` unavailable (`57P03`), queues the typed refusal for
+/// [`HostRunner::drain_fenced_events`], and wakes `GroupHost` without ever tripping
+/// `DaemonContext::fence`.
+fn isolated_on_ended(
+    group: GroupId,
+    instance_id: u64,
+    databases: std::sync::Weak<PgDatabases>,
+    fenced_inbox: Arc<Mutex<Vec<(GroupId, u64, Refusal)>>>,
+    wake: Arc<HostWake>,
+) -> impl Fn(&Refusal) + Send + Sync + 'static {
+    move |why: &Refusal| {
+        if let Some(dbs) = databases.upgrade() {
+            dbs.mark_group_unavailable(group);
+        }
+        if let Ok(mut inbox) = fenced_inbox.lock() {
+            inbox.push((group, instance_id, why.clone()));
+        }
+        wake.ring();
+    }
+}
+
+/// Returns `true` when a replica-end [`Refusal`] is terminal (fenced, superseded, or damaged) so
+/// `GroupHost` keeps the group isolated at `57P03` instead of spin-loop reopening it.
+fn is_terminal_group_end(reason: &Refusal) -> bool {
+    match reason {
+        Refusal::Fenced(_) => true,
+        Refusal::Unavailable(msg) => {
+            msg.contains("reopened log") || msg.contains("superseded") || msg.contains("damaged")
+        }
+        _ => false,
+    }
 }
 
 impl HostRunner {
     fn new(
         cfg: GroupHostConfig,
         wake: Arc<HostWake>,
-        fenced_inbox: Arc<Mutex<Vec<(GroupId, String)>>>,
+        fenced_inbox: Arc<Mutex<Vec<(GroupId, u64, Refusal)>>>,
     ) -> Self {
         Self {
             data_dir: cfg.data_dir,
@@ -956,6 +993,7 @@ impl HostRunner {
             wake,
             fenced_inbox,
             local: BTreeMap::new(),
+            next_instance_id: 0,
             last_catalog_epoch: 0,
         }
     }
@@ -1023,62 +1061,60 @@ impl HostRunner {
     }
 
     fn drain_fenced_events(&mut self) {
-        let events: Vec<(GroupId, String)> = {
+        let events: Vec<(GroupId, u64, Refusal)> = {
             let mut inbox = self
                 .fenced_inbox
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             std::mem::take(&mut *inbox)
         };
-        for (group, reason) in events {
-            let Some(existing) = self.local.remove(&group) else {
+        for (group, instance_id, reason) in events {
+            let matches_open = matches!(
+                self.local.get(&group),
+                Some(LocalGroup::Open(entry)) if entry.instance_id == instance_id
+            );
+            if !matches_open {
+                continue;
+            }
+            let Some(LocalGroup::Open(entry)) = self.local.remove(&group) else {
                 continue;
             };
-            match existing {
-                LocalGroup::Open(entry) => {
-                    if let Some(replica) = &entry.db.home().replica {
-                        replica.clear_on_change();
-                        replica.supersede();
-                    }
-                    if let Some(rep) = &self.replicated {
-                        rep.peer_hub.unregister_group(group);
-                    }
-                    entry.db.evict();
-                    self.databases.unregister_open(group);
-                    let database = entry.database;
-                    let reported_clear_op = entry.reported_clear_op;
-                    drop(entry.db);
-                    if let Some(join) = entry.join {
-                        let _ = join.join();
-                    }
-                    // If the group was intentionally superseded or closed by a fault, mark
-                    // `recovery_tried: true` when storage/log is damaged so we stay isolated at
-                    // `57P03` without spin-looping, or allow a single clean recovery attempt.
-                    let hard_fail = reason.contains("superseded")
-                        || reason.contains("damaged")
-                        || reason.contains("fenced");
-                    tracing::warn!(
-                        target: TARGET,
-                        event = "group.isolated_failure",
-                        group = group.0,
-                        database = %database,
-                        reason = %reason,
-                        "isolated non-control PostgreSQL database group failure (57P03); other databases unaffected"
-                    );
-                    self.local.insert(
-                        group,
-                        LocalGroup::Failed(FailedGroupEntry {
-                            database,
-                            reason,
-                            recovery_tried: hard_fail,
-                            reported_clear_op,
-                        }),
-                    );
-                }
-                other => {
-                    self.local.insert(group, other);
-                }
+            if let Some(replica) = &entry.db.home().replica {
+                replica.clear_on_change();
+                replica.supersede();
             }
+            if let Some(rep) = &self.replicated {
+                rep.peer_hub.unregister_group(group);
+            }
+            entry.db.evict();
+            self.databases.unregister_open(group);
+            let database = entry.database;
+            let reported_clear_op = entry.reported_clear_op;
+            drop(entry.db);
+            if let Some(join) = entry.join {
+                let _ = join.join();
+            }
+            let hard_fail = is_terminal_group_end(&reason);
+            let reason_text = reason.to_string();
+            let isolated_failures = self.databases.record_isolated_failure_drained();
+            tracing::warn!(
+                target: TARGET,
+                event = "group.isolated_failure",
+                group = group.0,
+                database = %database,
+                reason = %reason_text,
+                isolated_failures,
+                "isolated non-control PostgreSQL database group failure (57P03); other databases unaffected"
+            );
+            self.local.insert(
+                group,
+                LocalGroup::Failed(FailedGroupEntry {
+                    database,
+                    reason: reason_text,
+                    recovery_tried: hard_fail,
+                    reported_clear_op,
+                }),
+            );
         }
     }
 
@@ -1307,23 +1343,21 @@ impl HostRunner {
             }
         };
 
+        self.next_instance_id = self.next_instance_id.wrapping_add(1);
+        let instance_id = self.next_instance_id;
+
         if let (Some(rep), Some(replica)) = (&self.replicated, runtime.replica.clone()) {
-            let wake_on_end = Arc::clone(&self.wake);
-            let fenced_inbox = Arc::clone(&self.fenced_inbox);
-            let databases_on_end = Arc::downgrade(&self.databases);
-            let sink = rep
-                .peer_hub
-                .register_group(group, replica.clone(), move |why| {
-                    // Per-database failure isolation (`R48 §4.2`): NEVER fence the daemon for
-                    // `GroupId(2+)`; mark ONLY this database unavailable (`57P03`) and wake GroupHost.
-                    if let Some(dbs) = databases_on_end.upgrade() {
-                        dbs.mark_group_unavailable(group);
-                    }
-                    if let Ok(mut inbox) = fenced_inbox.lock() {
-                        inbox.push((group, why.to_string()));
-                    }
-                    wake_on_end.ring();
-                });
+            let sink = rep.peer_hub.register_group(
+                group,
+                replica.clone(),
+                isolated_on_ended(
+                    group,
+                    instance_id,
+                    Arc::downgrade(&self.databases),
+                    Arc::clone(&self.fenced_inbox),
+                    Arc::clone(&self.wake),
+                ),
+            );
             if let Err(err) = replica.attach_outbound(sink) {
                 rep.peer_hub.unregister_group(group);
                 replica.supersede();
@@ -1347,6 +1381,7 @@ impl HostRunner {
         self.local.insert(
             group,
             LocalGroup::Open(OpenGroupEntry {
+                instance_id,
                 database: spec.database,
                 db: pg_db,
                 join,
@@ -1922,5 +1957,225 @@ mod tests {
             drop(t2);
             host.stop_and_join();
         }
+    }
+
+    fn commit_replicated_sql(
+        target: &crate::postgres::databases::DatabaseTarget,
+        sql: &str,
+        until: Instant,
+    ) {
+        let replica = target.home().replica.as_ref().unwrap();
+        let published = replica.published_read_point();
+        loop {
+            replica.read_index_pg(until).unwrap();
+            let conn = target.home().db.connect().unwrap();
+            let storage = conn.versioned_storage().unwrap();
+            let (at, _) = published.load();
+            let orig_schema_cookie = storage.schema_cookie();
+            let Some(_ov) = conn
+                .begin_speculative_at(None, at.gen_id, at.mvcc_ts)
+                .unwrap()
+            else {
+                continue;
+            };
+            conn.execute(sql).unwrap();
+            let speculative_schema = conn.current_schema();
+            let mut resolved = conn.finish_speculative().unwrap();
+            crate::db::Db::append_missing_made_tree_orders(&speculative_schema, &mut resolved.ops)
+                .unwrap();
+            let read_set = LogicalReadSet::from(&resolved.read_set);
+            let prepared = ReplicatedPrepared::from_resolved_pg(
+                Point {
+                    index: at.applied_index,
+                    term: at.applied_term,
+                },
+                orig_schema_cookie,
+                Vec::new(),
+                (at.applied_index, resolved, read_set),
+            )
+            .unwrap();
+            match replica.propose_pg_prepared_sync(prepared, 0, until) {
+                Ok(_) => return,
+                Err(Refusal::Conflict { .. }) => continue,
+                Err(err) => panic!("propose_pg_prepared_sync `{sql}` failed: {err}"),
+            }
+        }
+    }
+
+    fn read_replicated_kv(
+        target: &crate::postgres::databases::DatabaseTarget,
+        until: Instant,
+    ) -> Vec<(i64, String)> {
+        let replica = target.home().replica.as_ref().unwrap();
+        replica.read_index_pg(until).unwrap();
+        let conn = target.home().db.connect().unwrap();
+        let rows = query_rows(&conn, "SELECT k, v FROM kv ORDER BY k", &[]).unwrap();
+        rows.into_iter()
+            .map(|r| match (r.first(), r.get(1)) {
+                (Some(Value::Numeric(Numeric::Integer(k))), Some(Value::Text(t))) => {
+                    (*k, t.as_str().to_owned())
+                }
+                other => panic!("unexpected kv row: {other:?}"),
+            })
+            .collect()
+    }
+
+    /// W48A-3 white-box isolation test (`R48 §4.2, §4.7`): triggers a real
+    /// [`crate::replication::ReplicaHandle::supersede`] on Group 2 (`db_two`) and proves end-to-end
+    /// `MuxGroupSink::on_ended -> isolated_on_ended -> GroupHost::drain_fenced_events -> 57P03` on
+    /// Group 2 while Group 1 (`postgres`) and Group 3 (`db_three`) stay live serving replicated R/W
+    /// and `DaemonContext::fence` is NOT tripped (then contrasts by superseding Group 1 to prove
+    /// `DaemonContext::fence` IS wired for the control group).
+    #[test]
+    fn w48a_3_supersede_triggers_isolated_on_ended_drain_and_57p03_without_daemon_fence() {
+        use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+
+        use crate::daemon::{ClusterMode, Daemon, PgTlsMode, ServerSpec};
+        use crate::postgres::catalog::CANNOT_CONNECT_NOW;
+        use crate::postgres::listener::StoredRoles;
+        use crate::postgres::wire::Severity;
+        use crate::serve;
+
+        let dir = tempfile::tempdir().unwrap();
+        let native_port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut spec = ServerSpec::local(dir.path().join("node-1"));
+        spec.pg_listen = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+        spec.native_listen = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, native_port)));
+        spec.local_owner = None;
+        spec.metrics_listen = None;
+        spec.install_signals = false;
+        spec.cores = Some(2);
+        spec.pg_roles = Some(StoredRoles::single_user("amphora", "secret-19", true).unwrap());
+        spec.pg_tls_mode = PgTlsMode::Optional;
+        spec.cluster_secret = Some(b"w48a-3-whitebox-isolation-secret01".to_vec());
+        spec.deadline = Duration::from_secs(15);
+        spec.cluster = ClusterMode::Replicated {
+            node_id: 1,
+            voters: vec![1],
+            peers: vec![serve::Member {
+                node: 1,
+                addr: format!("127.0.0.1:{native_port}"),
+            }],
+            region: None,
+            durability: Durability::Persisted,
+            quorum_guard: false,
+        };
+
+        let daemon = Daemon::start(spec).unwrap();
+        let dbs = Arc::clone(daemon.pg_databases().unwrap());
+        let until = Instant::now() + Duration::from_secs(15);
+        dbs.control()
+            .home()
+            .replica
+            .as_ref()
+            .unwrap()
+            .wait_leader(0, until)
+            .unwrap();
+
+        assert_eq!(
+            run_create_database(&dbs, "db_two", "amphora", until).unwrap(),
+            DatabaseOpDone::Created
+        );
+        assert_eq!(
+            run_create_database(&dbs, "db_three", "amphora", until).unwrap(),
+            DatabaseOpDone::Created
+        );
+        assert!(dbs.is_group_open(GroupId(2)));
+        assert!(dbs.is_group_open(GroupId(3)));
+        assert!(daemon.lifecycle().is_ready());
+
+        // Seed replicated tables in `postgres` (Group 1) and `db_three` (Group 3).
+        let pg_target = dbs.bind_login("postgres", "amphora").unwrap();
+        let g3_target = dbs.bind_login("db_three", "amphora").unwrap();
+        for target in [&pg_target, &g3_target] {
+            commit_replicated_sql(
+                target,
+                "CREATE TABLE kv (k INTEGER PRIMARY KEY, v TEXT)",
+                until,
+            );
+            commit_replicated_sql(target, "INSERT INTO kv VALUES (1, 'init')", until);
+        }
+
+        // Hold an active session on Group 2 (`db_two`) and trigger real `ReplicaHandle::supersede()`.
+        let active_g2 = dbs.bind_login("db_two", "amphora").unwrap();
+        let g2_replica = active_g2.home().replica.clone().unwrap();
+        assert_eq!(dbs.isolated_failures_drained(), 0);
+        assert!(!active_g2.database().is_evicted());
+
+        g2_replica.supersede();
+
+        // Wait event-driven for `MuxGroupSink::on_ended -> isolated_on_ended ->
+        // GroupHost::drain_fenced_events` to drain and isolate Group 2.
+        dbs.wait_catalog_until(until, |_| {
+            (dbs.isolated_failures_drained() >= 1 && !dbs.is_group_open(GroupId(2)))
+                .then_some(Ok(()))
+        })
+        .unwrap();
+
+        assert_eq!(dbs.isolated_failures_drained(), 1);
+        assert!(
+            active_g2.database().is_evicted(),
+            "already-bound Group 2 sessions must be evicted (57P01)"
+        );
+        drop(active_g2);
+
+        let g2_login_err = dbs.bind_login("db_two", "amphora").err().unwrap();
+        assert_eq!(g2_login_err.severity, Severity::Fatal);
+        assert_eq!(g2_login_err.code, CANNOT_CONNECT_NOW);
+
+        // DaemonContext::fence must NOT have tripped; Group 1 and Group 3 continue serving R/W.
+        assert!(
+            daemon.lifecycle().is_ready(),
+            "GroupId(2+) supersede must NEVER trip DaemonContext::fence"
+        );
+        commit_replicated_sql(
+            &pg_target,
+            "INSERT INTO kv VALUES (2, 'after-g2-pg')",
+            until,
+        );
+        commit_replicated_sql(
+            &g3_target,
+            "INSERT INTO kv VALUES (2, 'after-g2-g3')",
+            until,
+        );
+        assert_eq!(
+            read_replicated_kv(&pg_target, until),
+            vec![(1, "init".to_owned()), (2, "after-g2-pg".to_owned())]
+        );
+        assert_eq!(
+            read_replicated_kv(&g3_target, until),
+            vec![(1, "init".to_owned()), (2, "after-g2-g3".to_owned())]
+        );
+
+        // GroupHost remains healthy and does NOT spin-reopen isolated Group 2 on later reconciles.
+        assert_eq!(
+            run_create_database(&dbs, "db_four", "amphora", until).unwrap(),
+            DatabaseOpDone::Created
+        );
+        assert!(dbs.is_group_open(GroupId(4)));
+        assert_eq!(
+            dbs.bind_login("db_two", "amphora").err().unwrap().code,
+            CANNOT_CONNECT_NOW
+        );
+        assert_eq!(dbs.isolated_failures_drained(), 1);
+        assert!(daemon.lifecycle().is_ready());
+
+        drop(pg_target);
+        drop(g3_target);
+
+        // Contrast check (non-vacuity): superseding control group `postgres` (Group 1) DOES trip
+        // `DaemonContext::fence`!
+        dbs.control().home().replica.as_ref().unwrap().supersede();
+        daemon.wait_until_stopping();
+        assert!(
+            !daemon.lifecycle().is_ready(),
+            "control group supersede must trip DaemonContext::fence"
+        );
+
+        let _ = daemon.shutdown();
     }
 }
