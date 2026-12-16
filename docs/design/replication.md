@@ -6228,6 +6228,8 @@ its memory budget and its log's limit, as before: past them it refuses appends.
 
 - One entry is applied whole, and may be 32 MiB (part 3 of "Decision (lane P9)").
 - The pile itself is still there: a follower applies behind its own flush, so its reads can be a flush behind.
+- The two stalls the slowest one in a thousand wait in ("What the slowest waited for", below). A compaction begun before the
+  log's bound of entries would spare the fill. After an idle spell, what costs is the reach a promise starts again from.
 
 ### Evidence
 
@@ -6254,12 +6256,27 @@ Raw rows, scripts and logs: `~/.astack/amphora/logging/metrics/w47a_quorum_tail_
   to 5.3 over TCP), and a wave costs a follower no more than it did. The leader spends x0.92 to x0.99, and the three members
   together no more than before.
 - **The slowest one in a thousand got slower** where the rate rose: 14.2 to 30.8 ms over the Unix socket, 12.1 to 26.1 ms
-  over `--pg-shm`, 15.2 to 20.3 ms over TCP at 32 clients. It is not in `quorum`, whose p99.9 fell from 7.1 ms to 0.5 ms over
-  the Unix socket. What it is in is not established. The raft log's compaction every 65,536 entries is the first suspect:
-  it comes more often as the rate rises.
+  over `--pg-shm`, 15.2 to 20.3 ms over TCP at 32 clients. `quorum`'s p99.9 fell all the same, from 7.1 ms to 0.5 ms over the
+  Unix socket. What they wait in is two stalls that hold every client at once, the last item's.
 - **The trace** (R47's, every message and flush of three members, `tracer.head.txt`): each flush sent one disk answer, where
   it sent 129 to 193. A follower answered an append in 123 us at p99 and 218 us at p99.9. Three or four a second, of 4,300,
   still waited longer than 0.3 ms, the longest 28 ms; both followers had them.
+- **What the slowest waited for** (`~/.astack/amphora/logging/metrics/w47a_finish/final/`: the same tracer, with the time of
+  each `pgbench` transaction, on this tree's server; Unix socket, 32 clients; nothing compiling, the load near 6). In a 3 s
+  cell the slowest one in a thousand, 70 transactions of 32.9 ms and more, all ran through one of two stalls. In an 8 s cell
+  188 of 190 did, of 24.7 ms and more.
+  - **A group that was idle, for its first 0.2 to 0.4 s** (38 of the 70, 113 of the 190). A follower answers from memory only
+    as far as a promise its disk already holds (R-8). An idle spell drops the promise and halves its reach, and the reach
+    grows a flush at a time, so the first waves each waited for flushes, 6 to 26 ms. With a light load already running, the
+    same cell of 2 s had a p99.9 of 11.5, 23.5 and 10.3 ms, against 41.8, 45.3 and 43.7 ms from idle (three alternating
+    rounds).
+  - **The raft log's fill** (32 of the 70, 75 of the 190), at each 65,536 entries, so every 2.6 s at this rate. No
+    transaction ended for 44 to 56 ms at a stretch, 60 to 100 ms a fill. `Compaction::due` weighs the log's bytes against its
+    image's and never its entries against their bound, and 65,536 entries of this load are 13 MB, so a member compacts only
+    once it has refused a write for room. It then flushes its database, the log's new start and the entries that waited, one
+    after another. Each member's log fills by its own start, so one fill can stop the group more than once. By the
+    transactions each run counted, it filled during the Unix socket's cell above in 8 of this tree's 8 rounds and in 1 of the
+    base's 7, which had written less by then.
 
 ### Falsified by
 
