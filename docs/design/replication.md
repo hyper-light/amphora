@@ -6216,8 +6216,8 @@ whose index would take 1.4 GB that nothing charged.
 - **The entry limit is what the memory that finds entries holds.** hyper-log keeps 56 bytes to find an entry
   (`hyper_log::ENTRY_INDEX_BYTES`) and hyper-durable 4 to count its length, in rings that double. `retained_entries` gives
   the largest power of two that fits the log's cache budget: 1,048,576 entries in 64 MiB. A member's own log and a node's
-  shared one follow it. Each tick charges the ring to `Use::Caches`, with the longer one it is about to move to, and the
-  charge goes with the owner.
+  shared one follow it. The ring is charged to `Use::Caches` from the log's open, before the queues' first bounds are read
+  of the room it leaves. Each tick adds the longer one it is about to move to, and the charge goes with the owner.
 - **A log is due before it is full** (`compacting::Filling`): once the entries or the bytes that come while one compaction
   runs would no longer fit. Their rates decay as the compaction's costs do. A compaction's time, from coming due to its
   start being durable, is bounded by its mean and four deviations (RFC 9002, section 6.2.1); before one was timed, by the
@@ -6248,6 +6248,10 @@ whose index would take 1.4 GB that nothing charged.
   (`w46a_a_stall_keeps_a_live_followers_tail`), two memory budgets gave one limit
   (`w46a_the_entry_limit_follows_the_memory_budget`), and the end of a flush rang nothing in 120 s
   (`w47b_flush_end_wakes_owner_without_tick`).
+- Red with the index charged from the first tick and not from the open: a member that reopened a log of 102 entries had
+  nothing charged for them (`w47b_a_reopened_logs_index_is_charged_from_its_open`), and a record as long as the queue's
+  bound allowed was refused after that tick, 60 bytes too long
+  (`a28_a_record_with_no_room_beside_a_held_call_enters_once_the_call_ended`).
 - Three processes of one Mac, the base (`9e14581e`) and this build in turn, three rounds of 8 s cells, two for one client;
   nothing compiling, the load at 7 to 11. Each figure is every round's. Latency leaves out a group's first 0.45 s, whose
   stalls have another cause ("Decision (W47A)"). Records: `~/.astack/amphora/logging/metrics/w47b_bytelog_eventwake_3d000/ab/`.
