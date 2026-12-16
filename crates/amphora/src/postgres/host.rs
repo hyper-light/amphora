@@ -1520,7 +1520,11 @@ impl HostRunner {
                                     .collect();
                                 let transfer_attempted =
                                     open.transfer_attempted.and_then(|(t, target, gen_id)| {
-                                        (t == st.term && gen_id == completed).then_some((t, target))
+                                        if t == st.term && gen_id == completed {
+                                            Some((t, target))
+                                        } else {
+                                            None
+                                        }
                                     });
                                 (
                                     GroupLeadership::Leader {
