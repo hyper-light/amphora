@@ -6652,3 +6652,23 @@ Raw rows, scripts and logs: `~/.astack/amphora/logging/metrics/w46b_raft_wave_ov
 - Bulk snapshot traffic on `Route::Snapshot` blocking appends or heartbeats (`serve::tests::w48a_2_snapshot_link_never_blocks_appends`).
 - Dynamic `register_group` / `unregister_group` spawning new sender threads, unknown/unregistered groups tearing down the shared mux link, or legacy `R`/`H`/`P`/`G` peer frames failing on receive (`daemon::control_tests::w48a_2_mux_dynamic_register_and_legacy_receive_compat`).
 - Sheddable records blocking or non-sheddable sent-once RPCs failing to evict sheddable records on a full group inbox (`database::replicated::tests::w48a_2_mux_inbox_sheds_sheddable_and_evicts_for_sent_once_and_routes_snapshot`).
+
+## Decision (W48A-3): Multi-Group `SharedPgLog` Caps, Per-Group Damage Quarantine, & Dynamic `GroupHost` Lifecycle (2026-12-16, CP-T1.8, CP-T1.13, R48 §4.2–4.4)
+
+### Decision
+
+- **Derived multi-group `SharedPgLog` sizing (`database/replicated.rs::pg_raft_log_config`, closing `REV-MAIN-L149-L151` P3 #6):**
+  - Single-group logs (`max_groups == 1`) keep exact `segment_bytes = 64 MiB`, `max_segments = 16`, `group_bytes = 512 MiB`, `group_cache = log_memory()`, `group_entries = retained_entries(log_memory())`.
+  - Multi-group `SharedPgLog` (`max_groups > 1`, `41` on 4 KiB blocks / `168` on 16 KiB blocks) derives `max_segments = 16.max(ceil(max_groups * MESSAGE_BYTES / segment_bytes) + 1)` (lazy segment allocation; existing 1-group logs reopen in place unchanged), `group_bytes = ((max_segments - 1) * segment_bytes) / max_groups >= MESSAGE_BYTES` (guaranteeing `max_groups * group_bytes <= ring_usable` so per-group compaction triggers before ring saturation), `group_cache = log_memory() / max_groups`, and `group_entries = retained_entries(group_cache)` (bounding total multi-group cache + index RAM to `<= 2 * log_memory()`).
+- **Per-group WAL damage quarantine & group removal (`SharedPgLog::open`, `SharedPgLog::remove_group`):**
+  - `SharedPgLog::open` fails closed on acknowledged WAL damage ONLY for `CONTROL_GROUP_ID` (`GroupId(1)`, `postgres`). Any damaged non-control group (`GroupId(2+)`) is quarantined in `SharedPgLog::damaged_groups` so `postgres` and all healthy databases remain online while ONLY the damaged database refuses `57P03`.
+  - `SharedPgLog::remove_group(group)` submits a durable `hyper_log::Update { remove: true, .. }` after `GroupHost` closes the group replica and joins its owner thread (`start_postgres_joined`), reclaiming its WAL metadata slot cleanly.
+- **Event-driven replica change & live-voter hooks (`ReplicaHandle::set_on_change`, `ReplicaHandle::live_voters`):**
+  - `Actor::refresh()` (every PG commit/apply and snapshot install), `Actor::publish_status()` (every leader/term/fence/live-voter transition), and `Input::PeerDisconnected` ring `GroupHost`'s wake bell outside locks (`ZERO` polling loops).
+  - `Daemon::shutdown()` transfers leadership and settles `state`, `postgres`, and all open user database replicas (labeled with bounded `"other"` per `R48 §8` #4) before stopping `GroupHost` and `MuxPeerHub`.
+
+### Falsified by
+
+- Multi-group `group_bytes * max_groups > ring_usable` or `group_cache * max_groups > log_memory()` (`database::replicated::tests::w48a_3_shared_pg_log_multi_group_caps_and_remove_group`).
+- A dropped database leaving files under `<data_dir>/pg/<group_id>/` or an active group entry in `postgres-raft.log` on live or rejoined followers (`w48a_a_dropped_database_leaves_no_file_or_log_group`).
+- Any non-control group failure fencing the daemon or interrupting `postgres` or sibling user databases (`w48a_one_database_lost_leaves_the_rest`).

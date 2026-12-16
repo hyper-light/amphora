@@ -1339,6 +1339,7 @@ impl Listener {
             coalescer: Some(coalescer.clone()),
             replica: None,
             require_tls: false,
+            _descriptor: None,
         });
         Ok(Self {
             config: Config {
@@ -1388,6 +1389,7 @@ impl Listener {
             coalescer: Some(coalescer),
             replica: None,
             require_tls: false,
+            _descriptor: None,
         });
         self
     }

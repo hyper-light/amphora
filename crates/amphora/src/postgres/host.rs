@@ -1,0 +1,1926 @@
+//! Pure sans-IO PostgreSQL database group reconciler, durable control-group catalog persistence
+//! (`__amphora_pg_databases`), and dedicated event-driven [`GroupHost`] thread (`R48 §4.1–4.4`,
+//! `CLAUDE.md §9`).
+//!
+//! All non-control database files live under `<data_dir>/pg/<group_id>/` (never database-name
+//! paths), share the node's single `postgres-raft.log` (`SharedPgLog`) and single `MuxPeerHub`
+//! (`ZERO` additional sender threads or sockets), and isolate failures per group (`GroupId(2+)`
+//! failure refuses `57P03` only on that database without fencing the daemon).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZero;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use amphora_api::Refusal;
+use amphora_api::replication::{Durability, QuorumPolicy, ReplicaConfig};
+use amphora_engine::{LimboError, Numeric, Value};
+use anyhow::{Context as _, anyhow};
+
+use crate::memory::Budget;
+use crate::postgres::catalog::{
+    CONTROL_GROUP_ID, CatalogError, DatabaseRow, DatabaseState, DropMemberReport, DropStart,
+    FIRST_USER_GROUP_ID, PgCatalog,
+};
+use crate::postgres::databases::{PgDatabase, PgDatabases};
+use crate::postgres::execute::Database as PgExecDatabase;
+use crate::postgres::runtime::{PgRuntime, ReplicatedPgGroupOpen};
+use crate::postgres::wire::{PgError, SqlState};
+use crate::replication::Prepared as ReplicatedPrepared;
+use crate::replication::readsets::LogicalReadSet;
+use crate::reshard::{GroupId, NodeId};
+use crate::serve::MuxPeerHub;
+use hyper_durable::Point;
+
+const TARGET: &str = "amphora.postgres.host";
+
+/// Reserved internal table inside control group `postgres` (`GroupId(1)`) storing the authoritative
+/// [`PgCatalog`] snapshot. Protected from user SQL by `refuse_reserved_amphora_names`.
+const CREATE_CATALOG_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS __amphora_pg_databases (\
+    singleton INTEGER PRIMARY KEY, \
+    epoch BIGINT NOT NULL, \
+    next_group_id BIGINT NOT NULL, \
+    next_db_oid BIGINT NOT NULL, \
+    next_op BIGINT NOT NULL, \
+    payload BYTEA NOT NULL\
+)";
+
+const TABLE_EXISTS_SQL: &str =
+    "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = '__amphora_pg_databases'";
+
+const SELECT_CATALOG_SQL: &str = "SELECT payload FROM __amphora_pg_databases WHERE singleton = 1";
+
+const UPSERT_CATALOG_SQL: &str = "INSERT INTO __amphora_pg_databases \
+    (singleton, epoch, next_group_id, next_db_oid, next_op, payload) \
+    VALUES (1, ?1, ?2, ?3, ?4, ?5) \
+    ON CONFLICT(singleton) DO UPDATE SET \
+        epoch = excluded.epoch, \
+        next_group_id = excluded.next_group_id, \
+        next_db_oid = excluded.next_db_oid, \
+        next_op = excluded.next_op, \
+        payload = excluded.payload";
+
+/// Desired group specification emitted by [`reconcile`] (`R48 §4.2`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupSpec {
+    pub group: GroupId,
+    pub database: String,
+    pub row: Arc<DatabaseRow>,
+}
+
+/// Local node state for one non-control PostgreSQL database group (`R48 §4.2`, `no-implicit-states`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Held {
+    /// Group is currently open on this node.
+    Open {
+        database: String,
+        sessions: usize,
+        is_leader: bool,
+        committed: bool,
+        reported_clear_op: Option<u64>,
+    },
+    /// Group ended/fenced on this node; isolated to this database (`57P03`).
+    Failed {
+        database: String,
+        reason: String,
+        recovery_tried: bool,
+        reported_clear_op: Option<u64>,
+    },
+    /// On-disk `<data_dir>/pg/<group>/` directory or `SharedPgLog` entry with no open replica.
+    Stale { reported_clear_op: Option<u64> },
+    /// This node already reported `DropClear` for `Dropping { op, force: false }` with no open group.
+    Cleared { op: u64 },
+    /// This node already closed, removed files & WAL group, and reported `DropRemoved` for `op`.
+    Dropped { op: u64 },
+}
+
+/// Lifecycle observation reported back to control group `postgres` (`GroupId(1)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Seen {
+    /// New group elected & committed its first entry (`Creating { op } -> Ready`).
+    Created {
+        database: String,
+        group: GroupId,
+        op: u64,
+    },
+    /// Non-`FORCE` drop observed active sessions (`Dropping -> Ready`, `55006`).
+    DropInUse {
+        database: String,
+        group: GroupId,
+        op: u64,
+        sessions: usize,
+    },
+    /// Non-`FORCE` drop observed zero active sessions on this member (logins already blocked).
+    DropClear {
+        database: String,
+        group: GroupId,
+        op: u64,
+    },
+    /// Confirmed/`FORCE` drop finished closing replica and deleting files + WAL group on this member.
+    DropRemoved {
+        database: String,
+        group: GroupId,
+        op: u64,
+    },
+}
+
+/// Pure host action emitted by [`reconcile`] (`R48 §4.2`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostAction {
+    Open(GroupSpec),
+    Close(GroupId),
+    Remove(GroupId),
+    Report(Seen),
+}
+
+/// Pure sans-IO reconciler (`R48 §4.2`, `CLAUDE.md §9`): same `(want, have)` always produces the
+/// exact same ordered list of [`HostAction`]s with zero I/O or hidden state.
+#[must_use]
+pub fn reconcile(want: &PgCatalog, have: &BTreeMap<GroupId, Held>) -> Vec<HostAction> {
+    let mut actions = Vec::new();
+    let mut wanted: BTreeMap<GroupId, &Arc<DatabaseRow>> = BTreeMap::new();
+    for row in want.databases.values() {
+        if row.home != CONTROL_GROUP_ID {
+            wanted.insert(row.home, row);
+        }
+    }
+
+    for (&group, row) in &wanted {
+        let held = have.get(&group);
+        match row.state {
+            DatabaseState::Creating { op } => match held {
+                None | Some(Held::Stale { .. } | Held::Cleared { .. } | Held::Dropped { .. }) => {
+                    actions.push(HostAction::Open(GroupSpec {
+                        group,
+                        database: row.name.clone(),
+                        row: Arc::clone(row),
+                    }));
+                }
+                Some(Held::Failed {
+                    recovery_tried: false,
+                    ..
+                }) => {
+                    actions.push(HostAction::Open(GroupSpec {
+                        group,
+                        database: row.name.clone(),
+                        row: Arc::clone(row),
+                    }));
+                }
+                Some(Held::Failed {
+                    recovery_tried: true,
+                    ..
+                }) => {}
+                Some(Held::Open {
+                    is_leader: true,
+                    committed: true,
+                    ..
+                }) => {
+                    actions.push(HostAction::Report(Seen::Created {
+                        database: row.name.clone(),
+                        group,
+                        op,
+                    }));
+                }
+                Some(Held::Open { .. }) => {}
+            },
+            DatabaseState::Ready => match held {
+                None | Some(Held::Stale { .. } | Held::Cleared { .. } | Held::Dropped { .. }) => {
+                    actions.push(HostAction::Open(GroupSpec {
+                        group,
+                        database: row.name.clone(),
+                        row: Arc::clone(row),
+                    }));
+                }
+                Some(Held::Failed {
+                    recovery_tried: false,
+                    ..
+                }) => {
+                    actions.push(HostAction::Open(GroupSpec {
+                        group,
+                        database: row.name.clone(),
+                        row: Arc::clone(row),
+                    }));
+                }
+                Some(
+                    Held::Open { .. }
+                    | Held::Failed {
+                        recovery_tried: true,
+                        ..
+                    },
+                ) => {}
+            },
+            DatabaseState::Dropping { op, force: false } => match held {
+                Some(Held::Open {
+                    sessions,
+                    reported_clear_op,
+                    ..
+                }) => {
+                    if *sessions > 0 {
+                        actions.push(HostAction::Report(Seen::DropInUse {
+                            database: row.name.clone(),
+                            group,
+                            op,
+                            sessions: *sessions,
+                        }));
+                    } else if *reported_clear_op != Some(op) {
+                        actions.push(HostAction::Report(Seen::DropClear {
+                            database: row.name.clone(),
+                            group,
+                            op,
+                        }));
+                    }
+                }
+                Some(
+                    Held::Failed {
+                        reported_clear_op, ..
+                    }
+                    | Held::Stale { reported_clear_op },
+                ) => {
+                    if *reported_clear_op != Some(op) {
+                        actions.push(HostAction::Report(Seen::DropClear {
+                            database: row.name.clone(),
+                            group,
+                            op,
+                        }));
+                    }
+                }
+                Some(Held::Cleared { op: done }) if *done == op => {}
+                None | Some(Held::Cleared { .. } | Held::Dropped { .. }) => {
+                    actions.push(HostAction::Report(Seen::DropClear {
+                        database: row.name.clone(),
+                        group,
+                        op,
+                    }));
+                }
+            },
+            DatabaseState::Dropping { op, force: true } => match held {
+                Some(Held::Open { .. }) => {
+                    actions.push(HostAction::Close(group));
+                    actions.push(HostAction::Remove(group));
+                    actions.push(HostAction::Report(Seen::DropRemoved {
+                        database: row.name.clone(),
+                        group,
+                        op,
+                    }));
+                }
+                Some(Held::Failed { .. } | Held::Stale { .. }) => {
+                    actions.push(HostAction::Remove(group));
+                    actions.push(HostAction::Report(Seen::DropRemoved {
+                        database: row.name.clone(),
+                        group,
+                        op,
+                    }));
+                }
+                Some(Held::Dropped { op: done }) if *done == op => {}
+                None | Some(Held::Cleared { .. } | Held::Dropped { .. }) => {
+                    actions.push(HostAction::Report(Seen::DropRemoved {
+                        database: row.name.clone(),
+                        group,
+                        op,
+                    }));
+                }
+            },
+        }
+    }
+
+    // Any non-control group present locally on disk/WAL or open that is absent from `want` was
+    // dropped (including while this member was stopped); close and remove all local traces.
+    for (&group, held) in have {
+        if group == CONTROL_GROUP_ID || wanted.contains_key(&group) {
+            continue;
+        }
+        match held {
+            Held::Open { .. } => {
+                actions.push(HostAction::Close(group));
+                actions.push(HostAction::Remove(group));
+            }
+            Held::Failed { .. } | Held::Stale { .. } => {
+                actions.push(HostAction::Remove(group));
+            }
+            Held::Cleared { .. } | Held::Dropped { .. } => {}
+        }
+    }
+
+    actions
+}
+
+/// Group-named storage directory `<data_dir>/pg/<group_id>/` (`R48 §4.1`).
+#[must_use]
+pub fn group_dir(data_dir: &Path, group: GroupId) -> PathBuf {
+    data_dir.join("pg").join(group.0.to_string())
+}
+
+/// Group-named database file path `<data_dir>/pg/<group_id>/db` (`R48 §4.1`).
+#[must_use]
+pub fn group_db_path(data_dir: &Path, group: GroupId) -> PathBuf {
+    group_dir(data_dir, group).join("db")
+}
+
+/// Pure catalog transition outcome for [`mutate_persisted_catalog`].
+pub(crate) enum CatalogStep<T> {
+    NoOp(T),
+    Write(PgCatalog, T),
+}
+
+/// Failure during a durable control-group catalog mutation.
+#[derive(Debug)]
+pub(crate) enum CatalogMutationError {
+    Catalog(CatalogError),
+    Engine(String),
+    Timeout,
+}
+
+impl CatalogMutationError {
+    #[must_use]
+    pub(crate) fn to_pg_error(&self) -> PgError {
+        match self {
+            Self::Catalog(err) => err.to_pg_error(),
+            Self::Engine(msg) => PgError::error(SqlState::INTERNAL_ERROR, msg.clone()),
+            Self::Timeout => PgError::error(
+                SqlState::new("57014"),
+                "database catalog operation timed out waiting for consensus",
+            ),
+        }
+    }
+}
+
+fn query_rows(
+    conn: &Arc<amphora_engine::Connection>,
+    sql: &str,
+    binds: &[Value],
+) -> Result<Vec<Vec<Value>>, LimboError> {
+    let mut stmt = conn.prepare(sql)?;
+    for (idx, val) in binds.iter().enumerate() {
+        let pos = idx
+            .checked_add(1)
+            .and_then(NonZero::new)
+            .ok_or_else(|| LimboError::InternalError("bind index overflow".to_owned()))?;
+        stmt.bind_at(pos, val.clone())?;
+    }
+    stmt.run_collect_rows()
+}
+
+fn read_catalog_on_conn(
+    conn: &Arc<amphora_engine::Connection>,
+    default_lead: NodeId,
+) -> Result<(bool, PgCatalog), String> {
+    let exists = query_rows(conn, TABLE_EXISTS_SQL, &[])
+        .map_err(|e| format!("probing __amphora_pg_databases: {e}"))?;
+    if exists.is_empty() {
+        return Ok((false, PgCatalog::initial(default_lead)));
+    }
+    let rows = query_rows(conn, SELECT_CATALOG_SQL, &[])
+        .map_err(|e| format!("reading __amphora_pg_databases: {e}"))?;
+    let Some(first) = rows.first() else {
+        return Ok((true, PgCatalog::initial(default_lead)));
+    };
+    let Some(Value::Blob(bytes)) = first.first() else {
+        return Err("__amphora_pg_databases payload column is not BLOB".to_owned());
+    };
+    let catalog =
+        PgCatalog::decode(bytes).map_err(|e| format!("decoding __amphora_pg_databases: {e}"))?;
+    Ok((true, catalog))
+}
+
+fn write_catalog_on_conn(
+    conn: &Arc<amphora_engine::Connection>,
+    table_exists: bool,
+    catalog: &PgCatalog,
+) -> Result<(), String> {
+    if !table_exists {
+        conn.execute(CREATE_CATALOG_TABLE_SQL)
+            .map_err(|e| format!("creating __amphora_pg_databases: {e}"))?;
+    }
+    let payload = catalog
+        .encode()
+        .map_err(|e| format!("encoding PgCatalog: {e}"))?;
+    let binds = [
+        Value::Numeric(Numeric::Integer(
+            i64::try_from(catalog.epoch).map_err(|_| "catalog epoch exceeds i64".to_owned())?,
+        )),
+        Value::Numeric(Numeric::Integer(
+            i64::try_from(catalog.next_group_id)
+                .map_err(|_| "catalog next_group_id exceeds i64".to_owned())?,
+        )),
+        Value::Numeric(Numeric::Integer(i64::from(catalog.next_db_oid))),
+        Value::Numeric(Numeric::Integer(
+            i64::try_from(catalog.next_op).map_err(|_| "catalog next_op exceeds i64".to_owned())?,
+        )),
+        Value::Blob(payload),
+    ];
+    let _ = query_rows(conn, UPSERT_CATALOG_SQL, &binds)
+        .map_err(|e| format!("writing __amphora_pg_databases: {e}"))?;
+    Ok(())
+}
+
+/// Reads the currently committed [`PgCatalog`] from control group `postgres` (`GroupId(1)`).
+pub(crate) fn load_persisted_catalog(
+    db: &PgExecDatabase,
+    default_lead: NodeId,
+) -> anyhow::Result<PgCatalog> {
+    let conn = db
+        .connect()
+        .map_err(|e| anyhow!("connecting to control database for catalog load: {e}"))?;
+    let (_, catalog) = read_catalog_on_conn(&conn, default_lead).map_err(|e| anyhow!("{e}"))?;
+    Ok(catalog)
+}
+
+/// Atomically reads, transforms, and durably commits [`PgCatalog`] to control group `postgres`
+/// (`GroupId(1)`): via Raft `propose_pg_prepared_sync` (leader OR follower) in replicated mode, or
+/// a serialized Versioned transaction in standalone mode (`CLAUDE.md §8`, `safe-to-rerun`).
+pub(crate) fn mutate_persisted_catalog<T, F>(
+    databases: &PgDatabases,
+    until: Instant,
+    f: F,
+) -> Result<(PgCatalog, T), CatalogMutationError>
+where
+    F: Fn(&PgCatalog) -> Result<CatalogStep<T>, CatalogError>,
+{
+    let control = databases.control();
+    let default_lead = databases.default_lead();
+    if let Some(replica) = &control.home().replica {
+        mutate_replicated_catalog(databases, replica, default_lead, until, f)
+    } else {
+        mutate_standalone_catalog(databases, default_lead, f)
+    }
+}
+
+fn mutate_standalone_catalog<T, F>(
+    databases: &PgDatabases,
+    default_lead: NodeId,
+    f: F,
+) -> Result<(PgCatalog, T), CatalogMutationError>
+where
+    F: Fn(&PgCatalog) -> Result<CatalogStep<T>, CatalogError>,
+{
+    let _guard = databases.lock_standalone_catalog();
+    let conn = databases
+        .control()
+        .home()
+        .db
+        .connect()
+        .map_err(|e| CatalogMutationError::Engine(format!("control DB connect: {e}")))?;
+    conn.execute("BEGIN")
+        .map_err(|e| CatalogMutationError::Engine(format!("control DB BEGIN: {e}")))?;
+    let outcome = (|| -> Result<(PgCatalog, T, bool), CatalogMutationError> {
+        let (exists, current) =
+            read_catalog_on_conn(&conn, default_lead).map_err(CatalogMutationError::Engine)?;
+        match f(&current).map_err(CatalogMutationError::Catalog)? {
+            CatalogStep::NoOp(val) => Ok((current, val, false)),
+            CatalogStep::Write(next, val) => {
+                write_catalog_on_conn(&conn, exists, &next)
+                    .map_err(CatalogMutationError::Engine)?;
+                Ok((next, val, true))
+            }
+        }
+    })();
+    match outcome {
+        Ok((catalog, val, wrote)) => {
+            if wrote {
+                if let Err(err) = conn.execute("COMMIT") {
+                    let _ = conn.execute("ROLLBACK");
+                    return Err(CatalogMutationError::Engine(format!(
+                        "control DB COMMIT: {err}"
+                    )));
+                }
+                databases.set_catalog(Arc::new(catalog.clone()));
+                databases.wake_host();
+            } else {
+                let _ = conn.execute("ROLLBACK");
+            }
+            Ok((catalog, val))
+        }
+        Err(err) => {
+            let _ = conn.execute("ROLLBACK");
+            Err(err)
+        }
+    }
+}
+
+fn mutate_replicated_catalog<T, F>(
+    databases: &PgDatabases,
+    replica: &crate::replication::ReplicaHandle,
+    default_lead: NodeId,
+    until: Instant,
+    f: F,
+) -> Result<(PgCatalog, T), CatalogMutationError>
+where
+    F: Fn(&PgCatalog) -> Result<CatalogStep<T>, CatalogError>,
+{
+    let published = replica.published_read_point();
+    loop {
+        if Instant::now() >= until {
+            return Err(CatalogMutationError::Timeout);
+        }
+        match replica.read_index_pg(until) {
+            Ok(_) => {}
+            Err(Refusal::Timeout) => return Err(CatalogMutationError::Timeout),
+            Err(Refusal::NotLeader { .. } | Refusal::Unavailable(_)) => {
+                let past = replica
+                    .status()
+                    .map_or(0, |st| if st.leader == 0 { 0 } else { st.term });
+                if replica.wait_leader(past, until).is_err() {
+                    return Err(CatalogMutationError::Timeout);
+                }
+                continue;
+            }
+            Err(err) => {
+                return Err(CatalogMutationError::Engine(format!(
+                    "control group ReadIndex failed: {err}"
+                )));
+            }
+        }
+
+        let conn = databases
+            .control()
+            .home()
+            .db
+            .connect()
+            .map_err(|e| CatalogMutationError::Engine(format!("control DB connect: {e}")))?;
+        let Some(storage) = conn.versioned_storage() else {
+            return Err(CatalogMutationError::Engine(
+                "control database missing versioned storage".to_owned(),
+            ));
+        };
+
+        // Pin speculative capture at the replica's current published point (same pattern as
+        // `Executor::open_capture`), retrying if the published point moved underneath us.
+        let mut refused_point = None;
+        let (at, orig_schema_cookie, _active_overlay) = loop {
+            if Instant::now() >= until {
+                return Err(CatalogMutationError::Timeout);
+            }
+            let (at, _) = published.load();
+            if refused_point == Some(at) {
+                break (at, 0u32, None);
+            }
+            let orig_schema_cookie = storage.schema_cookie();
+            match conn.begin_speculative_at(None, at.gen_id, at.mvcc_ts) {
+                Ok(Some(ov)) => break (at, orig_schema_cookie, Some(ov)),
+                Ok(None) => {
+                    refused_point = Some(at);
+                }
+                Err(err) => {
+                    return Err(CatalogMutationError::Engine(format!(
+                        "control DB speculative pin: {err}"
+                    )));
+                }
+            }
+        };
+        if _active_overlay.is_none() {
+            continue;
+        }
+
+        let step = (|| -> Result<(bool, PgCatalog, CatalogStep<T>), CatalogMutationError> {
+            let (exists, current) =
+                read_catalog_on_conn(&conn, default_lead).map_err(CatalogMutationError::Engine)?;
+            let step = f(&current).map_err(CatalogMutationError::Catalog)?;
+            if let CatalogStep::Write(ref next, _) = step {
+                write_catalog_on_conn(&conn, exists, next).map_err(CatalogMutationError::Engine)?;
+            }
+            Ok((exists, current, step))
+        })();
+
+        let (_exists, current, step) = match step {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = conn.abort_speculative();
+                return Err(err);
+            }
+        };
+
+        let (next, val) = match step {
+            CatalogStep::NoOp(val) => {
+                let _ = conn.abort_speculative();
+                databases.set_catalog(Arc::new(current.clone()));
+                return Ok((current, val));
+            }
+            CatalogStep::Write(next, val) => (next, val),
+        };
+
+        let speculative_schema = conn.current_schema();
+        let mut resolved = match conn.finish_speculative() {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                let _ = conn.abort_speculative();
+                return Err(CatalogMutationError::Engine(format!(
+                    "control DB finish_speculative: {err}"
+                )));
+            }
+        };
+        if let Err(err) =
+            crate::db::Db::append_missing_made_tree_orders(&speculative_schema, &mut resolved.ops)
+        {
+            return Err(CatalogMutationError::Engine(format!(
+                "encoding tree orders for control catalog DDL: {err}"
+            )));
+        }
+        let read_set = LogicalReadSet::from(&resolved.read_set);
+        let prepared = ReplicatedPrepared::from_resolved_pg(
+            Point {
+                index: at.applied_index,
+                term: at.applied_term,
+            },
+            orig_schema_cookie,
+            Vec::new(),
+            (at.applied_index, resolved, read_set),
+        )
+        .map_err(|e| CatalogMutationError::Engine(format!("preparing catalog proposal: {e}")))?;
+
+        match replica.propose_pg_prepared_sync(prepared, 0, until) {
+            Ok(_) => {
+                databases.set_catalog(Arc::new(next.clone()));
+                databases.wake_host();
+                return Ok((next, val));
+            }
+            Err(Refusal::Conflict { .. }) => {
+                // Concurrent catalog write won: re-read linearizably and re-evaluate `f`.
+                continue;
+            }
+            Err(Refusal::NotLeader { .. } | Refusal::Unavailable(_)) => {
+                let past = replica
+                    .status()
+                    .map_or(0, |st| if st.leader == 0 { 0 } else { st.term });
+                if replica.wait_leader(past, until).is_err() {
+                    return Err(CatalogMutationError::Timeout);
+                }
+                continue;
+            }
+            Err(Refusal::Timeout) => return Err(CatalogMutationError::Timeout),
+            Err(err) => {
+                return Err(CatalogMutationError::Engine(format!(
+                    "proposing control catalog update: {err}"
+                )));
+            }
+        }
+    }
+}
+
+/// High-level result of executing `CREATE DATABASE` or `DROP DATABASE` (`execute.rs`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DatabaseOpDone {
+    Created,
+    Dropped { notice: Option<String> },
+}
+
+/// Executes `CREATE DATABASE` end-to-end (standalone OR replicated), committing `Creating` to
+/// Group 1 and waiting event-driven on [`PgDatabases`] until the new group elects, commits its
+/// first entry, transitions to `Ready`, and is registered open on this node (`R48 §4.3`).
+pub(crate) fn run_create_database(
+    databases: &Arc<PgDatabases>,
+    name: &str,
+    owner: &str,
+    until: Instant,
+) -> Result<DatabaseOpDone, PgError> {
+    let lead = databases.default_lead();
+    let max_groups = databases.shared_log_capacity();
+    let (_, created_row) = mutate_persisted_catalog(databases, until, |cat| {
+        let (next, row) = cat.begin_create(name, owner, lead, max_groups)?;
+        Ok(CatalogStep::Write(next, row))
+    })
+    .map_err(|e| e.to_pg_error())?;
+
+    let target_group = created_row.home;
+    databases.wake_host();
+
+    databases.wait_catalog_until(until, |cat| match cat.databases.get(name) {
+        Some(row) if row.home == target_group && row.state == DatabaseState::Ready => {
+            if databases.is_group_open(target_group) {
+                Some(Ok(DatabaseOpDone::Created))
+            } else {
+                None
+            }
+        }
+        Some(row) if row.home == target_group => None,
+        _ => Some(Err(PgError::error(
+            SqlState::INTERNAL_ERROR,
+            format!("database \"{name}\" disappeared while being created"),
+        ))),
+    })
+}
+
+/// Executes `DROP DATABASE` end-to-end (standalone OR replicated), enforcing every SQLSTATE
+/// (`3D000`, `55006`, `IF EXISTS` NOTICE, `WITH (FORCE)`), coordinating session checks across all
+/// live voters, cleaning up `<data_dir>/pg/<group>/` and `SharedPgLog`, and deleting the catalog
+/// row (`R48 §4.3`).
+pub(crate) fn run_drop_database(
+    databases: &Arc<PgDatabases>,
+    name: &str,
+    session_db: &str,
+    missing_ok: bool,
+    force: bool,
+    until: Instant,
+) -> Result<DatabaseOpDone, PgError> {
+    let (_, started) = mutate_persisted_catalog(databases, until, |cat| {
+        match cat.begin_drop(name, session_db, missing_ok, force)? {
+            DropStart::MissingNotice { name } => {
+                Ok(CatalogStep::NoOp(DropStart::MissingNotice { name }))
+            }
+            DropStart::Started { next, row, op } => Ok(CatalogStep::Write(
+                next.clone(),
+                DropStart::Started { next, row, op },
+            )),
+        }
+    })
+    .map_err(|e| e.to_pg_error())?;
+
+    let (target_group, target_op) = match started {
+        DropStart::MissingNotice { name } => {
+            return Ok(DatabaseOpDone::Dropped {
+                notice: Some(format!("database \"{name}\" does not exist, skipping")),
+            });
+        }
+        DropStart::Started { row, op, .. } => (row.home, op),
+    };
+
+    databases.wake_host();
+
+    databases.wait_catalog_until(until, |cat| match cat.databases.get(name) {
+        None => {
+            if !databases.is_group_open(target_group) {
+                Some(Ok(DatabaseOpDone::Dropped { notice: None }))
+            } else {
+                None
+            }
+        }
+        Some(row) if row.home != target_group => Some(Ok(DatabaseOpDone::Dropped { notice: None })),
+        Some(row) => match row.state {
+            DatabaseState::Ready => Some(Err(PgError::error(
+                crate::postgres::catalog::OBJECT_IN_USE,
+                format!("database \"{name}\" is being accessed by other users"),
+            ))),
+            DatabaseState::Dropping { op, .. } if op != target_op => Some(Err(PgError::error(
+                crate::postgres::catalog::OBJECT_IN_USE,
+                format!("database \"{name}\" is being accessed by other users"),
+            ))),
+            DatabaseState::Dropping { .. } | DatabaseState::Creating { .. } => None,
+        },
+    })
+}
+
+/// Event-driven wakeup bell for the dedicated [`GroupHost`] thread (`ZERO` polling loops).
+struct HostWake {
+    seq: Mutex<u64>,
+    cv: Condvar,
+    stopped: AtomicBool,
+}
+
+impl HostWake {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            seq: Mutex::new(0),
+            cv: Condvar::new(),
+            stopped: AtomicBool::new(false),
+        })
+    }
+
+    fn ring(&self) {
+        let mut seq = self.seq.lock().unwrap_or_else(PoisonError::into_inner);
+        *seq = seq.wrapping_add(1);
+        self.cv.notify_all();
+    }
+
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.ring();
+    }
+
+    fn wait_next(&self, seen: u64) -> Option<u64> {
+        let mut seq = self.seq.lock().unwrap_or_else(PoisonError::into_inner);
+        while *seq == seen {
+            if self.stopped.load(Ordering::Acquire) {
+                return None;
+            }
+            seq = self.cv.wait(seq).unwrap_or_else(PoisonError::into_inner);
+        }
+        if self.stopped.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(*seq)
+    }
+
+    fn current(&self) -> u64 {
+        *self.seq.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Configuration for starting [`GroupHost`] on a standalone or replicated daemon.
+pub(crate) struct GroupHostConfig {
+    pub data_dir: PathBuf,
+    pub databases: Arc<PgDatabases>,
+    pub budget: Arc<Budget>,
+    pub session_limit: usize,
+    pub require_tls: bool,
+    pub deadline: Duration,
+    pub replicated: Option<ReplicatedHostConfig>,
+}
+
+/// Replicated cluster parameters used by [`GroupHost`] to open `GroupId(2+)` on the shared WAL
+/// and shared [`MuxPeerHub`] (`ZERO` new sender threads or sockets).
+pub(crate) struct ReplicatedHostConfig {
+    pub node_id: u64,
+    pub voters: Vec<u64>,
+    pub durability: Durability,
+    pub policy: QuorumPolicy,
+    pub peer_hub: Arc<MuxPeerHub>,
+}
+
+struct OpenGroupEntry {
+    database: String,
+    db: Arc<PgDatabase>,
+    join: Option<std::thread::JoinHandle<()>>,
+    reported_clear_op: Option<u64>,
+}
+
+struct FailedGroupEntry {
+    database: String,
+    reason: String,
+    recovery_tried: bool,
+    reported_clear_op: Option<u64>,
+}
+
+enum LocalGroup {
+    Open(OpenGroupEntry),
+    Failed(FailedGroupEntry),
+    Stale { reported_clear_op: Option<u64> },
+    Cleared { op: u64 },
+    Dropped { op: u64 },
+}
+
+/// Dedicated background host managing non-control PostgreSQL database groups (`GroupId(2+)`)
+/// without ever running file/WAL opens or closes on a Raft owner thread (`R48 §4.2–4.3`).
+pub(crate) struct GroupHost {
+    wake: Arc<HostWake>,
+    databases: Arc<PgDatabases>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl GroupHost {
+    /// Loads the persisted [`PgCatalog`] from control group `postgres`, seeds stale group
+    /// detection from `<data_dir>/pg/` and `SharedPgLog::groups()`, wires event-driven wakeups,
+    /// and starts the dedicated `amphora.pg-host` background thread.
+    pub(crate) fn start(cfg: GroupHostConfig) -> anyhow::Result<Self> {
+        let initial_catalog = load_persisted_catalog(
+            cfg.databases.control().home().db.as_ref(),
+            cfg.databases.default_lead(),
+        )
+        .context("loading persisted __amphora_pg_databases catalog")?;
+        cfg.databases.set_catalog(Arc::new(initial_catalog));
+
+        let wake = HostWake::new();
+        let wake_fn: Arc<dyn Fn() + Send + Sync> = {
+            let wake = Arc::clone(&wake);
+            Arc::new(move || wake.ring())
+        };
+        cfg.databases.set_host_wake(Arc::clone(&wake_fn));
+
+        let fenced_inbox: Arc<Mutex<Vec<(GroupId, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut runner = HostRunner::new(cfg, Arc::clone(&wake), Arc::clone(&fenced_inbox));
+        runner.seed_existing_local_groups();
+
+        // In standalone mode, open any persisted `Ready` databases synchronously before marking
+        // the daemon ready so clients can connect immediately on restart.
+        if runner.replicated.is_none() {
+            runner.reconcile_once();
+        }
+
+        // Subscribe to control-group apply, snapshot install, leader, and live-voter changes.
+        if let Some(control_replica) = runner.databases.control().home().replica.clone() {
+            control_replica.set_on_change(Arc::clone(&wake_fn));
+        }
+
+        let databases = Arc::clone(&runner.databases);
+        let thread = std::thread::Builder::new()
+            .name("amphora.pg-host".into())
+            .spawn(move || runner.run())
+            .context("spawning amphora.pg-host thread")?;
+
+        wake.ring();
+
+        Ok(Self {
+            wake,
+            databases,
+            thread: Some(thread),
+        })
+    }
+
+    /// Stops the `GroupHost` thread cleanly, clears control-group wake callbacks, and joins.
+    pub(crate) fn stop_and_join(&mut self) {
+        if let Some(control_replica) = &self.databases.control().home().replica {
+            control_replica.clear_on_change();
+        }
+        self.databases.clear_host_wake();
+        self.wake.stop();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for GroupHost {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
+struct HostRunner {
+    data_dir: PathBuf,
+    databases: Arc<PgDatabases>,
+    budget: Arc<Budget>,
+    session_limit: usize,
+    require_tls: bool,
+    deadline: Duration,
+    replicated: Option<ReplicatedHostConfig>,
+    wake: Arc<HostWake>,
+    fenced_inbox: Arc<Mutex<Vec<(GroupId, String)>>>,
+    local: BTreeMap<GroupId, LocalGroup>,
+    last_catalog_epoch: u64,
+}
+
+impl HostRunner {
+    fn new(
+        cfg: GroupHostConfig,
+        wake: Arc<HostWake>,
+        fenced_inbox: Arc<Mutex<Vec<(GroupId, String)>>>,
+    ) -> Self {
+        Self {
+            data_dir: cfg.data_dir,
+            databases: cfg.databases,
+            budget: cfg.budget,
+            session_limit: cfg.session_limit,
+            require_tls: cfg.require_tls,
+            deadline: cfg.deadline,
+            replicated: cfg.replicated,
+            wake,
+            fenced_inbox,
+            local: BTreeMap::new(),
+            last_catalog_epoch: 0,
+        }
+    }
+
+    fn seed_existing_local_groups(&mut self) {
+        // 1. Scan `<data_dir>/pg/<group_id>/` directories on disk.
+        let pg_root = self.data_dir.join("pg");
+        if let Ok(entries) = std::fs::read_dir(&pg_root) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str()
+                    && let Ok(id) = name.parse::<u64>()
+                    && id >= FIRST_USER_GROUP_ID
+                {
+                    self.local.entry(GroupId(id)).or_insert(LocalGroup::Stale {
+                        reported_clear_op: None,
+                    });
+                }
+            }
+        }
+        // 2. Scan groups persisted in `SharedPgLog` (`postgres-raft.log`).
+        if let Ok(groups) = self.databases.shared_log_groups() {
+            for group in groups {
+                if group.0 >= FIRST_USER_GROUP_ID {
+                    self.local.entry(group).or_insert(LocalGroup::Stale {
+                        reported_clear_op: None,
+                    });
+                }
+            }
+        }
+    }
+
+    fn run(mut self) {
+        let mut seen = self.wake.current();
+        loop {
+            if self.wake.stopped.load(Ordering::Acquire) {
+                break;
+            }
+            self.reconcile_once();
+            match self.wake.wait_next(seen) {
+                Some(next) => seen = next,
+                None => break,
+            }
+        }
+        self.shutdown_all_groups();
+    }
+
+    fn shutdown_all_groups(&mut self) {
+        let groups: Vec<GroupId> = self.local.keys().copied().collect();
+        for group in groups {
+            if let Some(LocalGroup::Open(entry)) = self.local.remove(&group) {
+                if let Some(replica) = &entry.db.home().replica {
+                    replica.clear_on_change();
+                    replica.supersede();
+                }
+                if let Some(rep) = &self.replicated {
+                    rep.peer_hub.unregister_group(group);
+                }
+                self.databases.unregister_open(group);
+                drop(entry.db);
+                if let Some(join) = entry.join {
+                    let _ = join.join();
+                }
+            }
+        }
+    }
+
+    fn drain_fenced_events(&mut self) {
+        let events: Vec<(GroupId, String)> = {
+            let mut inbox = self
+                .fenced_inbox
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut *inbox)
+        };
+        for (group, reason) in events {
+            let Some(existing) = self.local.remove(&group) else {
+                continue;
+            };
+            match existing {
+                LocalGroup::Open(entry) => {
+                    if let Some(replica) = &entry.db.home().replica {
+                        replica.clear_on_change();
+                        replica.supersede();
+                    }
+                    if let Some(rep) = &self.replicated {
+                        rep.peer_hub.unregister_group(group);
+                    }
+                    entry.db.evict();
+                    self.databases.unregister_open(group);
+                    let database = entry.database;
+                    let reported_clear_op = entry.reported_clear_op;
+                    drop(entry.db);
+                    if let Some(join) = entry.join {
+                        let _ = join.join();
+                    }
+                    // If the group was intentionally superseded or closed by a fault, mark
+                    // `recovery_tried: true` when storage/log is damaged so we stay isolated at
+                    // `57P03` without spin-looping, or allow a single clean recovery attempt.
+                    let hard_fail = reason.contains("superseded")
+                        || reason.contains("damaged")
+                        || reason.contains("fenced");
+                    tracing::warn!(
+                        target: TARGET,
+                        event = "group.isolated_failure",
+                        group = group.0,
+                        database = %database,
+                        reason = %reason,
+                        "isolated non-control PostgreSQL database group failure (57P03); other databases unaffected"
+                    );
+                    self.local.insert(
+                        group,
+                        LocalGroup::Failed(FailedGroupEntry {
+                            database,
+                            reason,
+                            recovery_tried: hard_fail,
+                            reported_clear_op,
+                        }),
+                    );
+                }
+                other => {
+                    self.local.insert(group, other);
+                }
+            }
+        }
+    }
+
+    fn reload_control_catalog(&mut self) -> Arc<PgCatalog> {
+        match load_persisted_catalog(
+            self.databases.control().home().db.as_ref(),
+            self.databases.default_lead(),
+        ) {
+            Ok(persisted) => {
+                let current = self.databases.catalog();
+                if persisted.epoch > current.epoch
+                    || (persisted.epoch == current.epoch && persisted != *current)
+                {
+                    let next = Arc::new(persisted);
+                    self.databases.set_catalog(Arc::clone(&next));
+                    next
+                } else {
+                    current
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    target: TARGET,
+                    event = "catalog.reload_failed",
+                    error = %err,
+                    "failed reloading __amphora_pg_databases; keeping cached snapshot"
+                );
+                self.databases.catalog()
+            }
+        }
+    }
+
+    fn current_live_voters_and_quorum(&self) -> (Vec<NodeId>, usize) {
+        if let Some(rep) = &self.replicated {
+            let total = rep.voters.len().max(1);
+            let quorum = total.checked_div(2).unwrap_or(0).saturating_add(1);
+            if let Some(control_replica) = &self.databases.control().home().replica
+                && let Some(live) = control_replica.live_voters()
+            {
+                return (live.into_iter().map(NodeId).collect(), quorum);
+            }
+            (rep.voters.iter().copied().map(NodeId).collect(), quorum)
+        } else {
+            (vec![self.databases.node_id()], 1)
+        }
+    }
+
+    fn maybe_advance_drops_on_leader(&self, want: &PgCatalog) {
+        let Some(control_replica) = &self.databases.control().home().replica else {
+            return;
+        };
+        let Some(live_raw) = control_replica.live_voters() else {
+            return;
+        };
+        let (live, quorum) = {
+            let total = self
+                .replicated
+                .as_ref()
+                .map_or(1, |r| r.voters.len().max(1));
+            let quorum = total.checked_div(2).unwrap_or(0).saturating_add(1);
+            (live_raw.into_iter().map(NodeId).collect::<Vec<_>>(), quorum)
+        };
+        if want.advance_drops_for_live_voters(&live, quorum).is_none() {
+            return;
+        }
+        let until = Instant::now()
+            .checked_add(self.deadline)
+            .unwrap_or_else(Instant::now);
+        let _ = mutate_persisted_catalog(&self.databases, until, |cat| {
+            match cat.advance_drops_for_live_voters(&live, quorum) {
+                Some(next) => Ok(CatalogStep::Write(next, ())),
+                None => Ok(CatalogStep::NoOp(())),
+            }
+        });
+    }
+
+    fn snapshot_have(&self) -> BTreeMap<GroupId, Held> {
+        let node_id = self.databases.node_id().0;
+        let mut have = BTreeMap::new();
+        for (&group, entry) in &self.local {
+            let held = match entry {
+                LocalGroup::Open(open) => {
+                    let (is_leader, committed) = match &open.db.home().replica {
+                        Some(replica) => match replica.status() {
+                            Ok(st) => {
+                                (st.leader == node_id && st.fenced.is_none(), st.applied >= 1)
+                            }
+                            Err(_) => (false, false),
+                        },
+                        None => (true, true),
+                    };
+                    Held::Open {
+                        database: open.database.clone(),
+                        sessions: open.db.sessions(),
+                        is_leader,
+                        committed,
+                        reported_clear_op: open.reported_clear_op,
+                    }
+                }
+                LocalGroup::Failed(f) => Held::Failed {
+                    database: f.database.clone(),
+                    reason: f.reason.clone(),
+                    recovery_tried: f.recovery_tried,
+                    reported_clear_op: f.reported_clear_op,
+                },
+                LocalGroup::Stale { reported_clear_op } => Held::Stale {
+                    reported_clear_op: *reported_clear_op,
+                },
+                LocalGroup::Cleared { op } => Held::Cleared { op: *op },
+                LocalGroup::Dropped { op } => Held::Dropped { op: *op },
+            };
+            have.insert(group, held);
+        }
+        have
+    }
+
+    fn reconcile_once(&mut self) {
+        // Bound iterative follow-up passes per wakeup by the catalog size so chained local
+        // transitions (e.g. standalone Open -> Created -> Ready) settle in one wakeup without an
+        // arbitrary loop constant.
+        let max_passes = self.databases.catalog().databases.len().saturating_add(3);
+        for _ in 0..max_passes {
+            if self.wake.stopped.load(Ordering::Acquire) {
+                return;
+            }
+            self.drain_fenced_events();
+            let want = self.reload_control_catalog();
+            if want.epoch != self.last_catalog_epoch {
+                self.last_catalog_epoch = want.epoch;
+            }
+            self.maybe_advance_drops_on_leader(&want);
+            let want = self.databases.catalog();
+            let have = self.snapshot_have();
+            let actions = reconcile(&want, &have);
+            if actions.is_empty() {
+                // Prune completed tracking entries for groups absent from `want`.
+                let active_groups: BTreeSet<GroupId> =
+                    want.databases.values().map(|r| r.home).collect();
+                self.local.retain(|group, entry| {
+                    active_groups.contains(group)
+                        || !matches!(
+                            entry,
+                            LocalGroup::Cleared { .. } | LocalGroup::Dropped { .. }
+                        )
+                });
+                return;
+            }
+            let mut progressed = false;
+            for action in actions {
+                if self.execute_action(action) {
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                return;
+            }
+        }
+    }
+
+    fn execute_action(&mut self, action: HostAction) -> bool {
+        match action {
+            HostAction::Open(spec) => self.exec_open(spec),
+            HostAction::Close(group) => self.exec_close(group),
+            HostAction::Remove(group) => self.exec_remove(group),
+            HostAction::Report(seen) => self.exec_report(seen),
+        }
+    }
+
+    fn exec_open(&mut self, spec: GroupSpec) -> bool {
+        let group = spec.group;
+        let db_path = group_db_path(&self.data_dir, group);
+        let until = Instant::now()
+            .checked_add(self.deadline)
+            .unwrap_or_else(Instant::now);
+
+        let opened = if let Some(rep) = &self.replicated {
+            let Some(shared_log) = self.databases.shared_log() else {
+                tracing::error!(
+                    target: TARGET,
+                    event = "group.open_failed",
+                    group = group.0,
+                    "replicated GroupHost missing SharedPgLog"
+                );
+                return false;
+            };
+            let learners = if rep.voters.contains(&rep.node_id) {
+                Vec::new()
+            } else {
+                vec![rep.node_id]
+            };
+            let config = ReplicaConfig {
+                node_id: rep.node_id,
+                voters: rep.voters.clone(),
+                learners,
+                bootstrap: None,
+            };
+            PgRuntime::open_replicated_group(ReplicatedPgGroupOpen {
+                group,
+                db_path: &db_path,
+                shared_log,
+                config,
+                durability: rep.durability.clone(),
+                policy: rep.policy,
+                budget: &self.budget,
+                require_tls: self.require_tls,
+                deadline: self.deadline,
+                until,
+            })
+            .map(|(rt, join)| (rt, Some(join)))
+        } else {
+            if let Some(parent) = db_path.parent()
+                && let Err(err) = std::fs::create_dir_all(parent)
+            {
+                self.record_open_failure(group, &spec.database, format!("mkdir failed: {err}"));
+                return false;
+            }
+            PgRuntime::open(&db_path, &self.budget, self.session_limit, self.require_tls)
+                .map(|rt| (rt, None))
+        };
+
+        let (runtime, join) = match opened {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.record_open_failure(group, &spec.database, err.to_string());
+                return false;
+            }
+        };
+
+        if let (Some(rep), Some(replica)) = (&self.replicated, runtime.replica.clone()) {
+            let wake_on_end = Arc::clone(&self.wake);
+            let fenced_inbox = Arc::clone(&self.fenced_inbox);
+            let databases_on_end = Arc::downgrade(&self.databases);
+            let sink = rep
+                .peer_hub
+                .register_group(group, replica.clone(), move |why| {
+                    // Per-database failure isolation (`R48 §4.2`): NEVER fence the daemon for
+                    // `GroupId(2+)`; mark ONLY this database unavailable (`57P03`) and wake GroupHost.
+                    if let Some(dbs) = databases_on_end.upgrade() {
+                        dbs.mark_group_unavailable(group);
+                    }
+                    if let Ok(mut inbox) = fenced_inbox.lock() {
+                        inbox.push((group, why.to_string()));
+                    }
+                    wake_on_end.ring();
+                });
+            if let Err(err) = replica.attach_outbound(sink) {
+                rep.peer_hub.unregister_group(group);
+                replica.supersede();
+                drop(runtime);
+                if let Some(join) = join {
+                    let _ = join.join();
+                }
+                self.record_open_failure(
+                    group,
+                    &spec.database,
+                    format!("attaching mux sink: {err}"),
+                );
+                return false;
+            }
+            let wake_cb = Arc::clone(&self.wake);
+            replica.set_on_change(Arc::new(move || wake_cb.ring()));
+        }
+
+        let pg_db = PgDatabase::new(Arc::clone(&spec.row), runtime);
+        self.databases.register_open(Arc::clone(&pg_db));
+        self.local.insert(
+            group,
+            LocalGroup::Open(OpenGroupEntry {
+                database: spec.database,
+                db: pg_db,
+                join,
+                reported_clear_op: None,
+            }),
+        );
+        tracing::info!(
+            target: TARGET,
+            event = "group.opened",
+            group = group.0,
+            "opened PostgreSQL database group"
+        );
+        true
+    }
+
+    fn record_open_failure(&mut self, group: GroupId, database: &str, reason: String) {
+        self.databases.mark_group_unavailable(group);
+        tracing::warn!(
+            target: TARGET,
+            event = "group.open_failed",
+            group = group.0,
+            database = %database,
+            reason = %reason,
+            "refusing unavailable PostgreSQL database group (57P03); other databases unaffected"
+        );
+        self.local.insert(
+            group,
+            LocalGroup::Failed(FailedGroupEntry {
+                database: database.to_owned(),
+                reason,
+                recovery_tried: true,
+                reported_clear_op: None,
+            }),
+        );
+    }
+
+    fn exec_close(&mut self, group: GroupId) -> bool {
+        let Some(existing) = self.local.remove(&group) else {
+            return false;
+        };
+        if let LocalGroup::Open(entry) = existing {
+            entry.db.evict();
+            if let Some(replica) = &entry.db.home().replica {
+                replica.clear_on_change();
+                replica.supersede();
+            }
+            if let Some(rep) = &self.replicated {
+                rep.peer_hub.unregister_group(group);
+            }
+            self.databases.unregister_open(group);
+            drop(entry.db);
+            if let Some(join) = entry.join {
+                let _ = join.join();
+            }
+            self.local.insert(
+                group,
+                LocalGroup::Stale {
+                    reported_clear_op: None,
+                },
+            );
+            tracing::info!(
+                target: TARGET,
+                event = "group.closed",
+                group = group.0,
+                "closed PostgreSQL database group"
+            );
+            return true;
+        }
+        self.local.insert(group, existing);
+        false
+    }
+
+    fn exec_remove(&mut self, group: GroupId) -> bool {
+        if let Some(rep) = &self.replicated {
+            rep.peer_hub.unregister_group(group);
+        }
+        self.databases.unregister_open(group);
+
+        let dir = group_dir(&self.data_dir, group);
+        if dir.exists()
+            && let Err(err) = std::fs::remove_dir_all(&dir)
+        {
+            tracing::warn!(
+                target: TARGET,
+                event = "group.remove_dir_failed",
+                group = group.0,
+                path = %dir.display(),
+                error = %err,
+                "failed removing dropped database group directory"
+            );
+        }
+        if let Some(shared_log) = self.databases.shared_log()
+            && let Err(err) = shared_log.remove_group(group)
+        {
+            tracing::warn!(
+                target: TARGET,
+                event = "group.remove_log_failed",
+                group = group.0,
+                error = %err,
+                "failed removing dropped database group from shared WAL"
+            );
+        }
+        self.local.remove(&group);
+        tracing::info!(
+            target: TARGET,
+            event = "group.removed",
+            group = group.0,
+            "removed dropped PostgreSQL database group files and shared WAL entry"
+        );
+        true
+    }
+
+    fn exec_report(&mut self, seen: Seen) -> bool {
+        let until = Instant::now()
+            .checked_add(self.deadline)
+            .unwrap_or_else(Instant::now);
+        let node = self.databases.node_id();
+        let (live, quorum) = self.current_live_voters_and_quorum();
+
+        match seen {
+            Seen::Created {
+                database,
+                group,
+                op,
+            } => {
+                let res = mutate_persisted_catalog(&self.databases, until, |cat| {
+                    match cat.finish_create(&database, op) {
+                        Some(next) => Ok(CatalogStep::Write(next, true)),
+                        None => Ok(CatalogStep::NoOp(false)),
+                    }
+                });
+                match res {
+                    Ok((_, wrote)) => {
+                        if wrote {
+                            tracing::info!(
+                                target: TARGET,
+                                event = "database.ready",
+                                group = group.0,
+                                "database transitioned Creating -> Ready"
+                            );
+                        }
+                        wrote
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            target: TARGET,
+                            event = "database.ready_failed",
+                            group = group.0,
+                            error = ?err,
+                            "failed committing Creating -> Ready transition"
+                        );
+                        false
+                    }
+                }
+            }
+            Seen::DropInUse {
+                database,
+                group: _,
+                op,
+                sessions,
+            } => {
+                let res = mutate_persisted_catalog(&self.databases, until, |cat| {
+                    match cat.record_drop_report(
+                        &database,
+                        op,
+                        node,
+                        DropMemberReport::InUse { sessions },
+                        &live,
+                        quorum,
+                    ) {
+                        Some(next) => Ok(CatalogStep::Write(next, true)),
+                        None => Ok(CatalogStep::NoOp(false)),
+                    }
+                });
+                matches!(res, Ok((_, true)))
+            }
+            Seen::DropClear {
+                database,
+                group,
+                op,
+            } => {
+                let res = mutate_persisted_catalog(&self.databases, until, |cat| {
+                    match cat.record_drop_report(
+                        &database,
+                        op,
+                        node,
+                        DropMemberReport::Clear,
+                        &live,
+                        quorum,
+                    ) {
+                        Some(next) => Ok(CatalogStep::Write(next, true)),
+                        None => Ok(CatalogStep::NoOp(false)),
+                    }
+                });
+                match res {
+                    Ok(_) => {
+                        match self.local.get_mut(&group) {
+                            Some(LocalGroup::Open(open)) => open.reported_clear_op = Some(op),
+                            Some(LocalGroup::Failed(f)) => f.reported_clear_op = Some(op),
+                            Some(LocalGroup::Stale { reported_clear_op }) => {
+                                *reported_clear_op = Some(op);
+                            }
+                            _ => {
+                                self.local.insert(group, LocalGroup::Cleared { op });
+                            }
+                        }
+                        true
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            target: TARGET,
+                            event = "database.drop_clear_failed",
+                            group = group.0,
+                            error = ?err,
+                            "failed committing DropClear report"
+                        );
+                        false
+                    }
+                }
+            }
+            Seen::DropRemoved {
+                database,
+                group,
+                op,
+            } => {
+                let res = mutate_persisted_catalog(&self.databases, until, |cat| {
+                    match cat.record_drop_report(
+                        &database,
+                        op,
+                        node,
+                        DropMemberReport::Removed,
+                        &live,
+                        quorum,
+                    ) {
+                        Some(next) => Ok(CatalogStep::Write(next, true)),
+                        None => Ok(CatalogStep::NoOp(false)),
+                    }
+                });
+                match res {
+                    Ok(_) => {
+                        self.local.insert(group, LocalGroup::Dropped { op });
+                        true
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            target: TARGET,
+                            event = "database.drop_removed_failed",
+                            group = group.0,
+                            error = ?err,
+                            "failed committing DropRemoved report"
+                        );
+                        false
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::postgres::catalog::RangeMap;
+
+    fn row(oid: u32, name: &str, state: DatabaseState, group: u64) -> Arc<DatabaseRow> {
+        Arc::new(DatabaseRow {
+            oid,
+            name: name.to_owned(),
+            owner: "alice".to_owned(),
+            state,
+            home: GroupId(group),
+            lead: NodeId(1),
+            ranges: RangeMap::default(),
+        })
+    }
+
+    #[test]
+    fn w48a_3_reconcile_pure_creating_ready_dropping_and_stale_cleanup() {
+        // 1. Control-only catalog -> zero actions even when control is absent from `have`.
+        let mut cat = PgCatalog::initial(NodeId(1));
+        let mut have = BTreeMap::new();
+        assert_eq!(reconcile(&cat, &have), Vec::new());
+
+        // 2. Creating row not yet open -> Open(GroupSpec).
+        let app_creating = row(16384, "app", DatabaseState::Creating { op: 1 }, 2);
+        cat.databases
+            .insert("app".to_owned(), Arc::clone(&app_creating));
+        assert_eq!(
+            reconcile(&cat, &have),
+            vec![HostAction::Open(GroupSpec {
+                group: GroupId(2),
+                database: "app".to_owned(),
+                row: Arc::clone(&app_creating),
+            })]
+        );
+
+        // 3. Creating row open on follower or leader without first commit -> wait (no action).
+        have.insert(
+            GroupId(2),
+            Held::Open {
+                database: "app".to_owned(),
+                sessions: 0,
+                is_leader: false,
+                committed: true,
+                reported_clear_op: None,
+            },
+        );
+        assert_eq!(reconcile(&cat, &have), Vec::new());
+
+        have.insert(
+            GroupId(2),
+            Held::Open {
+                database: "app".to_owned(),
+                sessions: 0,
+                is_leader: true,
+                committed: false,
+                reported_clear_op: None,
+            },
+        );
+        assert_eq!(reconcile(&cat, &have), Vec::new());
+
+        // 4. Creating row open on leader with first entry committed -> Report(Created).
+        have.insert(
+            GroupId(2),
+            Held::Open {
+                database: "app".to_owned(),
+                sessions: 0,
+                is_leader: true,
+                committed: true,
+                reported_clear_op: None,
+            },
+        );
+        assert_eq!(
+            reconcile(&cat, &have),
+            vec![HostAction::Report(Seen::Created {
+                database: "app".to_owned(),
+                group: GroupId(2),
+                op: 1,
+            })]
+        );
+
+        // 5. Ready row already open -> no action; Failed with recovery_tried=false -> Open once;
+        //    Failed with recovery_tried=true -> no spin loop!
+        cat.databases
+            .insert("app".to_owned(), row(16384, "app", DatabaseState::Ready, 2));
+        assert_eq!(reconcile(&cat, &have), Vec::new());
+        have.insert(
+            GroupId(2),
+            Held::Failed {
+                database: "app".to_owned(),
+                reason: "fenced".to_owned(),
+                recovery_tried: false,
+                reported_clear_op: None,
+            },
+        );
+        assert!(matches!(
+            reconcile(&cat, &have).as_slice(),
+            [HostAction::Open(GroupSpec {
+                group: GroupId(2),
+                ..
+            })]
+        ));
+        have.insert(
+            GroupId(2),
+            Held::Failed {
+                database: "app".to_owned(),
+                reason: "damaged".to_owned(),
+                recovery_tried: true,
+                reported_clear_op: None,
+            },
+        );
+        assert_eq!(reconcile(&cat, &have), Vec::new());
+
+        // 6. Dropping { force: false } with live sessions -> DropInUse (never closes/removes!).
+        cat.databases.insert(
+            "app".to_owned(),
+            row(
+                16384,
+                "app",
+                DatabaseState::Dropping {
+                    op: 2,
+                    force: false,
+                },
+                2,
+            ),
+        );
+        have.insert(
+            GroupId(2),
+            Held::Open {
+                database: "app".to_owned(),
+                sessions: 2,
+                is_leader: true,
+                committed: true,
+                reported_clear_op: None,
+            },
+        );
+        assert_eq!(
+            reconcile(&cat, &have),
+            vec![HostAction::Report(Seen::DropInUse {
+                database: "app".to_owned(),
+                group: GroupId(2),
+                op: 2,
+                sessions: 2,
+            })]
+        );
+
+        // 7. Dropping { force: false } with 0 sessions -> DropClear once, then idle until promoted.
+        have.insert(
+            GroupId(2),
+            Held::Open {
+                database: "app".to_owned(),
+                sessions: 0,
+                is_leader: true,
+                committed: true,
+                reported_clear_op: None,
+            },
+        );
+        assert_eq!(
+            reconcile(&cat, &have),
+            vec![HostAction::Report(Seen::DropClear {
+                database: "app".to_owned(),
+                group: GroupId(2),
+                op: 2,
+            })]
+        );
+        have.insert(
+            GroupId(2),
+            Held::Open {
+                database: "app".to_owned(),
+                sessions: 0,
+                is_leader: true,
+                committed: true,
+                reported_clear_op: Some(2),
+            },
+        );
+        assert_eq!(reconcile(&cat, &have), Vec::new());
+
+        // 8. Dropping { force: true } -> Close + Remove + Report(DropRemoved), then idempotent.
+        cat.databases.insert(
+            "app".to_owned(),
+            row(
+                16384,
+                "app",
+                DatabaseState::Dropping { op: 2, force: true },
+                2,
+            ),
+        );
+        assert_eq!(
+            reconcile(&cat, &have),
+            vec![
+                HostAction::Close(GroupId(2)),
+                HostAction::Remove(GroupId(2)),
+                HostAction::Report(Seen::DropRemoved {
+                    database: "app".to_owned(),
+                    group: GroupId(2),
+                    op: 2,
+                }),
+            ]
+        );
+        have.insert(GroupId(2), Held::Dropped { op: 2 });
+        assert_eq!(reconcile(&cat, &have), Vec::new());
+
+        // 9. Absent from catalog (stopped follower restart) -> Remove stale group & Close+Remove open group.
+        cat.databases.remove("app");
+        have.insert(
+            GroupId(2),
+            Held::Stale {
+                reported_clear_op: None,
+            },
+        );
+        have.insert(
+            GroupId(3),
+            Held::Open {
+                database: "old".to_owned(),
+                sessions: 0,
+                is_leader: false,
+                committed: true,
+                reported_clear_op: None,
+            },
+        );
+        assert_eq!(
+            reconcile(&cat, &have),
+            vec![
+                HostAction::Remove(GroupId(2)),
+                HostAction::Close(GroupId(3)),
+                HostAction::Remove(GroupId(3)),
+            ]
+        );
+    }
+
+    /// W48A-3 (`R48 §4.3, §4.7`): deterministic crash at every intermediate step of `Creating`
+    /// (Cut 1: right after `Creating` committed to `__amphora_pg_databases` before group directory
+    /// exists; Cut 2: after `<data_dir>/pg/<group>/` already opened on disk while row is still
+    /// `Creating`) converges automatically to `Ready` on `GroupHost` restart.
+    #[test]
+    fn w48a_a_create_cut_at_every_step_ends_ready_in_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let pg_path = dir.path().join("postgres.db");
+        let budget = crate::memory::process();
+        let until = Instant::now() + Duration::from_secs(10);
+
+        // Cut 1: commit `Creating { op: 1 }` for `cut1` (GroupId(2)) with no GroupHost running,
+        // then drop everything (crash before group dir or runtime exists).
+        {
+            let rt = PgRuntime::open(&pg_path, &budget, 4, false).unwrap();
+            let dbs = PgDatabases::standalone(rt);
+            mutate_persisted_catalog(&dbs, until, |cat| {
+                let (next, row) = cat.begin_create("cut1", "alice", NodeId(1), None)?;
+                Ok(CatalogStep::Write(next, row))
+            })
+            .unwrap();
+        }
+        assert!(!group_dir(dir.path(), GroupId(2)).exists());
+
+        // Restart with GroupHost -> Cut 1 recovers cleanly to Ready and creates `<data_dir>/pg/2/`.
+        {
+            let rt = PgRuntime::open(&pg_path, &budget, 4, false).unwrap();
+            let dbs = PgDatabases::standalone(rt);
+            let mut host = GroupHost::start(GroupHostConfig {
+                data_dir: dir.path().to_path_buf(),
+                databases: Arc::clone(&dbs),
+                budget: Arc::clone(&budget),
+                session_limit: 4,
+                require_tls: false,
+                deadline: Duration::from_secs(10),
+                replicated: None,
+            })
+            .unwrap();
+            let snap = dbs.catalog();
+            assert_eq!(snap.databases["cut1"].state, DatabaseState::Ready);
+            assert!(group_dir(dir.path(), GroupId(2)).exists());
+            let target = dbs.bind_login("cut1", "alice").unwrap();
+            assert_eq!(target.name(), "cut1");
+            drop(target);
+            host.stop_and_join();
+        }
+
+        // Cut 2: commit `Creating` for `cut2` (GroupId(3)) AND pre-open `<data_dir>/pg/3/db` on
+        // disk while row stays `Creating`, then crash before `Creating -> Ready` commits.
+        {
+            let rt = PgRuntime::open(&pg_path, &budget, 4, false).unwrap();
+            let dbs = PgDatabases::standalone(rt);
+            mutate_persisted_catalog(&dbs, until, |cat| {
+                let (next, row) = cat.begin_create("cut2", "bob", NodeId(1), None)?;
+                Ok(CatalogStep::Write(next, row))
+            })
+            .unwrap();
+            let g3_db = group_db_path(dir.path(), GroupId(3));
+            std::fs::create_dir_all(g3_db.parent().unwrap()).unwrap();
+            let _pre = PgRuntime::open(&g3_db, &budget, 4, false).unwrap();
+        }
+        assert!(group_dir(dir.path(), GroupId(3)).exists());
+
+        // Restart with GroupHost -> Cut 2 reopens existing Group 3 and converges cleanly to Ready.
+        {
+            let rt = PgRuntime::open(&pg_path, &budget, 4, false).unwrap();
+            let dbs = PgDatabases::standalone(rt);
+            let mut host = GroupHost::start(GroupHostConfig {
+                data_dir: dir.path().to_path_buf(),
+                databases: Arc::clone(&dbs),
+                budget: Arc::clone(&budget),
+                session_limit: 4,
+                require_tls: false,
+                deadline: Duration::from_secs(10),
+                replicated: None,
+            })
+            .unwrap();
+            let snap = dbs.catalog();
+            assert_eq!(snap.databases["cut1"].state, DatabaseState::Ready);
+            assert_eq!(snap.databases["cut2"].state, DatabaseState::Ready);
+            let t2 = dbs.bind_login("cut2", "bob").unwrap();
+            assert_eq!(t2.name(), "cut2");
+            drop(t2);
+            host.stop_and_join();
+        }
+    }
+}

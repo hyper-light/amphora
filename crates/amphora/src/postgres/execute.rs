@@ -49,15 +49,18 @@ use amphora_pg_parser::tree::{
     LockStrength, LockWait, Node, NodeId, TransactionStmtKind, Tree, Val,
 };
 
-use super::catalog::{POSTGRES_DB_NAME, PgCatalog, rewrite_catalog_queries};
+use super::catalog::{
+    ACTIVE_SQL_TRANSACTION, ADMIN_SHUTDOWN, POSTGRES_DB_NAME, PgCatalog, rewrite_catalog_queries,
+};
 use super::coalesce::{
     CoalesceOutcome, CoalesceTicket, Coalescer, CoalescerInner, TableStaging, WaveKey, WaveSession,
     build_wave_key, check_table_eligibility, eligible_simple_insert_target, is_guc_sensitive_type,
     is_plain_single_row_insert_ast,
 };
 use super::copy::{CopyIn, Then};
-use super::databases::{DatabaseTarget, PgDatabases};
+use super::databases::{DatabaseOpWaiter, DatabaseTarget, PgDatabases};
 use super::extended::{FormatSpec, Message, Object, Paired, Values};
+use super::host::DatabaseOpDone;
 use super::portal::{
     AnyKeysScratch, Compiled, FusedInsertPlan, Keep, LoweredStmt, PairedKind, Portal, Portals,
     PreparedId, PreparedStore, RowLockStmt, SelectBatchScratch, StmtSource, TxnControl,
@@ -597,6 +600,159 @@ fn reserved_name_error(name: &str) -> PgError {
     )
 }
 
+/// Parses `CREATE DATABASE ... [WITH] options` (`REL_19_0 src/backend/commands/dbcommands.c`),
+/// returning the effective owner role name.
+fn parse_createdb_options(
+    tree: &Tree,
+    options: &[NodeId],
+    default_owner: &str,
+) -> Result<String, PgError> {
+    let mut owner = default_owner.to_owned();
+    let mut seen = BTreeSet::new();
+    for &opt_id in options {
+        let Node::DefElem { defname, arg, .. } = tree
+            .get(opt_id)
+            .map_err(|_| internal("a parse tree node is missing"))?
+        else {
+            return Err(internal("expected DefElem in CREATE DATABASE options"));
+        };
+        let key = defname.to_ascii_lowercase();
+        if !seen.insert(key.clone()) {
+            return Err(PgError::error(
+                SqlState::SYNTAX_ERROR,
+                format!("conflicting or redundant options: \"{defname}\""),
+            ));
+        }
+        let arg_node = match arg {
+            Some(id) => Some(
+                tree.get(*id)
+                    .map_err(|_| internal("a parse tree node is missing"))?,
+            ),
+            None => None,
+        };
+        match key.as_str() {
+            "owner" => match arg_node {
+                None => owner = default_owner.to_owned(),
+                Some(Node::String(s)) => owner.clone_from(s),
+                Some(_) => {
+                    return Err(PgError::error(
+                        SqlState::SYNTAX_ERROR,
+                        "OWNER requires a role name or DEFAULT",
+                    ));
+                }
+            },
+            "encoding" => match arg_node {
+                None => {}
+                Some(Node::String(s))
+                    if s.eq_ignore_ascii_case("UTF8")
+                        || s.eq_ignore_ascii_case("UTF-8")
+                        || s.eq_ignore_ascii_case("SQL_ASCII") => {}
+                Some(Node::String(s)) => {
+                    return Err(PgError::error(
+                        SqlState::INVALID_PARAMETER_VALUE,
+                        format!("unsupported encoding \"{s}\"; Amphora supports UTF8"),
+                    ));
+                }
+                Some(_) => {
+                    return Err(PgError::error(
+                        SqlState::INVALID_PARAMETER_VALUE,
+                        "ENCODING requires a string value or DEFAULT",
+                    ));
+                }
+            },
+            "template" => match arg_node {
+                None => {}
+                Some(Node::String(s))
+                    if s.eq_ignore_ascii_case("template0")
+                        || s.eq_ignore_ascii_case("template1")
+                        || s.eq_ignore_ascii_case("postgres") => {}
+                Some(Node::String(s)) => {
+                    return Err(PgError::error(
+                        SqlState::INVALID_CATALOG_NAME,
+                        format!("template database \"{s}\" does not exist"),
+                    ));
+                }
+                Some(_) => {
+                    return Err(PgError::error(
+                        SqlState::SYNTAX_ERROR,
+                        "TEMPLATE requires a database name or DEFAULT",
+                    ));
+                }
+            },
+            "connection_limit" => match arg_node {
+                None => {}
+                Some(Node::Integer(n)) if *n >= -1 => {}
+                Some(_) => {
+                    return Err(PgError::error(
+                        SqlState::INVALID_PARAMETER_VALUE,
+                        "CONNECTION LIMIT must be -1 or a non-negative integer",
+                    ));
+                }
+            },
+            "tablespace" => match arg_node {
+                None => {}
+                Some(Node::String(s)) if s.eq_ignore_ascii_case("pg_default") => {}
+                Some(Node::String(s)) => {
+                    return Err(PgError::error(
+                        SqlState::new("42704"),
+                        format!("tablespace \"{s}\" does not exist"),
+                    ));
+                }
+                Some(_) => {
+                    return Err(PgError::error(
+                        SqlState::SYNTAX_ERROR,
+                        "TABLESPACE requires a tablespace name or DEFAULT",
+                    ));
+                }
+            },
+            "lc_collate" | "lc_ctype" | "locale" | "locale_provider" | "allow_connections"
+            | "is_template" | "icu_locale" | "icu_rules" | "strategy" => {}
+            _ => {
+                return Err(PgError::error(
+                    SqlState::SYNTAX_ERROR,
+                    format!("option \"{defname}\" not recognized"),
+                ));
+            }
+        }
+    }
+    Ok(owner)
+}
+
+/// Parses `DROP DATABASE ... [WITH] (options)` (`REL_19_0 src/backend/commands/dbcommands.c`),
+/// returning whether `FORCE` was specified.
+fn parse_dropdb_options(tree: &Tree, options: &[NodeId]) -> Result<bool, PgError> {
+    let mut force = false;
+    for &opt_id in options {
+        let Node::DefElem { defname, arg, .. } = tree
+            .get(opt_id)
+            .map_err(|_| internal("a parse tree node is missing"))?
+        else {
+            return Err(internal("expected DefElem in DROP DATABASE options"));
+        };
+        if defname.eq_ignore_ascii_case("force") {
+            if force {
+                return Err(PgError::error(
+                    SqlState::SYNTAX_ERROR,
+                    "conflicting or redundant options: \"force\"",
+                ));
+            }
+            if arg.is_some() {
+                return Err(PgError::error(
+                    SqlState::SYNTAX_ERROR,
+                    "FORCE option does not take a value",
+                ));
+            }
+            force = true;
+        } else {
+            return Err(PgError::error(
+                SqlState::SYNTAX_ERROR,
+                format!("option \"{defname}\" not recognized"),
+            ));
+        }
+    }
+    Ok(force)
+}
+
 /// Rejects any user PostgreSQL DDL/DML/COPY statement referencing reserved `__amphora_*` object
 /// names at the PG boundary with SQLSTATE `42939` (`reserved_name`, matching `crates/amphora/src/sql.rs`
 /// and PostgreSQL 19 `vendor/postgres/src/backend/utils/errcodes.txt:350`). Iterative traversal
@@ -651,6 +807,11 @@ pub(super) fn refuse_reserved_amphora_names(tree: &Tree, root: NodeId) -> Result
                         }
                         _ => {}
                     }
+                }
+            }
+            Node::CreatedbStmt { dbname, .. } | Node::DropdbStmt { dbname, .. } => {
+                if is_reserved_amphora_name(dbname) {
+                    return Err(reserved_name_error(dbname));
                 }
             }
             Node::RawStmt { stmt, .. } => {
@@ -2459,6 +2620,11 @@ enum CommitState {
         waiter: ReplicaWaiter<()>,
         settled: Option<Result<(), amphora_api::Refusal>>,
     },
+    /// Waiting on an off-shard `CREATE DATABASE` or `DROP DATABASE` lifecycle operation.
+    DatabaseOp {
+        waiter: DatabaseOpWaiter,
+        settled: Option<Result<DatabaseOpDone, PgError>>,
+    },
 }
 
 enum AfterCommit {
@@ -2492,6 +2658,8 @@ enum AfterCommit {
         batch: Box<FusedBatch>,
         row_portal: Option<(String, HeldBytes)>,
     },
+    /// Completed `CREATE DATABASE` / `DROP DATABASE` (Simple Query carries `Some(query)`).
+    DatabaseOp { query: Option<Query> },
     /// Simple Query waiting for Raft `ReadIndex` before execution.
     ReplicatedSimpleQuery { sql: String, held: HeldBytes },
     /// Extended Query message waiting for Raft `ReadIndex` before execution.
@@ -2913,6 +3081,8 @@ pub(super) enum Stop {
         spent: u32,
         tag: &'static str,
     },
+    /// Off-shard `CREATE DATABASE` or `DROP DATABASE` operation in flight.
+    DatabaseOp(DatabaseOpWaiter),
 }
 
 /// How far a statement's step got: to its end, with how many rows it changed, or to a row of the open
@@ -3043,6 +3213,14 @@ impl Executor {
         self.database_target
             .as_ref()
             .map_or(POSTGRES_DB_NAME, DatabaseTarget::name)
+    }
+
+    /// True once this session's bound database was force-dropped or evicted due to an isolated
+    /// group failure (`57P01` `admin_shutdown`).
+    fn is_database_evicted(&self) -> bool {
+        self.database_target
+            .as_ref()
+            .is_some_and(|target| target.database().is_evicted())
     }
 
     /// Live [`PgCatalog`] snapshot for `pg_catalog.pg_database` queries.
@@ -3649,7 +3827,8 @@ impl Executor {
             | AfterCommit::Sync
             | AfterCommit::CoalesceQuery { .. }
             | AfterCommit::ReplicatedRollback { .. }
-            | AfterCommit::ReplicatedRefused { .. } => {}
+            | AfterCommit::ReplicatedRefused { .. }
+            | AfterCommit::DatabaseOp { .. } => {}
         }
     }
 
@@ -4353,6 +4532,54 @@ impl Executor {
                 return Ok(self.set_transaction(modes, out)?);
             }
             _ => {}
+        }
+        if let Node::CreatedbStmt { dbname, options } = top {
+            if !matches!(self.block, Block::None) {
+                return Err(PgError::error(
+                    ACTIVE_SQL_TRANSACTION,
+                    "CREATE DATABASE cannot run inside a transaction block",
+                )
+                .into());
+            }
+            let owner = parse_createdb_options(tree, options, &self.role)?;
+            let Some(databases) = self.databases.clone() else {
+                return Err(PgError::error(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    "CREATE DATABASE requires a running database host",
+                )
+                .into());
+            };
+            let waiter = databases.start_create_database(dbname.clone(), owner)?;
+            return Err(Stop::DatabaseOp(waiter));
+        }
+        if let Node::DropdbStmt {
+            dbname,
+            missing_ok,
+            options,
+        } = top
+        {
+            if !matches!(self.block, Block::None) {
+                return Err(PgError::error(
+                    ACTIVE_SQL_TRANSACTION,
+                    "DROP DATABASE cannot run inside a transaction block",
+                )
+                .into());
+            }
+            let force = parse_dropdb_options(tree, options)?;
+            let Some(databases) = self.databases.clone() else {
+                return Err(PgError::error(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    "DROP DATABASE requires a running database host",
+                )
+                .into());
+            };
+            let waiter = databases.start_drop_database(
+                dbname.clone(),
+                self.session_database_name().to_owned(),
+                *missing_ok,
+                force,
+            )?;
+            return Err(Stop::DatabaseOp(waiter));
         }
         if let Node::VacuumStmt {
             is_vacuumcmd: true, ..
@@ -6153,6 +6380,19 @@ impl Executor {
                     self.run_query(query, None, out)
                 }
             }
+            Err(Stop::DatabaseOp(waiter)) => {
+                if defer_implicit {
+                    out.extend_from_slice(&staged);
+                }
+                self.committing = Some(Box::new(Committing {
+                    state: CommitState::DatabaseOp {
+                        waiter,
+                        settled: None,
+                    },
+                    then: AfterCommit::DatabaseOp { query: Some(query) },
+                }));
+                Ok(Flow::Committing)
+            }
             Err(Stop::Refused(error)) => {
                 // The statements before it, and its own rows, were answered before the refusal.
                 out.extend_from_slice(&staged);
@@ -6230,6 +6470,16 @@ impl Executor {
                     Ok(Flow::Done)
                 }
             }
+            Err(Stop::DatabaseOp(waiter)) => {
+                self.committing = Some(Box::new(Committing {
+                    state: CommitState::DatabaseOp {
+                        waiter,
+                        settled: None,
+                    },
+                    then: AfterCommit::DatabaseOp { query: None },
+                }));
+                Ok(Flow::Committing)
+            }
             Err(Stop::Refused(error)) => self.refuse_or_replicate_oid(&error, Flow::Refused, out),
         }
     }
@@ -6251,6 +6501,7 @@ impl Executor {
                 | CommitState::RaftReadIndex { .. }
                 | CommitState::RaftCommit { .. }
                 | CommitState::RaftOidFloor { .. }
+                | CommitState::DatabaseOp { .. }
         ) {
             self.committing = Some(committing);
             return Ok(Flow::Committing);
@@ -6389,6 +6640,14 @@ impl Executor {
                 wire::error_response(out, &error)?;
                 Ok(flow_on_done)
             }
+            AfterCommit::DatabaseOp { query } => {
+                wire::error_response(out, &error)?;
+                Ok(if query.is_some() {
+                    Flow::Done
+                } else {
+                    Flow::Refused
+                })
+            }
             other => {
                 let (mapped_error, flow_on_done) = match other {
                     AfterCommit::QueryStatement { keyed_index, .. } => {
@@ -6405,7 +6664,8 @@ impl Executor {
                     | AfterCommit::ReplicatedExtended { .. }
                     | AfterCommit::ReplicatedRollback { .. }
                     | AfterCommit::ReplicatedAgain { .. }
-                    | AfterCommit::ReplicatedRefused { .. } => (error, Flow::Done),
+                    | AfterCommit::ReplicatedRefused { .. }
+                    | AfterCommit::DatabaseOp { .. } => (error, Flow::Done),
                 };
                 let end_oid = self.end_returning_oid();
                 let spent_oid = match (extra_spent_oid, end_oid) {
@@ -6563,6 +6823,7 @@ impl Executor {
                 wire::error_response(out, &error)?;
                 Ok(flow_on_done)
             }
+            AfterCommit::DatabaseOp { .. } => Ok(Flow::Done),
         }
     }
 
@@ -6904,7 +7165,8 @@ impl Executor {
                         Stop::Copy(_)
                         | Stop::Commit { .. }
                         | Stop::CommitEnd
-                        | Stop::ReplicatedOidFloor { .. },
+                        | Stop::ReplicatedOidFloor { .. }
+                        | Stop::DatabaseOp(_),
                     ) => {
                         self.drop_fused_replay(replay);
                         self.refused(&internal("unexpected stop during fused replay"), out)?;
@@ -6962,7 +7224,8 @@ impl Executor {
                     Stop::Copy(_)
                     | Stop::Commit { .. }
                     | Stop::CommitEnd
-                    | Stop::ReplicatedOidFloor { .. },
+                    | Stop::ReplicatedOidFloor { .. }
+                    | Stop::DatabaseOp(_),
                 ) => {
                     self.drop_fused_replay(replay);
                     self.refused(&internal("unexpected stop during fused replay"), out)?;
@@ -8286,7 +8549,8 @@ impl Drop for Executor {
                 CommitState::Queued
                 | CommitState::RaftReadIndex { .. }
                 | CommitState::RaftCommit { .. }
-                | CommitState::RaftOidFloor { .. } => {
+                | CommitState::RaftOidFloor { .. }
+                | CommitState::DatabaseOp { .. } => {
                     self.drop_committing(committing);
                 }
             }
@@ -8308,6 +8572,16 @@ impl Executor {
     fn settle_commit(&mut self, out: &mut Vec<u8>) -> Result<Flow, PgError> {
         if self.conn.is_none() {
             wire::error_response(out, &retired_connection_error())?;
+            return Ok(Flow::Fatal);
+        }
+        if self.is_database_evicted() {
+            wire::error_response(
+                out,
+                &PgError::fatal(
+                    ADMIN_SHUTDOWN,
+                    "terminating connection due to administrator command",
+                ),
+            )?;
             return Ok(Flow::Fatal);
         }
         let Some(mut committing) = self.committing.take() else {
@@ -8440,6 +8714,58 @@ impl Executor {
                     }
                 }
             }
+            CommitState::DatabaseOp { waiter, settled } => {
+                let res = match settled {
+                    Some(res) => res,
+                    None => {
+                        let waker = std::task::Waker::noop();
+                        let mut cx = Context::from_waker(waker);
+                        match waiter.poll(&mut cx) {
+                            Poll::Ready(res) => res,
+                            Poll::Pending => {
+                                committing.state = CommitState::DatabaseOp {
+                                    waiter,
+                                    settled: None,
+                                };
+                                self.committing = Some(committing);
+                                return Ok(Flow::Committing);
+                            }
+                        }
+                    }
+                };
+                match res {
+                    Ok(done) => {
+                        match done {
+                            DatabaseOpDone::Created => complete(out, "CREATE DATABASE")?,
+                            DatabaseOpDone::Dropped { notice } => {
+                                if let Some(msg) = notice {
+                                    wire::notice_response(out, "NOTICE", "00000", &msg)?;
+                                }
+                                complete(out, "DROP DATABASE")?;
+                            }
+                        }
+                        match committing.then {
+                            AfterCommit::DatabaseOp {
+                                query: Some(mut query),
+                            } => {
+                                query.at = query.at.saturating_add(1);
+                                let flow = self.run_query(query, None, out)?;
+                                return self.launch_commit(flow, out);
+                            }
+                            AfterCommit::DatabaseOp { query: None } => {
+                                self.pipelining = true;
+                                return Ok(Flow::Done);
+                            }
+                            other => {
+                                return self.succeed_commit(other, out);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        return self.fail_commit(committing.then, error, out);
+                    }
+                }
+            }
             CommitState::InFlight(pending) => {
                 committing.state = CommitState::InFlight(pending);
             }
@@ -8473,7 +8799,8 @@ impl Executor {
             CommitState::Coalesced(_)
             | CommitState::RaftReadIndex { .. }
             | CommitState::RaftCommit { .. }
-            | CommitState::RaftOidFloor { .. } => {
+            | CommitState::RaftOidFloor { .. }
+            | CommitState::DatabaseOp { .. } => {
                 return self.fail_commit(
                     committing.then,
                     internal("async commit state handled earlier"),
@@ -8506,6 +8833,16 @@ impl Executor {
     fn take_copy(&mut self, message: Copy<'_>, out: &mut Vec<u8>) -> Result<Flow, PgError> {
         if self.conn.is_none() {
             wire::error_response(out, &retired_connection_error())?;
+            return Ok(Flow::Fatal);
+        }
+        if self.is_database_evicted() {
+            wire::error_response(
+                out,
+                &PgError::fatal(
+                    ADMIN_SHUTDOWN,
+                    "terminating connection due to administrator command",
+                ),
+            )?;
             return Ok(Flow::Fatal);
         }
         let defer_complete = matches!(message, Copy::Done)
@@ -8680,6 +9017,16 @@ impl Statements for Executor {
             wire::error_response(out, &retired_connection_error())?;
             return Ok(Flow::Fatal);
         }
+        if self.is_database_evicted() {
+            wire::error_response(
+                out,
+                &PgError::fatal(
+                    ADMIN_SHUTDOWN,
+                    "terminating connection due to administrator command",
+                ),
+            )?;
+            return Ok(Flow::Fatal);
+        }
         if let Some(rep) = self.replica.clone() {
             self.sync_replicated_catalog();
             if self.block != Block::Failed
@@ -8739,6 +9086,16 @@ impl Statements for Executor {
     fn extended(&mut self, message: Message<'_>, out: &mut Vec<u8>) -> Result<Flow, PgError> {
         if self.conn.is_none() {
             wire::error_response(out, &retired_connection_error())?;
+            return Ok(Flow::Fatal);
+        }
+        if self.is_database_evicted() {
+            wire::error_response(
+                out,
+                &PgError::fatal(
+                    ADMIN_SHUTDOWN,
+                    "terminating connection due to administrator command",
+                ),
+            )?;
             return Ok(Flow::Fatal);
         }
         if let Some(rep) = self.replica.clone() {
@@ -8924,6 +9281,16 @@ impl Statements for Executor {
             wire::error_response(out, &retired_connection_error())?;
             return Ok(Flow::Fatal);
         }
+        if self.is_database_evicted() {
+            wire::error_response(
+                out,
+                &PgError::fatal(
+                    ADMIN_SHUTDOWN,
+                    "terminating connection due to administrator command",
+                ),
+            )?;
+            return Ok(Flow::Fatal);
+        }
         // Never emit deferred `CommandComplete` / write replies for an uncommitted implicit
         // replicated cycle before `Sync` commits to Raft quorum (`docs/design/postgres.md`).
         let hold_uncommitted_implicit = self.replicated_spec.is_some()
@@ -8951,6 +9318,16 @@ impl Statements for Executor {
     fn sync(&mut self, out: &mut Vec<u8>) -> Result<Flow, PgError> {
         if self.conn.is_none() {
             wire::error_response(out, &retired_connection_error())?;
+            return Ok(Flow::Fatal);
+        }
+        if self.is_database_evicted() {
+            wire::error_response(
+                out,
+                &PgError::fatal(
+                    ADMIN_SHUTDOWN,
+                    "terminating connection due to administrator command",
+                ),
+            )?;
             return Ok(Flow::Fatal);
         }
         if let Some(flow) = self.try_coalesce_extended_sync(out)? {
@@ -9063,6 +9440,16 @@ impl Statements for Executor {
     fn resume(&mut self, out: &mut Vec<u8>) -> Result<Flow, PgError> {
         if self.conn.is_none() {
             wire::error_response(out, &retired_connection_error())?;
+            return Ok(Flow::Fatal);
+        }
+        if self.is_database_evicted() {
+            wire::error_response(
+                out,
+                &PgError::fatal(
+                    ADMIN_SHUTDOWN,
+                    "terminating connection due to administrator command",
+                ),
+            )?;
             return Ok(Flow::Fatal);
         }
         self.stop_waiting();
@@ -9182,6 +9569,18 @@ impl Statements for Executor {
                 }
             }
             CommitState::RaftOidFloor { waiter, settled } => {
+                if settled.is_some() {
+                    return Poll::Ready(());
+                }
+                match waiter.poll(cx) {
+                    Poll::Ready(res) => {
+                        *settled = Some(res);
+                        Poll::Ready(())
+                    }
+                    Poll::Pending => Poll::Pending,
+                }
+            }
+            CommitState::DatabaseOp { waiter, settled } => {
                 if settled.is_some() {
                     return Poll::Ready(());
                 }

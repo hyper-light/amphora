@@ -449,6 +449,17 @@ pub enum Node {
         type_name: Option<NodeId>,
         location: i32,
     },
+    /// parsenodes.h's CreatedbStmt (`CREATE DATABASE dbname [WITH] options`).
+    CreatedbStmt {
+        dbname: String,
+        options: Vec<NodeId>,
+    },
+    /// parsenodes.h's DropdbStmt (`DROP DATABASE [IF EXISTS] dbname [[WITH] (options)]`).
+    DropdbStmt {
+        dbname: String,
+        missing_ok: bool,
+        options: Vec<NodeId>,
+    },
 }
 
 /// parsenodes.h's A_Expr_Kind past AEXPR_OP, each as _outA_Expr names it before the operator.
@@ -1923,6 +1934,26 @@ impl Tree {
                 location(p, " :location ", *at);
                 p.push(Text("}"));
             }
+            Node::CreatedbStmt { dbname, options } => p.extend([
+                Text("{CREATEDBSTMT :dbname "),
+                Token(Some(dbname.as_str())),
+                Text(" :options "),
+                List(options),
+                Text("}"),
+            ]),
+            Node::DropdbStmt {
+                dbname,
+                missing_ok,
+                options,
+            } => p.extend([
+                Text("{DROPDBSTMT :dbname "),
+                Token(Some(dbname.as_str())),
+                Text(" :missing_ok "),
+                Text(truth(*missing_ok)),
+                Text(" :options "),
+                List(options),
+                Text("}"),
+            ]),
         }
     }
 }

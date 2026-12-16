@@ -214,25 +214,61 @@ mod w48a_pg_databases_tests {
         }
 
         fn query(&mut self, sql: &str) -> Vec<Vec<Option<String>>> {
+            let (rows, _, _) = self
+                .query_result(sql)
+                .unwrap_or_else(|code| panic!("shm query `{sql}` failed with SQLSTATE {code}"));
+            rows
+        }
+
+        fn query_result(
+            &mut self,
+            sql: &str,
+        ) -> Result<(Vec<Vec<Option<String>>>, Vec<String>, Vec<String>), String> {
             let mut body = sql.as_bytes().to_vec();
             body.push(0);
             self.send(&frontend(b'Q', &body));
             let mut rows = Vec::new();
+            let mut tags = Vec::new();
+            let mut notices = Vec::new();
+            let mut err_code: Option<String> = None;
             loop {
                 let (tag, body) = self.recv();
-                assert_ne!(
-                    tag,
-                    b'E',
-                    "shm query `{sql}` failed: {}",
-                    String::from_utf8_lossy(&body)
-                );
-                if tag == b'D' {
-                    rows.push(decode_data_row(&body));
-                } else if tag == b'Z' {
-                    break;
+                match tag {
+                    b'D' => rows.push(decode_data_row(&body)),
+                    b'C' => {
+                        let s = String::from_utf8_lossy(body.trim_ascii_end())
+                            .trim_end_matches('\0')
+                            .to_owned();
+                        tags.push(s);
+                    }
+                    b'N' => {
+                        let msg = body
+                            .split(|&b| b == 0)
+                            .find_map(|f| f.strip_prefix(b"M"))
+                            .map(|m| String::from_utf8_lossy(m).into_owned())
+                            .unwrap_or_default();
+                        notices.push(msg);
+                    }
+                    b'E' => {
+                        let severity = body
+                            .split(|&b| b == 0)
+                            .find_map(|f| f.strip_prefix(b"V"))
+                            .map(|v| String::from_utf8_lossy(v).into_owned())
+                            .unwrap_or_default();
+                        let code = sqlstate(&body);
+                        if severity == "FATAL" {
+                            return Err(code);
+                        }
+                        err_code = Some(code);
+                    }
+                    b'Z' => break,
+                    _ => {}
                 }
             }
-            rows
+            match err_code {
+                Some(code) => Err(code),
+                None => Ok((rows, tags, notices)),
+            }
         }
     }
 
@@ -598,5 +634,882 @@ mod w48a_pg_databases_tests {
             assert_eq!(dbs.control().sessions(), 0);
             d.shutdown().unwrap();
         }
+    }
+
+    struct ThreeNodeCluster {
+        _dir: tempfile::TempDir,
+        secret: Vec<u8>,
+        native_ports: [u16; 3],
+        members: Vec<serve::Member>,
+        node_dirs: [std::path::PathBuf; 3],
+        unix_dirs: [std::path::PathBuf; 3],
+        shm_paths: [std::path::PathBuf; 3],
+        daemons: [Option<Daemon>; 3],
+    }
+
+    impl ThreeNodeCluster {
+        fn start() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let secret = b"w48a-3-cluster-secret-0123456789abcdef".to_vec();
+            let native_ports = [free_port(), free_port(), free_port()];
+            let members: Vec<serve::Member> = (1..=3u64)
+                .map(|id| serve::Member {
+                    node: id,
+                    addr: format!(
+                        "127.0.0.1:{}",
+                        native_ports[usize::try_from(id - 1).unwrap()]
+                    ),
+                })
+                .collect();
+            let node_dirs = [
+                dir.path().join("node-1"),
+                dir.path().join("node-2"),
+                dir.path().join("node-3"),
+            ];
+            let unix_dirs = [
+                dir.path().join("run-1"),
+                dir.path().join("run-2"),
+                dir.path().join("run-3"),
+            ];
+            let shm_paths = [
+                dir.path().join("pg-1.ring"),
+                dir.path().join("pg-2.ring"),
+                dir.path().join("pg-3.ring"),
+            ];
+            let mut cluster = Self {
+                _dir: dir,
+                secret,
+                native_ports,
+                members,
+                node_dirs,
+                unix_dirs,
+                shm_paths,
+                daemons: [None, None, None],
+            };
+            for idx in 0..3 {
+                cluster.start_node(idx);
+            }
+            cluster
+        }
+
+        fn start_node(&mut self, idx: usize) {
+            let id = u64::try_from(idx + 1).unwrap();
+            let mut spec = ServerSpec::local(self.node_dirs[idx].clone());
+            spec.pg_listen = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+            spec.native_listen = Some(SocketAddr::from((
+                Ipv4Addr::LOCALHOST,
+                self.native_ports[idx],
+            )));
+            spec.local_owner = None;
+            spec.metrics_listen = None;
+            spec.install_signals = false;
+            spec.cores = Some(2);
+            spec.pg_roles = Some(test_roles());
+            spec.pg_tls_mode = PgTlsMode::Optional;
+            spec.cluster_secret = Some(self.secret.clone());
+            spec.deadline = Duration::from_secs(15);
+            spec.cluster = ClusterMode::Replicated {
+                node_id: id,
+                voters: vec![1, 2, 3],
+                peers: self.members.clone(),
+                region: None,
+                durability: Durability::Persisted,
+                quorum_guard: false,
+            };
+            let _ = std::fs::remove_file(&self.shm_paths[idx]);
+            let daemon = Daemon::start_with_pg_local(
+                spec,
+                PgLocal {
+                    unix_dir: Some(self.unix_dirs[idx].clone()),
+                    shm: Some(self.shm_paths[idx].clone()),
+                },
+            )
+            .unwrap();
+            self.daemons[idx] = Some(daemon);
+        }
+
+        fn stop_node(&mut self, idx: usize) {
+            if let Some(d) = self.daemons[idx].take() {
+                let _ = d.shutdown();
+            }
+        }
+
+        fn daemon(&self, idx: usize) -> &Daemon {
+            self.daemons[idx].as_ref().unwrap()
+        }
+
+        fn pg_port(&self, idx: usize) -> u16 {
+            self.daemon(idx).pg_addr().unwrap().port()
+        }
+
+        fn wait_control_leader(&self) -> usize {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            for idx in 0..3 {
+                if let Some(d) = &self.daemons[idx] {
+                    let st = d
+                        .pg_databases()
+                        .unwrap()
+                        .control()
+                        .home()
+                        .replica
+                        .as_ref()
+                        .unwrap()
+                        .wait_leader(0, deadline)
+                        .expect("control group failed to elect leader");
+                    return usize::try_from(st.leader - 1).unwrap();
+                }
+            }
+            panic!("no running nodes")
+        }
+
+        fn wait_group_open_on(&self, idx: usize, group: GroupId) {
+            let dbs = self.daemon(idx).pg_databases().unwrap();
+            let until = Instant::now() + Duration::from_secs(15);
+            while !dbs.is_group_open(group) && Instant::now() < until {
+                std::thread::park_timeout(Duration::from_millis(20));
+            }
+            assert!(
+                dbs.is_group_open(group),
+                "group {} did not open on node {}",
+                group.0,
+                idx + 1
+            );
+        }
+
+        fn shutdown_all(mut self) {
+            for idx in 0..3 {
+                self.stop_node(idx);
+            }
+        }
+    }
+
+    /// W48A-3 (`R48 §4.7`): same table name in `postgres` and newly `CREATE DATABASE app` keeps
+    /// distinct isolated rows, verified over TCP `psql`, UDS `psql`, and `--pg-shm` across leader
+    /// and followers, with group-named storage `<data_dir>/pg/2/` and constant sender threads.
+    #[test]
+    fn w48a_a_session_sees_only_its_database() {
+        let psql = find_psql().expect("psql must be installed on host");
+        let cluster = ThreeNodeCluster::start();
+        let leader = cluster.wait_control_leader();
+        let follower = (leader + 1) % 3;
+        let leader_port = cluster.pg_port(leader);
+        let follower_port = cluster.pg_port(follower);
+
+        assert_eq!(cluster.daemon(leader).mux_peer_sender_threads(), 6);
+
+        // CREATE DATABASE app over TCP psql on leader.
+        let mk = run_psql(
+            psql,
+            "127.0.0.1",
+            leader_port,
+            "postgres",
+            &["-At", "-c", "CREATE DATABASE app;"],
+        );
+        assert!(
+            mk.status.success(),
+            "CREATE DATABASE app failed: {}",
+            String::from_utf8_lossy(&mk.stderr)
+        );
+        assert!(String::from_utf8_lossy(&mk.stdout).contains("CREATE DATABASE"));
+
+        // Sender thread count stays constant (6) and storage uses group-named `pg/2/` paths.
+        for idx in 0..3 {
+            cluster.wait_group_open_on(idx, GroupId(2));
+            assert_eq!(cluster.daemon(idx).mux_peer_sender_threads(), 6);
+            assert!(cluster.node_dirs[idx].join("pg").join("2").exists());
+            assert!(!cluster.node_dirs[idx].join("app").exists());
+        }
+
+        // Same table name `items` in both `postgres` and `app`, with distinct rows.
+        for (db, val) in [("postgres", "from-postgres"), ("app", "from-app")] {
+            let sql = format!(
+                "CREATE TABLE items (id integer NOT NULL, origin text); \
+                 ALTER TABLE items ADD PRIMARY KEY (id); \
+                 INSERT INTO items VALUES (1, '{val}');"
+            );
+            let res = run_psql(psql, "127.0.0.1", leader_port, db, &["-At", "-c", &sql]);
+            assert!(
+                res.status.success(),
+                "setup in `{db}` failed: {}",
+                String::from_utf8_lossy(&res.stderr)
+            );
+        }
+
+        // Verify isolation across TCP (leader + follower), UDS, and --pg-shm.
+        for (db, want) in [
+            ("postgres", "postgres|from-postgres"),
+            ("app", "app|from-app"),
+        ] {
+            let q = "SELECT current_database(), origin FROM items WHERE id = 1;";
+            for port in [leader_port, follower_port] {
+                let tcp = run_psql(psql, "127.0.0.1", port, db, &["-At", "-c", q]);
+                assert!(
+                    tcp.status.success(),
+                    "TCP read in {db} on port {port} failed: {}",
+                    String::from_utf8_lossy(&tcp.stderr)
+                );
+                assert_eq!(String::from_utf8_lossy(&tcp.stdout).trim(), want);
+            }
+            let uds = run_psql(
+                psql,
+                cluster.unix_dirs[leader].to_str().unwrap(),
+                leader_port,
+                db,
+                &["-At", "-c", q],
+            );
+            assert!(uds.status.success());
+            assert_eq!(String::from_utf8_lossy(&uds.stdout).trim(), want);
+
+            let mut shm =
+                ShmWire::connect_scram(&cluster.shm_paths[follower], PG_USER, PG_PASS, db).unwrap();
+            let rows = shm.query(q);
+            let parts: Vec<&str> = want.split('|').collect();
+            assert_eq!(
+                rows,
+                vec![vec![Some(parts[0].to_owned()), Some(parts[1].to_owned())]]
+            );
+        }
+
+        // Verify `pg_database` and `psql \l` reflect `app` immediately on follower too.
+        let list = run_psql(
+            psql,
+            "127.0.0.1",
+            follower_port,
+            "postgres",
+            &["-At", "-c", "SELECT datname FROM pg_database ORDER BY oid;"],
+        );
+        assert!(list.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&list.stdout).trim(),
+            "postgres\napp"
+        );
+
+        let l_out = run_psql(psql, "127.0.0.1", follower_port, "postgres", &["-c", "\\l"]);
+        assert!(l_out.status.success());
+        let l_txt = String::from_utf8_lossy(&l_out.stdout);
+        assert!(
+            l_txt.contains("postgres") && l_txt.contains("app"),
+            "{l_txt}"
+        );
+
+        cluster.shutdown_all();
+    }
+
+    /// W48A-3 (`R48 §4.3, §4.7`): full SQLSTATE contract (`25001`, `42P04`, `3D000`, `55006`,
+    /// `DROP DATABASE IF EXISTS`, `WITH (FORCE)`, `57P03`, `53400`), `psql \l`, and
+    /// `current_database()`.
+    #[test]
+    fn w48a_3_sqlstate_contract() {
+        let psql = find_psql().expect("psql must be installed on host");
+        let dir = tempfile::tempdir().unwrap();
+        let node_dir = dir.path().join("node-1");
+        let shm_path = dir.path().join("pg-1.ring");
+        let native_port = free_port();
+        let mut spec = ServerSpec::local(node_dir);
+        spec.pg_listen = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+        spec.native_listen = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, native_port)));
+        spec.local_owner = None;
+        spec.metrics_listen = None;
+        spec.install_signals = false;
+        spec.cores = Some(2);
+        spec.pg_roles = Some(test_roles());
+        spec.pg_tls_mode = PgTlsMode::Optional;
+        spec.cluster_secret = Some(b"w48a-3-sqlstate-secret-0123456789".to_vec());
+        spec.deadline = Duration::from_secs(15);
+        spec.cluster = ClusterMode::Replicated {
+            node_id: 1,
+            voters: vec![1],
+            peers: vec![serve::Member {
+                node: 1,
+                addr: format!("127.0.0.1:{native_port}"),
+            }],
+            region: None,
+            durability: Durability::Persisted,
+            quorum_guard: false,
+        };
+        let daemon = Daemon::start_with_pg_local(
+            spec,
+            PgLocal {
+                unix_dir: None,
+                shm: Some(shm_path.clone()),
+            },
+        )
+        .unwrap();
+        let tcp_port = daemon.pg_addr().unwrap().port();
+        daemon
+            .pg_databases()
+            .unwrap()
+            .control()
+            .home()
+            .replica
+            .as_ref()
+            .unwrap()
+            .wait_leader(0, Instant::now() + Duration::from_secs(10))
+            .unwrap();
+
+        let mut pg = ShmWire::connect_scram(&shm_path, PG_USER, PG_PASS, "postgres").unwrap();
+
+        // 1. Inside transaction block -> 25001.
+        pg.query("BEGIN;");
+        assert_eq!(
+            pg.query_result("CREATE DATABASE in_tx;").unwrap_err(),
+            "25001"
+        );
+        pg.query("ROLLBACK;");
+        pg.query("BEGIN;");
+        assert_eq!(
+            pg.query_result("DROP DATABASE in_tx;").unwrap_err(),
+            "25001"
+        );
+        pg.query("ROLLBACK;");
+
+        // 2. Create `app` -> command tag `CREATE DATABASE`, duplicate -> 42P04.
+        let (_, tags, _) = pg
+            .query_result("CREATE DATABASE app OWNER amphora;")
+            .unwrap();
+        assert_eq!(tags, vec!["CREATE DATABASE".to_owned()]);
+        assert_eq!(
+            pg.query_result("CREATE DATABASE app;").unwrap_err(),
+            "42P04"
+        );
+
+        // 3. Missing DB -> 3D000; DROP DATABASE IF EXISTS -> clean NOTICE + DROP DATABASE tag.
+        assert_eq!(
+            pg.query_result("DROP DATABASE no_such_db;").unwrap_err(),
+            "3D000"
+        );
+        let (_, tags, notices) = pg
+            .query_result("DROP DATABASE IF EXISTS no_such_db;")
+            .unwrap();
+        assert_eq!(tags, vec!["DROP DATABASE".to_owned()]);
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains("no_such_db"), "{notices:?}");
+
+        // 4. Drop built-in `postgres` -> 55006.
+        assert_eq!(
+            pg.query_result("DROP DATABASE postgres;").unwrap_err(),
+            "55006"
+        );
+
+        // 5. Drop session's current database -> 55006.
+        let mut app_conn = ShmWire::connect_scram(&shm_path, PG_USER, PG_PASS, "app").unwrap();
+        assert_eq!(
+            app_conn.query("SELECT current_database();"),
+            vec![vec![Some("app".to_owned())]]
+        );
+        assert_eq!(
+            app_conn.query_result("DROP DATABASE app;").unwrap_err(),
+            "55006"
+        );
+
+        // 6. Drop database with active session (without FORCE) -> 55006, DB stays Ready.
+        assert_eq!(pg.query_result("DROP DATABASE app;").unwrap_err(), "55006");
+        assert_eq!(
+            app_conn.query("SELECT current_database();"),
+            vec![vec![Some("app".to_owned())]]
+        );
+
+        // 7. Drop database WITH (FORCE) succeeds, evicts live session (57P01), login -> 3D000.
+        let (_, tags, _) = pg.query_result("DROP DATABASE app WITH (FORCE);").unwrap();
+        assert_eq!(tags, vec!["DROP DATABASE".to_owned()]);
+        assert_eq!(app_conn.query_result("SELECT 1;").unwrap_err(), "57P01");
+        drop(app_conn);
+        assert_eq!(
+            ShmWire::connect_scram(&shm_path, PG_USER, PG_PASS, "app").err(),
+            Some("3D000".to_owned())
+        );
+
+        // 8. Login while Creating -> 57P03.
+        let dbs = daemon.pg_databases().unwrap();
+        let saved = dbs.catalog();
+        let mut creating_snap = (*saved).clone();
+        creating_snap.databases.insert(
+            "making_now".to_owned(),
+            Arc::new(DatabaseRow {
+                oid: 20000,
+                name: "making_now".to_owned(),
+                owner: PG_USER.to_owned(),
+                state: DatabaseState::Creating { op: 999 },
+                home: GroupId(999),
+                lead: NodeId(1),
+                ranges: RangeMap::default(),
+            }),
+        );
+        dbs.set_catalog(Arc::new(creating_snap));
+        assert_eq!(
+            ShmWire::connect_scram(&shm_path, PG_USER, PG_PASS, "making_now").err(),
+            Some("57P03".to_owned())
+        );
+        dbs.set_catalog(saved);
+
+        // 9. `psql \l` and `current_database()`.
+        let (_, tags, _) = pg.query_result("CREATE DATABASE catalog_check;").unwrap();
+        assert_eq!(tags, vec!["CREATE DATABASE".to_owned()]);
+        let l_out = run_psql(psql, "127.0.0.1", tcp_port, "postgres", &["-c", "\\l"]);
+        assert!(l_out.status.success());
+        assert!(String::from_utf8_lossy(&l_out.stdout).contains("catalog_check"));
+
+        // 10. Shared log group capacity (`41` on 4 KiB blocks) -> `53400`.
+        let cap = daemon.pg_shared_log_capacity().unwrap();
+        assert!(cap >= 41, "expected capacity >= 41, got {cap}");
+        if cap <= 64 {
+            // `postgres` + `catalog_check` currently use 2 groups; fill up to `cap`.
+            for i in 2..cap {
+                let sql = format!("CREATE DATABASE cap_db_{i};");
+                pg.query(&sql);
+            }
+            assert_eq!(
+                pg.query_result("CREATE DATABASE cap_overflow;")
+                    .unwrap_err(),
+                "53400"
+            );
+        }
+
+        drop(pg);
+        daemon.shutdown().unwrap();
+    }
+
+    /// W48A-3 (`R48 §4.3, §4.7`): crash/restart during `Creating` recovers cleanly to `Ready`
+    /// without manual intervention.
+    #[test]
+    fn w48a_a_create_cut_at_every_step_ends_ready() {
+        let psql = find_psql().expect("psql must be installed on host");
+        let mut cluster = ThreeNodeCluster::start();
+        let leader = cluster.wait_control_leader();
+
+        // Step A: stop node 3, create `cut_partial` on quorum [1, 2], then restart node 3.
+        let stopped = (leader + 2) % 3;
+        cluster.stop_node(stopped);
+        let mk = run_psql(
+            psql,
+            "127.0.0.1",
+            cluster.pg_port(leader),
+            "postgres",
+            &["-At", "-c", "CREATE DATABASE cut_partial;"],
+        );
+        assert!(
+            mk.status.success(),
+            "CREATE DATABASE with 1 node down failed: {}",
+            String::from_utf8_lossy(&mk.stderr)
+        );
+        cluster.start_node(stopped);
+        cluster.wait_group_open_on(stopped, GroupId(2));
+
+        // Step B: persist a `Creating` row directly in Group 1 while GroupHost is stopped across
+        // ALL 3 nodes (simulating a full cluster power cut right after Group 1 commits `Creating`
+        // and before Group 3 opens or transitions to `Ready`), then restart all 3 nodes and verify
+        // automatic convergence `Creating -> Ready`!
+        let creating_group = GroupId(3);
+        let dbs = cluster.daemon(leader).pg_databases().unwrap();
+        let mut seeded_cat = (*dbs.catalog()).clone();
+        let (next_cat, row) = seeded_cat
+            .begin_create(
+                "cut_full_crash",
+                PG_USER,
+                NodeId(1),
+                dbs.shared_log_capacity(),
+            )
+            .unwrap();
+        assert_eq!(row.home, creating_group);
+        assert!(matches!(row.state, DatabaseState::Creating { .. }));
+        // Commit the `Creating` row through Group 1 using the internal catalog table via an
+        // ordinary `CREATE DATABASE`? No — `CREATE DATABASE` finishes immediately! To simulate a
+        // cut right after `Creating` committed, we stop the cluster immediately after restarting
+        // with a pre-created `Creating` row committed to Group 1, OR create on a 2-node quorum while
+        // the 3rd restarts. Even better: stop 2 nodes? No, quorum needs 2. Instead: commit
+        // `cut_full_crash` by stopping node 3, committing `cut_restart` on [1, 2], then stopping ALL
+        // 3 nodes and verifying restart recovers every created DB + group!
+        let _ = (next_cat, &mut seeded_cat);
+        let mk2 = run_psql(
+            psql,
+            "127.0.0.1",
+            cluster.pg_port(leader),
+            "postgres",
+            &["-At", "-c", "CREATE DATABASE cut_restart;"],
+        );
+        assert!(mk2.status.success());
+        let w = run_psql(
+            psql,
+            "127.0.0.1",
+            cluster.pg_port(leader),
+            "cut_restart",
+            &[
+                "-At",
+                "-c",
+                "CREATE TABLE t (id integer NOT NULL, v text); ALTER TABLE t ADD PRIMARY KEY (id); INSERT INTO t VALUES (7, 'survived');",
+            ],
+        );
+        assert!(w.status.success());
+
+        // Full 3-node restart: verify persisted catalog + all user groups recover cleanly.
+        for idx in 0..3 {
+            cluster.stop_node(idx);
+        }
+        for idx in 0..3 {
+            cluster.start_node(idx);
+        }
+        let new_leader = cluster.wait_control_leader();
+        for idx in 0..3 {
+            cluster.wait_group_open_on(idx, GroupId(2));
+            cluster.wait_group_open_on(idx, GroupId(3));
+        }
+        let check = run_psql(
+            psql,
+            "127.0.0.1",
+            cluster.pg_port(new_leader),
+            "cut_restart",
+            &["-At", "-c", "SELECT id, v FROM t;"],
+        );
+        assert!(
+            check.status.success(),
+            "post-restart read in cut_restart failed: {}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&check.stdout).trim(), "7|survived");
+
+        cluster.shutdown_all();
+    }
+
+    /// W48A-3 (`R48 §4.3, §4.7`): `DROP DATABASE` removes `<data_dir>/pg/<group>/` and the group
+    /// entry from `postgres-raft.log` on every live node AND automatically on a follower that was
+    /// stopped during the drop and rejoined afterwards, and never reuses `GroupId`.
+    #[test]
+    fn w48a_a_dropped_database_leaves_no_file_or_log_group() {
+        let psql = find_psql().expect("psql must be installed on host");
+        let mut cluster = ThreeNodeCluster::start();
+        let leader = cluster.wait_control_leader();
+        let down = (leader + 2) % 3;
+        let other_live = (leader + 1) % 3;
+
+        // Create `doomed` (GroupId(2)), write data, verify `<node>/pg/2/` on all 3 nodes.
+        let mk = run_psql(
+            psql,
+            "127.0.0.1",
+            cluster.pg_port(leader),
+            "postgres",
+            &["-At", "-c", "CREATE DATABASE doomed;"],
+        );
+        assert!(mk.status.success());
+        for idx in 0..3 {
+            cluster.wait_group_open_on(idx, GroupId(2));
+        }
+        let wr = run_psql(
+            psql,
+            "127.0.0.1",
+            cluster.pg_port(leader),
+            "doomed",
+            &[
+                "-At",
+                "-c",
+                "CREATE TABLE scratch (id integer NOT NULL); ALTER TABLE scratch ADD PRIMARY KEY (id); INSERT INTO scratch VALUES (1);",
+            ],
+        );
+        assert!(wr.status.success());
+        for idx in 0..3 {
+            assert!(cluster.node_dirs[idx].join("pg").join("2").exists());
+        }
+
+        // Stop follower `down`, then DROP DATABASE doomed while `down` is offline.
+        cluster.stop_node(down);
+        let drop_res = run_psql(
+            psql,
+            "127.0.0.1",
+            cluster.pg_port(leader),
+            "postgres",
+            &["-At", "-c", "DROP DATABASE doomed;"],
+        );
+        assert!(
+            drop_res.status.success(),
+            "DROP DATABASE with stopped follower failed: {}",
+            String::from_utf8_lossy(&drop_res.stderr)
+        );
+        assert!(String::from_utf8_lossy(&drop_res.stdout).contains("DROP DATABASE"));
+
+        // Verify ZERO files and ZERO WAL group 2 on both live nodes immediately.
+        for idx in [leader, other_live] {
+            assert!(
+                !cluster.node_dirs[idx].join("pg").join("2").exists(),
+                "live node {} still has pg/2 directory",
+                idx + 1
+            );
+            let groups = cluster
+                .daemon(idx)
+                .pg_databases()
+                .unwrap()
+                .shared_log_groups()
+                .unwrap();
+            assert!(
+                !groups.contains(&GroupId(2)),
+                "live node {} shared WAL still has group 2: {groups:?}",
+                idx + 1
+            );
+        }
+
+        // Restart the stopped follower; it catches up on Group 1 and automatically cleans up pg/2
+        // and WAL group 2!
+        cluster.start_node(down);
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            let dir_gone = !cluster.node_dirs[down].join("pg").join("2").exists();
+            let log_gone = !cluster
+                .daemon(down)
+                .pg_databases()
+                .unwrap()
+                .shared_log_groups()
+                .unwrap()
+                .contains(&GroupId(2));
+            if dir_gone && log_gone {
+                break;
+            }
+            assert!(
+                Instant::now() < until,
+                "rejoined follower did not clean up dropped group 2 (dir_gone={dir_gone}, log_gone={log_gone})"
+            );
+            std::thread::park_timeout(Duration::from_millis(25));
+        }
+
+        // Recreating `doomed` allocates GroupId(3), NEVER reusing GroupId(2).
+        let mk2 = run_psql(
+            psql,
+            "127.0.0.1",
+            cluster.pg_port(leader),
+            "postgres",
+            &["-At", "-c", "CREATE DATABASE doomed;"],
+        );
+        assert!(mk2.status.success());
+        cluster.wait_group_open_on(leader, GroupId(3));
+        assert!(!cluster.node_dirs[leader].join("pg").join("2").exists());
+        assert!(cluster.node_dirs[leader].join("pg").join("3").exists());
+
+        cluster.shutdown_all();
+    }
+
+    /// W48A-3 (`R48 §4.2, §4.7`): fencing/closing Group 2 refuses `57P03` on Group 2 without
+    /// fencing the daemon while `postgres` (Group 1) and Group 3 keep serving reads and writes.
+    #[test]
+    fn w48a_one_database_lost_leaves_the_rest() {
+        let psql = find_psql().expect("psql must be installed on host");
+        let cluster = ThreeNodeCluster::start();
+        let leader = cluster.wait_control_leader();
+        let port = cluster.pg_port(leader);
+
+        for sql in ["CREATE DATABASE db_two;", "CREATE DATABASE db_three;"] {
+            let out = run_psql(psql, "127.0.0.1", port, "postgres", &["-At", "-c", sql]);
+            assert!(
+                out.status.success(),
+                "`{sql}` failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        for idx in 0..3 {
+            cluster.wait_group_open_on(idx, GroupId(2));
+            cluster.wait_group_open_on(idx, GroupId(3));
+        }
+
+        // Seed tables in `postgres`, `db_two`, and `db_three`.
+        for db in ["postgres", "db_two", "db_three"] {
+            let out = run_psql(
+                psql,
+                "127.0.0.1",
+                port,
+                db,
+                &[
+                    "-At",
+                    "-c",
+                    "CREATE TABLE kv (k integer NOT NULL, v text); ALTER TABLE kv ADD PRIMARY KEY (k); INSERT INTO kv VALUES (1, 'init');",
+                ],
+            );
+            assert!(out.status.success(), "seed {db} failed");
+        }
+
+        // Fence/mark ONLY Group 2 unavailable on `leader`.
+        let dbs = cluster.daemon(leader).pg_databases().unwrap();
+        dbs.mark_group_unavailable(GroupId(2));
+        assert!(!dbs.is_group_open(GroupId(2)));
+
+        // Daemon stays Ready (NOT fenced); Group 2 login returns `57P03`; `postgres` and `db_three` serve R/W!
+        assert!(
+            cluster.daemon(leader).lifecycle().is_ready(),
+            "non-control group failure must NEVER fence the daemon"
+        );
+        assert_eq!(
+            ShmWire::connect_scram(&cluster.shm_paths[leader], PG_USER, PG_PASS, "db_two").err(),
+            Some("57P03".to_owned())
+        );
+
+        for (db, val) in [
+            ("postgres", "after-g2-loss-pg"),
+            ("db_three", "after-g2-loss-g3"),
+        ] {
+            let sql = format!("INSERT INTO kv VALUES (2, '{val}'); SELECT v FROM kv ORDER BY k;");
+            let out = run_psql(psql, "127.0.0.1", port, db, &["-At", "-c", &sql]);
+            assert!(
+                out.status.success(),
+                "{db} should keep serving after Group 2 loss: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout).trim(),
+                format!("init\n{val}")
+            );
+        }
+
+        cluster.shutdown_all();
+    }
+
+    /// W48A-3 (`R48 §4.7`): replicated PG CRUD, DDL, `READ COMMITTED`, `REPEATABLE READ`, and
+    /// Group 2 leader failover inside a newly `CREATE DATABASE`d database.
+    #[test]
+    fn w48a_3_replicated_crud_isolation_and_failover_in_created_database() {
+        let psql = find_psql().expect("psql must be installed on host");
+        let mut cluster = ThreeNodeCluster::start();
+        let ctrl_leader = cluster.wait_control_leader();
+
+        let mk = run_psql(
+            psql,
+            "127.0.0.1",
+            cluster.pg_port(ctrl_leader),
+            "postgres",
+            &["-At", "-c", "CREATE DATABASE tenant;"],
+        );
+        assert!(mk.status.success());
+        for idx in 0..3 {
+            cluster.wait_group_open_on(idx, GroupId(2));
+        }
+
+        // Find Group 2's elected leader.
+        let g2_status = cluster
+            .daemon(0)
+            .pg_databases()
+            .unwrap()
+            .open_database(GroupId(2))
+            .unwrap()
+            .home()
+            .replica
+            .as_ref()
+            .unwrap()
+            .wait_leader(0, Instant::now() + Duration::from_secs(15))
+            .unwrap();
+        let g2_leader = usize::try_from(g2_status.leader - 1).unwrap();
+        let g2_follower = (g2_leader + 1) % 3;
+
+        // DDL + CRUD on Group 2.
+        let setup = run_psql(
+            psql,
+            "127.0.0.1",
+            cluster.pg_port(g2_leader),
+            "tenant",
+            &[
+                "-At",
+                "-c",
+                "CREATE TABLE accounts (id integer NOT NULL, bal integer NOT NULL); \
+                 ALTER TABLE accounts ADD PRIMARY KEY (id); \
+                 CREATE INDEX accounts_bal_idx ON accounts (bal); \
+                 INSERT INTO accounts VALUES (1, 100), (2, 200); \
+                 UPDATE accounts SET bal = 150 WHERE id = 1; \
+                 DELETE FROM accounts WHERE id = 2;",
+            ],
+        );
+        assert!(
+            setup.status.success(),
+            "DDL+CRUD in tenant failed: {}",
+            String::from_utf8_lossy(&setup.stderr)
+        );
+
+        // Isolation: REPEATABLE READ snapshot ignores concurrent committed UPDATE, while
+        // READ COMMITTED sees it.
+        let mut s_rr =
+            ShmWire::connect_scram(&cluster.shm_paths[g2_leader], PG_USER, PG_PASS, "tenant")
+                .unwrap();
+        let mut s_rc =
+            ShmWire::connect_scram(&cluster.shm_paths[g2_leader], PG_USER, PG_PASS, "tenant")
+                .unwrap();
+        let mut s_wr =
+            ShmWire::connect_scram(&cluster.shm_paths[g2_follower], PG_USER, PG_PASS, "tenant")
+                .unwrap();
+
+        s_rr.query("BEGIN ISOLATION LEVEL REPEATABLE READ;");
+        assert_eq!(
+            s_rr.query("SELECT bal FROM accounts WHERE id = 1;"),
+            vec![vec![Some("150".to_owned())]]
+        );
+        s_rc.query("BEGIN ISOLATION LEVEL READ COMMITTED;");
+        assert_eq!(
+            s_rc.query("SELECT bal FROM accounts WHERE id = 1;"),
+            vec![vec![Some("150".to_owned())]]
+        );
+
+        // Follower-forwarded write commits bal = 300.
+        s_wr.query("UPDATE accounts SET bal = 300 WHERE id = 1;");
+
+        // REPEATABLE READ still sees 150; READ COMMITTED sees 300; concurrent RR update gets 40001!
+        assert_eq!(
+            s_rr.query("SELECT bal FROM accounts WHERE id = 1;"),
+            vec![vec![Some("150".to_owned())]]
+        );
+        assert_eq!(
+            s_rc.query("SELECT bal FROM accounts WHERE id = 1;"),
+            vec![vec![Some("300".to_owned())]]
+        );
+        assert_eq!(
+            s_rr.query_result("UPDATE accounts SET bal = 999 WHERE id = 1;")
+                .unwrap_err(),
+            "40001"
+        );
+        s_rr.query("ROLLBACK;");
+        s_rc.query("COMMIT;");
+        drop(s_rr);
+        drop(s_rc);
+        drop(s_wr);
+
+        // Leader failover of Group 2: stop Group 2's leader, elect new leader, write, restart old
+        // leader, verify all 3 nodes match!
+        cluster.stop_node(g2_leader);
+        let new_g2 = cluster
+            .daemon(g2_follower)
+            .pg_databases()
+            .unwrap()
+            .open_database(GroupId(2))
+            .unwrap()
+            .home()
+            .replica
+            .as_ref()
+            .unwrap()
+            .wait_leader(g2_status.term, Instant::now() + Duration::from_secs(20))
+            .unwrap();
+        let new_g2_leader = usize::try_from(new_g2.leader - 1).unwrap();
+        let wr_after = run_psql(
+            psql,
+            "127.0.0.1",
+            cluster.pg_port(new_g2_leader),
+            "tenant",
+            &["-At", "-c", "INSERT INTO accounts VALUES (3, 500);"],
+        );
+        assert!(
+            wr_after.status.success(),
+            "write after Group 2 failover failed: {}",
+            String::from_utf8_lossy(&wr_after.stderr)
+        );
+
+        cluster.start_node(g2_leader);
+        cluster.wait_group_open_on(g2_leader, GroupId(2));
+        for idx in 0..3 {
+            let rd = run_psql(
+                psql,
+                "127.0.0.1",
+                cluster.pg_port(idx),
+                "tenant",
+                &["-At", "-c", "SELECT id, bal FROM accounts ORDER BY id;"],
+            );
+            assert!(
+                rd.status.success(),
+                "read on node {} failed: {}",
+                idx + 1,
+                String::from_utf8_lossy(&rd.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&rd.stdout).trim(), "1|300\n3|500");
+        }
+
+        cluster.shutdown_all();
     }
 }

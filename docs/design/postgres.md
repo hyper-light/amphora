@@ -2397,6 +2397,30 @@ replication.md.
 
 **What would falsify it.** Reopening an existing 1-group `Own` `postgres-raft.log` failing to recover Group 1 or admit Group 2 (`w48a_a_one_group_log_reopens_holding_more`), any session leak in `PgDatabase::sessions()` on disconnect/unwind, stale `pg_database` rows after a `PgCatalog` update, real `psql` failing `SELECT current_database();`, `SELECT oid, datname FROM pg_database;`, or `\l`, or any single-database throughput/flush/RSS regression.
 
+## Decision 48A-3: Live `CREATE DATABASE`, `DROP DATABASE`, `GroupHost`, & Per-Database Isolation (W48A-3)
+
+**Decision.** Wired full PostgreSQL 19 multi-database lifecycle across standalone and replicated modes on one unified state machine (`R48 §4.1–4.4, §4.7`):
+
+1. **Native PG 19 parser actions (`crates/pg-parser/src/{tree.rs, gram.rs}`):** Ported `CreatedbStmt` (`CREATE DATABASE name [WITH] [OWNER | ENCODING | TEMPLATE | CONNECTION LIMIT | TABLESPACE | ...]*`, Bison rules `1528..=1542`) and `DropdbStmt` (`DROP DATABASE [IF EXISTS] name [[WITH] (FORCE)]`, Bison rules `1550..=1556`), raising the verified PG 19 ported action count `579 -> 601`.
+2. **Durable control-group catalog (`__amphora_pg_databases`, `postgres/catalog.rs`, `postgres/host.rs`):** Persists the `PgCatalog` (`epoch`, monotonic never-reused `next_group_id` starting at `2`, monotonic `next_db_oid` starting at `16384`, `next_op`, `databases`, and bounded in-flight `drop_reports`) inside reserved internal table `__amphora_pg_databases` in control group `postgres` (`GroupId(1)`, protected from user SQL by `refuse_reserved_amphora_names`). Mutations run atomically via `propose_pg_prepared_sync` (leader OR follower, retrying on MVCC conflict) in replicated mode and serialized Versioned transactions in standalone mode.
+3. **Pure sans-IO reconciler & event-driven `GroupHost` (`crates/amphora/src/postgres/host.rs`, `databases.rs`, `daemon.rs`):**
+   - Pure `reconcile(want: &PgCatalog, have: &BTreeMap<GroupId, Held>) -> Vec<HostAction>` (`Open`, `Close`, `Remove`, `Report`) drives all group lifecycle transitions with zero I/O or hidden state.
+   - Dedicated `amphora.pg-host` thread wakes event-driven on Group 1 apply/snapshot-install/live-voter changes (`ReplicaHandle::set_on_change`), Group `2+` elections/applies/fences, and standalone catalog commits (`ZERO` polling loops, `ZERO` file I/O on Raft owner threads).
+   - User database files live strictly under group-named `<data_dir>/pg/<group_id>/db` (never database-name paths), share the node's single `postgres-raft.log` (`SharedPgLog`) and single `MuxPeerHub` (`ZERO` new sender threads or sockets), and account descriptors via `descriptors::process()`.
+   - `Creating -> Ready` completes automatically once the new group elects and commits its first entry (crash-recoverable at any step).
+   - `Dropping`: refuses new logins (`57P03`), checks live sessions across all reachable voters (reverts to `Ready` with `55006` if any live member reports active sessions without `WITH (FORCE)`), detaches from `MuxPeerHub`, joins the owner thread, removes `<data_dir>/pg/<group_id>/` and the WAL group from `SharedPgLog`, then deletes the catalog row. Stopped followers clean up stale `<data_dir>/pg/<group_id>/` and WAL groups automatically upon rejoin because `GroupId` is never reused.
+4. **Per-database failure isolation (`host.rs`, `databases.rs`, `daemon.rs`):** Daemon-wide `DaemonContext::fence` applies ONLY to `state.db` (`GroupId(0)`) and control group `postgres` (`GroupId(1)`). If any user database group (`GroupId(2+)`) ends or fences (or is quarantined damaged on shared WAL open), ONLY that group is marked unavailable (`57P03` for new logins, `57P01` for evicted sessions) while `postgres` and all other databases keep serving reads and writes uninterrupted.
+5. **PostgreSQL 19 SQLSTATE contract (`execute.rs`, `catalog.rs`):**
+   - Inside transaction block (`BEGIN` or multi-statement implicit block): `25001` (`active_sql_transaction`).
+   - Duplicate database name: `42P04` (`duplicate_database`).
+   - Missing database: `3D000` (`invalid_catalog_name`), or `NOTICE` (`00000`) + `DROP DATABASE` for `DROP DATABASE IF EXISTS`.
+   - Dropping `postgres`, session's current DB, or DB with live sessions without `WITH (FORCE)`: `55006` (`object_in_use`).
+   - Login while `Creating`, `Dropping`, or group unavailable: `57P03` (`cannot_connect_now`).
+   - Shared WAL group capacity (`41` on 4 KiB blocks, `168` on 16 KiB blocks) reached: `53400` (`configuration_limit_exceeded`).
+   - `CREATE DATABASE` / `DROP DATABASE` execute off the `hyper-rt` shard via `DatabaseOpWaiter` (`CommitState::DatabaseOp`) so no shard blocks while consensus completes.
+
+**What would falsify it.** Cross-database row leakage (`w48a_a_session_sees_only_its_database`), any SQLSTATE mismatch (`w48a_3_sqlstate_contract`), failure to recover persisted or mid-`Creating` databases across restarts (`w48a_a_create_cut_at_every_step_ends_ready`), leftover `<data_dir>/pg/<g>/` or WAL groups after `DROP DATABASE` including on a stopped-and-rejoined follower (`w48a_a_dropped_database_leaves_no_file_or_log_group`), Group 2 loss fencing the daemon or blocking `postgres`/Group 3 (`w48a_one_database_lost_leaves_the_rest`), or CRUD/isolation/failover failure in a created database (`w48a_3_replicated_crud_isolation_and_failover_in_created_database`).
+
 ## Choices for Ada
 
 Ada answered all four on 2026-11-23. Her answers bind.

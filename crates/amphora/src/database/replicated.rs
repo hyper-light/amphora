@@ -1259,6 +1259,12 @@ struct Control {
     lease_clock: LeaseClock,
     started: Instant,
     snapshot_meter: SnapshotStreamMeter,
+    /// Optional event-driven wake callback invoked (outside locks) whenever this replica applies
+    /// entries, installs a snapshot, changes leader/term/fence, or observes a live-voter change
+    /// (`R48 §4.2–4.3`, `event-driven`).
+    on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Latest leader view of live voter node IDs (`None` when not leader).
+    live_voters: Mutex<Option<Vec<u64>>>,
 }
 impl Control {
     fn pop_mux_record(&self) -> Option<Envelope> {
@@ -1326,6 +1332,23 @@ impl Control {
         if let Some(sink) = sink {
             sink.on_ended(reason);
         }
+    }
+    /// Invokes any registered `on_change` wake callback outside all `Control` locks.
+    fn notify_change(&self) {
+        let cb = self.on_change.lock().ok().and_then(|g| g.clone());
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+    /// Publishes the current leader's live voter set, returning `true` when it changed.
+    fn publish_live_voters(&self, next: Option<Vec<u64>>) -> bool {
+        if let Ok(mut guard) = self.live_voters.lock()
+            && *guard != next
+        {
+            *guard = next;
+            return true;
+        }
+        false
     }
 }
 /// What a replica's owner published of its closed time, and of its applied and answered points
@@ -2545,6 +2568,8 @@ struct Actor<F: BlockFile + 'static = LogDevice> {
     // suspects it. Each is at most the members a configuration names (the group's member bound).
     detected: std::collections::BTreeSet<u64>,
     gated: std::collections::BTreeSet<u64>,
+    /// Peers whose shared link disconnected since the last message from them (`R48 §4.3`).
+    disconnected_peers: std::collections::BTreeSet<u64>,
     quorum_policy: QuorumPolicy,
     quorum_guard: QuorumGuard,
     flapping: FlappingDetector,
@@ -3539,6 +3564,35 @@ fn answer<T>(response: Response<T>, result: Result<T, Refusal>) {
     let _ = response.send(result);
 }
 
+/// Parks the calling thread on a [`std::task::Waker`] until `waiter` completes or `until` passes
+/// (`event-driven`: zero polling, bounded strictly by `until`).
+fn wait_replica_waiter<T>(mut waiter: ReplicaWaiter<T>, until: Instant) -> Result<T, Refusal> {
+    struct ThreadWaker(std::thread::Thread);
+    impl std::task::Wake for ThreadWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = std::task::Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+    let mut cx = std::task::Context::from_waker(&waker);
+    loop {
+        if let std::task::Poll::Ready(result) = waiter.poll(&mut cx) {
+            return result;
+        }
+        let now = Instant::now();
+        let Some(remaining) = until.checked_duration_since(now) else {
+            return Err(Refusal::Timeout);
+        };
+        if remaining.is_zero() {
+            return Err(Refusal::Timeout);
+        }
+        std::thread::park_timeout(remaining);
+    }
+}
+
 impl ReplicaHandle {
     /// This member's owner's end, which those that wait for the memory budget's room for its work
     /// hear ([`crate::memory::Budget::take_until`], lane perf-A28).
@@ -4479,6 +4533,55 @@ impl ReplicaHandle {
         Arc::clone(&self.shared.published)
     }
 
+    /// Registers an event-driven wake callback rung on apply, snapshot install, leader/term/fence
+    /// transitions, and live-voter changes (`R48 §4.2–4.3`). Invokes `cb` once immediately so the
+    /// caller cannot miss an already-applied state.
+    pub(crate) fn set_on_change(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(mut guard) = self.shared.on_change.lock() {
+            *guard = Some(Arc::clone(&cb));
+        }
+        cb();
+    }
+
+    /// Removes any registered `on_change` callback (breaks reference cycles on group close).
+    pub(crate) fn clear_on_change(&self) {
+        if let Ok(mut guard) = self.shared.on_change.lock() {
+            *guard = None;
+        }
+    }
+
+    /// Returns the live voter node IDs when this replica leads its group, or `None` when following.
+    #[must_use]
+    pub(crate) fn live_voters(&self) -> Option<Vec<u64>> {
+        self.shared
+            .live_voters
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    /// Synchronous event-driven wrapper around [`Self::read_index_async`] for background host
+    /// threads (`event-driven`: parks on a `Waker`, zero polling).
+    pub(crate) fn read_index_pg(
+        &self,
+        until: Instant,
+    ) -> Result<crate::replication::AppliedReadPoint, Refusal> {
+        let waiter = self.read_index_async(until)?;
+        wait_replica_waiter(waiter, until)
+    }
+
+    /// Synchronous event-driven wrapper around [`Self::propose_pg_prepared_async`] for control-group
+    /// catalog updates (`event-driven`: parks on a `Waker`, zero polling).
+    pub(crate) fn propose_pg_prepared_sync(
+        &self,
+        prepared: crate::replication::Prepared,
+        spent_pg_next_oid: u32,
+        until: Instant,
+    ) -> Result<crate::replication::AppliedReadPoint, Refusal> {
+        let waiter = self.propose_pg_prepared_async(prepared, spent_pg_next_oid, until)?;
+        wait_replica_waiter(waiter, until)
+    }
+
     /// Non-blocking async linearizable `ReadIndex` barrier for PG wire sessions.
     pub(crate) fn read_index_async(
         &self,
@@ -4721,6 +4824,15 @@ pub(super) fn start_member(open: MemberOpen<'_>, changed: Arc<Changed>) -> Resul
 /// (`MemberOpen`, `R48 §4.4`): either its own log or a group on the node's shared multi-group
 /// `postgres-raft.log`.
 pub(crate) fn start_postgres(open: MemberOpen<'_>) -> Result<ReplicaHandle, Refusal> {
+    let (handle, _join) = start_postgres_joined(open)?;
+    Ok(handle)
+}
+
+/// Like [`start_postgres`], returning the owner thread's [`std::thread::JoinHandle`] so
+/// `GroupHost` can wait deterministically for claim & lease release on group close (`R48 §4.3`).
+pub(crate) fn start_postgres_joined(
+    open: MemberOpen<'_>,
+) -> Result<(ReplicaHandle, std::thread::JoinHandle<()>), Refusal> {
     let (client, mut actor, receiver) = open_with_dialect(
         open,
         Arc::new(Changed::default()),
@@ -4728,11 +4840,11 @@ pub(crate) fn start_postgres(open: MemberOpen<'_>) -> Result<ReplicaHandle, Refu
         Arc::new(hyper_rt::machine::clock::shard_clock_ns),
         crate::db::MachineDialect::Postgres,
     )?;
-    std::thread::Builder::new()
+    let join = std::thread::Builder::new()
         .name("amphora.pg-replica".into())
         .spawn(move || actor.run(receiver))
         .map_err(unavailable)?;
-    Ok(client.handle())
+    Ok((client.handle(), join))
 }
 
 /// An owner and its handle, not yet running: `start` runs it on the owner thread, and a test
@@ -5433,21 +5545,54 @@ pub(crate) fn single_block_group_capacity(block_bytes: usize) -> Result<usize, R
 }
 
 /// Replication log configuration shared by `open_own_log` (`max_groups = 1`) and
-/// [`SharedPgLog`] (`max_groups = single_block_group_capacity(block)`), keeping identical segment,
-/// retention, cache, and `Waits::Never` settings so single-database latency and flushes stay
-/// unchanged (`R48 §4.4`).
+/// [`SharedPgLog`] (`max_groups = single_block_group_capacity(block)`).
+///
+/// For `max_groups == 1` this keeps single-group settings (`512 MiB` byte bound, `log_memory()`
+/// cache/index). For `max_groups > 1` (`R48 §4.4`, `REV-MAIN-L149-L151` P3 #6,
+/// `no-picked-constants`), per-group byte, cache, and entry caps are derived from the shared
+/// 1 GiB segment ring (`(max_segments - 1) * segment_bytes`), `log_memory()`, `MESSAGE_BYTES`,
+/// and `max_groups` so multi-group caches never overcommit RAM and per-group compaction triggers
+/// before the shared ring saturates.
 fn pg_raft_log_config(max_groups: usize) -> Result<hyper_log::Config, Refusal> {
-    Ok(hyper_log::Config {
-        segment_bytes: 64 << 20,
-        max_segments: 16,
-        max_groups,
-        group_entries: retained_entries(log_memory())?,
+    let segment_bytes: u64 = 64 << 20;
+    let base_segments: u32 = 16;
+    let (max_segments, group_bytes, group_cache, group_entries) = if max_groups <= 1 {
+        let cache = log_memory();
         // A 256 MiB seed needs its chunk envelopes and election/configuration entries too.
         // 512 MiB payload admission stays below the 16 x 64 MiB segment ring (plus fixed
-        // persist metadata). Even one 32 MiB chunk per segment uses at most nine segments;
-        // seven remain, including hyper-log's final segment reserved for making room.
-        group_bytes: 512 << 20,
-        group_cache: log_memory(),
+        // persist metadata).
+        (base_segments, 512 << 20, cache, retained_entries(cache)?)
+    } else {
+        let groups_u64 = u64::try_from(max_groups).unwrap_or(1).max(1);
+        let min_entry = u64::try_from(MESSAGE_BYTES).unwrap_or(1).max(1);
+        // Size the lazy segment ring so every group can admit at least one max wire-size record
+        // while keeping `max_groups * group_bytes <= (max_segments - 1) * segment_bytes`
+        // (`R48 §4.4`, `REV-MAIN-L149-L151` P3 #6, `no-picked-constants`).
+        let needed_usable = groups_u64.saturating_mul(min_entry);
+        let needed_usable_segs = needed_usable
+            .saturating_add(segment_bytes.saturating_sub(1))
+            .checked_div(segment_bytes)
+            .unwrap_or(1);
+        let needed_total_segs =
+            u32::try_from(needed_usable_segs.saturating_add(1)).unwrap_or(u32::MAX);
+        let max_segments = base_segments.max(needed_total_segs);
+        let ring_usable = segment_bytes.saturating_mul(u64::from(max_segments.saturating_sub(1)));
+        let group_bytes = ring_usable
+            .checked_div(groups_u64)
+            .unwrap_or(min_entry)
+            .max(min_entry);
+        let cache_total = log_memory();
+        let group_cache = cache_total.checked_div(groups_u64).unwrap_or(1).max(1);
+        let group_entries = retained_entries(group_cache)?;
+        (max_segments, group_bytes, group_cache, group_entries)
+    };
+    Ok(hyper_log::Config {
+        segment_bytes,
+        max_segments,
+        max_groups,
+        group_entries,
+        group_bytes,
+        group_cache,
         queue_submissions: 16usize.max(max_groups),
         waits: hyper_log::Waits::Never,
     })
@@ -5467,12 +5612,17 @@ pub(crate) struct SharedPgLog {
     incarnation: u64,
     max_groups: usize,
     created: bool,
+    damaged_groups: Mutex<std::collections::BTreeSet<crate::reshard::GroupId>>,
     log: Option<hyper_log::Log<LogDevice>>,
     _lease: File,
 }
 
 impl SharedPgLog {
     /// Opens or creates the shared PostgreSQL Raft log at `log_path` for `node_id`.
+    ///
+    /// Damage on the control group (`GroupId(1)`, `postgres`) refuses the open; damage on any
+    /// other database group (`GroupId(2+)`) is quarantined per group (`R48 §4.4`) so healthy
+    /// databases keep serving uninterrupted while only the damaged database refuses `57P03`.
     pub(crate) fn open(log_path: &Path, node_id: u64) -> Result<Self, Refusal> {
         struct RemoveOnErr {
             path: Option<PathBuf>,
@@ -5498,6 +5648,7 @@ impl SharedPgLog {
         let max_groups = single_block_group_capacity(block)?;
         let log_config = pg_raft_log_config(max_groups)?;
         let len = file.len().map_err(unavailable)?;
+        let mut damaged_groups = std::collections::BTreeSet::new();
         let log = if len == 0 {
             let log = hyper_log::Log::create(file, log_config, u128::from(node_id))
                 .map_err(unavailable)?;
@@ -5506,8 +5657,25 @@ impl SharedPgLog {
         } else {
             let (log, recovery) =
                 hyper_log::Log::open(file, log_config, u128::from(node_id)).map_err(unavailable)?;
-            if !recovery.damaged.is_empty() {
-                return Err(fenced("replication log recovery found acknowledged damage"));
+            let control_raw = u128::from(crate::postgres::catalog::CONTROL_GROUP_ID.0);
+            for raw in &recovery.damaged {
+                if *raw == control_raw {
+                    return Err(fenced(
+                        "control group replication log recovery found acknowledged damage",
+                    ));
+                }
+                if let Ok(id) = u64::try_from(*raw) {
+                    damaged_groups.insert(crate::reshard::GroupId(id));
+                }
+            }
+            if !damaged_groups.is_empty() {
+                tracing::warn!(
+                    target: "amphora.replication",
+                    event = "log.group_damaged",
+                    node_id,
+                    damaged = damaged_groups.len(),
+                    "quarantined damaged non-control PostgreSQL database groups on shared log open"
+                );
             }
             if !recovery.restored.is_empty() || recovery.frames > 0 {
                 tracing::info!(
@@ -5531,6 +5699,7 @@ impl SharedPgLog {
             incarnation,
             max_groups,
             created,
+            damaged_groups: Mutex::new(damaged_groups),
             log: Some(log),
             _lease: lease,
         })
@@ -5550,6 +5719,49 @@ impl SharedPgLog {
     #[must_use]
     pub(crate) fn max_groups(&self) -> usize {
         self.max_groups
+    }
+
+    /// All group IDs currently persisted in this shared log (live and damaged).
+    pub(crate) fn groups(&self) -> Result<Vec<crate::reshard::GroupId>, Refusal> {
+        let mut out: Vec<crate::reshard::GroupId> = self
+            .opener
+            .groups()
+            .map_err(unavailable)?
+            .into_iter()
+            .filter_map(|raw| u64::try_from(raw).ok().map(crate::reshard::GroupId))
+            .collect();
+        if let Ok(damaged) = self.damaged_groups.lock() {
+            for &g in damaged.iter() {
+                if !out.contains(&g) {
+                    out.push(g);
+                }
+            }
+        }
+        out.sort_unstable();
+        Ok(out)
+    }
+
+    /// Whether `group` was quarantined as damaged when the shared log opened.
+    #[must_use]
+    pub(crate) fn is_group_damaged(&self, group: crate::reshard::GroupId) -> bool {
+        self.damaged_groups
+            .lock()
+            .is_ok_and(|damaged| damaged.contains(&group))
+    }
+
+    /// Permanently removes `group` from the shared WAL once its replica handle has closed.
+    pub(crate) fn remove_group(&self, group: crate::reshard::GroupId) -> Result<(), Refusal> {
+        let update = hyper_log::Update {
+            remove: true,
+            ..Default::default()
+        };
+        self.opener
+            .write_waiting(u128::from(group.0), update)
+            .map_err(unavailable)?;
+        if let Ok(mut damaged) = self.damaged_groups.lock() {
+            damaged.remove(&group);
+        }
+        Ok(())
     }
 
     /// Removes a freshly created log file when opening its first group failed before creating
@@ -5773,6 +5985,8 @@ fn open_on<F: BlockFile + 'static>(
         lease_clock,
         started: at,
         snapshot_meter: SnapshotStreamMeter::default(),
+        on_change: Mutex::new(None),
+        live_voters: Mutex::new(None),
     });
     // The members its core was opened for: the voters a leader measures (lane constants-20).
     let members = replica.core().raft.config().limits.members;
@@ -5864,6 +6078,7 @@ fn open_on<F: BlockFile + 'static>(
         last_point_reads: std::cell::Cell::new(0),
         detected: std::collections::BTreeSet::new(),
         gated: std::collections::BTreeSet::new(),
+        disconnected_peers: std::collections::BTreeSet::new(),
         quorum_policy: policy,
         quorum_guard,
         flapping: flapping_detector,
@@ -6182,6 +6397,31 @@ impl<F: BlockFile + 'static> Actor<F> {
         u64::try_from(self.at.saturating_duration_since(self.started).as_nanos())
             .map_err(unavailable)
     }
+    fn compute_live_voters(&self) -> Option<Vec<u64>> {
+        if !self.replica.is_leader() {
+            return None;
+        }
+        let self_id = self.replica.id();
+        let raft = &self.replica.core().raft;
+        let mut live: Vec<u64> = raft
+            .configuration()
+            .voters()
+            .iter()
+            .copied()
+            .filter(|&id| {
+                if id == self_id {
+                    return true;
+                }
+                if self.detected.contains(&id) || self.disconnected_peers.contains(&id) {
+                    return false;
+                }
+                raft.tracker().get(id).is_some_and(|p| p.recent_active)
+            })
+            .collect();
+        live.sort_unstable();
+        Some(live)
+    }
+
     fn publish_status(&self) -> Result<(), Refusal> {
         let now = status(&self.replica);
         self.control
@@ -6190,7 +6430,7 @@ impl<F: BlockFile + 'static> Actor<F> {
         self.control
             .bootstrapping
             .store(now.bootstrapping, Ordering::Release);
-        let fenced_reason = {
+        let (led, fenced_reason) = {
             let mut published = locked(&self.control.status)?;
             let led = leads_otherwise(&published, &now);
             let fenced_reason = now
@@ -6205,14 +6445,18 @@ impl<F: BlockFile + 'static> Actor<F> {
                 self.control.catalog_epoch.fetch_add(1, Ordering::AcqRel);
                 self.control.led.notify_all();
             }
-            fenced_reason
+            (led, fenced_reason)
         };
+        let live_changed = self.control.publish_live_voters(self.compute_live_voters());
         // The member's senders, direct sink, and host listener wake on the step that fences, as on
         // the owner's end (CP-T1.13).
         if let Some(reason) = fenced_reason {
             self.control.listened();
             self.control.fenced_to_senders();
             self.control.notify_sink_ended(&reason);
+            self.control.notify_change();
+        } else if led || live_changed {
+            self.control.notify_change();
         }
         Ok(())
     }
@@ -6224,6 +6468,7 @@ impl<F: BlockFile + 'static> Actor<F> {
         if self.replica.machine().bootstrap_pending() {
             self.publish_status()?;
             self.published = self.replica.applied().index;
+            self.control.notify_change();
             return Ok(());
         }
         if self.replica.machine().dialect() == crate::db::MachineDialect::Postgres {
@@ -6247,6 +6492,7 @@ impl<F: BlockFile + 'static> Actor<F> {
             }
             self.publish_status()?;
             self.published = self.replica.applied().index;
+            self.control.notify_change();
             return Ok(());
         }
         let configuration_at = self.replica.machine().configuration_at();
@@ -6413,6 +6659,8 @@ impl<F: BlockFile + 'static> Actor<F> {
         // So do the member's senders, waiting for its next record (CP-T1.13), and any direct sink.
         self.control.fenced_to_senders();
         self.control.notify_sink_ended(&reason);
+        let _ = self.control.publish_live_voters(None);
+        self.control.notify_change();
         // Local reads end with the owner: none opens again, and the idle readers let its lease go.
         self.control.local.release();
         // Reads waiting for a closed time hear it ended (under the lock, so none misses it).
@@ -8846,6 +9094,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                 until,
                 response,
             } => {
+                self.disconnected_peers.remove(&from);
                 let waited = (self.clock)().saturating_duration_since(came);
                 self.control.meter.record_waited(waited);
                 let result = if self.at >= until {
@@ -9275,6 +9524,10 @@ impl<F: BlockFile + 'static> Actor<F> {
                 }
             }
             Input::PeerDisconnected { peer } => {
+                self.disconnected_peers.insert(peer);
+                if self.control.publish_live_voters(self.compute_live_voters()) {
+                    self.control.notify_change();
+                }
                 self.cancel_outbound_snapshot(
                     peer,
                     false,
@@ -36516,5 +36769,72 @@ mod tests {
         handle
             .settle(Instant::now() + Duration::from_secs(5))
             .unwrap();
+    }
+
+    /// W48A-3 (`R48 §4.4`, `REV-MAIN-L149-L151` P3 #6): multi-group `pg_raft_log_config` scales
+    /// `group_bytes`, `group_cache`, and `group_entries` cleanly within the 1 GiB ring and
+    /// `log_memory()` without overcommit, and `SharedPgLog::remove_group` deletes a dropped group
+    /// cleanly while keeping `CONTROL_GROUP_ID` intact.
+    #[test]
+    fn w48a_3_shared_pg_log_multi_group_caps_and_remove_group() {
+        let one = pg_raft_log_config(1).unwrap();
+        let multi41 = pg_raft_log_config(41).unwrap();
+        let multi168 = pg_raft_log_config(168).unwrap();
+        let ring_usable_41 = multi41.segment_bytes * u64::from(multi41.max_segments - 1);
+        let ring_usable_168 = multi168.segment_bytes * u64::from(multi168.max_segments - 1);
+        let min_entry = u64::try_from(MESSAGE_BYTES).unwrap();
+
+        assert_eq!(one.group_bytes, 512 << 20);
+        assert!(multi41.group_bytes >= min_entry);
+        assert!(multi41.group_bytes * 41 <= ring_usable_41);
+        assert!(multi168.group_bytes >= min_entry);
+        assert!(multi168.group_bytes * 168 <= ring_usable_168);
+        assert!(multi41.group_cache * 41 <= one.group_cache);
+        assert!(multi168.group_cache * 168 <= one.group_cache);
+        assert!(multi41.group_entries < one.group_entries);
+
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("postgres-raft.log");
+        let shared = SharedPgLog::open(&log_path, 1).unwrap();
+        assert!(shared.max_groups() >= 41);
+
+        // Write a minimal durable frame to Group 1 and Group 2, then remove Group 2.
+        shared
+            .opener
+            .write_waiting(
+                1,
+                hyper_log::Update {
+                    hard_state: Some(hyper_log::HardState {
+                        term: 1,
+                        vote: 1,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        shared
+            .opener
+            .write_waiting(
+                2,
+                hyper_log::Update {
+                    hard_state: Some(hyper_log::HardState {
+                        term: 1,
+                        vote: 1,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let groups_before = shared.groups().unwrap();
+        assert!(groups_before.contains(&crate::reshard::GroupId(1)));
+        assert!(groups_before.contains(&crate::reshard::GroupId(2)));
+
+        shared.remove_group(crate::reshard::GroupId(2)).unwrap();
+        let groups_after = shared.groups().unwrap();
+        assert!(groups_after.contains(&crate::reshard::GroupId(1)));
+        assert!(!groups_after.contains(&crate::reshard::GroupId(2)));
     }
 }

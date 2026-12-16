@@ -384,6 +384,46 @@ fn ported(rule: i32) -> Option<(u64, Action)> {
         1516 => (0xcafd_31ef_0f34_4799, |_| Ok(Value::Bool(true))),
         // opt_transaction_chain: AND NO CHAIN | /* EMPTY */
         1517 | 1518 => (0xc7dd_6751_cbba_2e22, |_| Ok(Value::Bool(false))),
+        // CreatedbStmt: CREATE DATABASE name opt_with createdb_opt_list
+        1528 => (0x6a00_2620_c5ab_b33e, createdb_stmt),
+        // createdb_opt_list: createdb_opt_items
+        1529 => (0x1509_2582_214f_28d3, top),
+        // createdb_opt_list: /* EMPTY */
+        1530 => (0x5195_4352_6e6c_0588, nil),
+        // createdb_opt_items: createdb_opt_item
+        1531 => (0xeff5_8133_d35b_3656, list1),
+        // createdb_opt_items: createdb_opt_items createdb_opt_item
+        1532 => (0xdb6e_3f4f_3fbd_94ea, append_second),
+        // createdb_opt_item: createdb_opt_name opt_equal NumericOnly
+        1533 => (0x2882_ffdf_11ea_5b6a, |r| def_elem(r, 3)),
+        // createdb_opt_item: createdb_opt_name opt_equal opt_boolean_or_string
+        1534 => (0xa980_3406_4ec1_9ff0, createdb_opt_string),
+        // createdb_opt_item: createdb_opt_name opt_equal DEFAULT
+        1535 => (0x08d7_a336_d7cf_79ff, |r| def_elem_named(r, None, None)),
+        // createdb_opt_name: IDENT
+        1536 => (0x2c4d_653c_2123_81fb, top),
+        // createdb_opt_name: CONNECTION LIMIT
+        1537 => (0x7628_19ec_9420_1115, |_| Ok(word("connection_limit"))),
+        // createdb_opt_name: ENCODING | LOCATION | OWNER | TEMPLATE
+        1538 | 1539 | 1540 | 1542 => (0x1d4d_f16c_54a7_2564, top),
+        // createdb_opt_name: TABLESPACE
+        1541 => (0xaa5f_9aed_85fe_5ec4, |_| Ok(word("tablespace"))),
+        // DropdbStmt: DROP DATABASE name
+        1550 => (0x4273_9bd4_c780_f3ee, |r| dropdb_stmt(r, 3, false, None)),
+        // DropdbStmt: DROP DATABASE IF_P EXISTS name
+        1551 => (0xbc83_e79e_7f44_82b3, |r| dropdb_stmt(r, 5, true, None)),
+        // DropdbStmt: DROP DATABASE name opt_with '(' drop_option_list ')'
+        1552 => (0x746c_4b20_4d29_32a6, |r| dropdb_stmt(r, 3, false, Some(6))),
+        // DropdbStmt: DROP DATABASE IF_P EXISTS name opt_with '(' drop_option_list ')'
+        1553 => (0x9496_f9ff_728c_9649, |r| dropdb_stmt(r, 5, true, Some(8))),
+        // drop_option_list: drop_option
+        1554 => (0x3aaf_1b80_31e5_626e, list1),
+        // drop_option_list: drop_option_list ',' drop_option
+        1555 => (0xa3cf_64d0_f940_357f, append),
+        // drop_option: FORCE
+        1556 => (0x81e3_2883_7364_41dd, |r| {
+            def_elem_named(r, Some("force"), None)
+        }),
         // opt_qualified_name: /* EMPTY */
         141 => (0x86b3_9e15_ebb4_d128, nil),
         // opt_drop_behavior: /* EMPTY */
@@ -3338,6 +3378,47 @@ fn def_elem_named(
     })
 }
 
+/// `CreatedbStmt: CREATE DATABASE name opt_with createdb_opt_list`.
+fn createdb_stmt(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+    let dbname = r.string(3)?;
+    let options = r.list(5)?;
+    r.make(Node::CreatedbStmt { dbname, options })
+}
+
+/// `createdb_opt_item: createdb_opt_name opt_equal opt_boolean_or_string`.
+fn createdb_opt_string(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+    let defname = r.string(1)?;
+    let arg_str = r.string(3)?;
+    let location = r.at(1)?;
+    let arg = Some(r.push(Node::String(arg_str))?);
+    r.make(Node::DefElem {
+        defnamespace: None,
+        defname,
+        arg,
+        defaction: 0,
+        location,
+    })
+}
+
+/// `DropdbStmt: DROP DATABASE [IF EXISTS] name [[WITH] (drop_option_list)]`.
+fn dropdb_stmt(
+    r: &mut Reduce<'_>,
+    name_pos: usize,
+    missing_ok: bool,
+    opts_pos: Option<usize>,
+) -> Result<Value, Refusal> {
+    let dbname = r.string(name_pos)?;
+    let options = match opts_pos {
+        Some(pos) => r.list(pos)?,
+        None => Vec::new(),
+    };
+    r.make(Node::DropdbStmt {
+        dbname,
+        missing_ok,
+        options,
+    })
+}
+
 /// `vacuum_relation: relation_expr opt_name_list`: makeVacuumRelation($1, InvalidOid, $2).
 fn vacuum_relation(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
     let relation = r.node(1)?;
@@ -4227,7 +4308,7 @@ mod tests {
                 n += 1;
             }
         }
-        assert_eq!(n, 579);
+        assert_eq!(n, 601);
     }
 
     /// T-PG.6.3: DELETE parses to 19's DeleteStmt (parsenodes.h field order, outfuncs' text, byte
@@ -5075,6 +5156,47 @@ mod tests {
             "SELECT 1 FROM t RETURNING",
         ] {
             assert_eq!(refused(bad).0, "42601", "expected 42601 for `{bad}`");
+        }
+    }
+
+    #[test]
+    fn w48a_3_parse_create_and_drop_database_forms() {
+        let cases = [
+            (
+                "CREATE DATABASE app",
+                "{CREATEDBSTMT :dbname app :options <>}",
+            ),
+            (
+                "CREATE DATABASE \"MyDb\" OWNER alice",
+                "{CREATEDBSTMT :dbname MyDb :options ({DEFELEM :defnamespace <> :defname owner :arg \"alice\" :defaction 0 :location 23})}",
+            ),
+            (
+                "CREATE DATABASE shop WITH OWNER = alice ENCODING = 'UTF8' TEMPLATE = template0 CONNECTION LIMIT = 10 TABLESPACE = DEFAULT",
+                "{CREATEDBSTMT :dbname shop :options ({DEFELEM :defnamespace <> :defname owner :arg \"alice\" :defaction 0 :location 26} {DEFELEM :defnamespace <> :defname encoding :arg \"UTF8\" :defaction 0 :location 40} {DEFELEM :defnamespace <> :defname template :arg \"template0\" :defaction 0 :location 58} {DEFELEM :defnamespace <> :defname connection_limit :arg 10 :defaction 0 :location 79} {DEFELEM :defnamespace <> :defname tablespace :arg <> :defaction 0 :location 101})}",
+            ),
+            (
+                "DROP DATABASE app",
+                "{DROPDBSTMT :dbname app :missing_ok false :options <>}",
+            ),
+            (
+                "DROP DATABASE IF EXISTS app",
+                "{DROPDBSTMT :dbname app :missing_ok true :options <>}",
+            ),
+            (
+                "DROP DATABASE app WITH (FORCE)",
+                "{DROPDBSTMT :dbname app :missing_ok false :options ({DEFELEM :defnamespace <> :defname force :arg <> :defaction 0 :location 24})}",
+            ),
+            (
+                "DROP DATABASE IF EXISTS \"MyDb\" (FORCE)",
+                "{DROPDBSTMT :dbname MyDb :missing_ok true :options ({DEFELEM :defnamespace <> :defname force :arg <> :defaction 0 :location 32})}",
+            ),
+        ];
+        for (sql, expected) in cases {
+            let printed = text(sql);
+            assert!(
+                printed.contains(expected),
+                "unexpected parse for `{sql}`:\n  got:  {printed}\n  want: {expected}"
+            );
         }
     }
 }

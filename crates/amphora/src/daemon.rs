@@ -85,6 +85,7 @@ use crate::postgres::execute::Executor;
 #[cfg(feature = "cli")]
 use crate::postgres::execute::SessionRole;
 use crate::postgres::extended::{Message as ExtMessage, Paired as PgPaired};
+use crate::postgres::host::{GroupHost, GroupHostConfig, ReplicatedHostConfig};
 use crate::postgres::listener::{
     PgConnection, PgExecutorContext, PgSessionPolicy, PgTls, PgTlsMaterial, PgTransport,
     StoredRoles, log_ended, open_pg_executor, pg_seed, serve_pg_session, session_bytes,
@@ -1819,6 +1820,7 @@ pub(crate) struct DaemonContext {
 /// its database file's name.
 const STATE_DB: &str = "state";
 const POSTGRES_DB: &str = "postgres";
+const OTHER_DB: &str = "other";
 
 impl DaemonContext {
     fn storage(&self) -> Result<&DaemonStorage, Refusal> {
@@ -1850,6 +1852,18 @@ impl DaemonContext {
         .filter_map(|(db, replica)| replica.map(|replica| (db, replica)))
         .collect();
         if held.is_empty() { None } else { Some(held) }
+    }
+
+    /// All replicated handles (`state`, `postgres`, and any open user database groups labeled with
+    /// bounded `"other"` per `R48 §8` #4) for graceful shutdown transfer & settling.
+    fn all_replicas_for_shutdown(&self) -> Vec<(&'static str, ReplicaHandle)> {
+        let mut held = self.replicas().unwrap_or_default();
+        if let Some(pg_dbs) = self.pg_databases() {
+            for (_group, rep) in pg_dbs.open_user_replicas() {
+                held.push((OTHER_DB, rep));
+            }
+        }
+        held
     }
 
     /// Ends serving because `db`'s replica ended, for `why`. A daemon already stopping ended its
@@ -3365,6 +3379,7 @@ pub struct Daemon<S = Arc<Database>> {
     pg_db_path: Option<PathBuf>,
     peer_runtime: Option<Runtime>,
     runtime: Option<Runtime>,
+    pg_host: Option<GroupHost>,
     peer_hub: Option<Arc<MuxPeerHub>>,
     // Dropped LAST so storage files, sockets, and runtimes close before releasing `daemon.lock`.
     _daemon_lock: DaemonLock,
@@ -4442,6 +4457,48 @@ impl<S> Daemon<S> {
                 .map_err(|e| anyhow!("spawning signal loop: {e}"))?;
         }
 
+        // Start dedicated `GroupHost` after `native_serving` and `MuxPeerHub` are live so
+        // persisted user database groups (`GroupId(2+)`) can open and replicate immediately without
+        // blocking daemon bind (`R48 §4.2–4.3`).
+        let pg_host = match ctx.pg_databases().cloned() {
+            Some(databases) => {
+                let replicated = match (&spec.cluster, &peer_hub) {
+                    (
+                        ClusterMode::Replicated {
+                            node_id,
+                            voters,
+                            durability,
+                            quorum_guard,
+                            ..
+                        },
+                        Some(hub),
+                    ) => Some(ReplicatedHostConfig {
+                        node_id: *node_id,
+                        voters: voters.clone(),
+                        durability: durability.clone(),
+                        policy: if *quorum_guard {
+                            QuorumPolicy::strict()
+                        } else {
+                            QuorumPolicy::default()
+                        },
+                        peer_hub: Arc::clone(hub),
+                    }),
+                    _ => None,
+                };
+                let require_tls = ctx.pg_tls.is_some() && spec.pg_tls_mode == PgTlsMode::Require;
+                Some(GroupHost::start(GroupHostConfig {
+                    data_dir: spec.data_dir.clone(),
+                    databases,
+                    budget: Arc::clone(&budget),
+                    session_limit,
+                    require_tls,
+                    deadline: spec.deadline,
+                    replicated,
+                })?)
+            }
+            None => None,
+        };
+
         // Publish our PID into `daemon.lock` as the last fallible transition so any earlier
         // startup refusal leaves pre-existing `daemon.lock` bytes completely untouched.
         startup_cleanup.write_pid()?;
@@ -4460,6 +4517,7 @@ impl<S> Daemon<S> {
             pg_db_path,
             peer_runtime,
             runtime: Some(runtime),
+            pg_host,
             peer_hub,
             _daemon_lock: daemon_lock,
         })
@@ -4595,6 +4653,15 @@ impl<S> Daemon<S> {
                 .max(drain_until);
             let _ = pg_replica.transfer_any(transfer_until);
         }
+        if let Some(pg_dbs) = self.ctx.pg_databases() {
+            let transfer_until = Instant::now()
+                .checked_add(self.ctx.deadline)
+                .unwrap_or_else(Instant::now)
+                .max(drain_until);
+            for (_group, rep) in pg_dbs.open_user_replicas() {
+                let _ = rep.transfer_any(transfer_until);
+            }
+        }
         let unsettled = self.settle_replicas();
         self.teardown();
         if unsettled.is_empty() {
@@ -4611,7 +4678,7 @@ impl<S> Daemon<S> {
         let until = Instant::now()
             .checked_add(self.ctx.deadline)
             .unwrap_or_else(Instant::now);
-        let replicas = self.ctx.replicas().unwrap_or_default();
+        let replicas = self.ctx.all_replicas_for_shutdown();
         let named = |db| std::thread::Builder::new().name(format!("amphora-settle-{db}"));
         settle_apart(&replicas, until, named, ReplicaHandle::settle)
             .into_iter()
@@ -4625,6 +4692,9 @@ impl<S> Daemon<S> {
 
     fn teardown(&mut self) {
         self.ctx.lifecycle.begin_shutdown();
+        if let Some(mut host) = self.pg_host.take() {
+            host.stop_and_join();
+        }
         if let Some(hub) = self.peer_hub.take() {
             hub.close_and_join();
         }

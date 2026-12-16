@@ -6,7 +6,7 @@
 //! leader [`NodeId`], its lifecycle [`DatabaseState`], and an Option-B-ready [`RangeMap`] (empty
 //! in Option A, meaning every table resides at `home`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use amphora_pg_catalog::data::type_oid;
@@ -58,6 +58,24 @@ pub const ACLITEM_ARRAY_OID: u32 = 1034;
 
 /// `SQLSTATE 57P03` (`cannot_connect_now`, `REL_19_0 src/backend/utils/errcodes.txt`).
 pub const CANNOT_CONNECT_NOW: SqlState = SqlState::new("57P03");
+
+/// `SQLSTATE 57P01` (`admin_shutdown`, `REL_19_0 src/backend/utils/errcodes.txt`).
+pub const ADMIN_SHUTDOWN: SqlState = SqlState::new("57P01");
+
+/// `SQLSTATE 25001` (`active_sql_transaction`, `REL_19_0 src/backend/utils/errcodes.txt`).
+pub const ACTIVE_SQL_TRANSACTION: SqlState = SqlState::new("25001");
+
+/// `SQLSTATE 42P04` (`duplicate_database`, `REL_19_0 src/backend/utils/errcodes.txt`).
+pub const DUPLICATE_DATABASE: SqlState = SqlState::new("42P04");
+
+/// `SQLSTATE 55006` (`object_in_use`, `REL_19_0 src/backend/utils/errcodes.txt`).
+pub const OBJECT_IN_USE: SqlState = SqlState::new("55006");
+
+/// `SQLSTATE 53400` (`configuration_limit_exceeded`, `REL_19_0 src/backend/utils/errcodes.txt`).
+pub const CONFIGURATION_LIMIT_EXCEEDED: SqlState = SqlState::new("53400");
+
+/// First allocatable non-control Raft group ID (`CONTROL_GROUP_ID` is `1`, never reused; `R48 §4.1`).
+pub const FIRST_USER_GROUP_ID: u64 = 2;
 
 /// Column definition of `pg_catalog.pg_database` (`FormData_pg_database`,
 /// `REL_19_0 src/include/catalog/pg_database.h:31-90`).
@@ -338,23 +356,114 @@ impl LoginRefusal {
     }
 }
 
+/// Per-member report recorded in [`PgCatalog::drop_reports`] while a database is `Dropping`
+/// (`R48 §4.3`, `no-implicit-states`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DropMemberReport {
+    /// Zero live sessions on this member while `force == false` (new logins blocked `57P03`).
+    Clear,
+    /// At least one live session was open on this member while `force == false`.
+    InUse { sessions: usize },
+    /// Replica closed, detached from `MuxPeerHub`, and files + WAL group removed on this member.
+    Removed,
+}
+
+/// Typed refusal from a pure [`PgCatalog`] mutation (`R48 §4.3`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CatalogError {
+    /// `42P04` (`duplicate_database`): database already exists.
+    DuplicateDatabase { name: String },
+    /// `3D000` (`invalid_catalog_name`): database does not exist.
+    DoesNotExist { name: String },
+    /// `55006` (`object_in_use`): built-in `postgres`, current session DB, busy transition, or
+    /// active sessions without `WITH (FORCE)`.
+    ObjectInUse { message: String },
+    /// `53400` (`configuration_limit_exceeded`): shared Raft log group capacity reached.
+    TooManyGroups { name: String, limit: usize },
+    /// `42939` (`reserved_name`): empty or reserved `__amphora_*` database name.
+    ReservedName { name: String },
+    /// `XX000`: monotonic ID allocator overflow.
+    Overflow { what: &'static str },
+}
+
+impl CatalogError {
+    /// Converts this catalog refusal into its exact PostgreSQL 19 `ErrorResponse`.
+    #[must_use]
+    pub fn to_pg_error(&self) -> PgError {
+        match self {
+            Self::DuplicateDatabase { name } => PgError::error(
+                DUPLICATE_DATABASE,
+                format!("database \"{name}\" already exists"),
+            ),
+            Self::DoesNotExist { name } => PgError::error(
+                SqlState::INVALID_CATALOG_NAME,
+                format!("database \"{name}\" does not exist"),
+            ),
+            Self::ObjectInUse { message } => PgError::error(OBJECT_IN_USE, message.clone()),
+            Self::TooManyGroups { name, limit } => PgError::error(
+                CONFIGURATION_LIMIT_EXCEEDED,
+                format!(
+                    "cannot create database \"{name}\": shared replication log group capacity ({limit}) reached"
+                ),
+            ),
+            Self::ReservedName { name } => PgError::error(
+                SqlState::new("42939"),
+                format!("unacceptable database name \"{name}\""),
+            ),
+            Self::Overflow { what } => PgError::error(
+                SqlState::INTERNAL_ERROR,
+                format!("database catalog {what} allocator overflow"),
+            ),
+        }
+    }
+}
+
+/// Outcome of [`PgCatalog::begin_drop`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DropStart {
+    /// `DROP DATABASE IF EXISTS` matched no database: emit a NOTICE and complete cleanly.
+    MissingNotice { name: String },
+    /// Transitioned `Ready -> Dropping { op, force }`.
+    Started {
+        next: PgCatalog,
+        row: Arc<DatabaseRow>,
+        op: u64,
+    },
+}
+
 /// Immutable snapshot of all PostgreSQL databases committed by the control group (`R48 §4.2`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgCatalog {
     pub epoch: u64,
+    /// Next Raft group ID to allocate (starts at `2`, monotonic, NEVER reused; `R48 §4.1`).
+    pub next_group_id: u64,
+    /// Next PostgreSQL database OID to allocate (starts at `FIRST_NORMAL_OBJECT_ID`).
+    pub next_db_oid: u32,
+    /// Next lifecycle operation ID for `Creating { op }` / `Dropping { op, .. }`.
+    pub next_op: u64,
     pub databases: BTreeMap<String, Arc<DatabaseRow>>,
+    /// Per-op member reports for currently `Dropping` databases (removed when drop ends/aborts).
+    pub drop_reports: BTreeMap<u64, BTreeMap<NodeId, DropMemberReport>>,
 }
 
 #[derive(Serialize)]
 struct PgCatalogWireRef<'a> {
     epoch: u64,
+    next_group_id: u64,
+    next_db_oid: u32,
+    next_op: u64,
     databases: BTreeMap<&'a str, &'a DatabaseRow>,
+    drop_reports: &'a BTreeMap<u64, BTreeMap<NodeId, DropMemberReport>>,
 }
 
 #[derive(Deserialize)]
 struct PgCatalogWireOwned {
     epoch: u64,
+    next_group_id: u64,
+    next_db_oid: u32,
+    next_op: u64,
     databases: BTreeMap<String, DatabaseRow>,
+    drop_reports: BTreeMap<u64, BTreeMap<NodeId, DropMemberReport>>,
 }
 
 impl Serialize for PgCatalog {
@@ -366,7 +475,11 @@ impl Serialize for PgCatalog {
             .collect();
         PgCatalogWireRef {
             epoch: self.epoch,
+            next_group_id: self.next_group_id,
+            next_db_oid: self.next_db_oid,
+            next_op: self.next_op,
             databases,
+            drop_reports: &self.drop_reports,
         }
         .serialize(serializer)
     }
@@ -382,7 +495,11 @@ impl<'de> Deserialize<'de> for PgCatalog {
             .collect();
         Ok(Self {
             epoch: wire.epoch,
+            next_group_id: wire.next_group_id,
+            next_db_oid: wire.next_db_oid,
+            next_op: wire.next_op,
             databases,
+            drop_reports: wire.drop_reports,
         })
     }
 }
@@ -399,8 +516,313 @@ impl PgCatalog {
         );
         Self {
             epoch: 0,
+            next_group_id: FIRST_USER_GROUP_ID,
+            next_db_oid: amphora_pg_catalog::FIRST_NORMAL_OBJECT_ID,
+            next_op: 1,
             databases,
+            drop_reports: BTreeMap::new(),
         }
+    }
+
+    /// Number of distinct Raft groups referenced by live databases (`>= 1` for `postgres`).
+    #[must_use]
+    pub fn group_count(&self) -> usize {
+        let mut groups = BTreeSet::new();
+        for row in self.databases.values() {
+            groups.insert(row.home);
+        }
+        groups.len()
+    }
+
+    /// Looks up a database row by its home [`GroupId`].
+    #[must_use]
+    pub fn row_by_group(&self, group: GroupId) -> Option<&Arc<DatabaseRow>> {
+        self.databases.values().find(|row| row.home == group)
+    }
+
+    /// Whether `node` has already recorded `report` for `Dropping { op, .. }`.
+    #[must_use]
+    pub fn has_drop_report(&self, op: u64, node: NodeId, report: DropMemberReport) -> bool {
+        self.drop_reports
+            .get(&op)
+            .and_then(|map| map.get(&node))
+            .is_some_and(|recorded| *recorded == report)
+    }
+
+    /// Pure transition: `[*] -> Creating { op }` allocating monotonic, never-reused `GroupId` and
+    /// OID while enforcing duplicate (`42P04`), reserved-name (`42939`), and shared-log group
+    /// capacity (`53400`) contracts (`R48 §4.3`).
+    pub fn begin_create(
+        &self,
+        name: &str,
+        owner: &str,
+        lead: NodeId,
+        max_groups: Option<usize>,
+    ) -> Result<(Self, Arc<DatabaseRow>), CatalogError> {
+        if name.is_empty() || name.starts_with("__amphora_") {
+            return Err(CatalogError::ReservedName {
+                name: name.to_owned(),
+            });
+        }
+        if self.databases.contains_key(name) {
+            return Err(CatalogError::DuplicateDatabase {
+                name: name.to_owned(),
+            });
+        }
+        if let Some(limit) = max_groups
+            && self.group_count() >= limit
+        {
+            return Err(CatalogError::TooManyGroups {
+                name: name.to_owned(),
+                limit,
+            });
+        }
+        let epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or(CatalogError::Overflow { what: "epoch" })?;
+        let next_group_id = self
+            .next_group_id
+            .checked_add(1)
+            .ok_or(CatalogError::Overflow { what: "group_id" })?;
+        let next_db_oid = self
+            .next_db_oid
+            .checked_add(1)
+            .ok_or(CatalogError::Overflow { what: "db_oid" })?;
+        let next_op = self
+            .next_op
+            .checked_add(1)
+            .ok_or(CatalogError::Overflow { what: "op" })?;
+        let row = Arc::new(DatabaseRow {
+            oid: self.next_db_oid,
+            name: name.to_owned(),
+            owner: owner.to_owned(),
+            state: DatabaseState::Creating { op: self.next_op },
+            home: GroupId(self.next_group_id),
+            lead,
+            ranges: RangeMap::default(),
+        });
+        let mut next = self.clone();
+        next.epoch = epoch;
+        next.next_group_id = next_group_id;
+        next.next_db_oid = next_db_oid;
+        next.next_op = next_op;
+        next.databases.insert(name.to_owned(), Arc::clone(&row));
+        Ok((next, row))
+    }
+
+    /// Pure idempotent transition: `Creating { op } -> Ready` once the new group has elected and
+    /// committed its first entry (`R48 §4.3`). Returns `None` if already `Ready` or superseded.
+    #[must_use]
+    pub fn finish_create(&self, name: &str, op: u64) -> Option<Self> {
+        let row = self.databases.get(name)?;
+        if row.state != (DatabaseState::Creating { op }) {
+            return None;
+        }
+        let epoch = self.epoch.checked_add(1)?;
+        let mut updated = (**row).clone();
+        updated.state = DatabaseState::Ready;
+        let mut next = self.clone();
+        next.epoch = epoch;
+        next.databases.insert(name.to_owned(), Arc::new(updated));
+        Some(next)
+    }
+
+    /// Pure transition: `Ready -> Dropping { op, force }` enforcing `55006` (built-in `postgres`,
+    /// session's current DB, or non-`Ready` DB) and `3D000` / `IF EXISTS` notice (`R48 §4.3`).
+    pub fn begin_drop(
+        &self,
+        name: &str,
+        session_db: &str,
+        missing_ok: bool,
+        force: bool,
+    ) -> Result<DropStart, CatalogError> {
+        if name == POSTGRES_DB_NAME {
+            return Err(CatalogError::ObjectInUse {
+                message: format!("cannot drop the built-in \"{POSTGRES_DB_NAME}\" database"),
+            });
+        }
+        if name == session_db {
+            return Err(CatalogError::ObjectInUse {
+                message: "cannot drop the currently open database".to_owned(),
+            });
+        }
+        let Some(row) = self.databases.get(name) else {
+            return if missing_ok {
+                Ok(DropStart::MissingNotice {
+                    name: name.to_owned(),
+                })
+            } else {
+                Err(CatalogError::DoesNotExist {
+                    name: name.to_owned(),
+                })
+            };
+        };
+        match row.state {
+            DatabaseState::Ready => {}
+            DatabaseState::Creating { .. } | DatabaseState::Dropping { .. } => {
+                return Err(CatalogError::ObjectInUse {
+                    message: format!("database \"{name}\" is being accessed by other users"),
+                });
+            }
+        }
+        let epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or(CatalogError::Overflow { what: "epoch" })?;
+        let next_op = self
+            .next_op
+            .checked_add(1)
+            .ok_or(CatalogError::Overflow { what: "op" })?;
+        let op = self.next_op;
+        let mut updated = (**row).clone();
+        updated.state = DatabaseState::Dropping { op, force };
+        let updated = Arc::new(updated);
+        let mut next = self.clone();
+        next.epoch = epoch;
+        next.next_op = next_op;
+        next.databases.insert(name.to_owned(), Arc::clone(&updated));
+        next.drop_reports.insert(op, BTreeMap::new());
+        Ok(DropStart::Started {
+            next,
+            row: updated,
+            op,
+        })
+    }
+
+    /// Records one member's [`DropMemberReport`] for `Dropping { op, .. }` and immediately advances
+    /// the drop state machine whenever quorum + all currently live voters agree (`R48 §4.3`):
+    /// - `InUse` while `force == false` -> reverts row to `Ready` (`55006`) and clears `op` reports;
+    /// - All `live_voters` (`>= quorum`) reported `Clear` while `force == false` -> promotes to
+    ///   `Dropping { op, force: true }` (drop confirmed; members now close & remove files/WAL);
+    /// - All `live_voters` (`>= quorum`) reported `Removed` while `force == true` -> deletes row
+    ///   (`Dropping -> [*]`) and clears `op` reports (never reusing `GroupId`!).
+    #[must_use]
+    pub fn record_drop_report(
+        &self,
+        name: &str,
+        op: u64,
+        node: NodeId,
+        report: DropMemberReport,
+        live_voters: &[NodeId],
+        quorum: usize,
+    ) -> Option<Self> {
+        let row = self.databases.get(name)?;
+        let DatabaseState::Dropping { op: row_op, force } = row.state else {
+            return None;
+        };
+        if row_op != op {
+            return None;
+        }
+        let mut next = self.clone();
+        let mut changed = false;
+        match (force, report) {
+            (false, DropMemberReport::InUse { .. }) => {
+                let mut reverted = (**row).clone();
+                reverted.state = DatabaseState::Ready;
+                next.databases.insert(name.to_owned(), Arc::new(reverted));
+                next.drop_reports.remove(&op);
+                next.epoch = next.epoch.checked_add(1)?;
+                return Some(next);
+            }
+            (false, DropMemberReport::Clear) => {
+                let entry = next.drop_reports.entry(op).or_default();
+                if entry.get(&node) != Some(&DropMemberReport::Clear) {
+                    entry.insert(node, DropMemberReport::Clear);
+                    changed = true;
+                }
+            }
+            (true, DropMemberReport::Removed) => {
+                let entry = next.drop_reports.entry(op).or_default();
+                if entry.get(&node) != Some(&DropMemberReport::Removed) {
+                    entry.insert(node, DropMemberReport::Removed);
+                    changed = true;
+                }
+            }
+            // Stale report for an earlier/later stage: ignore cleanly.
+            (false, DropMemberReport::Removed)
+            | (true, DropMemberReport::Clear | DropMemberReport::InUse { .. }) => return None,
+        }
+        if next.try_advance_drop_in_place(name, op, force, live_voters, quorum) {
+            changed = true;
+        }
+        if !changed {
+            return None;
+        }
+        next.epoch = next.epoch.checked_add(1)?;
+        Some(next)
+    }
+
+    /// Re-evaluates every in-flight `Dropping` database against an updated `live_voters` set
+    /// (called by Group 1's leader when a peer disconnects so a downed member never stalls `DROP`).
+    #[must_use]
+    pub fn advance_drops_for_live_voters(
+        &self,
+        live_voters: &[NodeId],
+        quorum: usize,
+    ) -> Option<Self> {
+        let dropping: Vec<(String, u64, bool)> = self
+            .databases
+            .iter()
+            .filter_map(|(name, row)| match row.state {
+                DatabaseState::Dropping { op, force } => Some((name.clone(), op, force)),
+                DatabaseState::Creating { .. } | DatabaseState::Ready => None,
+            })
+            .collect();
+        if dropping.is_empty() {
+            return None;
+        }
+        let mut next = self.clone();
+        let mut changed = false;
+        for (name, op, force) in dropping {
+            if next.try_advance_drop_in_place(&name, op, force, live_voters, quorum) {
+                changed = true;
+            }
+        }
+        if !changed {
+            return None;
+        }
+        next.epoch = next.epoch.checked_add(1)?;
+        Some(next)
+    }
+
+    fn try_advance_drop_in_place(
+        &mut self,
+        name: &str,
+        op: u64,
+        force: bool,
+        live_voters: &[NodeId],
+        quorum: usize,
+    ) -> bool {
+        if live_voters.len() < quorum || quorum == 0 {
+            return false;
+        }
+        let expected = if force {
+            DropMemberReport::Removed
+        } else {
+            DropMemberReport::Clear
+        };
+        let all_reported = self.drop_reports.get(&op).is_some_and(|reports| {
+            live_voters
+                .iter()
+                .all(|voter| reports.get(voter) == Some(&expected))
+        });
+        if !all_reported {
+            return false;
+        }
+        if !force {
+            let Some(row) = self.databases.get(name) else {
+                return false;
+            };
+            let mut promoted = (**row).clone();
+            promoted.state = DatabaseState::Dropping { op, force: true };
+            self.databases.insert(name.to_owned(), Arc::new(promoted));
+            self.drop_reports.insert(op, BTreeMap::new());
+        } else {
+            self.databases.remove(name);
+            self.drop_reports.remove(&op);
+        }
+        true
     }
 
     /// Resolves a client startup `(database, user)` pair (`R48 §4.2`):
@@ -2042,5 +2464,122 @@ mod tests {
         assert_eq!(decoded, catalog);
         assert!(decoded.databases["postgres"].ranges.is_empty());
         assert!(!decoded.databases["shop"].ranges.is_empty());
+    }
+
+    #[test]
+    fn w48a_3_catalog_lifecycle_transitions_and_monotonic_group_ids() {
+        let c0 = PgCatalog::initial(NodeId(1));
+        assert_eq!(c0.group_count(), 1);
+        assert_eq!(c0.next_group_id, FIRST_USER_GROUP_ID);
+
+        // Create `app` -> allocates GroupId(2) in Creating state.
+        let (c1, app) = c0
+            .begin_create("app", "alice", NodeId(1), Some(41))
+            .unwrap();
+        assert_eq!(app.home, GroupId(2));
+        assert_eq!(app.state, DatabaseState::Creating { op: 1 });
+        assert_eq!(c1.next_group_id, 3);
+        assert_eq!(c1.group_count(), 2);
+
+        // Duplicate name -> 42P04.
+        let dup = c1
+            .begin_create("app", "alice", NodeId(1), Some(41))
+            .unwrap_err();
+        assert_eq!(dup.to_pg_error().code, DUPLICATE_DATABASE);
+
+        // Capacity limit reached -> 53400.
+        let full = c1
+            .begin_create("cap", "alice", NodeId(1), Some(2))
+            .unwrap_err();
+        assert_eq!(full.to_pg_error().code, CONFIGURATION_LIMIT_EXCEEDED);
+
+        // Finish create -> Ready (and idempotent on repeat).
+        let c2 = c1.finish_create("app", 1).unwrap();
+        assert_eq!(c2.databases["app"].state, DatabaseState::Ready);
+        assert!(c2.finish_create("app", 1).is_none());
+
+        // Drop guards: postgres, current session DB -> 55006; missing -> 3D000 or IF EXISTS notice.
+        assert_eq!(
+            c2.begin_drop("postgres", "postgres", false, false)
+                .unwrap_err()
+                .to_pg_error()
+                .code,
+            OBJECT_IN_USE
+        );
+        assert_eq!(
+            c2.begin_drop("app", "app", false, false)
+                .unwrap_err()
+                .to_pg_error()
+                .code,
+            OBJECT_IN_USE
+        );
+        assert_eq!(
+            c2.begin_drop("missing", "postgres", false, false)
+                .unwrap_err()
+                .to_pg_error()
+                .code,
+            SqlState::INVALID_CATALOG_NAME
+        );
+        assert_eq!(
+            c2.begin_drop("missing", "postgres", true, false).unwrap(),
+            DropStart::MissingNotice {
+                name: "missing".to_owned()
+            }
+        );
+
+        // Non-FORCE drop aborted by active session on node 2 -> reverts to Ready without deleting.
+        let DropStart::Started { next: c3, op, .. } =
+            c2.begin_drop("app", "postgres", false, false).unwrap()
+        else {
+            panic!("expected drop start");
+        };
+        let voters = [NodeId(1), NodeId(2), NodeId(3)];
+        let c3a = c3
+            .record_drop_report("app", op, NodeId(1), DropMemberReport::Clear, &voters, 2)
+            .unwrap();
+        let c3b = c3a
+            .record_drop_report(
+                "app",
+                op,
+                NodeId(2),
+                DropMemberReport::InUse { sessions: 1 },
+                &voters,
+                2,
+            )
+            .unwrap();
+        assert_eq!(c3b.databases["app"].state, DatabaseState::Ready);
+        assert!(c3b.drop_reports.is_empty());
+
+        // Drop succeeds with node 3 down (live voters [1, 2], quorum 2).
+        let DropStart::Started { next: c4, op, .. } =
+            c3b.begin_drop("app", "postgres", false, false).unwrap()
+        else {
+            panic!("expected drop start");
+        };
+        let live = [NodeId(1), NodeId(2)];
+        let c4a = c4
+            .record_drop_report("app", op, NodeId(1), DropMemberReport::Clear, &live, 2)
+            .unwrap();
+        let c4b = c4a
+            .record_drop_report("app", op, NodeId(2), DropMemberReport::Clear, &live, 2)
+            .unwrap();
+        assert_eq!(
+            c4b.databases["app"].state,
+            DatabaseState::Dropping { op, force: true }
+        );
+        let c4c = c4b
+            .record_drop_report("app", op, NodeId(1), DropMemberReport::Removed, &live, 2)
+            .unwrap();
+        let c4d = c4c
+            .record_drop_report("app", op, NodeId(2), DropMemberReport::Removed, &live, 2)
+            .unwrap();
+        assert!(!c4d.databases.contains_key("app"));
+        assert!(c4d.drop_reports.is_empty());
+
+        // Recreating `app` NEVER reuses GroupId(2) -> allocates GroupId(3)!
+        let (c5, app2) = c4d.begin_create("app", "bob", NodeId(1), Some(41)).unwrap();
+        assert_eq!(app2.home, GroupId(3));
+        assert_ne!(app2.oid, app.oid);
+        assert_eq!(c5.next_group_id, 4);
     }
 }

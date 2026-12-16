@@ -8,13 +8,17 @@
 //! open replicas release their group handles).
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
 
 use crate::database::replicated::SharedPgLog;
 use crate::postgres::catalog::{CANNOT_CONNECT_NOW, DatabaseRow, PgCatalog};
+use crate::postgres::host::{DatabaseOpDone, run_create_database, run_drop_database};
 use crate::postgres::runtime::{PgRuntime, ReplicatedPgOpen};
-use crate::postgres::wire::PgError;
+use crate::postgres::wire::{PgError, SqlState};
+use crate::replication::ReplicaHandle;
 use crate::reshard::{GroupId, NodeId};
 
 /// One hosted PostgreSQL database on this node: its catalog row, its home [`PgRuntime`], and an
@@ -23,6 +27,9 @@ pub struct PgDatabase {
     pub row: Arc<DatabaseRow>,
     pub home: PgRuntime,
     sessions: AtomicUsize,
+    /// Set when `DROP DATABASE ... WITH (FORCE)` or isolated group failure retires this runtime so
+    /// already-bound sessions immediately terminate cleanly (`57P01` / `57P03`).
+    evicted: AtomicBool,
 }
 
 impl PgDatabase {
@@ -33,7 +40,19 @@ impl PgDatabase {
             row,
             home,
             sessions: AtomicUsize::new(0),
+            evicted: AtomicBool::new(false),
         })
+    }
+
+    /// Marks this database handle evicted so active sessions fail closed on their next statement.
+    pub fn evict(&self) {
+        self.evicted.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` once this database was force-dropped or evicted due to an isolated failure.
+    #[must_use]
+    pub fn is_evicted(&self) -> bool {
+        self.evicted.load(Ordering::Acquire)
     }
 
     /// The catalog row describing this database.
@@ -113,6 +132,58 @@ impl Drop for DatabaseTarget {
     }
 }
 
+struct DatabaseOpSlot {
+    result: Option<Result<DatabaseOpDone, PgError>>,
+    waker: Option<Waker>,
+}
+
+/// Non-blocking async waiter for an off-shard `CREATE DATABASE` or `DROP DATABASE` operation
+/// (`event-driven`: wakes the session's `Waker` on completion without blocking any `hyper-rt` shard).
+pub(crate) struct DatabaseOpWaiter {
+    slot: Arc<Mutex<DatabaseOpSlot>>,
+}
+
+impl DatabaseOpWaiter {
+    fn spawn(
+        work: impl FnOnce() -> Result<DatabaseOpDone, PgError> + Send + 'static,
+    ) -> Result<Self, PgError> {
+        let slot = Arc::new(Mutex::new(DatabaseOpSlot {
+            result: None,
+            waker: None,
+        }));
+        let worker_slot = Arc::clone(&slot);
+        std::thread::Builder::new()
+            .name("amphora.pg-db-op".into())
+            .spawn(move || {
+                let res = work();
+                let waker = {
+                    let mut guard = worker_slot.lock().unwrap_or_else(PoisonError::into_inner);
+                    guard.result = Some(res);
+                    guard.waker.take()
+                };
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+            })
+            .map_err(|err| {
+                PgError::error(
+                    SqlState::INTERNAL_ERROR,
+                    format!("spawning database operation worker: {err}"),
+                )
+            })?;
+        Ok(Self { slot })
+    }
+
+    pub(crate) fn poll(&self, cx: &mut Context<'_>) -> Poll<Result<DatabaseOpDone, PgError>> {
+        let mut guard = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(res) = guard.result.take() {
+            return Poll::Ready(res);
+        }
+        guard.waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
 /// Node-wide PostgreSQL database registry (`R48 §4.2`): one unified path for standalone and
 /// replicated modes across TCP, UDS, and `--pg-shm`.
 pub struct PgDatabases {
@@ -120,8 +191,20 @@ pub struct PgDatabases {
     control: Arc<PgDatabase>,
     /// Latest committed catalog snapshot (read once per login and on `pg_database` queries).
     catalog: RwLock<Arc<PgCatalog>>,
+    /// Event-driven change notification for waiters on `catalog` or `open` state (`CREATE`/`DROP`).
+    catalog_changed: (Mutex<u64>, Condvar),
     /// All databases open on this node, indexed by home [`GroupId`].
     open: RwLock<BTreeMap<GroupId, Arc<PgDatabase>>>,
+    /// Serializes standalone `__amphora_pg_databases` commits.
+    standalone_catalog_lock: Mutex<()>,
+    /// Default preferred leader stored on newly created rows (`W48A-4` overrides via rebalance).
+    default_lead: NodeId,
+    /// Local node identity (`NodeId(1)` in standalone mode).
+    node_id: NodeId,
+    /// Deadline used for control-group consensus & lifecycle waits.
+    deadline: Duration,
+    /// Event-driven wake bell into the dedicated [`crate::postgres::host::GroupHost`] thread.
+    host_wake: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Shared multi-group `postgres-raft.log` in replicated mode (`None` in standalone mode).
     /// Declared last so `control` and `open` release their group handles before the log closes.
     shared_log: Option<SharedPgLog>,
@@ -131,23 +214,14 @@ impl PgDatabases {
     /// Creates a standalone registry holding only the `postgres` control database.
     #[must_use]
     pub fn standalone(runtime: PgRuntime) -> Arc<Self> {
-        Self::new_inner(NodeId(1), runtime, None)
-    }
-
-    /// Creates a replicated registry holding the `postgres` control database (`GroupId(1)`) and
-    /// owning the node's shared multi-group `postgres-raft.log`.
-    #[must_use]
-    pub(crate) fn replicated(
-        lead: NodeId,
-        runtime: PgRuntime,
-        shared_log: SharedPgLog,
-    ) -> Arc<Self> {
-        Self::new_inner(lead, runtime, Some(shared_log))
+        Self::new_inner(NodeId(1), NodeId(1), Duration::from_secs(30), runtime, None)
     }
 
     /// Opens the replicated `postgres` control database (`GroupId(1)`) on the node's shared
     /// multi-group `postgres-raft.log` and wraps both in [`PgDatabases`].
     pub(crate) fn open_replicated(open: ReplicatedPgOpen<'_>) -> anyhow::Result<Arc<Self>> {
+        let node_id = NodeId(open.config.node_id);
+        let deadline = open.deadline;
         let lead = NodeId(
             open.config
                 .voters
@@ -156,10 +230,22 @@ impl PgDatabases {
                 .unwrap_or(open.config.node_id),
         );
         let (runtime, shared_log) = PgRuntime::open_replicated(open)?;
-        Ok(Self::replicated(lead, runtime, shared_log))
+        Ok(Self::new_inner(
+            lead,
+            node_id,
+            deadline,
+            runtime,
+            Some(shared_log),
+        ))
     }
 
-    fn new_inner(lead: NodeId, runtime: PgRuntime, shared_log: Option<SharedPgLog>) -> Arc<Self> {
+    fn new_inner(
+        lead: NodeId,
+        node_id: NodeId,
+        deadline: Duration,
+        runtime: PgRuntime,
+        shared_log: Option<SharedPgLog>,
+    ) -> Arc<Self> {
         let catalog = Arc::new(PgCatalog::initial(lead));
         let control_row = catalog
             .databases
@@ -173,7 +259,13 @@ impl PgDatabases {
         Arc::new(Self {
             control,
             catalog: RwLock::new(catalog),
+            catalog_changed: (Mutex::new(0), Condvar::new()),
             open: RwLock::new(open),
+            standalone_catalog_lock: Mutex::new(()),
+            default_lead: lead,
+            node_id,
+            deadline,
+            host_wake: RwLock::new(None),
             shared_log,
         })
     }
@@ -184,24 +276,249 @@ impl PgDatabases {
         &self.control
     }
 
+    /// Default preferred leader node ID for new databases.
+    #[must_use]
+    pub(crate) fn default_lead(&self) -> NodeId {
+        self.default_lead
+    }
+
+    /// Local node ID (`NodeId(1)` in standalone mode).
+    #[must_use]
+    pub(crate) fn node_id(&self) -> NodeId {
+        self.node_id
+    }
+
+    /// Shared multi-group `postgres-raft.log` in replicated mode (`None` in standalone mode).
+    #[must_use]
+    pub(crate) fn shared_log(&self) -> Option<&SharedPgLog> {
+        self.shared_log.as_ref()
+    }
+
+    /// All group IDs persisted in the shared `postgres-raft.log` (empty in standalone mode).
+    pub fn shared_log_groups(&self) -> Result<Vec<GroupId>, amphora_api::Refusal> {
+        match &self.shared_log {
+            Some(log) => log.groups(),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Serializes standalone `__amphora_pg_databases` transactions.
+    pub(crate) fn lock_standalone_catalog(&self) -> MutexGuard<'_, ()> {
+        self.standalone_catalog_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Attaches the dedicated `GroupHost` event-driven wakeup callback.
+    pub(crate) fn set_host_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .host_wake
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(wake);
+    }
+
+    /// Clears the `GroupHost` wakeup callback on shutdown.
+    pub(crate) fn clear_host_wake(&self) {
+        *self
+            .host_wake
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Whether a live [`crate::postgres::host::GroupHost`] is attached to this registry.
+    #[must_use]
+    pub(crate) fn has_host(&self) -> bool {
+        self.host_wake
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// Rings `GroupHost` event-driven (`ZERO` polling).
+    pub(crate) fn wake_host(&self) {
+        let cb = self
+            .host_wake
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+
+    fn notify_catalog_waiters(&self) {
+        let (lock, cv) = &self.catalog_changed;
+        let mut seq = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        *seq = seq.wrapping_add(1);
+        cv.notify_all();
+    }
+
+    /// Event-driven wait on [`PgCatalog`] and open-group updates bounded strictly by `until`.
+    pub(crate) fn wait_catalog_until<T>(
+        &self,
+        until: Instant,
+        mut check: impl FnMut(&PgCatalog) -> Option<Result<T, PgError>>,
+    ) -> Result<T, PgError> {
+        let (lock, cv) = &self.catalog_changed;
+        let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            let snap = self.catalog();
+            if let Some(done) = check(&snap) {
+                return done;
+            }
+            let now = Instant::now();
+            let Some(remaining) = until.checked_duration_since(now) else {
+                return Err(PgError::error(
+                    SqlState::new("57014"),
+                    "timed out waiting for database lifecycle transition",
+                ));
+            };
+            if remaining.is_zero() {
+                return Err(PgError::error(
+                    SqlState::new("57014"),
+                    "timed out waiting for database lifecycle transition",
+                ));
+            }
+            let (next_guard, _) = cv
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            guard = next_guard;
+        }
+    }
+
     /// Returns an immutable snapshot of the current [`PgCatalog`].
     #[must_use]
     pub fn catalog(&self) -> Arc<PgCatalog> {
         Arc::clone(&self.catalog.read().unwrap_or_else(PoisonError::into_inner))
     }
 
-    /// Replaces the live [`PgCatalog`] snapshot (used by control-group catalog apply in `W48A-3`
-    /// and tests).
+    /// Replaces the live [`PgCatalog`] snapshot and notifies any waiting `CREATE`/`DROP` sessions.
     pub fn set_catalog(&self, catalog: Arc<PgCatalog>) {
         *self.catalog.write().unwrap_or_else(PoisonError::into_inner) = catalog;
+        self.notify_catalog_waiters();
     }
 
-    /// Registers an opened database group on this node (used by group host in `W48A-3` and tests).
+    /// Registers an opened database group on this node and notifies waiters.
     pub fn register_open(&self, db: Arc<PgDatabase>) {
         self.open
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(db.row.home, db);
+        self.notify_catalog_waiters();
+    }
+
+    /// Removes `group` from the live open map (never removes the control group).
+    pub fn unregister_open(&self, group: GroupId) {
+        if group == self.control.row.home {
+            return;
+        }
+        self.open
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&group);
+        self.notify_catalog_waiters();
+    }
+
+    /// Marks non-control `group` unavailable (`57P03` on new logins, `57P01` on existing sessions)
+    /// without affecting the control database or any other hosted database (`R48 §4.2`).
+    pub fn mark_group_unavailable(&self, group: GroupId) {
+        if group == self.control.row.home {
+            return;
+        }
+        let removed = self
+            .open
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&group);
+        if let Some(db) = removed {
+            db.evict();
+        }
+        self.notify_catalog_waiters();
+    }
+
+    /// Returns `true` when `group` is currently open on this node.
+    #[must_use]
+    pub fn is_group_open(&self, group: GroupId) -> bool {
+        if group == self.control.row.home {
+            return true;
+        }
+        self.open
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&group)
+    }
+
+    /// Returns the open [`PgDatabase`] handle for `group` when currently hosted on this node.
+    #[must_use]
+    pub fn open_database(&self, group: GroupId) -> Option<Arc<PgDatabase>> {
+        if group == self.control.row.home {
+            return Some(Arc::clone(&self.control));
+        }
+        self.open
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&group)
+            .cloned()
+    }
+
+    /// All open non-control database Raft replica handles (`GroupId(2+)`) for graceful shutdown
+    /// settling (`Daemon::shutdown`).
+    #[must_use]
+    pub(crate) fn open_user_replicas(&self) -> Vec<(GroupId, ReplicaHandle)> {
+        self.open
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter_map(|(&group, db)| {
+                if group == self.control.row.home {
+                    None
+                } else {
+                    db.home().replica.clone().map(|rep| (group, rep))
+                }
+            })
+            .collect()
+    }
+
+    /// Spawns a non-blocking `CREATE DATABASE` operation running off the `hyper-rt` shard.
+    pub(crate) fn start_create_database(
+        self: &Arc<Self>,
+        name: String,
+        owner: String,
+    ) -> Result<DatabaseOpWaiter, PgError> {
+        if !self.has_host() {
+            return Err(PgError::error(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                "CREATE DATABASE requires a running database host",
+            ));
+        }
+        let dbs = Arc::clone(self);
+        let until = Instant::now()
+            .checked_add(self.deadline)
+            .unwrap_or_else(Instant::now);
+        DatabaseOpWaiter::spawn(move || run_create_database(&dbs, &name, &owner, until))
+    }
+
+    /// Spawns a non-blocking `DROP DATABASE` operation running off the `hyper-rt` shard.
+    pub(crate) fn start_drop_database(
+        self: &Arc<Self>,
+        name: String,
+        session_db: String,
+        missing_ok: bool,
+        force: bool,
+    ) -> Result<DatabaseOpWaiter, PgError> {
+        if !self.has_host() {
+            return Err(PgError::error(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                "DROP DATABASE requires a running database host",
+            ));
+        }
+        let dbs = Arc::clone(self);
+        let until = Instant::now()
+            .checked_add(self.deadline)
+            .unwrap_or_else(Instant::now);
+        DatabaseOpWaiter::spawn(move || {
+            run_drop_database(&dbs, &name, &session_db, missing_ok, force, until)
+        })
     }
 
     /// Block-derived multi-group capacity of the shared `postgres-raft.log` in replicated mode
@@ -245,8 +562,8 @@ impl PgDatabases {
             .get(&row.home)
             .cloned();
         match open {
-            Some(db) => Ok(db.bind()),
-            None => Err(PgError::fatal(
+            Some(db) if !db.is_evicted() => Ok(db.bind()),
+            Some(_) | None => Err(PgError::fatal(
                 CANNOT_CONNECT_NOW,
                 format!("database \"{}\" is not open on this node yet", row.name),
             )),

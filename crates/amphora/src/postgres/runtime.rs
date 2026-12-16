@@ -15,6 +15,7 @@ use crate::postgres::catalog::CONTROL_GROUP_ID;
 use crate::postgres::coalesce::Coalescer;
 use crate::postgres::execute::{Committer, Database};
 use crate::replication::ReplicaHandle;
+use crate::reshard::GroupId;
 
 /// One server's PostgreSQL database and either its standalone commit stack or Raft replica handle.
 pub struct PgRuntime {
@@ -26,6 +27,24 @@ pub struct PgRuntime {
     pub replica: Option<ReplicaHandle>,
     /// Whether a session must take TLS before its startup.
     pub require_tls: bool,
+    /// Open-descriptor charge held for standalone database groups (replicated groups hold their
+    /// descriptor charge inside `Owned` on the replica owner).
+    pub(crate) _descriptor: Option<crate::descriptors::Held>,
+}
+
+/// Parameters for opening a Raft-replicated non-control PostgreSQL database group (`GroupId(2+)`)
+/// on the node's shared multi-group `postgres-raft.log` (`R48 §4.1, §4.4`).
+pub(crate) struct ReplicatedPgGroupOpen<'a> {
+    pub group: GroupId,
+    pub db_path: &'a Path,
+    pub shared_log: &'a SharedPgLog,
+    pub config: ReplicaConfig,
+    pub durability: Durability,
+    pub policy: QuorumPolicy,
+    pub budget: &'a Arc<Budget>,
+    pub require_tls: bool,
+    pub deadline: Duration,
+    pub until: Instant,
 }
 
 /// Parameters for opening a Raft-replicated PostgreSQL 19 [`PgRuntime`].
@@ -240,6 +259,10 @@ impl PgRuntime {
         require_tls: bool,
     ) -> anyhow::Result<Self> {
         let selected = resolve_standalone_pg_path(path)?;
+        let descriptor = crate::descriptors::process()
+            .map_err(|e| anyhow!("postgres database descriptor budget: {e}"))?
+            .take("pg database group", 1)
+            .map_err(|e| anyhow!("postgres database descriptor budget: {e}"))?;
         let path_str = selected
             .to_str()
             .ok_or_else(|| anyhow!("non-UTF-8 postgres database path {}", selected.display()))?;
@@ -255,7 +278,83 @@ impl PgRuntime {
             coalescer: Some(coalescer),
             replica: None,
             require_tls,
+            _descriptor: Some(descriptor),
         })
+    }
+
+    /// Opens a Raft-replicated non-control PostgreSQL database group (`GroupId(2+)`) stored under
+    /// `<data_dir>/pg/<group_id>/db` on the node's existing [`SharedPgLog`] (`R48 §4.1, §4.4`),
+    /// returning the runtime and its owner thread [`std::thread::JoinHandle`].
+    pub(crate) fn open_replicated_group(
+        open: ReplicatedPgGroupOpen<'_>,
+    ) -> anyhow::Result<(Self, std::thread::JoinHandle<()>)> {
+        if open.shared_log.is_group_damaged(open.group) {
+            return Err(anyhow!(
+                "database group {} is quarantined due to damaged shared replication log records",
+                open.group.0
+            ));
+        }
+        if let Some(parent) = open.db_path.parent() {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "creating group {} storage directory {}",
+                    open.group.0,
+                    parent.display()
+                )
+            })?;
+        }
+        let descriptor = crate::descriptors::process()
+            .map_err(|e| anyhow!("postgres group {} descriptor budget: {e}", open.group.0))?
+            .take("pg database group", 1)
+            .map_err(|e| anyhow!("postgres group {} descriptor budget: {e}", open.group.0))?;
+        let lock_file = crate::database::exclusive_file(open.db_path).map_err(|e| {
+            anyhow!(
+                "locking postgres group {} {}: {e}",
+                open.group.0,
+                open.db_path.display()
+            )
+        })?;
+        let lease = crate::database::Owned::new(Arc::new(lock_file), descriptor, None);
+        let (replica, join) = crate::database::replicated::start_postgres_joined(MemberOpen {
+            path: open.db_path,
+            log: open.shared_log.raft_log(open.group),
+            config: open.config,
+            durability: open.durability,
+            policy: open.policy,
+            lease,
+            until: open.until,
+        })
+        .map_err(|e| anyhow!("starting replicated postgres group {}: {e}", open.group.0))?;
+        let db = match Database::from_replicated(
+            replica.clone(),
+            open.deadline,
+            Arc::new(StorageMemory(Arc::clone(open.budget))),
+        ) {
+            Ok(db) => Arc::new(db),
+            Err(err) => {
+                replica.supersede();
+                drop(replica);
+                let _ = join.join();
+                return Err(err).with_context(|| {
+                    format!(
+                        "opening replicated postgres group {} database {}",
+                        open.group.0,
+                        open.db_path.display()
+                    )
+                });
+            }
+        };
+        Ok((
+            Self {
+                db,
+                commits: None,
+                coalescer: None,
+                replica: Some(replica),
+                require_tls: open.require_tls,
+                _descriptor: None,
+            },
+            join,
+        ))
     }
 
     /// Opens a Raft-replicated PostgreSQL 19 control database (`postgres`, `GroupId(1)`) at
@@ -317,6 +416,7 @@ impl PgRuntime {
                 coalescer: None,
                 replica: Some(replica),
                 require_tls: open.require_tls,
+                _descriptor: None,
             },
             shared_log,
         ))
