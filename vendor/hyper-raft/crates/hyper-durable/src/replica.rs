@@ -3537,7 +3537,12 @@ impl<M: StateMachine> BatchWalk<'_, M> {
             }
             if entry.changes_configuration() {
                 if self.flush(batch.get(..i).unwrap_or(&[])) {
-                    self.take_change(entry);
+                    // The first of a batch was asked about before it.
+                    if i > 0 && (self.owner_stops)() {
+                        self.stop = Stop::Page(entry.index);
+                    } else {
+                        self.take_change(entry);
+                    }
                 }
                 return true;
             }
@@ -3579,7 +3584,11 @@ impl<M: StateMachine> BatchWalk<'_, M> {
             return true;
         }
         let applied = if self.witness {
-            slice.len()
+            // Nothing to apply, and as many as the owner lets go by past the first.
+            let more = slice.iter().skip(1);
+            more.take_while(|_| !(self.owner_stops)())
+                .count()
+                .saturating_add(1)
         } else {
             match self
                 .machine
@@ -3644,6 +3653,88 @@ enum Confirm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A state machine that keeps nothing and answers each entry's index.
+    #[derive(Default)]
+    struct Echo(ConfState);
+    impl StateMachine for Echo {
+        type Answer = u64;
+        fn apply(&mut self, entry: &EntryRef<'_>, answers: &mut Vec<u64>) -> Result<(), Fatal> {
+            answers.push(entry.index);
+            Ok(())
+        }
+        fn apply_change(&mut self, _: Point, _: &ConfChangeV2, _: &ConfState) -> Result<(), Fatal> {
+            Ok(())
+        }
+        fn durable(&self) -> Point {
+            Point::default()
+        }
+        fn configuration(&self) -> &ConfState {
+            &self.0
+        }
+        fn acts_at_start(&self, _: &EntryRef<'_>) -> bool {
+            false
+        }
+        fn image(&mut self, _: &mut Vec<u8>) -> Result<(Point, ConfState), Fatal> {
+            Ok((Point::default(), ConfState::default()))
+        }
+        fn image_bytes(&self) -> Option<u64> {
+            None
+        }
+        fn install(&mut self, _: &[u8], _: Point, _: &ConfState) -> Result<(), Fatal> {
+            Ok(())
+        }
+        fn persist(&mut self) -> Result<(), Fatal> {
+            Ok(())
+        }
+    }
+
+    /// CP-T1.8 (Amphora's replication.md, "Decision (W47C)"): an owner that wants its thread back is
+    /// asked before every entry but a drive's first, whatever the entry is and whatever the member
+    /// keeps. Do: an owner that always stops, four durable entries in one batch of which the second
+    /// changes the configuration, or none does, on a member that keeps its state and on a witness.
+    /// Expect: each walk takes one entry and leaves the next for the next drive, the change not
+    /// taken.
+    #[test]
+    fn w47c_an_owner_that_stops_is_heard_before_a_change_and_by_a_witness() {
+        let plain = |index| Entry {
+            index,
+            term: 1,
+            data: b"x".to_vec(),
+            ..Entry::default()
+        };
+        let change = Entry {
+            entry_type: hyper_raft::proto::EntryType::EntryConfChangeV2,
+            ..plain(2)
+        };
+        for (second, witness) in [
+            (change.clone(), false),
+            (change, true),
+            (plain(2), true),
+            (plain(2), false),
+        ] {
+            let entries = [plain(1), second, plain(3), plain(4)];
+            let batch: Vec<EntryRef<'_>> = entries.iter().map(EntryRef::of).collect();
+            let what = (batch[1].changes_configuration(), witness);
+            let mut walk = BatchWalk {
+                machine: &mut Echo::default(),
+                answers: &mut Vec::new(),
+                applied: &mut Point::default(),
+                compactable: &mut 0,
+                sizes: &mut VecDeque::new(),
+                sizes_from: &mut 1,
+                drive_applied: &mut 0,
+                durable: 4,
+                page: u64::MAX,
+                witness,
+                owner_stops: &mut || true,
+                stop: Stop::Done,
+            };
+            assert!(walk.step_batch(&batch), "{what:?}");
+            assert_eq!(walk.applied.index, 1, "{what:?}: one entry a drive");
+            assert!(matches!(walk.stop, Stop::Page(2)), "{what:?}");
+        }
+    }
 
     /// CP-T1.8 (Amphora's replication.md, "Decision (W47A)"): only what a leader takes alike is
     /// joined. Do: three plain disk answers to one leader, the last for an append sent again; then

@@ -471,7 +471,7 @@ pub const REPLICA_METRICS: [(&str, &str, &str); 28] = [
     (
         "amphora_replica_apply_yields_total",
         "counter",
-        "Times this member's owner stopped an apply, with entries left, to begin a record from a peer.",
+        "Times this member's owner stopped an apply, with entries left, for an input no caller waits on: a peer's wire record, a detector's verdict, an attestation or a peer's lost link.",
     ),
     (
         "amphora_replica_raft_log_entries",

@@ -688,8 +688,9 @@ pub(crate) enum PeerPushOutcome {
     /// Sheddable record (`MsgAppend`, heartbeats, bulk snapshot chunks) dropped because the route
     /// queue reached its learned drain bound; Raft resends it.
     Shed,
-    /// Non-sheddable record refused because even the hard `MemoryBudget` queue room was full.
-    Full,
+    /// Non-sheddable record refused because even the hard `MemoryBudget` queue room was full, though
+    /// `evicted` older sheddable records were dropped for it.
+    Full { evicted: u64 },
     /// Queue was closed or its lock was poisoned.
     Closed,
 }
@@ -864,7 +865,7 @@ impl PeerQueue {
         }
         let hard_limit = hard_bytes.max(byte_limit);
         if !guard.messages.is_empty() && guard.bytes.saturating_add(len) > hard_limit {
-            return PeerPushOutcome::Full;
+            return PeerPushOutcome::Full { evicted };
         }
         if guard.busy_since.is_none() {
             guard.busy_since = Some(Instant::now());
@@ -1128,7 +1129,7 @@ impl OutboundSink for PeerRoutesSink {
         } else if sheddable {
             PeerPushOutcome::Shed
         } else {
-            PeerPushOutcome::Full
+            PeerPushOutcome::Full { evicted: 0 }
         };
         if taken && !matches!(pushed, PeerPushOutcome::Queued { .. }) {
             self.room.give(len);
@@ -1152,7 +1153,11 @@ impl OutboundSink for PeerRoutesSink {
                 self.shed(1);
                 DirectPush::Shed
             }
-            PeerPushOutcome::Full => {
+            PeerPushOutcome::Full { evicted: here } => {
+                if here > 0 {
+                    lose(lost);
+                }
+                let evicted = evicted.saturating_add(here);
                 self.shed(evicted.saturating_add(1));
                 tracing::warn!(
                     target: "amphora.serve",
@@ -5907,6 +5912,47 @@ mod tests {
         );
         let (bytes, records, _, held_bytes, held) = queue.take_drain_sample();
         assert_eq!((bytes, records, held_bytes, held), (0, 0, 0, 0));
+    }
+
+    /// REV-MAIN-L146-L148 P3 (QB.2): records dropped for one that is then refused are as lost as any.
+    /// Do: a route bound to 50,000 bytes holds 40,000 of a record sent once and 10,000 of one sent
+    /// again; offer it 20,000 more sent once, which the replica's room would hold. Expect: refused at
+    /// the route's bound, the record dropped for it counted with it and its peer named, so that raft
+    /// sends it again, and the first record alone left.
+    #[test]
+    fn w47c_records_dropped_for_one_then_refused_are_counted_and_named() {
+        let (room, shed) = (Arc::new(PeerRoom::default()), Arc::new(AtomicU64::new(0)));
+        let routes: BTreeMap<_, _> = [Route::Log, Route::Control]
+            .map(|route| ((1, route), PeerQueue::with_wake(Arc::new(|| ()), &room)))
+            .into();
+        let sheds = Arc::clone(&shed);
+        let on_shed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            sheds.fetch_add(1, Ordering::SeqCst);
+        });
+        let sink = PeerRoutesSink::new(routes, room, 2, None, "test", Some(on_shed), |_| {});
+        let bound = OutgoingBound {
+            bytes: 100_000,
+            messages: 64,
+        };
+        let mut lost = Vec::new();
+        let mut offer = |len, sheddable| {
+            let record = Outbound {
+                to: 1,
+                bytes: vec![0; len],
+                route: Route::Log,
+            };
+            sink.deliver(record, sheddable, bound, 100_000, &mut lost)
+        };
+        let queued = DirectPush::Queued { evicted: 0 };
+        assert_eq!([offer(40_000, false), offer(10_000, true)], [queued; 2]);
+        assert_eq!(offer(20_000, false), DirectPush::Full { evicted: 1 });
+        assert_eq!(lost, [1]);
+        assert_eq!(
+            shed.load(Ordering::SeqCst),
+            2,
+            "the dropped and the refused"
+        );
+        assert_eq!(sink.held_totals(), (40_000, 1));
     }
 
     /// REV-MAIN-L143-L145 P3 (QB.2): an owner that asks to be rung and then finds no room is rung

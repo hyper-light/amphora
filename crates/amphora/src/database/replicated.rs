@@ -143,7 +143,7 @@ mod sync {
 }
 mod tokens;
 mod waiting;
-use line::{Reservation, Room};
+use line::{Reservation, Room, TaskTurn};
 pub use tokens::{ReadMode, Served, SessionCounters, Token};
 
 /// One of the floor's own sessions: the work it does on the database at its base.
@@ -187,6 +187,26 @@ impl<T> AsyncReply<T> {
             waker.wake();
         }
     }
+
+    /// The owner's answer, or `waker` kept for it.
+    fn poll(&self, waker: &std::task::Waker) -> std::task::Poll<Result<T, Refusal>> {
+        let Ok(mut state) = self.state.lock() else {
+            return std::task::Poll::Ready(Err(unavailable(
+                "replica async reply lock was poisoned",
+            )));
+        };
+        if let Some(res) = state.result.take() {
+            return std::task::Poll::Ready(res);
+        }
+        let should_store = state
+            .waker
+            .as_ref()
+            .is_none_or(|existing| !existing.will_wake(waker));
+        if should_store {
+            state.waker = Some(waker.clone());
+        }
+        std::task::Poll::Pending
+    }
 }
 
 /// Producer half of [`AsyncReply`] that completes with a fenced refusal if dropped unanswered
@@ -203,7 +223,9 @@ impl<T> AsyncSender<T> {
             Self {
                 reply: Some(Arc::clone(&reply)),
             },
-            ReplicaWaiter { reply },
+            ReplicaWaiter {
+                stage: CallStage::Sent(reply),
+            },
         )
     }
 
@@ -223,9 +245,17 @@ impl<T> Drop for AsyncSender<T> {
 }
 
 /// Event-driven future-like waiter for an async Raft `ReadIndex`, PG delta commit, or aborted-DDL
-/// `pg_next_oid` floor advance.
+/// `pg_next_oid` floor advance. A refusal it answers leaves its caller nothing to make good: the OIDs
+/// a refused write spent are already past the floor, or the refusal is why they are not.
 pub(crate) struct ReplicaWaiter<T> {
-    reply: Arc<AsyncReply<T>>,
+    stage: CallStage<T>,
+}
+
+enum CallStage<T> {
+    /// In line for the command queue's room, not yet sent: a refusal here is a known outcome.
+    Parked(Box<Parked<T>>),
+    /// The owner has it.
+    Sent(Arc<AsyncReply<T>>),
 }
 
 impl<T> ReplicaWaiter<T> {
@@ -233,22 +263,108 @@ impl<T> ReplicaWaiter<T> {
         &mut self,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<T, Refusal>> {
-        let Ok(mut state) = self.reply.state.lock() else {
-            return std::task::Poll::Ready(Err(unavailable(
-                "replica async reply lock was poisoned",
-            )));
+        match &mut self.stage {
+            CallStage::Sent(reply) => reply.poll(cx.waker()),
+            CallStage::Parked(parked) => {
+                std::task::ready!(parked.poll(cx.waker()))?;
+                let reply = Arc::clone(&parked.reply);
+                let answer = reply.poll(cx.waker());
+                self.stage = CallStage::Sent(reply);
+                answer
+            }
+        }
+    }
+
+    /// The owner's answer, whichever stage its call is at.
+    #[cfg(test)]
+    fn reply(&self) -> &AsyncReply<T> {
+        match &self.stage {
+            CallStage::Parked(parked) => &parked.reply,
+            CallStage::Sent(reply) => reply,
+        }
+    }
+}
+
+/// A session's call that found no room in the command queue, or others in line before it
+/// (replication.md, "Decision (W47C)"). Dropped, its client gone, it leaves the line to the next.
+struct Parked<T> {
+    handle: ReplicaHandle,
+    /// Until it is sent.
+    call: Option<Input>,
+    /// What the queue charges it, its envelope in it.
+    bytes: usize,
+    until: Instant,
+    turn: Option<TaskTurn>,
+    /// The same bytes on the sessions' memory, until the owner's queue holds them.
+    _charge: crate::memory::Charge,
+    reply: Arc<AsyncReply<T>>,
+}
+
+impl<T> Parked<T> {
+    /// Sends the call once it has its place in the queue; else why it never will be sent.
+    fn poll(&mut self, waker: &std::task::Waker) -> std::task::Poll<Result<(), Refusal>> {
+        use std::task::{Poll, ready};
+        // Twice at most: a write refused goes on as its OID floor, and a floor refused ends it.
+        loop {
+            let shared = &self.handle.shared;
+            if shared.superseded.load(Ordering::Acquire) {
+                return Poll::Ready(Err(superseded()));
+            }
+            let placed = ready!(Room::poll_call(
+                &shared.room,
+                &mut self.turn,
+                self.bytes,
+                self.until,
+                (shared.clock)(),
+                waker,
+            ));
+            let refusal = match (placed, self.call.take()) {
+                (Ok(place), Some(call)) => {
+                    let sent = self.handle.send(call, place);
+                    // Out of line once it is sent, so that a call behind it is sent after it.
+                    self.turn = None;
+                    return Poll::Ready(sent);
+                }
+                (Ok(_), None) => return Poll::Ready(Err(unavailable("a call was sent twice"))),
+                (Err(refusal), call) => match self.floor_of(call, refusal) {
+                    Ok(()) => continue,
+                    Err(refusal) => refusal,
+                },
+            };
+            self.turn = None;
+            return Poll::Ready(Err(refusal));
+        }
+    }
+
+    /// The owner never saw a write refused in line, so the OIDs its `CREATE` took are made good here as
+    /// [`Actor::fail_pg_proposal_with_oid`] makes them good for one it refuses: their floor goes to
+    /// the log in the write's place, waiting as long as the write could, and then answers `refusal`.
+    /// Any other call is refused with it now.
+    fn floor_of(&mut self, call: Option<Input>, refusal: Refusal) -> Result<(), Refusal> {
+        let Some(Input::ProposePgPrepared {
+            came,
+            spent_pg_next_oid: spent_pg_next_oid @ 1..,
+            until,
+            response: reply,
+            ..
+        }) = call
+        else {
+            return Err(refusal);
         };
-        if let Some(res) = state.result.take() {
-            return std::task::Poll::Ready(res);
-        }
-        let should_store = state
-            .waker
-            .as_ref()
-            .is_none_or(|existing| !existing.will_wake(cx.waker()));
-        if should_store {
-            state.waker = Some(cx.waker().clone());
-        }
-        std::task::Poll::Pending
+        let again = until.saturating_duration_since(came);
+        self.until = (self.handle.shared.clock)()
+            .checked_add(again)
+            .unwrap_or(until);
+        self.bytes = ENVELOPE_BYTES.saturating_add(std::mem::size_of::<u32>());
+        self.call = Some(Input::AdvancePgNextOid {
+            spent_pg_next_oid,
+            until: self.until,
+            then: PgReply::CommitThenErr {
+                err: refusal,
+                reply,
+            },
+        });
+        Ok(())
     }
 }
 
@@ -280,6 +396,14 @@ enum PgReply {
 }
 
 impl PgReply {
+    /// What an OID floor the log already has answers.
+    fn floor_kept(self) {
+        match self {
+            Self::OidFloor { reply } => reply.complete(Ok(())),
+            Self::CommitThenErr { err, reply } => reply.complete(Err(err)),
+            Self::Commit { reply } => reply.complete(Err(unavailable("an OID floor is no write"))),
+        }
+    }
     fn fail(self, err: Refusal) {
         match self {
             Self::Commit { reply } | Self::CommitThenErr { reply, .. } => {
@@ -343,7 +467,7 @@ impl Checked {
 
     /// Nothing is known of what the log's entries up to `end` wrote.
     fn forget(&mut self, end: u64) {
-        self.wrote.clear();
+        self.wrote = VecDeque::new();
         self.since = end;
         self.charge = None;
     }
@@ -362,14 +486,16 @@ impl Checked {
         self.charged();
     }
 
-    /// Charges what `wrote` holds. Where the budget has no room for it, it goes, and is read from the
-    /// log again when a check needs it.
+    /// Charges what `wrote` holds, its free slots in it. Where the budget has no room for it, it goes,
+    /// and is read from the log again when a check needs it.
     fn charged(&mut self) {
         self.charge = None;
-        let held = self.wrote.iter().fold(0usize, |bytes, wrote| {
-            bytes
-                .saturating_add(std::mem::size_of_val(wrote))
-                .saturating_add(wrote.held_bytes())
+        let slots = self
+            .wrote
+            .capacity()
+            .saturating_mul(std::mem::size_of::<crate::replication::readsets::Wrote>());
+        let held = self.wrote.iter().fold(slots, |bytes, wrote| {
+            bytes.saturating_add(wrote.held_bytes())
         });
         if held == 0 {
             return;
@@ -1640,11 +1766,12 @@ enum Input {
         response: AsyncSender<crate::replication::AppliedReadPoint>,
     },
     /// Replicates an aborted PostgreSQL DDL's monotonic `spent_pg_next_oid` floor to Raft quorum
-    /// before the client receives the error / `ROLLBACK` acknowledgement.
+    /// before the client receives the error / `ROLLBACK` acknowledgement: `then` is what it answers
+    /// once the floor is kept, the DDL's own refusal where its write was refused in line.
     AdvancePgNextOid {
         spent_pg_next_oid: u32,
         until: Instant,
-        response: AsyncSender<()>,
+        then: PgReply,
     },
     /// Quorum-committed PITR second close (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7` §1.5): proposes
     /// `PitrClose { up_to_index: commit_index, closed_sec, unknown_from }` on the leader and
@@ -3251,18 +3378,69 @@ impl ReplicaHandle {
         self.shared.bell.ring();
     }
 
-    /// Non-blocking enqueue for async `hyper-rt` callers (PG wire sessions): charges `bytes` +
-    /// `ENVELOPE_BYTES` against the memory-budgeted command queue without blocking the shard thread.
-    fn enqueue_nonblocking(&self, command: Input, bytes: usize) -> Result<(), Refusal> {
+    /// [`Self::enqueue`] for a session's task, whose shard it never blocks: the call goes at once where
+    /// it finds room and none waits before it, and else with `waiter`, which stands in the same line
+    /// until `until`. A refusal here is of a call never sent.
+    fn enqueue_async<T>(
+        &self,
+        command: Input,
+        bytes: usize,
+        until: Instant,
+        waiter: ReplicaWaiter<T>,
+    ) -> Result<ReplicaWaiter<T>, Refusal> {
         if self.shared.superseded.load(Ordering::Acquire) {
             return Err(superseded());
         }
         let bytes = bytes.saturating_add(ENVELOPE_BYTES);
-        let reservation = Room::place(&self.shared.room, bytes, true)?;
+        let room = &self.shared.room;
+        // Only a write waits its turn where there is a place: the others carry next to nothing past
+        // their envelope, and no line of writes holds them off.
+        let place = match &command {
+            Input::ProposePgPrepared { .. } => None,
+            _ => Room::place(room, bytes, true).ok(),
+        };
+        let mut turn = None;
+        let placed = match place {
+            Some(place) => std::task::Poll::Ready(Ok(place)),
+            None => Room::poll_call(
+                room,
+                &mut turn,
+                bytes,
+                until,
+                (self.shared.clock)(),
+                std::task::Waker::noop(),
+            ),
+        };
+        if let std::task::Poll::Ready(place) = placed {
+            self.send(command, place?)?;
+            return Ok(waiter);
+        }
+        let CallStage::Sent(reply) = waiter.stage else {
+            return Err(unavailable("a call already in line was queued again"));
+        };
+        let charge = crate::memory::process().take(
+            crate::memory::Use::Sessions,
+            u64::try_from(bytes).unwrap_or(u64::MAX),
+        )?;
+        Ok(ReplicaWaiter {
+            stage: CallStage::Parked(Box::new(Parked {
+                handle: self.clone(),
+                call: Some(command),
+                bytes,
+                until,
+                turn,
+                _charge: charge,
+                reply,
+            })),
+        })
+    }
+
+    /// Hands `command` to the owner with its `place` in the queue.
+    fn send(&self, command: Input, place: Reservation) -> Result<(), Refusal> {
         self.sender
             .send(Envelope {
                 command,
-                _reservation: reservation,
+                _reservation: place,
             })
             .map_err(|_| self.ended())?;
         self.shared.bell.ring();
@@ -4008,14 +4186,11 @@ impl ReplicaHandle {
         if Instant::now() >= until {
             return Err(Refusal::Timeout);
         }
-        self.enqueue_nonblocking(
-            Input::ReadIndex {
-                until,
-                response: ReadReply::Async(sender),
-            },
-            0,
-        )?;
-        Ok(waiter)
+        let read = Input::ReadIndex {
+            until,
+            response: ReadReply::Async(sender),
+        };
+        self.enqueue_async(read, 0, until, waiter)
     }
 
     /// Non-blocking async Raft commit for a resolved PostgreSQL 19 `.v2` delta from leader OR
@@ -4034,17 +4209,14 @@ impl ReplicaHandle {
         let sealed = crate::replication::Sealed::seal(prepared, self.shared.declaration.clone())?;
         let bytes = sealed.held_bytes();
         let (sender, waiter) = AsyncSender::pair();
-        self.enqueue_nonblocking(
-            Input::ProposePgPrepared {
-                sealed,
-                came,
-                spent_pg_next_oid,
-                until,
-                response: sender,
-            },
-            bytes,
-        )?;
-        Ok(waiter)
+        let write = Input::ProposePgPrepared {
+            sealed,
+            came,
+            spent_pg_next_oid,
+            until,
+            response: sender,
+        };
+        self.enqueue_async(write, bytes, until, waiter)
     }
 
     /// Non-blocking async Raft commit replicating an aborted PG DDL's monotonic
@@ -4058,15 +4230,12 @@ impl ReplicaHandle {
             return Err(Refusal::Timeout);
         }
         let (sender, waiter) = AsyncSender::pair();
-        self.enqueue_nonblocking(
-            Input::AdvancePgNextOid {
-                spent_pg_next_oid,
-                until,
-                response: sender,
-            },
-            std::mem::size_of::<u32>(),
-        )?;
-        Ok(waiter)
+        let floor = Input::AdvancePgNextOid {
+            spent_pg_next_oid,
+            until,
+            then: PgReply::OidFloor { reply: sender },
+        };
+        self.enqueue_async(floor, std::mem::size_of::<u32>(), until, waiter)
     }
 
     /// Quorum-commits a strictly-monotonic [`crate::replication::closed::PitrClose`] for
@@ -5807,7 +5976,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                 Input::Submit { response, .. } => answer(response, Err(reason.clone())),
                 Input::ReadIndex { response, .. } => response.answer(Err(reason.clone())),
                 Input::ProposePgPrepared { response, .. } => response.complete(Err(reason.clone())),
-                Input::AdvancePgNextOid { response, .. } => response.complete(Err(reason.clone())),
+                Input::AdvancePgNextOid { then, .. } => then.fail(reason.clone()),
                 Input::ClosePitr { response, .. } => answer(response, Err(reason.clone())),
                 _ => {}
             }
@@ -5825,7 +5994,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                 Input::Settle { response, .. } => answer(response, Err(reason.clone())),
                 Input::ReadIndex { response, .. } => response.answer(Err(reason.clone())),
                 Input::ProposePgPrepared { response, .. } => response.complete(Err(reason.clone())),
-                Input::AdvancePgNextOid { response, .. } => response.complete(Err(reason.clone())),
+                Input::AdvancePgNextOid { then, .. } => then.fail(reason.clone()),
                 Input::ClosePitr { response, .. } => answer(response, Err(reason.clone())),
                 Input::CompactLog { response, .. } => answer(response, Err(reason.clone())),
                 Input::SetSnapshotDiskBudget { response, .. } => {
@@ -5853,7 +6022,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                 Input::Settle { response, .. } => answer(response, Err(reason.clone())),
                 Input::ReadIndex { response, .. } => response.answer(Err(reason.clone())),
                 Input::ProposePgPrepared { response, .. } => response.complete(Err(reason.clone())),
-                Input::AdvancePgNextOid { response, .. } => response.complete(Err(reason.clone())),
+                Input::AdvancePgNextOid { then, .. } => then.fail(reason.clone()),
                 Input::ClosePitr { response, .. } => answer(response, Err(reason.clone())),
                 Input::CompactLog { response, .. } => answer(response, Err(reason.clone())),
                 Input::SetSnapshotDiskBudget { response, .. } => {
@@ -6778,8 +6947,10 @@ impl<F: BlockFile + 'static> Actor<F> {
         self.replica
             .set_max_size_per_msg(page)
             .map_err(raft_error)?;
-        // A call in line fits the bounds just learned, if they rose.
+        // A call in line fits the bounds just learned, if they rose, and a session's whose deadline
+        // passed is answered by this clock, as every deadline past the queue is.
         self.control.room.line.room_came();
+        self.control.room.line.overdue((self.clock)());
         self.queues = None;
         self.queues = crate::memory::process()
             .take(crate::memory::Use::Queues, queued.saturating_add(held))
@@ -6968,9 +7139,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                 Input::ProposePgPrepared { response, .. } => {
                     response.complete(Err(Refusal::Timeout))
                 }
-                Input::AdvancePgNextOid { response, .. } => {
-                    response.complete(Err(Refusal::Timeout))
-                }
+                Input::AdvancePgNextOid { then, .. } => then.fail(Refusal::Timeout),
                 Input::ClosePitr { response, .. } => answer(response, Err(Refusal::Timeout)),
                 _ => {}
             }
@@ -7914,6 +8083,10 @@ impl<F: BlockFile + 'static> Actor<F> {
             after = Point { index, term };
         }
         self.checked.fits = fits;
+        // Charged here too, as what this check read stays where the log refuses the writes it was for.
+        if behind.is_some() {
+            self.checked.charged();
+        }
         #[cfg(test)]
         {
             let (all, own) = self.read_sets_conflicts;
@@ -8525,10 +8698,10 @@ impl<F: BlockFile + 'static> Actor<F> {
             Input::AdvancePgNextOid {
                 spent_pg_next_oid,
                 until,
-                response,
+                then,
             } => {
                 if self.at >= until {
-                    response.complete(Err(Refusal::Timeout));
+                    then.fail(Refusal::Timeout);
                 } else if self.replica.leader() == 0
                     || self.replica.machine().bootstrap_pending()
                     || self.class_in_flight()
@@ -8539,7 +8712,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                         command: Input::AdvancePgNextOid {
                             spent_pg_next_oid,
                             until,
-                            response,
+                            then,
                         },
                         _reservation: reservation,
                     };
@@ -8555,7 +8728,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                     .pg_next_oid
                     >= spent_pg_next_oid
                 {
-                    response.complete(Ok(()));
+                    then.floor_kept();
                 } else {
                     let propose_res = (|| -> Result<Vec<u8>, Refusal> {
                         let payload = crate::replication::encode_pg_oid_floor(spent_pg_next_oid);
@@ -8572,18 +8745,17 @@ impl<F: BlockFile + 'static> Actor<F> {
                                     term: self.replica.term(),
                                     leader: self.replica.leader(),
                                     until,
-                                    kind: PgReply::OidFloor { reply: response },
+                                    kind: then,
                                     _reservation: reservation,
                                 },
                             );
                             self.driving = true;
                         }
                         Err(err) => {
+                            then.fail(err.clone());
                             if matches!(err, Refusal::Fenced(_)) {
-                                response.complete(Err(err.clone()));
                                 return Err(err);
                             }
-                            response.complete(Err(err));
                         }
                     }
                 }
@@ -32097,7 +32269,7 @@ mod tests {
                 }
             }
             waiter
-                .reply
+                .reply()
                 .state
                 .lock()
                 .unwrap()
@@ -33616,7 +33788,7 @@ mod tests {
         driven.quiet(&mut pump);
         for waiter in waiters {
             let pt = waiter
-                .reply
+                .reply()
                 .state
                 .lock()
                 .unwrap()
@@ -33708,7 +33880,7 @@ mod tests {
 
         driven.quiet(&mut pump);
         let take_reply = |w: ReplicaWaiter<crate::replication::AppliedReadPoint>| {
-            w.reply
+            w.reply()
                 .state
                 .lock()
                 .unwrap()
@@ -33803,7 +33975,7 @@ mod tests {
     }
     /// What a proposed write was answered, if it is yet.
     fn pg_answer(write: &ReplicaWaiter<crate::replication::AppliedReadPoint>) -> Option<PgAnswer> {
-        write.reply.state.lock().unwrap().result.take()
+        write.reply().state.lock().unwrap().result.take()
     }
     /// Three PostgreSQL voters of `durability`, each log behind its own gate, and their clients.
     fn gated_postgres(
@@ -34003,7 +34175,9 @@ mod tests {
             until: driven.until(),
             response: ReadReply::Async(response),
         };
-        handle.enqueue_nonblocking(asked, 0).unwrap();
+        let read = handle
+            .enqueue_async(asked, 0, driven.until(), read)
+            .unwrap();
         let next_oid = driven
             .owner(leader)
             .replica
@@ -34018,7 +34192,7 @@ mod tests {
         driven.quiet(&mut pump);
         assert!(driven.owner(leader).replica.is_stalled());
         assert_eq!(pg_answer(&read), None);
-        assert_eq!(floor.reply.state.lock().unwrap().result, None);
+        assert_eq!(floor.reply().state.lock().unwrap().result, None);
         assert_eq!(pg_answer(&write), None);
         driven.flush(leader);
         // The followers' logs filled as the leader's did, and what any of them refused meanwhile is
@@ -34028,7 +34202,7 @@ mod tests {
             driven.drain_held_reads(&mut pump);
             driven.tick(&mut pump, leader);
             reads = reads.or_else(|| pg_answer(&read));
-            floors = floors.or_else(|| floor.reply.state.lock().unwrap().result.take());
+            floors = floors.or_else(|| floor.reply().state.lock().unwrap().result.take());
             written = written.or_else(|| pg_answer(&write));
         }
         assert!(matches!(reads, Some(Ok(_))), "the read: {reads:?}");
@@ -34691,9 +34865,9 @@ mod tests {
             until: driven.until(),
             response,
         };
-        clients[leader]
+        let foreign = clients[leader]
             .handle()
-            .enqueue_nonblocking(input, 0)
+            .enqueue_async(input, 0, driven.until(), foreign)
             .unwrap();
         let last = pg_write(&driven, &clients, leader, "INSERT INTO kept VALUES (7)");
         let answer = driven.settled_or_stall(&mut pump, || pg_answer(&foreign));
@@ -34710,6 +34884,290 @@ mod tests {
         driven.quiet(&mut pump);
         driven.drain(&mut pump);
         pump.finish();
+    }
+
+    /// A task that counts its wakes.
+    #[derive(Default)]
+    struct Woken(AtomicUsize);
+    impl std::task::Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    impl Woken {
+        /// Looks once at `call`, as its session's task does.
+        fn look<T>(
+            self: &Arc<Self>,
+            call: &mut ReplicaWaiter<T>,
+        ) -> std::task::Poll<Result<T, Refusal>> {
+            let waker = std::task::Waker::from(Arc::clone(self));
+            call.poll(&mut std::task::Context::from_waker(&waker))
+        }
+        fn times(&self) -> usize {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+    /// Every place `owner`'s command queue has for a call, taken: one dropped gives its back.
+    fn places_taken(driven: &Driven<Gated>, owner: usize) -> Vec<Reservation> {
+        let room = Arc::clone(&driven.owner(owner).control.room);
+        std::iter::from_fn(|| Room::place(&room, 1, true).ok()).collect()
+    }
+    /// `owner`'s command queue held to `inputs`, as its bound is learned on a loaded host.
+    fn commands_bound(driven: &Driven<Gated>, owner: usize, inputs: usize) {
+        let room = &driven.owner(owner).control.room;
+        room.command_bound.store(inputs, Ordering::SeqCst);
+    }
+
+    /// CP-T1.8 (AC-T1.8.5, QB.1; replication.md, "Decision (W47C)"): a PostgreSQL session's call that
+    /// finds no room waits for it in line and is never refused for it. Do: three PostgreSQL voters,
+    /// the leader's queue bound to 4 inputs and its 3 places for calls taken; a write; then the owner
+    /// takes one input from its channel, and the group runs on. Expect: the write waiting, charged to
+    /// the sessions' memory, its task woken once for the place; then sent, its charge let go,
+    /// committed, and its row on every member.
+    #[test]
+    fn w47c_a_call_with_no_room_waits_its_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driven, _powers, _gates, clients) = gated_postgres(dir.path(), &fated());
+        let mut pump = Pump::new(&clients);
+        let leader = kept_in_postgres(&mut driven, &mut pump, &clients);
+        commands_bound(&driven, leader, 4);
+        let mut places = places_taken(&driven, leader);
+        assert_eq!(places.len(), 3);
+        let room = Arc::clone(&driven.owner(leader).control.room);
+        let mut write = pg_write(&driven, &clients, leader, "INSERT INTO kept VALUES (5)");
+        let task = Arc::new(Woken::default());
+        assert!(task.look(&mut write).is_pending());
+        let CallStage::Parked(parked) = &write.stage else {
+            panic!("sent with no room");
+        };
+        assert_eq!(parked._charge.bytes(), u64::try_from(parked.bytes).unwrap());
+        assert!(parked.bytes > ENVELOPE_BYTES, "charged for what it carries");
+        assert_eq!(room.line.waiting.load(Ordering::SeqCst), 1);
+        assert_eq!(task.times(), 0);
+        places[0].taken();
+        assert_eq!(task.times(), 1, "one wake for one place");
+        assert!(task.look(&mut write).is_pending(), "sent, not yet answered");
+        assert!(matches!(write.stage, CallStage::Sent(_)));
+        assert_eq!(room.line.waiting.load(Ordering::SeqCst), 0);
+        drop(places);
+        let answer = driven.settled_or_stall(&mut pump, || pg_answer(&write));
+        assert!(matches!(answer, Some(Ok(_))), "{answer:?}");
+        let rows = kept_everywhere(&mut driven, &mut pump, &clients, leader);
+        assert_eq!(rows, vec![(1..=5).collect::<Vec<i64>>(); 3]);
+        driven.quiet(&mut pump);
+        driven.drain(&mut pump);
+        pump.finish();
+    }
+
+    /// CP-T1.8 (AC-T1.8.5, QB.1; replication.md, "Decision (W47C)"): sessions' tasks and threads stand
+    /// in one line and come to the owner as they stood. Do: the leader's places for calls taken; a
+    /// task's write, a thread's call, and another task's write, each in line before the next comes;
+    /// then every place given back at once, and the last task looking first. Expect: the last waits
+    /// on; the owner's channel holds them in the order they came.
+    #[test]
+    fn w47c_tasks_and_threads_stand_in_one_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driven, _powers, _gates, clients) = gated_postgres(dir.path(), &fated());
+        let mut pump = Pump::new(&clients);
+        let leader = kept_in_postgres(&mut driven, &mut pump, &clients);
+        driven.drain_held_reads(&mut pump);
+        commands_bound(&driven, leader, 5);
+        let places = places_taken(&driven, leader);
+        let room = Arc::clone(&driven.owner(leader).control.room);
+        let in_line = |calls: usize| {
+            while room.line.waiting.load(Ordering::SeqCst) < calls {
+                std::thread::yield_now();
+            }
+        };
+        let (first, last) = (Arc::new(Woken::default()), Arc::new(Woken::default()));
+        let mut five = pg_write(&driven, &clients, leader, "INSERT INTO kept VALUES (5)");
+        in_line(1);
+        let thread = {
+            let (handle, until) = (clients[leader].handle(), driven.until());
+            std::thread::spawn(move || handle.close_pitr_second(1, until))
+        };
+        in_line(2);
+        let mut six = pg_write(&driven, &clients, leader, "INSERT INTO kept VALUES (6)");
+        in_line(3);
+        drop(places);
+        assert!(last.look(&mut six).is_pending());
+        assert!(
+            matches!(six.stage, CallStage::Parked(_)),
+            "went before the first"
+        );
+        assert!(first.look(&mut five).is_pending());
+        while room.line.waiting.load(Ordering::SeqCst) > 1 {
+            std::thread::yield_now();
+        }
+        assert!(last.look(&mut six).is_pending());
+        let (_, inputs) = driven.owners[leader].as_mut().unwrap();
+        let came: Vec<Envelope> = std::iter::from_fn(|| inputs.try_recv().ok()).collect();
+        let order: Vec<&str> = came
+            .iter()
+            .map(|envelope| match &envelope.command {
+                Input::ProposePgPrepared { .. } => "task",
+                Input::ClosePitr { .. } => "thread",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(order, ["task", "thread", "task"]);
+        let CallStage::Sent(_) = &six.stage else {
+            panic!("the last still waits");
+        };
+        // Each is refused as its envelope goes, unanswered: none was lost.
+        drop(came);
+        assert!(thread.join().unwrap().is_err());
+        assert!(matches!(pg_answer(&five), Some(Err(_))));
+        assert!(matches!(pg_answer(&six), Some(Err(_))));
+        driven.quiet(&mut pump);
+        driven.drain(&mut pump);
+        pump.finish();
+    }
+
+    /// CP-T1.8 (AC-T1.8.5, QB.1; replication.md, "Decision (W47C)"): a call in line past its deadline is
+    /// refused at the bound it is past, and was never sent; one no bytes given back could make room
+    /// for is refused at once; one whose client went gives its turn to the next. Do: the leader's
+    /// places for calls taken; two writes with a deadline and one without; the first's client gone;
+    /// the owner's clock past the deadline, and its tick. Then, with the queue empty, a write larger
+    /// than one call may be. Expect: the second woken by the tick and refused `Full` at the inputs'
+    /// bound, nothing in the log for it; the third committed once there is a place; the last
+    /// `TooLarge` at once.
+    #[test]
+    fn w47c_a_call_in_line_past_its_deadline_was_never_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driven, _powers, _gates, clients) = gated_postgres(dir.path(), &fated());
+        let mut pump = Pump::new(&clients);
+        let leader = kept_in_postgres(&mut driven, &mut pump, &clients);
+        driven.drain_held_reads(&mut pump);
+        commands_bound(&driven, leader, 4);
+        let places = places_taken(&driven, leader);
+        let room = Arc::clone(&driven.owner(leader).control.room);
+        let soon = driven.owner(leader).at + Duration::from_millis(1);
+        let propose = |driven: &Driven<Gated>, id: u32, until: Instant| {
+            let sql = format!("INSERT INTO kept VALUES ({id})");
+            let prepared = pg_prepare(driven, leader, &sql);
+            let handle = clients[leader].handle();
+            handle.propose_pg_prepared_async(prepared, 0, until)
+        };
+        let mut gone = propose(&driven, 5, soon).unwrap();
+        let mut late = propose(&driven, 6, soon).unwrap();
+        let mut kept = propose(&driven, 7, driven.until()).unwrap();
+        let tasks: Vec<Arc<Woken>> = (0..3).map(|_| Arc::default()).collect();
+        assert!(tasks[0].look(&mut gone).is_pending());
+        assert!(tasks[1].look(&mut late).is_pending());
+        assert!(tasks[2].look(&mut kept).is_pending());
+        drop(gone);
+        assert_eq!(tasks[1].times(), 1, "the next looks as the first leaves");
+        assert!(tasks[1].look(&mut late).is_pending());
+        let last = |driven: &Driven<Gated>| driven.owner(leader).last_point().unwrap().index;
+        let before = last(&driven);
+        driven.advance(leader, Duration::from_millis(2));
+        let now = (driven.owner(leader).clock)();
+        assert!(now >= soon);
+        room.line.overdue(now);
+        assert_eq!((tasks[1].times(), tasks[2].times()), (2, 0));
+        let refused = tasks[1].look(&mut late);
+        assert!(
+            matches!(
+                refused,
+                std::task::Poll::Ready(Err(Refusal::Full { limit: 4 }))
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(tasks[2].times(), 1, "its leaving wakes the next");
+        assert_eq!(last(&driven), before, "what was refused is in the log");
+        drop(places);
+        assert!(tasks[2].look(&mut kept).is_pending());
+        let answer = driven.settled_or_stall(&mut pump, || pg_answer(&kept));
+        assert!(matches!(answer, Some(Ok(_))), "{answer:?}");
+        let rows = kept_everywhere(&mut driven, &mut pump, &clients, leader);
+        assert_eq!(rows, vec![vec![1, 2, 3, 4, 7]; 3]);
+        driven.quiet(&mut pump);
+        room.alone.store(ENVELOPE_BYTES, Ordering::SeqCst);
+        let refused = propose(&driven, 8, driven.until()).err();
+        assert!(
+            matches!(refused, Some(Refusal::TooLarge { .. })),
+            "{refused:?}"
+        );
+        driven.drain(&mut pump);
+        pump.finish();
+    }
+
+    /// CP-T1.8 (AC-T1.8.5; replication.md, "Decision (W47C)"): the OIDs a `CREATE TABLE` took are never
+    /// given out again though its write was refused in line. Do: the leader's places for calls taken;
+    /// a write that spent OIDs to 30,000, its deadline passed; then room, and the group run on.
+    /// Expect: its session not yet answered at the deadline; then refused `Full`, as the write was,
+    /// once the floor is kept: 30,000 on every member, and no table made.
+    #[test]
+    fn w47c_a_write_refused_in_line_keeps_its_spent_oid() {
+        const SPENT: u32 = 30_000;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driven, _powers, _gates, clients) = gated_postgres(dir.path(), &fated());
+        let mut pump = Pump::new(&clients);
+        let leader = kept_in_postgres(&mut driven, &mut pump, &clients);
+        driven.drain_held_reads(&mut pump);
+        commands_bound(&driven, leader, 4);
+        let places = places_taken(&driven, leader);
+        let soon = driven.owner(leader).at + Duration::from_millis(1);
+        let prepared = pg_prepare(&driven, leader, "CREATE TABLE gone(id INTEGER PRIMARY KEY)");
+        let handle = clients[leader].handle();
+        let mut write = handle
+            .propose_pg_prepared_async(prepared, SPENT, soon)
+            .unwrap();
+        let task = Arc::new(Woken::default());
+        assert!(task.look(&mut write).is_pending());
+        driven.advance(leader, Duration::from_millis(2));
+        assert!(
+            task.look(&mut write).is_pending(),
+            "refused before its floor was kept"
+        );
+        drop(places);
+        assert!(task.look(&mut write).is_pending());
+        let answer = driven.settled_or_stall(&mut pump, || pg_answer(&write));
+        assert!(
+            matches!(answer, Some(Err(Refusal::Full { limit: 4 }))),
+            "{answer:?}"
+        );
+        let applied = driven.owner(leader).replica.applied().index;
+        driven.follow(&mut pump, &clients, applied);
+        for member in 0..3 {
+            let machine = driven.owner(member).replica.machine();
+            assert!(
+                machine.storage().header_metadata().pg_next_oid >= SPENT,
+                "{member}"
+            );
+            let session = machine.session_connection().unwrap();
+            assert!(session.root_page("gone").is_err());
+        }
+        driven.quiet(&mut pump);
+        driven.drain(&mut pump);
+        pump.finish();
+    }
+
+    /// QB.1 (replication.md, "Decision (W47C)"): what a wave's checks remember is charged as long as it
+    /// is held, its free slots too, and freed as it goes. Do: a thousand entries remembered, then all
+    /// but one let go; then everything forgotten. Expect: the charge at least the slots still
+    /// allocated; then none, and none allocated.
+    #[test]
+    fn w47c_a_waves_memory_of_the_log_is_charged_for_its_slots() {
+        use crate::replication::readsets::Wrote;
+        let mut checked = Checked::new();
+        let last = Point {
+            index: 1_000,
+            term: 1,
+        };
+        checked.went(last, (0..1_000).map(|_| Wrote::Empty).collect(), 999);
+        assert_eq!(checked.wrote.len(), 1);
+        let slots = checked.wrote.capacity() * std::mem::size_of::<Wrote>();
+        assert!(checked.wrote.capacity() >= 1_000);
+        let charged = checked.charge.as_ref().map(crate::memory::Charge::bytes);
+        assert!(
+            charged >= Some(u64::try_from(slots).unwrap()),
+            "{charged:?}"
+        );
+        checked.forget(1_000);
+        assert_eq!(checked.wrote.capacity(), 0);
+        assert!(checked.charge.is_none());
     }
 
     /// CP-T1.8 (AC-T1.8.5; replication.md, "Decision (W40A)"): a copy of a member's handle wakes its

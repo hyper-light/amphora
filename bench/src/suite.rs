@@ -80,12 +80,22 @@ pub enum Kind {
     Write,
 }
 
+/// The items a run loads, unless `--items` says.
+const ITEMS: i64 = 200_000;
+
 /// The data's size, and the id the next inserted row takes.
 pub struct Shape {
     pub items: i64,
     pub owners: i64,
     pub regions: i64,
     pub next: AtomicI64,
+}
+
+/// The number `target` answers `sql` with, none for no row or a null.
+fn one_number(target: &dyn Target, sql: &str) -> anyhow::Result<Option<i64>> {
+    let rows = target.session()?.answer(&[sql.to_owned()], &[vec![]])?;
+    let number = rows.first().and_then(|row| row.first()?.as_deref());
+    Ok(number.map(str::parse).transpose()?)
 }
 
 impl Shape {
@@ -98,18 +108,44 @@ impl Shape {
         }
     }
 
+    /// The shape of the database a run left `target`, as that run loaded it ([`load_all`]): reads draw
+    /// the rows that load wrote, and no others. Refused where `asked` (`--items`) is another, or where
+    /// the database doesn't say.
+    fn left_in(target: &dyn Target, asked: Option<i64>) -> anyhow::Result<Self> {
+        let items = one_number(target, "SELECT items FROM suite_shape")
+            .context("--reuse: the database doesn't say how many items it was loaded with")?
+            .context("--reuse: the database's load did not finish")?;
+        if let Some(asked) = asked {
+            anyhow::ensure!(
+                asked == items,
+                "--reuse: the database was loaded with --items {items}, not {asked}"
+            );
+        }
+        let shape = Self::new(items);
+        shape.take_ids_past(target)?;
+        Ok(shape)
+    }
+
     /// Gives the rows inserted from now on ids past the newest `target` holds: a run on the database
     /// another left writes beside that one's rows. Answers that newest id, 0 where there is no row.
     fn take_ids_past(&self, target: &dyn Target) -> anyhow::Result<i64> {
-        let newest = ["SELECT max(id) FROM items".to_owned()];
-        let rows = target
-            .session()?
-            .answer(&newest, &[vec![]])
-            .context("reading the newest id of the database to reuse")?;
-        let newest = rows.first().and_then(|row| row.first()?.as_deref());
-        let newest = newest.map(str::parse).transpose()?.unwrap_or(0);
-        self.next.fetch_max(newest + 1, Ordering::Relaxed);
+        let newest = one_number(target, "SELECT max(id) FROM items")
+            .context("reading the newest id of the database to reuse")?
+            .unwrap_or(0);
+        let next = newest
+            .checked_add(1)
+            .with_context(|| format!("no id is left past the database's newest, {newest}"))?;
+        self.next.fetch_max(next, Ordering::Relaxed);
         Ok(newest)
+    }
+
+    /// The first of the next `rows` ids, which are the caller's alone.
+    fn take_ids(&self, rows: i64) -> anyhow::Result<i64> {
+        self.next
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                next.checked_add(rows)
+            })
+            .map_err(|next| anyhow::anyhow!("no {rows} ids are left from {next}"))
     }
 
     /// An id the load wrote.
@@ -641,14 +677,15 @@ pub fn statements(op: &str, d: Dialect) -> Option<Vec<String>> {
 }
 
 /// The parameters of each of `op`'s statements, drawn for one run of it by client `c.0` of `c.1`:
-/// reads anywhere in the table, writes in the client's own slice of it.
+/// reads anywhere in the table, writes in the client's own slice of it. Refused for a row that no id
+/// is left for.
 pub fn params(
     op: &str,
     rng: &mut Rng,
     shape: &Shape,
     c: (usize, usize),
     d: Dialect,
-) -> Vec<Vec<P>> {
+) -> anyhow::Result<Vec<Vec<P>>> {
     let write = OPS.iter().any(|o| o.name == op && o.kind == Kind::Write);
     let id = if write {
         shape.own(rng, c)
@@ -660,9 +697,8 @@ pub fn params(
     let word = WORDS[(rng.next() % WORDS.len() as u64) as usize];
     // A secondary range wide enough for about a hundred of the table's keys.
     let k_span = (((i64::MAX as f64) / shape.items.max(1) as f64) * 100.0) as i64;
-    let new_id = || shape.next.fetch_add(1, Ordering::Relaxed);
     let one = |p: Vec<P>| vec![p];
-    match op {
+    Ok(match op {
         "point_pk" | "point_pk_one_column" | "json_field" | "blob_read" | "text_read" => {
             one(vec![P::I(id)])
         }
@@ -727,9 +763,9 @@ pub fn params(
         "union_all" => one(vec![P::I(k_of(id)), P::T(name_of(shape.id(rng)))]),
         "json_filter" => one(vec![grp(), P::I((rng.next() % 100) as i64)]),
         "table_group_by" | "table_count" => one(vec![]),
-        "insert_one" => one(item_params(new_id(), shape.owners)),
+        "insert_one" => one(item_params(shape.take_ids(1)?, shape.owners)),
         "insert_batch_100" => {
-            let first = shape.next.fetch_add(100, Ordering::Relaxed);
+            let first = shape.take_ids(100)?;
             one((first..first + 100)
                 .flat_map(|i| item_params(i, shape.owners))
                 .collect())
@@ -788,18 +824,19 @@ pub fn params(
                 vec![P::I(id)],
                 vec![P::I(b)],
                 vec![P::I(b)],
-                item_params(new_id(), shape.owners),
+                item_params(shape.take_ids(1)?, shape.owners),
             ]
         }
         _ => vec![],
-    }
+    })
 }
 
 struct Opts {
     target: String,
     dir: String,
     dsn: Option<String>,
-    items: i64,
+    /// The rows to load, or with `--reuse` those the database must say it was loaded with.
+    items: Option<i64>,
     clients: Vec<usize>,
     seconds: f64,
     warmup: f64,
@@ -837,7 +874,7 @@ Options:
   --target <name>          Database target (required)
   --dir <path>             Database directory for embedded targets
   --dsn <uri>              Connection URI for external server targets
-  --items <n>              Number of rows in `items` (default: 200000)
+  --items <n>              Number of rows in `items` (default: 200000, or with --reuse what it was loaded with)
   --clients <c1,c2,...>    Client counts (default: 1,32)
   --seconds <f>            Measured window per op in seconds (default: 5.0)
   --warmup <f>             Warmup per op in seconds (default: 1.0)
@@ -935,7 +972,7 @@ where
         target: String::new(),
         dir: "/tmp/amphora-suite".into(),
         dsn: None,
-        items: 200_000,
+        items: None,
         clients: vec![1, 32],
         seconds: 5.0,
         warmup: 1.0,
@@ -964,7 +1001,7 @@ where
             "--target" => o.target = v()?,
             "--dir" => o.dir = v()?,
             "--dsn" => o.dsn = Some(v()?),
-            "--items" => o.items = v()?.parse()?,
+            "--items" => o.items = Some(v()?.parse()?),
             "--clients" => o.clients = v()?.split(',').map(str::parse).collect::<Result<_, _>>()?,
             "--seconds" => o.seconds = v()?.parse()?,
             "--warmup" => o.warmup = v()?.parse()?,
@@ -1058,29 +1095,27 @@ fn cpu_times() -> Option<(f64, f64)> {
 /// AMPHORA_PERF_CTL=<control fifo>,<ack fifo>: perf (`perf stat|record --control
 /// fifo:<control>,<ack> --delay=-1`, started first: perf opens both ends, so neither open here
 /// blocks) counts each statement's measured window and nothing else: not the load, the warmup or
-/// another statement. Each command waits for perf's ack before the window goes on.
-fn perf_ctl(cmd: &str) {
+/// another statement. Each command waits for perf's ack before the window goes on, and a command
+/// perf never acked fails the run: its profile would not hold the window.
+fn perf_ctl(cmd: &str) -> anyhow::Result<()> {
     use std::io::{Read, Write};
     let Some(spec) = std::env::var("AMPHORA_PERF_CTL").ok() else {
-        return;
+        return Ok(());
     };
-    let Some((ctl, ack)) = spec.split_once(',') else {
-        eprintln!("AMPHORA_PERF_CTL takes <control fifo>,<ack fifo>");
-        return;
-    };
+    let (ctl, ack) = spec
+        .split_once(',')
+        .context("AMPHORA_PERF_CTL takes <control fifo>,<ack fifo>")?;
     let fifo = |path: &str| {
         std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(path)
     };
-    let done = fifo(ctl)
+    fifo(ctl)
         .and_then(|mut f| f.write_all(format!("{cmd}\n").as_bytes()))
         .and_then(|()| fifo(ack))
-        .and_then(|mut f| f.read_exact(&mut [0u8; 4]));
-    if let Err(e) = done {
-        eprintln!("perf {cmd}: {e}");
-    }
+        .and_then(|mut f| f.read_exact(&mut [0u8; 4]))
+        .with_context(|| format!("perf never took \"{cmd}\" (AMPHORA_PERF_CTL={spec})"))
 }
 
 /// Client `c`'s stream of draws for statement `op`, the same at every client count. Each
@@ -1127,7 +1162,7 @@ fn answers(
         let stmts: Vec<String> = stmts.iter().map(|s| placeholders(d, s)).collect();
         let mut seen = std::collections::HashSet::new();
         for c in 0..clients {
-            let p = params(op.name, &mut client_rng(op.name, c), shape, (c, clients), d);
+            let p = params(op.name, &mut client_rng(op.name, c), shape, (c, clients), d)?;
             let shown: Vec<Vec<serde_json::Value>> = p
                 .iter()
                 .map(|ps| ps.iter().map(param_json).collect())
@@ -1207,10 +1242,16 @@ impl Client<'_> {
         let mut ended = now();
         'window: while !closed(ended) {
             draws.clear();
-            draws.extend(
-                (0..ahead)
-                    .map(|_| params(self.op.name, &mut rng, self.shape, self.c, self.dialect)),
-            );
+            for _ in 0..ahead {
+                match params(self.op.name, &mut rng, self.shape, self.c, self.dialect) {
+                    Ok(draw) => draws.push(draw),
+                    Err(e) => {
+                        out.errors += 1;
+                        out.error.get_or_insert(format!("{e:#}"));
+                        break 'window;
+                    }
+                }
+            }
             let mut t = now();
             if let Some(w) = self.window.get() {
                 drawing += t.min(w.until).saturating_duration_since(ended.max(w.from));
@@ -1287,8 +1328,8 @@ fn run_op(
     shape: &Arc<Shape>,
     clients: usize,
     (warmup, seconds): (f64, f64),
-    perf: impl Fn(&str) + Sync,
-) -> Outcome {
+    perf: impl Fn(&str) -> anyhow::Result<()> + Sync,
+) -> anyhow::Result<Outcome> {
     let warmup = Duration::from_secs_f64(warmup);
     let measured = Duration::from_secs_f64(seconds);
     let warmed = Instant::now() + warmup;
@@ -1302,21 +1343,21 @@ fn run_op(
             never.wait_until(warmed);
             // An empty window turns nothing on, so perf counts nothing for it.
             let counted = !measured.is_zero();
-            if counted {
-                perf("enable");
-            }
+            let counting = if counted { perf("enable") } else { Ok(()) };
             let before = cpu_times();
             let from = Instant::now();
-            let until = from + measured;
+            // Where perf counts nothing, no run is measured: the clients that wait are let go.
+            let until = counting.as_ref().map_or(from, |()| from + measured);
             opened.get_or_init(|| Window { from, until });
+            counting?;
             never.wait_until(until);
             let after = cpu_times();
             if counted {
-                perf("disable");
+                perf("disable")?;
             }
-            before
+            Ok(before
                 .zip(after)
-                .map(|((u0, s0), (u1, s1))| (u1 - u0, s1 - s0))
+                .map(|((u0, s0), (u1, s1))| (u1 - u0, s1 - s0)))
         });
         for c in 0..clients {
             let (total, opened) = (&total, &opened);
@@ -1356,13 +1397,15 @@ fn run_op(
                 }
             });
         }
-        window.join().ok().flatten()
-    });
+        window
+            .join()
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("the measured window's thread panicked")))
+    })?;
     let mut out = total
         .into_inner()
         .unwrap_or_else(|_| Outcome::none(Some("lost the run's outcome".into())));
     out.cpu = cpu;
-    out
+    Ok(out)
 }
 
 /// Whether `--only` takes statement `name`: every statement without it; with it, those its
@@ -1412,6 +1455,23 @@ fn load_all(
         }
     }
     let indexed_s = began.elapsed().as_secs_f64() - loaded_s;
+    // Last, so that a load cut short says no shape. A server's is never reused (`suite_db::open`),
+    // and its next run drops the three tables alone.
+    if matches!(
+        d,
+        Dialect::Sqlite | Dialect::AmphoraPostgres | Dialect::DuckDb
+    ) {
+        target.setup(&[
+            (
+                "CREATE TABLE suite_shape (items BIGINT NOT NULL)".into(),
+                vec![],
+            ),
+            (
+                "INSERT INTO suite_shape (items) VALUES (?)".into(),
+                vec![P::I(shape.items)],
+            ),
+        ])?;
+    }
     let settling = Instant::now();
     target.settle()?;
     Ok((loaded_s, indexed_s, settling.elapsed().as_secs_f64()))
@@ -1428,11 +1488,15 @@ pub fn main() -> anyhow::Result<()> {
         .as_ref()
         .map(crate::footprint::Servers::start_scope)
         .transpose()?;
-    let shape = Arc::new(Shape::new(o.items));
     let readers = o.clients.iter().copied().max().unwrap_or(1);
     let target: Arc<dyn Target> =
         suite_db::open(&o.target, &o.dir, o.dsn.as_deref(), readers, o.reuse)?;
     let d = target.dialect();
+    let shape = Arc::new(if o.reuse {
+        Shape::left_in(target.as_ref(), o.items)?
+    } else {
+        Shape::new(o.items.unwrap_or(ITEMS))
+    });
 
     // --reuse: the database a run left, as that run loaded, indexed and settled it.
     let (loaded_s, indexed_s, settle_s) = if o.reuse {
@@ -1441,9 +1505,6 @@ pub fn main() -> anyhow::Result<()> {
         load_all(&target, d, &shape, o.target == "cedardb", o.columnar)?
     };
     target.ready()?;
-    if o.reuse {
-        shape.take_ids_past(target.as_ref())?;
-    }
     if let Some(s) = servers.as_mut() {
         s.sample();
     }
@@ -1461,7 +1522,7 @@ pub fn main() -> anyhow::Result<()> {
             let Some(stmts) = statements(op.name, d) else {
                 continue;
             };
-            let p = params(op.name, &mut rng, &shape, (0, 1), d);
+            let p = params(op.name, &mut rng, &shape, (0, 1), d)?;
             let (Some(sql), Some(first)) = (stmts.first(), p.first()) else {
                 continue;
             };
@@ -1509,7 +1570,7 @@ pub fn main() -> anyhow::Result<()> {
                 None => None,
             };
             let times = (o.warmup, o.seconds);
-            let out = run_op(&target, op, &stmts, &shape, clients, times, perf_ctl);
+            let out = run_op(&target, op, &stmts, &shape, clients, times, perf_ctl)?;
             if let (Some(prefix), Some(guard)) = (&profile, profiler) {
                 crate::write_profile(
                     &format!("{prefix}-{}-{}-{clients}", o.target, op.name),
@@ -1677,7 +1738,7 @@ mod tests {
             let (out, ran) = ticked("point_text", &shape, c, (0.0, runs as f64 + 2.0));
             let mut rng = client_rng("point_text", c);
             let stream: Vec<String> = (0..runs)
-                .map(|_| params("point_text", &mut rng, &shape, (c, 2), Dialect::Sqlite))
+                .map(|_| params("point_text", &mut rng, &shape, (c, 2), Dialect::Sqlite).unwrap())
                 .map(|p| format!("{p:?}"))
                 .collect();
             assert_eq!(ran, stream);
@@ -1734,7 +1795,7 @@ mod tests {
         let shape = Arc::new(Shape::new(1000));
         let op = OPS.iter().find(|op| op.name == "insert_one").unwrap();
         let stmts = Arc::new(statements(op.name, Dialect::Sqlite).unwrap());
-        run_op(&target, op, &stmts, &shape, 2, (0.0, 0.02), |_| ());
+        run_op(&target, op, &stmts, &shape, 2, (0.0, 0.02), |_| Ok(())).unwrap();
         let runs = asked.lock().unwrap().iter().map(Vec::len).sum::<usize>() as i64;
         assert_eq!(shape.next.load(Ordering::Relaxed), 1001 + runs);
     }
@@ -1792,7 +1853,9 @@ mod tests {
                     }
                     before.store(runs.load(Ordering::SeqCst), Ordering::SeqCst);
                 }
-            });
+                Ok(())
+            })
+            .unwrap();
             let (before, made) = (before.into_inner(), runs.load(Ordering::SeqCst));
             let answered = i64::try_from(out.hist.n).unwrap();
             assert!(answered > 0, "warmup {warmup}");
@@ -1814,7 +1877,7 @@ mod tests {
         let op = OPS.iter().find(|op| op.name == "insert_one").unwrap();
         let stmts = Arc::new(statements(op.name, Dialect::Sqlite).unwrap());
         let insert = |target: &Arc<dyn Target>, shape: &Arc<Shape>| {
-            let out = run_op(target, op, &stmts, shape, 1, (0.0, 0.05), |_| ());
+            let out = run_op(target, op, &stmts, shape, 1, (0.0, 0.05), |_| Ok(())).unwrap();
             assert_eq!((out.errors, out.error), (0, None));
             assert!(out.hist.n > 0);
         };
@@ -1831,6 +1894,63 @@ mod tests {
         assert!(left > 100);
         insert(&target, &shape);
         assert!(shape.take_ids_past(target.as_ref()).unwrap() > left);
+    }
+
+    /// REV-MAIN-L146-L148 P3 and P4: a reused database is measured as it was loaded, or not at all.
+    /// Do: load 100 items; open them again asking for nothing, for 100 and for 200,000; then give the
+    /// newest row the greatest id there is and open them once more. Expect: 100 items, and every
+    /// lookup its row; the same; refused; refused. And ids are taken up to the last, never past it.
+    #[test]
+    fn w47c_a_reused_database_is_measured_as_it_was_loaded_or_not_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let target = suite_db::open("sqlite", path, None, 1, false).unwrap();
+        load_all(&target, Dialect::Sqlite, &Shape::new(100), false, false).unwrap();
+        drop(target);
+        let target = suite_db::open("sqlite", path, None, 1, true).unwrap();
+        for asked in [None, Some(100)] {
+            let shape = Arc::new(Shape::left_in(target.as_ref(), asked).unwrap());
+            assert_eq!((shape.items, shape.owners), (100, 2));
+            let op = OPS.iter().find(|op| op.name == "point_pk").unwrap();
+            let stmts = Arc::new(statements(op.name, Dialect::Sqlite).unwrap());
+            let out = run_op(&target, op, &stmts, &shape, 1, (0.0, 0.02), |_| Ok(())).unwrap();
+            assert!(out.hist.n > 0);
+            assert_eq!((out.rows, out.errors), (out.hist.n, 0));
+        }
+        assert!(Shape::left_in(target.as_ref(), Some(ITEMS)).is_err());
+        let last = "UPDATE items SET id = 9223372036854775807 WHERE id = 100";
+        target.setup(&[(last.to_owned(), vec![])]).unwrap();
+        assert!(Shape::left_in(target.as_ref(), None).is_err());
+
+        let shape = Shape::new(1);
+        shape.next.store(i64::MAX - 2, Ordering::Relaxed);
+        assert!(shape.take_ids(3).is_err());
+        assert_eq!(shape.take_ids(2).unwrap(), i64::MAX - 2);
+        assert!(shape.take_ids(1).is_err());
+        let mut rng = Rng(1);
+        assert!(params("insert_one", &mut rng, &shape, (0, 1), Dialect::Sqlite).is_err());
+    }
+
+    /// REV-MAIN-L146-L148 P3: a window perf never counted is no measurement. Do: run where perf
+    /// refuses to start, its clients waiting for the window with no warmup or running ahead of it;
+    /// then where it refuses to stop. Expect: each an error, and every client let go.
+    #[test]
+    fn w47c_a_window_perf_never_took_fails_the_run() {
+        let op = OPS.iter().find(|op| op.name == "point_pk").unwrap();
+        let stmts = Arc::new(statements(op.name, Dialect::Sqlite).unwrap());
+        let target: Arc<dyn Target> = Arc::new(Counted::default());
+        let shape = Arc::new(Shape::new(1000));
+        for (refuses, times) in [
+            ("enable", (0.0, 3600.0)),
+            ("enable", (0.001, 3600.0)),
+            ("disable", (0.0, 0.01)),
+        ] {
+            let out = run_op(&target, op, &stmts, &shape, 2, times, |cmd| {
+                anyhow::ensure!(cmd != refuses, "perf is gone");
+                Ok(())
+            });
+            assert!(out.is_err(), "{refuses} {times:?}");
+        }
     }
 
     #[test]
