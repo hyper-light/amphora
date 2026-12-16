@@ -6252,9 +6252,38 @@ but the first** (hyper-raft 0055).
 
 ### Evidence
 
-- T-QB.1.19's models, four of them a task's: a place, bytes or bounds that come, a task and a thread in either order, a
-  client that goes, a deadline and the owner's end; 2.5 million interleavings, none with a wake lost
-  (`crates/line-loom`).
+- T-QB.1.19's models, four of them a task's: a place or bounds that come, a task and a thread in either order, a client that
+  goes, a deadline and the owner's end; 2.5 million interleavings, none with a wake lost (`crates/line-loom`, 26 of 26).
+- `pgbench -i -s 1` on a fresh group of three, over and over: 24 of 24 loaded. `a00fece8` failed its fourth, in the A/B
+  below, at `alter table pgbench_branches add primary key` with "replicated queue full for 4" (W47B's tree,
+  which it became, failed 3 of 94).
+
+Raw rows, scripts and logs: `~/.astack/amphora/logging/metrics/w47c_audit_l146_r8_skipbcast/`.
+
+### What was measured and not kept
+
+**A promise that reaches further as a group wakes** (R48, 3.3). After a quiet spell a follower's promise grows from below, a
+doubling a flush, and while it is shorter than a wave every wave waits for a disk. That was held to be the slow first
+0.2 to 0.45 s of a benchmark cell. Each way to shorten it costs availability after several failures at once: a member
+that crashes is marked through its promise, and votes for no candidate whose log is short of it unless that term's leader
+tells it where its log ended. Groups left waiting on a mark in hyper-raft's schedules with each member its own fate, 300
+seeds of each of 7 settings, and the waves that wait in a closed loop of 32 writers, 0.3 ms a turn and 8 ms a flush:
+
+| the promise after a quiet spell | groups left waiting, of 2,100 | waves that wait |
+|---|---|---|
+| grows from below, as now | 32 | 8 |
+| as far as a member may hold unwritten, until measured (R48's `Reach::Unmeasured`) | 108 | not counted |
+| twice the last append, until a rate is timed (R48's fallback) | 60 | 5 |
+| once the last append, the same | 51 | 7 |
+| what one turn of the loop brought, times two writes (a virtual clock; the first row's count is the same with it) | 67 | 2 |
+
+Stated as far as a member may hold from its open too, the group of seed 2 never settled after its 27th crash point.
+
+The last was measured on a server, and changed nothing. Stock PostgreSQL 19 `pgbench -M prepared` over a Unix socket,
+`simple_update` at 32 clients, 8 s a cell from idle, alternating with `a00fece8`, load 6 to 8 (above section 7's bar, so no
+bench record): p99.9 of 17.8, 22.5, 17.5 and 18.4 ms against 16.6, 22.9 and 16.8, and the same 8 to 10 ms once the first 0.45 s
+is left out. So what holds the first 0.45 s is not the reach alone, and is not established; whether the rule raised the
+reach there was not traced. It is on the branch `cc/w47c-woken-promise-variant`, as hyper-raft patch 0056.
 
 ### Falsified by
 
