@@ -60,7 +60,7 @@ use super::coalesce::{
 use super::copy::{CopyIn, Then};
 use super::databases::{DatabaseOpWaiter, DatabaseTarget, PgDatabases};
 use super::extended::{FormatSpec, Message, Object, Paired, Values};
-use super::host::DatabaseOpDone;
+use super::host::{CATALOG_TABLE_NAME, DatabaseOpDone};
 use super::portal::{
     AnyKeysScratch, Compiled, FusedInsertPlan, Keep, LoweredStmt, PairedKind, Portal, Portals,
     PreparedId, PreparedStore, RowLockStmt, SelectBatchScratch, StmtSource, TxnControl,
@@ -1269,6 +1269,14 @@ fn refusal_to_pg_error(refusal: amphora_api::Refusal) -> PgError {
 /// `POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE` days).
 const UNIX_EPOCH_MICROS: i64 = -946_684_800_000_000;
 
+#[derive(Clone, Copy)]
+struct TablePresenceCache {
+    name: &'static str,
+    storage_gen: u64,
+    schema_cookie: u32,
+    present: bool,
+}
+
 /// A database of the PostgreSQL dialect on the engine's versioned storage, where a transaction's writes
 /// are row versions of its own: one open across its client's round trips holds no writer (section 2).
 pub struct Database {
@@ -1276,6 +1284,7 @@ pub struct Database {
     memory: Arc<dyn Source>,
     waiting: Arc<Waiting>,
     replica: Option<PgReplica>,
+    table_probe: Mutex<Option<TablePresenceCache>>,
 }
 
 /// The sessions that wait for a row, each by the transaction that waits: what a deadlock's report names
@@ -1329,9 +1338,11 @@ impl Database {
             memory,
             waiting: Arc::default(),
             replica: None,
+            table_probe: Mutex::new(None),
         };
         // The connection that makes the storage: one it refuses is refused here, not at a login.
-        database.connect()?;
+        let conn = database.connect()?;
+        database.seed_table_probe(&conn, None, CATALOG_TABLE_NAME);
         Ok(database)
     }
 
@@ -1343,6 +1354,9 @@ impl Database {
         memory: Arc<dyn Source>,
     ) -> Result<Self, LimboError> {
         let engine = handle.engine_database();
+        let before = engine
+            .versioned_storage_handle()
+            .map(|s| (s.storage_gen(), s.schema_cookie()));
         let replica = PgReplica {
             catalog_epoch: handle.catalog_epoch(),
             published: handle.published_read_point(),
@@ -1354,9 +1368,91 @@ impl Database {
             memory,
             waiting: Arc::default(),
             replica: Some(replica),
+            table_probe: Mutex::new(None),
         };
-        database.connect()?;
+        let conn = database.connect()?;
+        database.seed_table_probe(&conn, before, CATALOG_TABLE_NAME);
         Ok(database)
+    }
+
+    fn seed_table_probe(
+        &self,
+        conn: &Arc<Connection>,
+        before: Option<(u64, u32)>,
+        name: &'static str,
+    ) {
+        let Some(storage) = conn.versioned_storage() else {
+            return;
+        };
+        let after = (storage.storage_gen(), storage.schema_cookie());
+        if let Some(expected) = before
+            && expected != after
+        {
+            return;
+        }
+        let schema = conn.current_schema();
+        if schema.schema_version != after.1 {
+            return;
+        }
+        let present = schema.get_table(name).is_some();
+        let mut guard = self
+            .table_probe
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard = Some(TablePresenceCache {
+            name,
+            storage_gen: after.0,
+            schema_cookie: after.1,
+            present,
+        });
+    }
+
+    /// Returns whether `name` exists in the committed in-memory [`amphora_engine::Schema`] without
+    /// preparing or executing SQL.
+    pub(crate) fn has_table(&self, name: &'static str) -> Result<bool, LimboError> {
+        let current = self
+            .engine
+            .versioned_storage_handle()
+            .map(|s| (s.storage_gen(), s.schema_cookie()));
+        if let Some((storage_gen, schema_cookie)) = current {
+            let guard = self
+                .table_probe
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(cached) = *guard
+                && cached.name == name
+                && cached.storage_gen == storage_gen
+                && cached.schema_cookie == schema_cookie
+            {
+                return Ok(cached.present);
+            }
+        }
+        let conn = self.connect()?;
+        if let Some(storage) = conn.versioned_storage() {
+            if conn.schema_version() != storage.schema_cookie() {
+                conn.maybe_reparse_schema()?;
+            }
+        } else {
+            conn.maybe_reparse_schema()?;
+        }
+        let schema = conn.current_schema();
+        let present = schema.get_table(name).is_some();
+        if let Some(storage) = conn.versioned_storage() {
+            let after = (storage.storage_gen(), storage.schema_cookie());
+            if current == Some(after) && schema.schema_version == after.1 {
+                let mut guard = self
+                    .table_probe
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                *guard = Some(TablePresenceCache {
+                    name,
+                    storage_gen: after.0,
+                    schema_cookie: after.1,
+                    present,
+                });
+            }
+        }
+        Ok(present)
     }
 
     pub(super) fn clone_opener(&self) -> DbOpener {

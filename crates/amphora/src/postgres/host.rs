@@ -38,6 +38,8 @@ const TARGET: &str = "amphora.postgres.host";
 
 /// Reserved internal table inside control group `postgres` (`GroupId(1)`) storing the authoritative
 /// [`PgCatalog`] snapshot. Protected from user SQL by `refuse_reserved_amphora_names`.
+pub(crate) const CATALOG_TABLE_NAME: &str = "__amphora_pg_databases";
+
 const CREATE_CATALOG_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS __amphora_pg_databases (\
     singleton INTEGER PRIMARY KEY, \
     epoch BIGINT NOT NULL, \
@@ -420,6 +422,12 @@ pub(crate) fn load_persisted_catalog(
     db: &PgExecDatabase,
     default_lead: NodeId,
 ) -> anyhow::Result<PgCatalog> {
+    if !db
+        .has_table(CATALOG_TABLE_NAME)
+        .map_err(|e| anyhow!("probing {CATALOG_TABLE_NAME} schema presence: {e}"))?
+    {
+        return Ok(PgCatalog::initial(default_lead));
+    }
     let conn = db
         .connect()
         .map_err(|e| anyhow!("connecting to control database for catalog load: {e}"))?;
@@ -850,61 +858,196 @@ enum LocalGroup {
     Dropped { op: u64 },
 }
 
+/// Explicit lifecycle state of the `amphora.pg-host` background thread (`no-implicit-states`).
+enum HostThreadState {
+    Parked(Box<HostRunner>),
+    Running(std::thread::JoinHandle<()>),
+    Stopped,
+}
+
+fn host_has_work(databases: &PgDatabases) -> bool {
+    if databases.catalog().databases.len() > 1 {
+        return true;
+    }
+    databases
+        .control()
+        .home()
+        .db
+        .has_table(CATALOG_TABLE_NAME)
+        .unwrap_or(true)
+}
+
+fn spawn_host_thread(
+    runner: Box<HostRunner>,
+) -> Result<std::thread::JoinHandle<()>, (Option<Box<HostRunner>>, std::io::Error)> {
+    let handoff = Arc::new(Mutex::new(Some(runner)));
+    let thread_handoff = Arc::clone(&handoff);
+    match std::thread::Builder::new()
+        .name("amphora.pg-host".into())
+        .spawn(move || {
+            let taken = thread_handoff
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(runner) = taken {
+                runner.run();
+            }
+        }) {
+        Ok(handle) => Ok(handle),
+        Err(err) => {
+            let runner = handoff
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            Err((runner, err))
+        }
+    }
+}
+
+fn wake_host_state(state: &Mutex<HostThreadState>, wake: &HostWake, databases: &PgDatabases) {
+    if wake.stopped.load(Ordering::Acquire) {
+        return;
+    }
+    let parked = {
+        let guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+        match &*guard {
+            HostThreadState::Stopped => return,
+            HostThreadState::Running(_) => {
+                drop(guard);
+                wake.ring();
+                return;
+            }
+            HostThreadState::Parked(_) => true,
+        }
+    };
+    if !parked || !host_has_work(databases) {
+        return;
+    }
+    let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+    if wake.stopped.load(Ordering::Acquire) {
+        return;
+    }
+    match &*guard {
+        HostThreadState::Stopped => return,
+        HostThreadState::Running(_) => {
+            drop(guard);
+            wake.ring();
+            return;
+        }
+        HostThreadState::Parked(_) => {}
+    }
+    let prev = std::mem::replace(&mut *guard, HostThreadState::Stopped);
+    let HostThreadState::Parked(runner) = prev else {
+        *guard = prev;
+        return;
+    };
+    match spawn_host_thread(runner) {
+        Ok(handle) => {
+            *guard = HostThreadState::Running(handle);
+            drop(guard);
+            wake.ring();
+        }
+        Err((runner, err)) => {
+            if let Some(runner) = runner {
+                *guard = HostThreadState::Parked(runner);
+            }
+            tracing::error!(
+                target: TARGET,
+                event = "host.spawn_failed",
+                error = %err,
+                "failed lazily spawning amphora.pg-host thread"
+            );
+        }
+    }
+}
+
 /// Dedicated background host managing non-control PostgreSQL database groups (`GroupId(2+)`)
 /// without ever running file/WAL opens or closes on a Raft owner thread (`R48 §4.2–4.3`).
 pub(crate) struct GroupHost {
     wake: Arc<HostWake>,
     databases: Arc<PgDatabases>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    state: Arc<Mutex<HostThreadState>>,
 }
 
 impl GroupHost {
-    /// Loads the persisted [`PgCatalog`] from control group `postgres`, seeds stale group
-    /// detection from `<data_dir>/pg/` and `SharedPgLog::groups()`, wires event-driven wakeups,
-    /// and starts the dedicated `amphora.pg-host` background thread.
+    /// Probes `__amphora_pg_databases` via the control database's in-memory schema (zero SQL on
+    /// clean single-database startup), seeds stale group detection from `<data_dir>/pg/` and
+    /// `SharedPgLog::groups()`, wires unified event-driven wakeups, and starts `amphora.pg-host`
+    /// immediately when multi-database work exists or parks it until triggered.
     pub(crate) fn start(cfg: GroupHostConfig) -> anyhow::Result<Self> {
-        let initial_catalog = load_persisted_catalog(
-            cfg.databases.control().home().db.as_ref(),
-            cfg.databases.default_lead(),
-        )
-        .context("loading persisted __amphora_pg_databases catalog")?;
-        cfg.databases.set_catalog(Arc::new(initial_catalog));
+        let has_catalog_table = cfg
+            .databases
+            .control()
+            .home()
+            .db
+            .has_table(CATALOG_TABLE_NAME)
+            .context("probing __amphora_pg_databases schema presence")?;
+        let has_user_databases = if has_catalog_table {
+            let initial_catalog = load_persisted_catalog(
+                cfg.databases.control().home().db.as_ref(),
+                cfg.databases.default_lead(),
+            )
+            .context("loading persisted __amphora_pg_databases catalog")?;
+            let multi = initial_catalog.databases.len() > 1;
+            cfg.databases.set_catalog(Arc::new(initial_catalog));
+            multi
+        } else {
+            cfg.databases.catalog().databases.len() > 1
+        };
 
         let wake = HostWake::new();
-        let wake_fn: Arc<dyn Fn() + Send + Sync> = {
-            let wake = Arc::clone(&wake);
-            Arc::new(move || wake.ring())
-        };
-        cfg.databases.set_host_wake(Arc::clone(&wake_fn));
-
         let fenced_inbox: Arc<Mutex<Vec<(GroupId, u64, Refusal)>>> =
             Arc::new(Mutex::new(Vec::new()));
         let mut runner = HostRunner::new(cfg, Arc::clone(&wake), Arc::clone(&fenced_inbox));
         runner.seed_existing_local_groups();
 
-        // In standalone mode, open any persisted `Ready` databases synchronously before marking
-        // the daemon ready so clients can connect immediately on restart.
-        if runner.replicated.is_none() {
-            runner.reconcile_once();
-        }
+        let databases = Arc::clone(&runner.databases);
+        let control_replica = databases.control().home().replica.clone();
+        let needs_host = has_user_databases || !runner.local.is_empty();
 
-        // Subscribe to control-group apply, snapshot install, leader, and live-voter changes.
-        if let Some(control_replica) = runner.databases.control().home().replica.clone() {
+        let initial_state = if needs_host {
+            // In standalone mode, open any persisted `Ready` databases synchronously before marking
+            // the daemon ready so clients can connect immediately on restart.
+            if runner.replicated.is_none() {
+                runner.reconcile_once();
+            }
+            let thread = std::thread::Builder::new()
+                .name("amphora.pg-host".into())
+                .spawn(move || runner.run())
+                .context("spawning amphora.pg-host thread")?;
+            HostThreadState::Running(thread)
+        } else {
+            HostThreadState::Parked(Box::new(runner))
+        };
+
+        let state = Arc::new(Mutex::new(initial_state));
+        let wake_fn: Arc<dyn Fn() + Send + Sync> = {
+            let state = Arc::clone(&state);
+            let wake = Arc::clone(&wake);
+            let weak_dbs = Arc::downgrade(&databases);
+            Arc::new(move || {
+                if let Some(dbs) = weak_dbs.upgrade() {
+                    wake_host_state(&state, &wake, &dbs);
+                }
+            })
+        };
+
+        databases.set_host_wake(Arc::clone(&wake_fn));
+        if let Some(control_replica) = &control_replica {
             control_replica.set_on_change(Arc::clone(&wake_fn));
         }
 
-        let databases = Arc::clone(&runner.databases);
-        let thread = std::thread::Builder::new()
-            .name("amphora.pg-host".into())
-            .spawn(move || runner.run())
-            .context("spawning amphora.pg-host thread")?;
-
-        wake.ring();
+        if needs_host {
+            wake.ring();
+        } else if control_replica.is_some() {
+            // Close any lost-wakeup window between the initial schema probe and `set_on_change`.
+            wake_fn();
+        }
 
         Ok(Self {
             wake,
             databases,
-            thread: Some(thread),
+            state,
         })
     }
 
@@ -915,9 +1058,45 @@ impl GroupHost {
         }
         self.databases.clear_host_wake();
         self.wake.stop();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        let prev = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            std::mem::replace(&mut *guard, HostThreadState::Stopped)
+        };
+        match prev {
+            HostThreadState::Running(thread) => {
+                let _ = thread.join();
+            }
+            HostThreadState::Parked(mut runner) => {
+                if !runner.local.is_empty() {
+                    runner.shutdown_all_groups();
+                }
+            }
+            HostThreadState::Stopped => {}
         }
+    }
+
+    #[cfg(test)]
+    fn is_parked(&self) -> bool {
+        matches!(
+            *self.state.lock().unwrap_or_else(PoisonError::into_inner),
+            HostThreadState::Parked(_)
+        )
+    }
+
+    #[cfg(test)]
+    fn is_running(&self) -> bool {
+        matches!(
+            *self.state.lock().unwrap_or_else(PoisonError::into_inner),
+            HostThreadState::Running(_)
+        )
+    }
+
+    #[cfg(test)]
+    fn is_stopped(&self) -> bool {
+        matches!(
+            *self.state.lock().unwrap_or_else(PoisonError::into_inner),
+            HostThreadState::Stopped
+        )
     }
 }
 
@@ -2180,5 +2359,168 @@ mod tests {
         );
 
         let _ = daemon.shutdown();
+    }
+
+    /// Verifies `GroupHost` lazy spawn (`Parked -> Running` on catalog creation and replicated
+    /// schema arrival) and clean `Parked -> Stopped` shutdown without ever spawning a thread.
+    #[test]
+    fn w48a_3_group_host_lazy_spawn_parked_stop_and_catalog_wake() {
+        let dir = tempfile::tempdir().unwrap();
+        let pg_path = dir.path().join("postgres.db");
+        let budget = crate::memory::process();
+        let until = Instant::now() + Duration::from_secs(10);
+
+        // 1. Clean single-database startup stays `Parked`; spurious wake with no catalog table
+        //    keeps it `Parked`; `stop_and_join()` exits cleanly without spawning a thread.
+        {
+            let rt = PgRuntime::open(&pg_path, &budget, 4, false).unwrap();
+            let dbs = PgDatabases::standalone(rt);
+            assert!(
+                !dbs.control()
+                    .home()
+                    .db
+                    .has_table(CATALOG_TABLE_NAME)
+                    .unwrap()
+            );
+            let mut host = GroupHost::start(GroupHostConfig {
+                data_dir: dir.path().to_path_buf(),
+                databases: Arc::clone(&dbs),
+                budget: Arc::clone(&budget),
+                session_limit: 4,
+                require_tls: false,
+                deadline: Duration::from_secs(10),
+                replicated: None,
+            })
+            .unwrap();
+            assert!(host.is_parked());
+            dbs.wake_host();
+            assert!(
+                host.is_parked(),
+                "ordinary wake with no user databases or catalog table must stay Parked"
+            );
+            host.stop_and_join();
+            assert!(host.is_stopped());
+            dbs.wake_host();
+            assert!(
+                host.is_stopped(),
+                "wake after stop_and_join must never spawn a thread"
+            );
+        }
+
+        // 2. Follower-style DDL arrival: `__amphora_pg_databases` created directly in storage while
+        //    cached `PgDatabases::catalog()` still holds only `postgres` -> `has_table` invalidates
+        //    via `schema_cookie`, and a single wake transitions `Parked -> Running` and converges.
+        {
+            let rt = PgRuntime::open(&pg_path, &budget, 4, false).unwrap();
+            let dbs = PgDatabases::standalone(rt);
+            let mut host = GroupHost::start(GroupHostConfig {
+                data_dir: dir.path().to_path_buf(),
+                databases: Arc::clone(&dbs),
+                budget: Arc::clone(&budget),
+                session_limit: 4,
+                require_tls: false,
+                deadline: Duration::from_secs(10),
+                replicated: None,
+            })
+            .unwrap();
+            assert!(host.is_parked());
+
+            let (next_cat, row) = PgCatalog::initial(NodeId(1))
+                .begin_create("replicated_like_db", "alice", NodeId(1), None)
+                .unwrap();
+            let conn = dbs.control().home().db.connect().unwrap();
+            conn.execute("BEGIN").unwrap();
+            write_catalog_on_conn(&conn, false, &next_cat).unwrap();
+            conn.execute("COMMIT").unwrap();
+            drop(conn);
+
+            assert_eq!(dbs.catalog().databases.len(), 1);
+            assert!(
+                dbs.control()
+                    .home()
+                    .db
+                    .has_table(CATALOG_TABLE_NAME)
+                    .unwrap()
+            );
+            dbs.wake_host();
+
+            dbs.wait_catalog_until(until, |cat| match cat.databases.get("replicated_like_db") {
+                Some(r)
+                    if r.home == row.home
+                        && r.state == DatabaseState::Ready
+                        && dbs.is_group_open(row.home) =>
+                {
+                    Some(Ok(()))
+                }
+                _ => None,
+            })
+            .unwrap();
+            assert!(host.is_running());
+            host.stop_and_join();
+            assert!(host.is_stopped());
+        }
+
+        // 3. `Parked -> Running` via `run_create_database` on a fresh data dir, then restart with
+        //    persisted user DB spawns immediately (`Running`) and opens synchronously.
+        let dir2 = tempfile::tempdir().unwrap();
+        let pg_path2 = dir2.path().join("postgres.db");
+        {
+            let rt = PgRuntime::open(&pg_path2, &budget, 4, false).unwrap();
+            let dbs = PgDatabases::standalone(rt);
+            let mut host = GroupHost::start(GroupHostConfig {
+                data_dir: dir2.path().to_path_buf(),
+                databases: Arc::clone(&dbs),
+                budget: Arc::clone(&budget),
+                session_limit: 4,
+                require_tls: false,
+                deadline: Duration::from_secs(10),
+                replicated: None,
+            })
+            .unwrap();
+            assert!(host.is_parked());
+            assert_eq!(
+                run_create_database(&dbs, "lazy_db", "alice", until).unwrap(),
+                DatabaseOpDone::Created
+            );
+            assert!(host.is_running());
+            assert!(dbs.is_group_open(GroupId(2)));
+            let target = dbs.bind_login("lazy_db", "alice").unwrap();
+            assert_eq!(target.name(), "lazy_db");
+            drop(target);
+            host.stop_and_join();
+            assert!(host.is_stopped());
+        }
+
+        {
+            let rt = PgRuntime::open(&pg_path2, &budget, 4, false).unwrap();
+            let dbs = PgDatabases::standalone(rt);
+            assert!(
+                dbs.control()
+                    .home()
+                    .db
+                    .has_table(CATALOG_TABLE_NAME)
+                    .unwrap()
+            );
+            let mut host = GroupHost::start(GroupHostConfig {
+                data_dir: dir2.path().to_path_buf(),
+                databases: Arc::clone(&dbs),
+                budget: Arc::clone(&budget),
+                session_limit: 4,
+                require_tls: false,
+                deadline: Duration::from_secs(10),
+                replicated: None,
+            })
+            .unwrap();
+            assert!(
+                host.is_running(),
+                "persisted user database must start GroupHost immediately"
+            );
+            assert!(dbs.is_group_open(GroupId(2)));
+            let target = dbs.bind_login("lazy_db", "alice").unwrap();
+            assert_eq!(target.name(), "lazy_db");
+            drop(target);
+            host.stop_and_join();
+            assert!(host.is_stopped());
+        }
     }
 }
