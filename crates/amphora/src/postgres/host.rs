@@ -22,7 +22,7 @@ use anyhow::{Context as _, anyhow};
 use crate::memory::Budget;
 use crate::postgres::catalog::{
     CONTROL_GROUP_ID, CatalogError, DatabaseRow, DatabaseState, DropMemberReport, DropStart,
-    FIRST_USER_GROUP_ID, PgCatalog,
+    FIRST_USER_GROUP_ID, PgCatalog, choose_initial_lead,
 };
 use crate::postgres::databases::{PgDatabase, PgDatabases};
 use crate::postgres::execute::Database as PgExecDatabase;
@@ -72,6 +72,21 @@ pub struct GroupSpec {
     pub row: Arc<DatabaseRow>,
 }
 
+/// Explicit leadership observation for an open non-control PostgreSQL database group (`R48 §4.6`,
+/// `no-implicit-states`): transfer actions exist only while this node leads the group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroupLeadership {
+    Follower,
+    Leader {
+        node: NodeId,
+        term: u64,
+        /// Live voters of this group as observed by its Raft leader (`ReplicaHandle::live_voters`).
+        live_voters: Vec<NodeId>,
+        /// Last `(term, target)` for which a leader hand-over was already dispatched in this term.
+        transfer_attempted: Option<(u64, NodeId)>,
+    },
+}
+
 /// Local node state for one non-control PostgreSQL database group (`R48 §4.2`, `no-implicit-states`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Held {
@@ -79,7 +94,7 @@ pub enum Held {
     Open {
         database: String,
         sessions: usize,
-        is_leader: bool,
+        leadership: GroupLeadership,
         committed: bool,
         reported_clear_op: Option<u64>,
     },
@@ -128,13 +143,14 @@ pub enum Seen {
     },
 }
 
-/// Pure host action emitted by [`reconcile`] (`R48 §4.2`).
+/// Pure host action emitted by [`reconcile`] (`R48 §4.2`, `§4.6`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostAction {
     Open(GroupSpec),
     Close(GroupId),
     Remove(GroupId),
     Report(Seen),
+    TransferLeader { group: GroupId, target: NodeId },
 }
 
 /// Pure sans-IO reconciler (`R48 §4.2`, `CLAUDE.md §9`): same `(want, have)` always produces the
@@ -175,15 +191,28 @@ pub fn reconcile(want: &PgCatalog, have: &BTreeMap<GroupId, Held>) -> Vec<HostAc
                     ..
                 }) => {}
                 Some(Held::Open {
-                    is_leader: true,
+                    leadership:
+                        GroupLeadership::Leader {
+                            node,
+                            term,
+                            live_voters,
+                            transfer_attempted,
+                        },
                     committed: true,
                     ..
                 }) => {
-                    actions.push(HostAction::Report(Seen::Created {
-                        database: row.name.clone(),
-                        group,
-                        op,
-                    }));
+                    let target = row.lead;
+                    if target == *node {
+                        actions.push(HostAction::Report(Seen::Created {
+                            database: row.name.clone(),
+                            group,
+                            op,
+                        }));
+                    } else if live_voters.contains(&target)
+                        && *transfer_attempted != Some((*term, target))
+                    {
+                        actions.push(HostAction::TransferLeader { group, target });
+                    }
                 }
                 Some(Held::Open { .. }) => {}
             },
@@ -205,8 +234,29 @@ pub fn reconcile(want: &PgCatalog, have: &BTreeMap<GroupId, Held>) -> Vec<HostAc
                         row: Arc::clone(row),
                     }));
                 }
+                Some(Held::Open {
+                    leadership:
+                        GroupLeadership::Leader {
+                            node,
+                            term,
+                            live_voters,
+                            transfer_attempted,
+                        },
+                    ..
+                }) => {
+                    let target = row.lead;
+                    if target != *node
+                        && live_voters.contains(&target)
+                        && *transfer_attempted != Some((*term, target))
+                    {
+                        actions.push(HostAction::TransferLeader { group, target });
+                    }
+                }
                 Some(
-                    Held::Open { .. }
+                    Held::Open {
+                        leadership: GroupLeadership::Follower,
+                        ..
+                    }
                     | Held::Failed {
                         recovery_tried: true,
                         ..
@@ -682,9 +732,35 @@ pub(crate) fn run_create_database(
     owner: &str,
     until: Instant,
 ) -> Result<DatabaseOpDone, PgError> {
-    let lead = databases.default_lead();
+    let default_lead = databases.default_lead();
     let max_groups = databases.shared_log_capacity();
+    let control_replica = databases.control().home().replica.clone();
     let (_, created_row) = mutate_persisted_catalog(databases, until, |cat| {
+        let (candidates, control_leader) = match &control_replica {
+            Some(replica) => {
+                let status = replica.status().ok();
+                let control_leader = status
+                    .as_ref()
+                    .filter(|st| st.leader != 0)
+                    .map_or(default_lead, |st| NodeId(st.leader));
+                let candidates: Vec<NodeId> = replica
+                    .live_voters()
+                    .filter(|live| !live.is_empty())
+                    .or_else(|| {
+                        status
+                            .as_ref()
+                            .filter(|st| !st.voters.is_empty())
+                            .map(|st| st.voters.clone())
+                    })
+                    .map_or_else(
+                        || vec![control_leader],
+                        |ids| ids.into_iter().map(NodeId).collect(),
+                    );
+                (candidates, control_leader)
+            }
+            None => (vec![default_lead], default_lead),
+        };
+        let lead = choose_initial_lead(cat, &candidates, control_leader);
         let (next, row) = cat.begin_create(name, owner, lead, max_groups)?;
         Ok(CatalogStep::Write(next, row))
     })
@@ -841,6 +917,9 @@ struct OpenGroupEntry {
     db: Arc<PgDatabase>,
     join: Option<std::thread::JoinHandle<()>>,
     reported_clear_op: Option<u64>,
+    /// Last dispatched `(term, target, observed_transfer_completed)` to guard against spam while
+    /// a targeted transfer is in flight (`R48 §4.6`).
+    transfer_attempted: Option<(u64, NodeId, u64)>,
 }
 
 struct FailedGroupEntry {
@@ -1370,25 +1449,106 @@ impl HostRunner {
         });
     }
 
+    fn maybe_rebalance_leaders_on_leader(&self, want: &PgCatalog) {
+        if want.databases.len() <= 1 {
+            return;
+        }
+        let Some(rep) = &self.replicated else {
+            return;
+        };
+        let Some(control_replica) = &self.databases.control().home().replica else {
+            return;
+        };
+        let Ok(st) = control_replica.status() else {
+            return;
+        };
+        if st.fenced.is_some() || st.leader != self.databases.node_id().0 {
+            return;
+        }
+        let Some(live_raw) = control_replica.live_voters() else {
+            return;
+        };
+        let total = rep.voters.len().max(1);
+        let quorum = total.checked_div(2).unwrap_or(0).saturating_add(1);
+        if live_raw.len() < quorum {
+            return;
+        }
+        let all_voters: Vec<NodeId> = rep.voters.iter().copied().map(NodeId).collect();
+        let live: Vec<NodeId> = live_raw.into_iter().map(NodeId).collect();
+        let control_leader = NodeId(st.leader);
+        if want
+            .rebalance_leaders(&all_voters, &live, control_leader)
+            .is_none()
+        {
+            return;
+        }
+        let until = Instant::now()
+            .checked_add(self.deadline)
+            .unwrap_or_else(Instant::now);
+        let res = mutate_persisted_catalog(&self.databases, until, |cat| {
+            match cat.rebalance_leaders(&all_voters, &live, control_leader) {
+                Some(next) => Ok(CatalogStep::Write(next, true)),
+                None => Ok(CatalogStep::NoOp(false)),
+            }
+        });
+        if let Ok((_, true)) = res {
+            tracing::info!(
+                target: TARGET,
+                event = "catalog.leaders_rebalanced",
+                control_leader = control_leader.0,
+                live_voters = live.len(),
+                "rebalanced PostgreSQL database preferred leaders across live voters"
+            );
+        }
+    }
+
     fn snapshot_have(&self) -> BTreeMap<GroupId, Held> {
         let node_id = self.databases.node_id().0;
         let mut have = BTreeMap::new();
         for (&group, entry) in &self.local {
             let held = match entry {
                 LocalGroup::Open(open) => {
-                    let (is_leader, committed) = match &open.db.home().replica {
+                    let (leadership, committed) = match &open.db.home().replica {
                         Some(replica) => match replica.status() {
-                            Ok(st) => {
-                                (st.leader == node_id && st.fenced.is_none(), st.applied >= 1)
+                            Ok(st) if st.leader == node_id && st.fenced.is_none() => {
+                                let completed = replica.transfer_completed();
+                                let live_voters: Vec<NodeId> = replica
+                                    .live_voters()
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .map(NodeId)
+                                    .collect();
+                                let transfer_attempted =
+                                    open.transfer_attempted.and_then(|(t, target, gen_id)| {
+                                        (t == st.term && gen_id == completed).then_some((t, target))
+                                    });
+                                (
+                                    GroupLeadership::Leader {
+                                        node: NodeId(node_id),
+                                        term: st.term,
+                                        live_voters,
+                                        transfer_attempted,
+                                    },
+                                    st.applied >= 1,
+                                )
                             }
-                            Err(_) => (false, false),
+                            Ok(st) => (GroupLeadership::Follower, st.applied >= 1),
+                            Err(_) => (GroupLeadership::Follower, false),
                         },
-                        None => (true, true),
+                        None => (
+                            GroupLeadership::Leader {
+                                node: NodeId(node_id),
+                                term: 1,
+                                live_voters: vec![NodeId(node_id)],
+                                transfer_attempted: None,
+                            },
+                            true,
+                        ),
                     };
                     Held::Open {
                         database: open.database.clone(),
                         sessions: open.db.sessions(),
-                        is_leader,
+                        leadership,
                         committed,
                         reported_clear_op: open.reported_clear_op,
                     }
@@ -1426,6 +1586,8 @@ impl HostRunner {
             }
             self.maybe_advance_drops_on_leader(&want);
             let want = self.databases.catalog();
+            self.maybe_rebalance_leaders_on_leader(&want);
+            let want = self.databases.catalog();
             let have = self.snapshot_have();
             let actions = reconcile(&want, &have);
             if actions.is_empty() {
@@ -1459,6 +1621,55 @@ impl HostRunner {
             HostAction::Close(group) => self.exec_close(group),
             HostAction::Remove(group) => self.exec_remove(group),
             HostAction::Report(seen) => self.exec_report(seen),
+            HostAction::TransferLeader { group, target } => {
+                self.exec_transfer_leader(group, target)
+            }
+        }
+    }
+
+    fn exec_transfer_leader(&mut self, group: GroupId, target: NodeId) -> bool {
+        let Some(LocalGroup::Open(open)) = self.local.get_mut(&group) else {
+            return false;
+        };
+        let Some(replica) = open.db.home().replica.clone() else {
+            return false;
+        };
+        let Ok(st) = replica.status() else {
+            return false;
+        };
+        if st.fenced.is_some() || st.leader != self.databases.node_id().0 || target.0 == st.node_id
+        {
+            return false;
+        }
+        let completed = replica.transfer_completed();
+        let until = Instant::now()
+            .checked_add(self.deadline)
+            .unwrap_or_else(Instant::now);
+        match replica.try_transfer_leader(target.0, until) {
+            Ok(true) => {
+                open.transfer_attempted = Some((st.term, target, completed));
+                tracing::info!(
+                    target: TARGET,
+                    event = "group.transfer_leader",
+                    group = group.0,
+                    term = st.term,
+                    target = target.0,
+                    "dispatched targeted leader hand-over for PostgreSQL database group"
+                );
+                true
+            }
+            Ok(false) => false,
+            Err(err) => {
+                tracing::warn!(
+                    target: TARGET,
+                    event = "group.transfer_leader_failed",
+                    group = group.0,
+                    target = target.0,
+                    error = %err,
+                    "targeted leader hand-over refused"
+                );
+                false
+            }
         }
     }
 
@@ -1565,6 +1776,7 @@ impl HostRunner {
                 db: pg_db,
                 join,
                 reported_clear_op: None,
+                transfer_attempted: None,
             }),
         );
         tracing::info!(
@@ -1863,19 +2075,26 @@ mod tests {
             Held::Open {
                 database: "app".to_owned(),
                 sessions: 0,
-                is_leader: false,
+                leadership: GroupLeadership::Follower,
                 committed: true,
                 reported_clear_op: None,
             },
         );
         assert_eq!(reconcile(&cat, &have), Vec::new());
 
+        let leader_on_1 = || GroupLeadership::Leader {
+            node: NodeId(1),
+            term: 1,
+            live_voters: vec![NodeId(1), NodeId(2), NodeId(3)],
+            transfer_attempted: None,
+        };
+
         have.insert(
             GroupId(2),
             Held::Open {
                 database: "app".to_owned(),
                 sessions: 0,
-                is_leader: true,
+                leadership: leader_on_1(),
                 committed: false,
                 reported_clear_op: None,
             },
@@ -1888,7 +2107,7 @@ mod tests {
             Held::Open {
                 database: "app".to_owned(),
                 sessions: 0,
-                is_leader: true,
+                leadership: leader_on_1(),
                 committed: true,
                 reported_clear_op: None,
             },
@@ -1952,7 +2171,7 @@ mod tests {
             Held::Open {
                 database: "app".to_owned(),
                 sessions: 2,
-                is_leader: true,
+                leadership: leader_on_1(),
                 committed: true,
                 reported_clear_op: None,
             },
@@ -1973,7 +2192,7 @@ mod tests {
             Held::Open {
                 database: "app".to_owned(),
                 sessions: 0,
-                is_leader: true,
+                leadership: leader_on_1(),
                 committed: true,
                 reported_clear_op: None,
             },
@@ -1991,7 +2210,7 @@ mod tests {
             Held::Open {
                 database: "app".to_owned(),
                 sessions: 0,
-                is_leader: true,
+                leadership: leader_on_1(),
                 committed: true,
                 reported_clear_op: Some(2),
             },
@@ -2036,7 +2255,7 @@ mod tests {
             Held::Open {
                 database: "old".to_owned(),
                 sessions: 0,
-                is_leader: false,
+                leadership: GroupLeadership::Follower,
                 committed: true,
                 reported_clear_op: None,
             },
@@ -2522,5 +2741,221 @@ mod tests {
             host.stop_and_join();
             assert!(host.is_stopped());
         }
+    }
+
+    /// W48A-4 (`R48 §4.6`): pure sans-IO `reconcile` emits `HostAction::TransferLeader` ONLY when
+    /// the database is `Ready`, this node is its current Raft leader, `row.lead != self`, `target`
+    /// is currently a live voter of the group, and no transfer for `(group, term, target)` was
+    /// already dispatched — suppressing spam within a term while allowing transfer on new terms or
+    /// target reassignments.
+    #[test]
+    fn w48a_4_reconcile_emits_transfer_leader_only_for_live_target_once_per_term() {
+        let mut cat = PgCatalog::initial(NodeId(1));
+        let db1_row = Arc::new(DatabaseRow {
+            oid: 16384,
+            name: "db1".to_owned(),
+            owner: "alice".to_owned(),
+            state: DatabaseState::Ready,
+            home: GroupId(2),
+            lead: NodeId(2),
+            ranges: RangeMap::default(),
+        });
+        cat.databases.insert("db1".to_owned(), Arc::clone(&db1_row));
+
+        let mut have = BTreeMap::new();
+
+        // 1. Follower never initiates TransferLeader.
+        have.insert(
+            GroupId(2),
+            Held::Open {
+                database: "db1".to_owned(),
+                sessions: 0,
+                leadership: GroupLeadership::Follower,
+                committed: true,
+                reported_clear_op: None,
+            },
+        );
+        assert_eq!(reconcile(&cat, &have), Vec::new());
+
+        // 2. Leader when target Node 2 is NOT in live_voters -> waits (no doomed transfer).
+        have.insert(
+            GroupId(2),
+            Held::Open {
+                database: "db1".to_owned(),
+                sessions: 0,
+                leadership: GroupLeadership::Leader {
+                    node: NodeId(1),
+                    term: 3,
+                    live_voters: vec![NodeId(1), NodeId(3)],
+                    transfer_attempted: None,
+                },
+                committed: true,
+                reported_clear_op: None,
+            },
+        );
+        assert_eq!(reconcile(&cat, &have), Vec::new());
+
+        // 3. Leader when target Node 2 IS live and not yet attempted in term 3 -> emits once.
+        have.insert(
+            GroupId(2),
+            Held::Open {
+                database: "db1".to_owned(),
+                sessions: 0,
+                leadership: GroupLeadership::Leader {
+                    node: NodeId(1),
+                    term: 3,
+                    live_voters: vec![NodeId(1), NodeId(2), NodeId(3)],
+                    transfer_attempted: None,
+                },
+                committed: true,
+                reported_clear_op: None,
+            },
+        );
+        assert_eq!(
+            reconcile(&cat, &have),
+            vec![HostAction::TransferLeader {
+                group: GroupId(2),
+                target: NodeId(2),
+            }]
+        );
+
+        // 4. Same (term=3, target=2) already attempted -> suppressed (zero spam!).
+        have.insert(
+            GroupId(2),
+            Held::Open {
+                database: "db1".to_owned(),
+                sessions: 0,
+                leadership: GroupLeadership::Leader {
+                    node: NodeId(1),
+                    term: 3,
+                    live_voters: vec![NodeId(1), NodeId(2), NodeId(3)],
+                    transfer_attempted: Some((3, NodeId(2))),
+                },
+                committed: true,
+                reported_clear_op: None,
+            },
+        );
+        assert_eq!(reconcile(&cat, &have), Vec::new());
+
+        // 5. Term advances (term=4) -> previous attempt no longer blocks retry.
+        have.insert(
+            GroupId(2),
+            Held::Open {
+                database: "db1".to_owned(),
+                sessions: 0,
+                leadership: GroupLeadership::Leader {
+                    node: NodeId(1),
+                    term: 4,
+                    live_voters: vec![NodeId(1), NodeId(2), NodeId(3)],
+                    transfer_attempted: Some((3, NodeId(2))),
+                },
+                committed: true,
+                reported_clear_op: None,
+            },
+        );
+        assert_eq!(
+            reconcile(&cat, &have),
+            vec![HostAction::TransferLeader {
+                group: GroupId(2),
+                target: NodeId(2),
+            }]
+        );
+
+        // 6. Target reassigned to Node 3 within the same term -> emits TransferLeader to Node 3.
+        let mut reassigned = (*db1_row).clone();
+        reassigned.lead = NodeId(3);
+        cat.databases.insert("db1".to_owned(), Arc::new(reassigned));
+        have.insert(
+            GroupId(2),
+            Held::Open {
+                database: "db1".to_owned(),
+                sessions: 0,
+                leadership: GroupLeadership::Leader {
+                    node: NodeId(1),
+                    term: 3,
+                    live_voters: vec![NodeId(1), NodeId(2), NodeId(3)],
+                    transfer_attempted: Some((3, NodeId(2))),
+                },
+                committed: true,
+                reported_clear_op: None,
+            },
+        );
+        assert_eq!(
+            reconcile(&cat, &have),
+            vec![HostAction::TransferLeader {
+                group: GroupId(2),
+                target: NodeId(3),
+            }]
+        );
+
+        // 7. Already led by desired target (self == Node 3) -> zero actions.
+        have.insert(
+            GroupId(2),
+            Held::Open {
+                database: "db1".to_owned(),
+                sessions: 0,
+                leadership: GroupLeadership::Leader {
+                    node: NodeId(3),
+                    term: 5,
+                    live_voters: vec![NodeId(1), NodeId(2), NodeId(3)],
+                    transfer_attempted: None,
+                },
+                committed: true,
+                reported_clear_op: None,
+            },
+        );
+        assert_eq!(reconcile(&cat, &have), Vec::new());
+
+        // 8. `Creating` row whose initial leader differs from live `row.lead` hands over to
+        //    `row.lead` BEFORE reporting `Created` -> `Ready` so the client's first post-create
+        //    write never races with a post-`Ready` leader transfer.
+        let mut creating = (*db1_row).clone();
+        creating.state = DatabaseState::Creating { op: 7 };
+        cat.databases.insert("db1".to_owned(), Arc::new(creating));
+        have.insert(
+            GroupId(2),
+            Held::Open {
+                database: "db1".to_owned(),
+                sessions: 0,
+                leadership: GroupLeadership::Leader {
+                    node: NodeId(1),
+                    term: 1,
+                    live_voters: vec![NodeId(1), NodeId(2), NodeId(3)],
+                    transfer_attempted: None,
+                },
+                committed: true,
+                reported_clear_op: None,
+            },
+        );
+        assert_eq!(
+            reconcile(&cat, &have),
+            vec![HostAction::TransferLeader {
+                group: GroupId(2),
+                target: NodeId(2),
+            }]
+        );
+        have.insert(
+            GroupId(2),
+            Held::Open {
+                database: "db1".to_owned(),
+                sessions: 0,
+                leadership: GroupLeadership::Leader {
+                    node: NodeId(2),
+                    term: 2,
+                    live_voters: vec![NodeId(1), NodeId(2), NodeId(3)],
+                    transfer_attempted: None,
+                },
+                committed: true,
+                reported_clear_op: None,
+            },
+        );
+        assert_eq!(
+            reconcile(&cat, &have),
+            vec![HostAction::Report(Seen::Created {
+                database: "db1".to_owned(),
+                group: GroupId(2),
+                op: 7,
+            })]
+        );
     }
 }

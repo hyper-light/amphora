@@ -16,6 +16,11 @@ use amphora_pg_parser::tree::{
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::meta::RangeEpoch;
+use crate::placement::copyset::{DomainKind, FailureDomain};
+use crate::placement::shard_manager::{
+    Capacity, GroupState, NodeState, Policy as PlacementPolicy, RebalanceAction, Usage,
+    rebalance as shard_rebalance,
+};
 use crate::postgres::wire::{PgError, SqlState};
 use crate::reshard::directory::Directory;
 use crate::reshard::{GroupId, NodeId};
@@ -825,6 +830,34 @@ impl PgCatalog {
         true
     }
 
+    /// Pure leader rebalancing transition updating `DatabaseRow::lead` across active databases
+    /// using [`rebalance_database_leaders`] (`R48 §4.6`). Returns `None` when already balanced.
+    #[must_use]
+    pub fn rebalance_leaders(
+        &self,
+        all_voters: &[NodeId],
+        live_voters: &[NodeId],
+        control_leader: NodeId,
+    ) -> Option<Self> {
+        let changes = rebalance_database_leaders(self, all_voters, live_voters, control_leader);
+        if changes.is_empty() {
+            return None;
+        }
+        let epoch = self.epoch.checked_add(1)?;
+        let mut next = self.clone();
+        next.epoch = epoch;
+        for row_arc in next.databases.values_mut() {
+            if let Some(&new_lead) = changes.get(&row_arc.home)
+                && row_arc.lead != new_lead
+            {
+                let mut updated = (**row_arc).clone();
+                updated.lead = new_lead;
+                *row_arc = Arc::new(updated);
+            }
+        }
+        Some(next)
+    }
+
     /// Resolves a client startup `(database, user)` pair (`R48 §4.2`):
     /// 1. Exact database-name match first;
     /// 2. Otherwise, if `database == user` (the libpq/protocol default when a client omits
@@ -870,6 +903,184 @@ impl PgCatalog {
     pub fn decode(bytes: &[u8]) -> Result<Self, postcard::Error> {
         postcard::from_bytes(bytes)
     }
+}
+
+/// Selects the initial preferred leader [`NodeId`] for a newly created database (`R48 §4.6`).
+///
+/// Accounts for `postgres` (`CONTROL_GROUP_ID`) at `control_leader` and every non-`Dropping` user
+/// database at its current `row.lead`, returning the least-loaded live voter (lowest `NodeId` on
+/// ties) so sequentially created databases spread evenly across all live voters immediately.
+#[must_use]
+pub fn choose_initial_lead(
+    catalog: &PgCatalog,
+    live_voters: &[NodeId],
+    control_leader: NodeId,
+) -> NodeId {
+    let live_set: BTreeSet<NodeId> = live_voters.iter().copied().collect();
+    if live_set.is_empty() {
+        return control_leader;
+    }
+    let mut counts: BTreeMap<NodeId, usize> = live_set.iter().map(|&n| (n, 0usize)).collect();
+    if let Some(slot) = counts.get_mut(&control_leader) {
+        *slot = slot.saturating_add(1);
+    }
+    for row in catalog.databases.values() {
+        if row.home == CONTROL_GROUP_ID || matches!(row.state, DatabaseState::Dropping { .. }) {
+            continue;
+        }
+        if let Some(slot) = counts.get_mut(&row.lead) {
+            *slot = slot.saturating_add(1);
+        }
+    }
+    counts
+        .into_iter()
+        .min_by_key(|&(node, count)| (count, node))
+        .map_or(control_leader, |(node, _)| node)
+}
+
+/// Pure sans-IO database leader rebalancer built directly on
+/// [`crate::placement::shard_manager::rebalance`] (`R48 §4.6`, `CLAUDE.md §9`).
+///
+/// - Accounts for `postgres` (`CONTROL_GROUP_ID`) pinned at its actual current `control_leader`.
+/// - Reassigns any non-`Dropping` user database whose `row.lead` is not in `live_voters` to the
+///   least-loaded live voter.
+/// - Runs [`crate::placement::shard_manager::rebalance`] with [`Capacity::unit_counts`] so leaders
+///   spread evenly across all live voters (`2/2/2` for 6 DBs, `3/3/2` for 8 DBs), converge in
+///   `<= N` moves, and never overshoot or oscillate.
+///
+/// Returns ONLY the `(GroupId -> new NodeId)` assignments that differ from each row's current
+/// `lead` (empty when already balanced).
+#[must_use]
+pub fn rebalance_database_leaders(
+    catalog: &PgCatalog,
+    all_voters: &[NodeId],
+    live_voters: &[NodeId],
+    control_leader: NodeId,
+) -> BTreeMap<GroupId, NodeId> {
+    let live_set: BTreeSet<NodeId> = live_voters.iter().copied().collect();
+    if live_set.is_empty() {
+        return BTreeMap::new();
+    }
+    let live_sorted: Vec<NodeId> = live_set.iter().copied().collect();
+
+    let mut all_nodes: BTreeSet<NodeId> = all_voters.iter().copied().collect();
+    all_nodes.extend(live_set.iter().copied());
+    all_nodes.insert(control_leader);
+
+    let mut active_user: BTreeMap<GroupId, &DatabaseRow> = BTreeMap::new();
+    for row in catalog.databases.values() {
+        if row.home == CONTROL_GROUP_ID || matches!(row.state, DatabaseState::Dropping { .. }) {
+            continue;
+        }
+        all_nodes.insert(row.lead);
+        active_user.insert(row.home, row.as_ref());
+    }
+
+    let mut counts: BTreeMap<NodeId, usize> = live_set.iter().map(|&n| (n, 0usize)).collect();
+    if let Some(slot) = counts.get_mut(&control_leader) {
+        *slot = slot.saturating_add(1);
+    }
+    let mut assigned: BTreeMap<GroupId, NodeId> = BTreeMap::new();
+    let mut dead_groups: Vec<GroupId> = Vec::new();
+    for (&group, row) in &active_user {
+        if live_set.contains(&row.lead) {
+            assigned.insert(group, row.lead);
+            if let Some(slot) = counts.get_mut(&row.lead) {
+                *slot = slot.saturating_add(1);
+            }
+        } else {
+            dead_groups.push(group);
+        }
+    }
+
+    for group in dead_groups {
+        let pick = counts
+            .iter()
+            .min_by_key(|&(&node, &count)| (count, node))
+            .map_or(control_leader, |(&node, _)| node);
+        assigned.insert(group, pick);
+        if let Some(slot) = counts.get_mut(&pick) {
+            *slot = slot.saturating_add(1);
+        }
+    }
+
+    let unit_capacity = Capacity::unit_counts();
+    let leader_usage = Usage {
+        cpu_ns_per_s: 1,
+        ..Usage::default()
+    };
+    let node_states: Vec<NodeState> = all_nodes
+        .iter()
+        .copied()
+        .map(|node| NodeState {
+            node,
+            capacity: unit_capacity,
+            domain: FailureDomain {
+                region: 0,
+                az: 0,
+                rack: 0,
+                host: node.0,
+                switch_fate_id: 0,
+            },
+            live: live_set.contains(&node),
+        })
+        .collect();
+
+    let mut group_states: Vec<GroupState> = Vec::with_capacity(assigned.len().saturating_add(1));
+    if live_set.contains(&control_leader) {
+        group_states.push(GroupState {
+            group: CONTROL_GROUP_ID,
+            leader: control_leader,
+            voters: vec![control_leader],
+            as_leader: leader_usage,
+            as_follower: Usage::default(),
+            bytes: 0,
+            by_load: None,
+        });
+    }
+    for (&group, &leader) in &assigned {
+        group_states.push(GroupState {
+            group,
+            leader,
+            voters: live_sorted.clone(),
+            as_leader: leader_usage,
+            as_follower: Usage::default(),
+            bytes: 0,
+            by_load: None,
+        });
+    }
+
+    let policy = PlacementPolicy {
+        level: DomainKind::Host,
+        window: std::time::Duration::ZERO,
+    };
+    if let Ok(plan) = shard_rebalance(&node_states, &group_states, policy) {
+        for action in plan.actions {
+            if let RebalanceAction::TransferLeader { group, to, .. } = action
+                && group != CONTROL_GROUP_ID
+                && live_set.contains(&to)
+            {
+                assigned.insert(group, to);
+            }
+        }
+    }
+
+    let mut changes = BTreeMap::new();
+    if live_set.contains(&control_leader)
+        && let Some(ctrl_row) = catalog.row_by_group(CONTROL_GROUP_ID)
+        && ctrl_row.lead != control_leader
+    {
+        changes.insert(CONTROL_GROUP_ID, control_leader);
+    }
+    for (&group, &target) in &assigned {
+        if active_user
+            .get(&group)
+            .is_some_and(|row| row.lead != target)
+        {
+            changes.insert(group, target);
+        }
+    }
+    changes
 }
 
 /// Internal CTE name injected after `refuse_reserved_amphora_names` when a query scans
@@ -2581,5 +2792,166 @@ mod tests {
         assert_eq!(app2.home, GroupId(3));
         assert_ne!(app2.oid, app.oid);
         assert_eq!(c5.next_group_id, 4);
+    }
+
+    fn count_leads_by_node(cat: &PgCatalog, voters: &[NodeId]) -> Vec<usize> {
+        voters
+            .iter()
+            .map(|&n| {
+                cat.databases
+                    .values()
+                    .filter(|r| !matches!(r.state, DatabaseState::Dropping { .. }) && r.lead == n)
+                    .count()
+            })
+            .collect()
+    }
+
+    /// W48A-4 (`R48 §4.6`): pure sans-IO rebalancing across 1..=8 databases spreads leaders
+    /// evenly across 3 voters (`2/2/2` at 6 DBs, `3/3/2` at 8 DBs), matches `choose_initial_lead`,
+    /// converges in at most `N` changes from a skewed all-on-node-1 state, and never oscillates.
+    #[test]
+    fn w48a_4_rebalance_spreads_1_to_8_databases_evenly_and_never_oscillates() {
+        let voters = [NodeId(1), NodeId(2), NodeId(3)];
+
+        // 1. Sequential `choose_initial_lead` for 1..=8 databases keeps max - min <= 1 at every
+        //    step and requires zero follow-up rebalance moves.
+        let mut seq = PgCatalog::initial(NodeId(1));
+        for total in 1..=8usize {
+            if total > 1 {
+                let name = format!("db{}", total - 1);
+                let lead = choose_initial_lead(&seq, &voters, NodeId(1));
+                let (created, row) = seq.begin_create(&name, "alice", lead, Some(41)).unwrap();
+                let op = match row.state {
+                    DatabaseState::Creating { op } => op,
+                    _ => panic!("expected Creating"),
+                };
+                seq = created.finish_create(&name, op).unwrap();
+            }
+            let counts = count_leads_by_node(&seq, &voters);
+            let max_c = *counts.iter().max().unwrap();
+            let min_c = *counts.iter().min().unwrap();
+            assert_eq!(counts.iter().sum::<usize>(), total);
+            assert!(
+                max_c - min_c <= 1,
+                "sequential create unbalanced at {total} DBs: {counts:?}"
+            );
+            assert!(
+                seq.rebalance_leaders(&voters, &voters, NodeId(1)).is_none(),
+                "already-balanced {total} DBs must emit zero rebalance moves (no oscillation)"
+            );
+            if total == 6 {
+                assert_eq!(counts, vec![2, 2, 2]);
+            }
+            if total == 8 {
+                assert_eq!(counts, vec![3, 3, 2]);
+            }
+        }
+
+        // 2. Skewed starting state (all 1..=8 DBs piled onto Node 1): one rebalance call
+        //    converges in <= N changes and a second call emits zero changes (zero oscillation).
+        for total in 1..=8usize {
+            let mut skewed = PgCatalog::initial(NodeId(1));
+            for i in 1..total {
+                let name = format!("skew{i}");
+                let (created, row) = skewed
+                    .begin_create(&name, "alice", NodeId(1), Some(41))
+                    .unwrap();
+                let op = match row.state {
+                    DatabaseState::Creating { op } => op,
+                    _ => panic!("expected Creating"),
+                };
+                skewed = created.finish_create(&name, op).unwrap();
+            }
+            let changes = rebalance_database_leaders(&skewed, &voters, &voters, NodeId(1));
+            assert!(
+                changes.len() <= total,
+                "must converge in <= {total} moves, got {}",
+                changes.len()
+            );
+            let balanced = skewed
+                .rebalance_leaders(&voters, &voters, NodeId(1))
+                .unwrap_or(skewed);
+            let counts = count_leads_by_node(&balanced, &voters);
+            let max_c = *counts.iter().max().unwrap();
+            let min_c = *counts.iter().min().unwrap();
+            assert_eq!(counts.iter().sum::<usize>(), total);
+            assert!(
+                max_c - min_c <= 1,
+                "skewed rebalance unbalanced at {total} DBs: {counts:?}"
+            );
+            if total == 6 {
+                assert_eq!(counts, vec![2, 2, 2]);
+            }
+            if total == 8 {
+                assert_eq!(counts, vec![3, 3, 2]);
+            }
+            assert!(
+                balanced
+                    .rebalance_leaders(&voters, &voters, NodeId(1))
+                    .is_none(),
+                "second rebalance at {total} DBs must be a strict no-op (zero oscillation)"
+            );
+        }
+    }
+
+    /// W48A-4 (`R48 §4.6`): killing a node reassigns its led databases cleanly to live voters
+    /// (`[2, 2, 2] -> [0, 3, 3]` when Node 1 dies and Node 2 leads `postgres`), ignores `Dropping`
+    /// rows, and rebalances back to `[2, 2, 2]` with zero oscillation when Node 1 rejoins.
+    #[test]
+    fn w48a_4_rebalance_reassigns_dead_leader_and_rebalances_on_rejoin() {
+        let all = [NodeId(1), NodeId(2), NodeId(3)];
+        let mut cat = PgCatalog::initial(NodeId(1));
+        for i in 1..=5usize {
+            let name = format!("db{i}");
+            let lead = choose_initial_lead(&cat, &all, NodeId(1));
+            let (created, row) = cat.begin_create(&name, "alice", lead, Some(41)).unwrap();
+            let op = match row.state {
+                DatabaseState::Creating { op } => op,
+                _ => panic!("expected Creating"),
+            };
+            cat = created.finish_create(&name, op).unwrap();
+        }
+        assert_eq!(count_leads_by_node(&cat, &all), vec![2, 2, 2]);
+
+        // Node 1 fails; `postgres` fails over to Node 2; live voters are `[2, 3]`.
+        let degraded = cat
+            .rebalance_leaders(&all, &[NodeId(2), NodeId(3)], NodeId(2))
+            .expect("dead Node 1 leaders must be reassigned");
+        assert_eq!(degraded.databases["postgres"].lead, NodeId(2));
+        assert_eq!(count_leads_by_node(&degraded, &all), vec![0, 3, 3]);
+        assert!(
+            degraded
+                .rebalance_leaders(&all, &[NodeId(2), NodeId(3)], NodeId(2))
+                .is_none(),
+            "degraded steady state must not oscillate"
+        );
+
+        // Node 1 rejoins (`live = [1, 2, 3]`, `postgres` still led by Node 2): rebalances back
+        // to `[2, 2, 2]` in one pass while keeping `postgres` pinned at Node 2!
+        let rejoined = degraded
+            .rebalance_leaders(&all, &all, NodeId(2))
+            .expect("rejoining Node 1 must trigger rebalance");
+        assert_eq!(rejoined.databases["postgres"].lead, NodeId(2));
+        assert_eq!(count_leads_by_node(&rejoined, &all), vec![2, 2, 2]);
+        assert!(
+            rejoined.rebalance_leaders(&all, &all, NodeId(2)).is_none(),
+            "post-rejoin balanced state must not oscillate"
+        );
+
+        // `Dropping` databases are excluded from leader counts and never reassigned.
+        let DropStart::Started { next: dropping, .. } = rejoined
+            .begin_drop("db5", "postgres", false, false)
+            .unwrap()
+        else {
+            panic!("expected drop start");
+        };
+        let dropping_lead_before = dropping.databases["db5"].lead;
+        let after_drop_rebal = dropping
+            .rebalance_leaders(&all, &[NodeId(2), NodeId(3)], NodeId(2))
+            .unwrap_or(dropping.clone());
+        assert_eq!(
+            after_drop_rebal.databases["db5"].lead, dropping_lead_before,
+            "Dropping database must not have its lead mutated"
+        );
     }
 }

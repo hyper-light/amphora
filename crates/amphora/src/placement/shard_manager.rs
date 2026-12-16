@@ -39,6 +39,11 @@ use crate::reshard::{GroupId, NodeId, Pos};
 
 /// Parts per million: the unit of a share.
 const PPM: u64 = 1_000_000;
+/// Non-zero [`PPM`] for exact unit-count shares (`ppm(k, PPM_NZ) == k` for `k <= u32::MAX`).
+const PPM_NZ: NonZeroU64 = match NonZeroU64::new(PPM) {
+    Some(value) => value,
+    None => NonZeroU64::MIN,
+};
 /// A core's work in a second, in nanoseconds: the unit of a core.
 const NS_PER_S: u64 = 1_000_000_000;
 /// Milliseconds in a second: the unit benefit and cost are both counted in.
@@ -142,6 +147,19 @@ impl Capacity {
             net_bytes_per_s: stated(measured.net_bytes_per_s, Dimension::NetBandwidth)?,
             mem_bytes: stated(profile.memory_limit_bytes, Dimension::Memory)?,
         })
+    }
+
+    /// Unit-count capacity where one unit of [`Usage`] equals one part per million (`1` unit of
+    /// dominant share), for pure sans-IO count-based leader balancing (`R48 §4.6`).
+    #[must_use]
+    pub const fn unit_counts() -> Self {
+        Self {
+            cpu_ns_per_s: PPM_NZ,
+            nvme_iops: PPM_NZ,
+            nvme_bytes_per_s: PPM_NZ,
+            net_bytes_per_s: PPM_NZ,
+            mem_bytes: PPM_NZ,
+        }
     }
 
     /// `usage` as shares of this capacity.

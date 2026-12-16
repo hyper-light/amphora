@@ -272,14 +272,19 @@ mod w48a_pg_databases_tests {
     }
 
     fn find_psql() -> Option<&'static str> {
-        ["/opt/homebrew/bin/psql", "/usr/local/bin/psql", "psql"]
-            .into_iter()
-            .find(|&candidate| {
-                Command::new(candidate)
-                    .arg("--version")
-                    .output()
-                    .is_ok_and(|o| o.status.success())
-            })
+        [
+            "/opt/homebrew/opt/postgresql@19/bin/psql",
+            "/opt/homebrew/bin/psql",
+            "/usr/local/bin/psql",
+            "psql",
+        ]
+        .into_iter()
+        .find(|&candidate| {
+            Command::new(candidate)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        })
     }
 
     fn run_psql(
@@ -1522,6 +1527,568 @@ mod w48a_pg_databases_tests {
                 String::from_utf8_lossy(&rd.stderr)
             );
             assert_eq!(String::from_utf8_lossy(&rd.stdout).trim(), "1|300\n3|500");
+        }
+
+        cluster.shutdown_all();
+    }
+
+    fn run_psql_stdin(
+        psql: &str,
+        host: &str,
+        port: u16,
+        database: &str,
+        script: &str,
+    ) -> std::process::Output {
+        use std::io::Write as _;
+        use std::process::Stdio;
+        let mut child = Command::new(psql)
+            .env("PGPASSWORD", PG_PASS)
+            .env("PGCONNECT_TIMEOUT", "10")
+            .args([
+                "-X",
+                "-q",
+                "-t",
+                "-A",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-h",
+                host,
+                "-p",
+                &port.to_string(),
+                "-U",
+                PG_USER,
+                "-d",
+                database,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(script.as_bytes()).unwrap();
+        }
+        child.wait_with_output().unwrap()
+    }
+
+    fn run_psql_multi_host(
+        psql: &str,
+        ports: &[u16],
+        database: &str,
+        target_session_attrs: &str,
+        args: &[&str],
+    ) -> std::process::Output {
+        let hosts: Vec<&str> = vec!["127.0.0.1"; ports.len()];
+        let port_strs: Vec<String> = ports.iter().map(u16::to_string).collect();
+        let conninfo = format!(
+            "host={} port={} user={} dbname={} target_session_attrs={} connect_timeout=10",
+            hosts.join(","),
+            port_strs.join(","),
+            PG_USER,
+            database,
+            target_session_attrs,
+        );
+        Command::new(psql)
+            .env("PGPASSWORD", PG_PASS)
+            .args(["-X", "-q", "-t", "-A", "-v", "ON_ERROR_STOP=1", &conninfo])
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    /// Returns per-node leader counts across `db_names` once every running node agrees on each
+    /// database's actual Raft leader and it matches the committed catalog's `row.lead`.
+    fn wait_leaders_converged(
+        cluster: &ThreeNodeCluster,
+        running_nodes: &[usize],
+        db_names: &[&str],
+        want_counts: &[usize; 3],
+        timeout: Duration,
+    ) -> std::collections::BTreeMap<String, usize> {
+        let deadline = Instant::now() + timeout;
+        let mut last_snapshot = String::new();
+        while Instant::now() < deadline {
+            let mut leaders = std::collections::BTreeMap::new();
+            let mut counts = [0usize; 3];
+            let mut all_ok = true;
+            let first = running_nodes[0];
+            let cat = cluster.daemon(first).pg_databases().unwrap().catalog();
+
+            for &name in db_names {
+                let Some(row) = cat.databases.get(name) else {
+                    all_ok = false;
+                    break;
+                };
+                if row.state != DatabaseState::Ready {
+                    all_ok = false;
+                    break;
+                }
+                let expected_lead = row.lead.0;
+                let mut agreed: Option<u64> = None;
+                for &idx in running_nodes {
+                    let dbs = cluster.daemon(idx).pg_databases().unwrap();
+                    let Some(open) = dbs.open_database(row.home) else {
+                        all_ok = false;
+                        break;
+                    };
+                    let Ok(st) = open.home().replica.as_ref().unwrap().status() else {
+                        all_ok = false;
+                        break;
+                    };
+                    if st.leader == 0 || st.fenced.is_some() {
+                        all_ok = false;
+                        break;
+                    }
+                    if let Some(prev) = agreed {
+                        if prev != st.leader {
+                            all_ok = false;
+                            break;
+                        }
+                    } else {
+                        agreed = Some(st.leader);
+                    }
+                }
+                if !all_ok {
+                    break;
+                }
+                let leader_id = agreed.unwrap();
+                if leader_id != expected_lead {
+                    all_ok = false;
+                    break;
+                }
+                let leader_idx = usize::try_from(leader_id - 1).unwrap();
+                counts[leader_idx] += 1;
+                leaders.insert(name.to_owned(), leader_idx);
+            }
+
+            last_snapshot = format!(
+                "counts={counts:?} leaders={leaders:?} catalog_leads={:?}",
+                db_names
+                    .iter()
+                    .map(|n| (*n, cat.databases.get(*n).map(|r| r.lead.0)))
+                    .collect::<Vec<_>>()
+            );
+            if all_ok && counts == *want_counts {
+                return leaders;
+            }
+            std::thread::park_timeout(Duration::from_millis(25));
+        }
+        panic!("leaders did not converge to {want_counts:?} within {timeout:?}: {last_snapshot}");
+    }
+
+    /// W48A-4 (`R48 §4.6–4.7`): creating 5 user databases (`db1..db5` alongside `postgres` = 6
+    /// total) spreads leadership evenly `[2, 2, 2]` across all 3 nodes with `pg_is_in_recovery()`
+    /// answering `f` on each database's leader and `t` on both of its followers.
+    #[test]
+    fn w48a_4_databases_spread_leaders_across_all_three_nodes() {
+        let psql = find_psql().expect("psql must be installed on host");
+        let cluster = ThreeNodeCluster::start();
+        let ctrl_leader = cluster.wait_control_leader();
+
+        let db_names = ["postgres", "db1", "db2", "db3", "db4", "db5"];
+        for name in &db_names[1..] {
+            let mk = run_psql(
+                psql,
+                "127.0.0.1",
+                cluster.pg_port(ctrl_leader),
+                "postgres",
+                &["-At", "-c", &format!("CREATE DATABASE {name};")],
+            );
+            assert!(
+                mk.status.success(),
+                "CREATE DATABASE {name} failed: {}",
+                String::from_utf8_lossy(&mk.stderr)
+            );
+        }
+
+        let leaders = wait_leaders_converged(
+            &cluster,
+            &[0, 1, 2],
+            &db_names,
+            &[2, 2, 2],
+            Duration::from_secs(20),
+        );
+
+        let mut per_node = [0usize; 3];
+        for &name in &db_names {
+            let leader_idx = leaders[name];
+            per_node[leader_idx] += 1;
+            for node_idx in 0..3 {
+                let out = run_psql(
+                    psql,
+                    "127.0.0.1",
+                    cluster.pg_port(node_idx),
+                    name,
+                    &[
+                        "-At",
+                        "-c",
+                        "SELECT pg_is_in_recovery(), pg_catalog.pg_is_in_recovery();",
+                    ],
+                );
+                assert!(
+                    out.status.success(),
+                    "pg_is_in_recovery simple on {name} node {} failed: {}",
+                    node_idx + 1,
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                let want_simple = if node_idx == leader_idx { "f|f" } else { "t|t" };
+                assert_eq!(
+                    String::from_utf8_lossy(&out.stdout).trim(),
+                    want_simple,
+                    "db {name} node {} (leader {})",
+                    node_idx + 1,
+                    leader_idx + 1
+                );
+
+                // Extended query protocol (`Parse`/`Bind`/`Execute`/`Sync` via psql `\bind`).
+                let ext = run_psql_stdin(
+                    psql,
+                    "127.0.0.1",
+                    cluster.pg_port(node_idx),
+                    name,
+                    "SELECT pg_is_in_recovery() \\bind \\g\n",
+                );
+                assert!(
+                    ext.status.success(),
+                    "pg_is_in_recovery extended on {name} node {} failed: {}",
+                    node_idx + 1,
+                    String::from_utf8_lossy(&ext.stderr)
+                );
+                let want_ext = if node_idx == leader_idx { "f" } else { "t" };
+                assert_eq!(
+                    String::from_utf8_lossy(&ext.stdout).trim(),
+                    want_ext,
+                    "extended pg_is_in_recovery db {name} node {} (leader {})",
+                    node_idx + 1,
+                    leader_idx + 1
+                );
+            }
+        }
+        assert_eq!(per_node, [2, 2, 2]);
+        cluster.shutdown_all();
+    }
+
+    /// W48A-4 (`R48 §4.6–4.7`): stock PostgreSQL 19 `psql` with multi-host
+    /// `target_session_attrs=read-write` connects directly to each database's own Raft leader port
+    /// when `postgres`, `db1`, and `db2` each have a different leader node, commits writes cleanly,
+    /// rejects followers-only lists, AND a direct follower connection still forwards writes
+    /// transparently to the database's leader.
+    #[test]
+    fn w48a_4_libpq_target_session_attrs_routes_each_database_to_its_own_leader() {
+        let psql = find_psql().expect("psql must be installed on host");
+        let cluster = ThreeNodeCluster::start();
+        let ctrl_leader = cluster.wait_control_leader();
+
+        for name in ["db1", "db2"] {
+            let mk = run_psql(
+                psql,
+                "127.0.0.1",
+                cluster.pg_port(ctrl_leader),
+                "postgres",
+                &["-At", "-c", &format!("CREATE DATABASE {name};")],
+            );
+            assert!(
+                mk.status.success(),
+                "CREATE DATABASE {name} failed: {}",
+                String::from_utf8_lossy(&mk.stderr)
+            );
+        }
+
+        let db_names = ["postgres", "db1", "db2"];
+        let leaders = wait_leaders_converged(
+            &cluster,
+            &[0, 1, 2],
+            &db_names,
+            &[1, 1, 1],
+            Duration::from_secs(20),
+        );
+        // Distinct leaders across all 3 nodes.
+        let distinct: std::collections::BTreeSet<usize> = leaders.values().copied().collect();
+        assert_eq!(
+            distinct.len(),
+            3,
+            "expected 3 distinct leaders: {leaders:?}"
+        );
+
+        for &name in &db_names {
+            let leader_idx = leaders[name];
+            let followers: Vec<usize> = (0..3).filter(|&i| i != leader_idx).collect();
+            let leader_port = cluster.pg_port(leader_idx);
+            let followers_first = [
+                cluster.pg_port(followers[0]),
+                cluster.pg_port(followers[1]),
+                leader_port,
+            ];
+
+            // Multi-host `target_session_attrs=read-write` must skip both followers and land on
+            // the exact leader port for this database, committing DDL + INSERT cleanly.
+            let out = run_psql_multi_host(
+                psql,
+                &followers_first,
+                name,
+                "read-write",
+                &[
+                    "-c",
+                    "\\echo :PORT",
+                    "-c",
+                    &format!(
+                        "CREATE TABLE tsa_route (id integer NOT NULL, tag text); \
+                         ALTER TABLE tsa_route ADD PRIMARY KEY (id); \
+                         INSERT INTO tsa_route VALUES (1, '{name}-leader'); \
+                         SELECT pg_is_in_recovery(), current_database();"
+                    ),
+                ],
+            );
+            assert!(
+                out.status.success(),
+                "psql target_session_attrs=read-write on {name} failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+            let lines: Vec<&str> = std::str::from_utf8(&out.stdout)
+                .unwrap()
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect();
+            assert_eq!(
+                lines.first().copied(),
+                Some(leader_port.to_string().as_str()),
+                "read-write on {name} must land on leader port {leader_port}, got {lines:?}"
+            );
+            assert_eq!(
+                lines.last().copied(),
+                Some(format!("f|{name}").as_str()),
+                "read-write on {name} must observe pg_is_in_recovery=f on {name}, got {lines:?}"
+            );
+
+            // Followers-only list must be rejected by `target_session_attrs=read-write`.
+            let followers_only = [cluster.pg_port(followers[0]), cluster.pg_port(followers[1])];
+            let rejected = run_psql_multi_host(
+                psql,
+                &followers_only,
+                name,
+                "read-write",
+                &["-c", "SELECT 1;"],
+            );
+            assert!(
+                !rejected.status.success(),
+                "read-write against followers-only for {name} must fail"
+            );
+        }
+
+        // Direct follower write forwarding (`R48 §4.6`: "A client on the wrong node still works"):
+        // connect directly to a follower of `db1`, assert it reports `pg_is_in_recovery() = t`,
+        // commit an INSERT, and read back both rows on `db1`'s leader.
+        let db1_leader = leaders["db1"];
+        let db1_follower = (db1_leader + 1) % 3;
+        let fwd = run_psql(
+            psql,
+            "127.0.0.1",
+            cluster.pg_port(db1_follower),
+            "db1",
+            &[
+                "-At",
+                "-c",
+                "SELECT pg_is_in_recovery(); INSERT INTO tsa_route VALUES (2, 'db1-follower');",
+            ],
+        );
+        assert!(
+            fwd.status.success(),
+            "direct follower write on db1 failed: {}",
+            String::from_utf8_lossy(&fwd.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&fwd.stdout).trim(), "t\nINSERT 0 1");
+
+        let verify = run_psql(
+            psql,
+            "127.0.0.1",
+            cluster.pg_port(db1_leader),
+            "db1",
+            &["-At", "-c", "SELECT id, tag FROM tsa_route ORDER BY id;"],
+        );
+        assert!(verify.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&verify.stdout).trim(),
+            "1|db1-leader\n2|db1-follower"
+        );
+
+        cluster.shutdown_all();
+    }
+
+    /// W48A-4 (`R48 §4.6–4.7`): killing a node moves its led databases to surviving nodes where
+    /// `target_session_attrs=read-write` commits writes across the full 3-host list (dead node
+    /// included); restarting the killed node rebalances leadership back to `[2, 2, 2]` with zero
+    /// lost rows across all 6 databases.
+    #[test]
+    fn w48a_4_leader_moves_after_failure_and_rebalances_on_rejoin() {
+        let psql = find_psql().expect("psql must be installed on host");
+        let mut cluster = ThreeNodeCluster::start();
+        let ctrl_leader = cluster.wait_control_leader();
+
+        let db_names = ["postgres", "db1", "db2", "db3", "db4", "db5"];
+        for name in &db_names[1..] {
+            let mk = run_psql(
+                psql,
+                "127.0.0.1",
+                cluster.pg_port(ctrl_leader),
+                "postgres",
+                &["-At", "-c", &format!("CREATE DATABASE {name};")],
+            );
+            assert!(
+                mk.status.success(),
+                "CREATE DATABASE {name} failed: {}",
+                String::from_utf8_lossy(&mk.stderr)
+            );
+        }
+
+        let initial_leaders = wait_leaders_converged(
+            &cluster,
+            &[0, 1, 2],
+            &db_names,
+            &[2, 2, 2],
+            Duration::from_secs(20),
+        );
+        let all_ports = [cluster.pg_port(0), cluster.pg_port(1), cluster.pg_port(2)];
+
+        // Seed row 1 in every database via `target_session_attrs=read-write`.
+        for &name in &db_names {
+            let seed = run_psql_multi_host(
+                psql,
+                &all_ports,
+                name,
+                "read-write",
+                &[
+                    "-c",
+                    "CREATE TABLE fail_log (id integer NOT NULL, phase text); \
+                     ALTER TABLE fail_log ADD PRIMARY KEY (id); \
+                     INSERT INTO fail_log VALUES (1, 'before');",
+                ],
+            );
+            assert!(
+                seed.status.success(),
+                "initial seed on {name} failed: {}",
+                String::from_utf8_lossy(&seed.stderr)
+            );
+        }
+
+        // Stop the control leader (which leads `postgres` + 1 user DB = 2 DBs).
+        let victim = ctrl_leader;
+        let survivors: Vec<usize> = (0..3).filter(|&i| i != victim).collect();
+        let victim_port = cluster.pg_port(victim);
+        cluster.stop_node(victim);
+
+        let mut want_degraded = [0usize; 3];
+        want_degraded[survivors[0]] = 3;
+        want_degraded[survivors[1]] = 3;
+        let degraded_leaders = wait_leaders_converged(
+            &cluster,
+            &survivors,
+            &db_names,
+            &want_degraded,
+            Duration::from_secs(25),
+        );
+        for &name in &db_names {
+            assert_ne!(
+                degraded_leaders[name],
+                victim,
+                "{name} must move off stopped node {}",
+                victim + 1
+            );
+        }
+
+        // Commit row 2 in every database via `target_session_attrs=read-write` with the dead port
+        // listed first so libpq skips the dead node and surviving follower to hit the new leader.
+        let degraded_ports = [
+            victim_port,
+            cluster.pg_port(survivors[0]),
+            cluster.pg_port(survivors[1]),
+        ];
+        for &name in &db_names {
+            let new_leader_port = cluster.pg_port(degraded_leaders[name]);
+            let wr = run_psql_multi_host(
+                psql,
+                &degraded_ports,
+                name,
+                "read-write",
+                &[
+                    "-c",
+                    "\\echo :PORT",
+                    "-c",
+                    "INSERT INTO fail_log VALUES (2, 'degraded'); SELECT pg_is_in_recovery();",
+                ],
+            );
+            assert!(
+                wr.status.success(),
+                "degraded write on {name} failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&wr.stdout),
+                String::from_utf8_lossy(&wr.stderr)
+            );
+            let lines: Vec<&str> = std::str::from_utf8(&wr.stdout)
+                .unwrap()
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect();
+            assert_eq!(
+                lines.first().copied(),
+                Some(new_leader_port.to_string().as_str())
+            );
+            assert_eq!(lines.last().copied(), Some("f"));
+        }
+
+        // Restart the stopped node: leadership must rebalance back to `[2, 2, 2]` across all 3
+        // nodes with zero lost rows!
+        cluster.start_node(victim);
+        let rejoined_leaders = wait_leaders_converged(
+            &cluster,
+            &[0, 1, 2],
+            &db_names,
+            &[2, 2, 2],
+            Duration::from_secs(30),
+        );
+        assert_eq!(
+            rejoined_leaders.values().filter(|&&i| i == victim).count(),
+            2,
+            "rejoined node {} must reclaim 2 leaders (initial={initial_leaders:?}, rejoined={rejoined_leaders:?})",
+            victim + 1
+        );
+
+        let rejoined_ports = [cluster.pg_port(0), cluster.pg_port(1), cluster.pg_port(2)];
+        for &name in &db_names {
+            let wr = run_psql_multi_host(
+                psql,
+                &rejoined_ports,
+                name,
+                "read-write",
+                &["-c", "INSERT INTO fail_log VALUES (3, 'rejoined');"],
+            );
+            assert!(
+                wr.status.success(),
+                "rejoined write on {name} failed: {}",
+                String::from_utf8_lossy(&wr.stderr)
+            );
+            for node_idx in 0..3 {
+                let rd = run_psql(
+                    psql,
+                    "127.0.0.1",
+                    cluster.pg_port(node_idx),
+                    name,
+                    &["-At", "-c", "SELECT id, phase FROM fail_log ORDER BY id;"],
+                );
+                assert!(
+                    rd.status.success(),
+                    "final read on {name} node {} failed: {}",
+                    node_idx + 1,
+                    String::from_utf8_lossy(&rd.stderr)
+                );
+                assert_eq!(
+                    String::from_utf8_lossy(&rd.stdout).trim(),
+                    "1|before\n2|degraded\n3|rejoined",
+                    "row loss or divergence on {name} node {}",
+                    node_idx + 1
+                );
+            }
         }
 
         cluster.shutdown_all();

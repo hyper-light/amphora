@@ -6672,3 +6672,20 @@ Raw rows, scripts and logs: `~/.astack/amphora/logging/metrics/w46b_raft_wave_ov
 - Multi-group `group_bytes * max_groups > ring_usable` or `group_cache * max_groups > log_memory()` (`database::replicated::tests::w48a_3_shared_pg_log_multi_group_caps_and_remove_group`).
 - A dropped database leaving files under `<data_dir>/pg/<group_id>/` or an active group entry in `postgres-raft.log` on live or rejoined followers (`w48a_a_dropped_database_leaves_no_file_or_log_group`).
 - Any non-control group failure fencing the daemon or interrupting `postgres` or sibling user databases (`w48a_one_database_lost_leaves_the_rest`).
+
+## Decision (W48A-4): Zero-RPC Leader Spreading, Non-Blocking Targeted Hand-Over, & Flap-Free Live-Voter Tracking (2026-12-16, CP-T1.8, CP-T1.13, AC-PG.1.3, R48 §4.6–4.7)
+
+### Decision
+
+- **Pure count-based leader placement (`placement/shard_manager.rs`, `postgres/catalog.rs`):** `Capacity::unit_counts()` provides exact `1`-to-`1` ppm-to-count shares (`ppm(k, PPM) == k`) with zero picked constants. `choose_initial_lead` and `rebalance_database_leaders` account for control group `postgres` (`GroupId(1)`) pinned at its live leader, reassign dead `row.lead` entries to least-loaded live voters, and run `placement::shard_manager::rebalance` to spread 1..N databases evenly (`2/2/2` at 6 DBs, `3/3/2` at 8 DBs) with zero overshoot or oscillation.
+- **Non-blocking targeted hand-over & seamless mid-transfer PG writes (`database/replicated.rs`, `postgres/host.rs`):**
+  - `ReplicaHandle::try_transfer_leader(to, until)` enqueues `Input::Transfer { to, until, response: None }` non-blockingly via `Room::place` only when this node leads the group and `to` is a live voter; `hyper-raft` drives catch-up appends and `MsgTimeoutNow` with zero new wire RPCs.
+  - `Actor::settle_transfer` increments `transfer_completed` and rings `on_change` if a started transfer times out while still leader (so slow snapshot catch-ups can retry without per-step spam; pure `reconcile` suppresses duplicates within `(group, term, target)`).
+  - `Actor::puts_pg_writes` defers PostgreSQL proposals in `waiting` while `lead_transferee().is_some()` so writes arriving during a hand-over forward seamlessly to the newly elected leader instead of failing with `Dropped::Transferring`.
+- **Quorum-check-stable `live_voters` (`database/replicated.rs`):** `Actor::compute_live_voters` retains voters heard within Raft's derived `election_tick + quorum_patience` window across periodic `MsgCheckQuorum` `recent_active` resets while immediately dropping peers on `Input::PeerDisconnected` or `Verdict::Suspected`. Control-group rebalancing gates on `live_voters.len() >= quorum` so fresh elections never trigger spurious all-to-self catalog writes.
+
+### Falsified by
+
+- Any oscillation, dead-leader retention, or uneven spread (`max - min > 1`) in `postgres::catalog::tests::w48a_4_rebalance_*`.
+- Duplicate `TransferLeader` emission within one `(group, term, target)` or transfer to an offline voter (`postgres::host::tests::w48a_4_reconcile_emits_transfer_leader_only_for_live_target_once_per_term`).
+- Live 3-node multi-database clusters failing `[2, 2, 2]` leader convergence, per-DB Simple/Extended `pg_is_in_recovery()`, PG 19 `libpq target_session_attrs=read-write` leader routing, direct follower write forwarding, or failure/rejoin rebalancing with zero lost rows (`tests/w48a_pg_databases.rs::w48a_4_*`).

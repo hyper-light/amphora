@@ -1265,6 +1265,8 @@ struct Control {
     on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Latest leader view of live voter node IDs (`None` when not leader).
     live_voters: Mutex<Option<Vec<u64>>>,
+    /// Monotonic count of leader-transfer attempts settled by the owner (`R48 §4.6`).
+    transfer_completed: AtomicU64,
 }
 impl Control {
     fn pop_mux_record(&self) -> Option<Envelope> {
@@ -1844,7 +1846,7 @@ enum Input {
     Transfer {
         to: u64,
         until: Instant,
-        response: Response<ReplicaStatus>,
+        response: Option<Response<ReplicaStatus>>,
     },
     /// The member's process is about to stop ([`ReplicaHandle::settle`]).
     Settle {
@@ -1950,7 +1952,7 @@ struct Transferring {
     to: u64,
     term: u64,
     until: Instant,
-    response: Response<ReplicaStatus>,
+    response: Option<Response<ReplicaStatus>>,
     _reservation: Reservation,
 }
 /// The planned stop asked of this member ([`ReplicaHandle::settle`]): answered once it states no
@@ -2570,6 +2572,10 @@ struct Actor<F: BlockFile + 'static = LogDevice> {
     gated: std::collections::BTreeSet<u64>,
     /// Peers whose shared link disconnected since the last message from them (`R48 §4.3`).
     disconnected_peers: std::collections::BTreeSet<u64>,
+    /// Owner tick counter and last-heard `(term, tick)` per voter while leading so periodic
+    /// `MsgCheckQuorum` resets of `progress.recent_active` do not flap `live_voters` (`R48 §4.6`).
+    voter_ticks: u64,
+    voter_last_heard: std::collections::BTreeMap<u64, (u64, u64)>,
     quorum_policy: QuorumPolicy,
     quorum_guard: QuorumGuard,
     flapping: FlappingDetector,
@@ -4272,7 +4278,7 @@ impl ReplicaHandle {
             Input::Transfer {
                 to,
                 until,
-                response,
+                response: Some(response),
             },
             0,
         )?;
@@ -4282,6 +4288,53 @@ impl ReplicaHandle {
                 mpsc::RecvTimeoutError::Timeout => unknown(),
                 mpsc::RecvTimeoutError::Disconnected => unknown(),
             })?
+    }
+
+    /// Non-blocking targeted leader hand-over to voter `to` (`R48 §4.6`, `event-driven`).
+    ///
+    /// Enqueues `Input::Transfer` directly onto this group's owner without waiting for completion
+    /// or blocking the caller's thread; returns `Ok(false)` immediately when this member does not
+    /// lead, `to` is self or not a live voter, or the command queue currently has no free place.
+    /// `hyper-raft` drives any remaining catch-up appends and sends `MsgTimeoutNow` cleanly with
+    /// zero new wire RPCs, ringing `on_change` once leadership changes or the attempt settles.
+    pub(crate) fn try_transfer_leader(&self, to: u64, until: Instant) -> Result<bool, Refusal> {
+        if self.shared.superseded.load(Ordering::Acquire) {
+            return Err(superseded());
+        }
+        if Instant::now() >= until {
+            return Ok(false);
+        }
+        let current = self.status()?;
+        if current.fenced.is_some()
+            || current.leader != current.node_id
+            || to == current.node_id
+            || !current.voters.contains(&to)
+        {
+            return Ok(false);
+        }
+        if let Some(live) = self.live_voters()
+            && !live.contains(&to)
+        {
+            return Ok(false);
+        }
+        let Ok(place) = Room::place(&self.shared.room, ENVELOPE_BYTES, true) else {
+            return Ok(false);
+        };
+        self.send(
+            Input::Transfer {
+                to,
+                until,
+                response: None,
+            },
+            place,
+        )?;
+        Ok(true)
+    }
+
+    /// Monotonic count of leader-transfer attempts settled by this replica's owner (`R48 §4.6`).
+    #[must_use]
+    pub(crate) fn transfer_completed(&self) -> u64 {
+        self.shared.transfer_completed.load(Ordering::Acquire)
     }
 
     /// Gracefully hands off leadership to any other voter in the current configuration before
@@ -5987,6 +6040,7 @@ fn open_on<F: BlockFile + 'static>(
         snapshot_meter: SnapshotStreamMeter::default(),
         on_change: Mutex::new(None),
         live_voters: Mutex::new(None),
+        transfer_completed: AtomicU64::new(0),
     });
     // The members its core was opened for: the voters a leader measures (lane constants-20).
     let members = replica.core().raft.config().limits.members;
@@ -6079,6 +6133,8 @@ fn open_on<F: BlockFile + 'static>(
         detected: std::collections::BTreeSet::new(),
         gated: std::collections::BTreeSet::new(),
         disconnected_peers: std::collections::BTreeSet::new(),
+        voter_ticks: 0,
+        voter_last_heard: std::collections::BTreeMap::new(),
         quorum_policy: policy,
         quorum_guard,
         flapping: flapping_detector,
@@ -6402,7 +6458,14 @@ impl<F: BlockFile + 'static> Actor<F> {
             return None;
         }
         let self_id = self.replica.id();
+        let term = self.replica.term();
         let raft = &self.replica.core().raft;
+        let quorum_due = u64::try_from(
+            raft.config()
+                .election_tick
+                .saturating_add(raft.quorum_patience()),
+        )
+        .unwrap_or(u64::MAX);
         let mut live: Vec<u64> = raft
             .configuration()
             .voters()
@@ -6415,7 +6478,14 @@ impl<F: BlockFile + 'static> Actor<F> {
                 if self.detected.contains(&id) || self.disconnected_peers.contains(&id) {
                     return false;
                 }
-                raft.tracker().get(id).is_some_and(|p| p.recent_active)
+                if raft.tracker().get(id).is_some_and(|p| p.recent_active) {
+                    return true;
+                }
+                self.voter_last_heard
+                    .get(&id)
+                    .is_some_and(|&(heard_term, heard_at)| {
+                        heard_term == term && self.voter_ticks.saturating_sub(heard_at) < quorum_due
+                    })
             })
             .collect();
         live.sort_unstable();
@@ -6621,7 +6691,12 @@ impl<F: BlockFile + 'static> Actor<F> {
             answer(changing.response, result);
         }
         if let Some(transferring) = self.transferring.take() {
-            answer(transferring.response, Err(unknown()));
+            self.control
+                .transfer_completed
+                .fetch_add(1, Ordering::AcqRel);
+            if let Some(response) = transferring.response {
+                answer(response, Err(unknown()));
+            }
         }
         if let Some(settling) = self.settling.take() {
             answer(settling.response, Err(reason.clone()));
@@ -6687,8 +6762,11 @@ impl<F: BlockFile + 'static> Actor<F> {
                     }
                 }
                 Input::Verdict { response, .. } => answer(response, Err(reason.clone())),
-                Input::Change { response, .. } | Input::Transfer { response, .. } => {
-                    answer(response, Err(reason.clone()))
+                Input::Change { response, .. } => answer(response, Err(reason.clone())),
+                Input::Transfer { response, .. } => {
+                    if let Some(response) = response {
+                        answer(response, Err(reason.clone()));
+                    }
                 }
                 Input::CatchUp { response, .. } => answer(response, Err(reason.clone())),
                 Input::Settle { response, .. } => answer(response, Err(reason.clone())),
@@ -6718,8 +6796,11 @@ impl<F: BlockFile + 'static> Actor<F> {
                     }
                 }
                 Input::Verdict { response, .. } => answer(response, Err(reason.clone())),
-                Input::Change { response, .. } | Input::Transfer { response, .. } => {
-                    answer(response, Err(reason.clone()))
+                Input::Change { response, .. } => answer(response, Err(reason.clone())),
+                Input::Transfer { response, .. } => {
+                    if let Some(response) = response {
+                        answer(response, Err(reason.clone()));
+                    }
                 }
                 Input::CatchUp { response, .. } => answer(response, Err(reason.clone())),
                 Input::Settle { response, .. } => answer(response, Err(reason.clone())),
@@ -7014,7 +7095,11 @@ impl<F: BlockFile + 'static> Actor<F> {
             self.repace()?;
             self.rebound()?;
             // The quorum patience in force for this tick's check, from the answers measured.
+            self.voter_ticks = self.voter_ticks.saturating_add(1);
             let leading = self.replica.is_leader().then(|| self.replica.term());
+            if leading.is_none() {
+                self.voter_last_heard.clear();
+            }
             // The voters the core's quorum check counts: the newest configuration its log states,
             // both halves of a joint one (replication.md, "Membership").
             let configuration = self.replica.core().raft.configuration();
@@ -8586,9 +8671,12 @@ impl<F: BlockFile + 'static> Actor<F> {
         Ok(())
     }
     /// Whether the first in line is a PostgreSQL write, and this member puts it in the log now.
+    /// Holds writes in `waiting` while a leader hand-over is in flight so they forward seamlessly
+    /// to the new leader once it steps up instead of hitting `Dropped::Transferring` (`R48 §4.6`).
     fn puts_pg_writes(&self) -> bool {
         self.pg_write_first().is_some()
             && self.replica.leader() != 0
+            && self.replica.core().raft.lead_transferee().is_none()
             && !self.replica.machine().bootstrap_pending()
             && !self.class_in_flight()
             && self.takes_pg_writes()
@@ -9262,18 +9350,27 @@ impl<F: BlockFile + 'static> Actor<F> {
                 until,
                 response,
             } => {
+                let reply = |resp: Option<Response<ReplicaStatus>>, res| {
+                    if let Some(resp) = resp {
+                        answer(resp, res);
+                    }
+                };
                 if self.at >= until {
-                    answer(response, Err(Refusal::Timeout));
+                    reply(response, Err(Refusal::Timeout));
                 } else if let Err(refusal) = self.may_change() {
-                    answer(response, Err(refusal));
+                    reply(response, Err(refusal));
                 } else if to == self.replica.id() {
-                    answer(response, Ok(status(&self.replica)));
+                    reply(response, Ok(status(&self.replica)));
                 } else if !self.replica.core().raft.configuration().votes(to) {
                     // The core gives up, saying nothing, a hand-off to a member that can't lead.
-                    answer(
+                    reply(
                         response,
                         Err(api::invalid("lead transfer", "only a voter takes the lead")),
                     );
+                } else if response.is_none()
+                    && (self.detected.contains(&to) || self.disconnected_peers.contains(&to))
+                {
+                    // Background rebalance target disconnected or became suspected before hand-over.
                 } else {
                     match self.replica.transfer(to) {
                         Ok(()) => {
@@ -9285,7 +9382,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                                 _reservation: reservation,
                             })
                         }
-                        Err(error) => answer(response, Err(raft_error(error))),
+                        Err(error) => reply(response, Err(raft_error(error))),
                     }
                 }
             }
@@ -9525,6 +9622,7 @@ impl<F: BlockFile + 'static> Actor<F> {
             }
             Input::PeerDisconnected { peer } => {
                 self.disconnected_peers.insert(peer);
+                self.voter_last_heard.remove(&peer);
                 if self.control.publish_live_voters(self.compute_live_voters()) {
                     self.control.notify_change();
                 }
@@ -9666,7 +9764,16 @@ impl<F: BlockFile + 'static> Actor<F> {
             return;
         };
         if let Some(transferring) = self.transferring.take() {
-            answer(transferring.response, result);
+            let failed_while_leader = result.is_err() && self.replica.is_leader();
+            self.control
+                .transfer_completed
+                .fetch_add(1, Ordering::AcqRel);
+            if let Some(response) = transferring.response {
+                answer(response, result);
+            }
+            if failed_while_leader {
+                self.control.notify_change();
+            }
         }
     }
     /// The planned stop under way: answered once this member states no promise, durable or out, or
@@ -10004,12 +10111,15 @@ impl<F: BlockFile + 'static> Actor<F> {
         if self.replica.is_leader()
             && message.term == self.replica.term()
             && self.replica.core().raft.configuration().votes(from)
-            && let Err(unmeasured) = self.answers.heard(from, message.term)
         {
-            if matches!(unmeasured, patience::Unmeasured::Suspected { .. }) {
-                self.control.meter.refused();
+            self.voter_last_heard
+                .insert(from, (message.term, self.voter_ticks));
+            if let Err(unmeasured) = self.answers.heard(from, message.term) {
+                if matches!(unmeasured, patience::Unmeasured::Suspected { .. }) {
+                    self.control.meter.refused();
+                }
+                tracing::warn!(target: "amphora.replica", event = "quorum_patience_refused", error = %unmeasured, "an answer gap was not learned for the leader's quorum patience");
             }
-            tracing::warn!(target: "amphora.replica", event = "quorum_patience_refused", error = %unmeasured, "an answer gap was not learned for the leader's quorum patience");
         }
         if self.replica.is_leader()
             && message.msg_type == hyper_raft::proto::MessageType::MsgPropose
@@ -10559,6 +10669,13 @@ impl<F: BlockFile + 'static> Actor<F> {
         let conf = self.replica.configuration();
         let self_id = self.replica.id();
         self.detected.retain(|member| {
+            *member != self_id
+                && (conf.voters.contains(member)
+                    || conf.learners.contains(member)
+                    || conf.voters_outgoing.contains(member)
+                    || conf.learners_next.contains(member))
+        });
+        self.voter_last_heard.retain(|member, _| {
             *member != self_id
                 && (conf.voters.contains(member)
                     || conf.learners.contains(member)
@@ -22056,7 +22173,7 @@ mod tests {
                 Input::Transfer {
                     to,
                     until,
-                    response,
+                    response: Some(response),
                 },
                 0,
             )
