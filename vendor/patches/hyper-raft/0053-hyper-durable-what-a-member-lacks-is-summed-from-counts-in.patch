@@ -1,0 +1,35 @@
+Subject: hyper-durable: what a member lacks is summed from counts in memory
+Why: W47B (CP-T1.8; R46 section 2.2, A3): an owner that compacts keeps what a live follower still lacks while it is worth less than an image, and weighed it by reading every kept entry on its own thread, from the log's device once past the cache. With the entries a log may now retain (about a million) that read alone would stop its heartbeats. Replica::bytes_after sums the counts compactable_bytes already keeps of each applied entry, from whichever end the index is nearer.
+
+diff --git a/crates/hyper-durable/src/replica.rs b/crates/hyper-durable/src/replica.rs
+index c877dc8fad1b1030609534ea0a05020a0c51c1fe..f839e779e0c42946551a6f2496ba865e7abcb48e 100644
+--- a/crates/hyper-durable/src/replica.rs
++++ b/crates/hyper-durable/src/replica.rs
+@@ -3276,6 +3276,27 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
+         self.compactable
+     }
+ 
++    /// The bytes of the applied entries past `index`, as [`Replica::compactable_bytes`] counts them:
++    /// what a member that holds through `index` still lacks of them, and what a compaction to
++    /// `index` leaves. Summed from the counts kept of them, never from the store, from whichever end
++    /// `index` is nearer.
++    pub fn bytes_after(&self, index: u64) -> u64 {
++        let before = index
++            .saturating_add(1)
++            .saturating_sub(self.sizes_from)
++            .min(bytes(self.sizes.len()));
++        let before = usize::try_from(before).unwrap_or(usize::MAX);
++        let sum = |counts: std::collections::vec_deque::Iter<'_, u32>| {
++            counts.fold(0u64, |sum, &size| sum.saturating_add(u64::from(size)))
++        };
++        if before <= self.sizes.len() / 2 {
++            self.compactable
++                .saturating_sub(sum(self.sizes.range(..before)))
++        } else {
++            sum(self.sizes.range(before..))
++        }
++    }
++
+     /// Counts the applied entries the log holds past `after` into [`Replica::compactable`], each
+     /// into `sizes` as well, as the core counts an entry's: those the store holds, and a leader's
+     /// own past them, applied before its write is durable (`Config::apply_unpersisted`), where the

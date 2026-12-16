@@ -694,6 +694,14 @@ fn render_replicas(out: &mut String, counted: &[(&str, ReplicaCounters)]) {
                         let _ = writeln!(out, "{name}{{{of},{label}=\"{value}\"}} {count}");
                     }
                 }
+                Some(Reading::CountByTwo([first, second], values)) => {
+                    for ([a, b], count) in values {
+                        let _ = writeln!(
+                            out,
+                            "{name}{{{of},{first}=\"{a}\",{second}=\"{b}\"}} {count}"
+                        );
+                    }
+                }
                 Some(Reading::Seconds(span)) => {
                     let _ = writeln!(out, "{name}{{{of}}} {}", span.as_secs_f64());
                 }
@@ -1024,6 +1032,53 @@ mod tests {
         ] {
             let key = format!("amphora_replica_{key}");
             assert_eq!(series.get(key.as_str()), Some(&value), "{key}");
+        }
+    }
+
+    /// CP-T1.8 (docs/design/replication.md, "Decision (W47B)"). Do: render the counters of a replica
+    /// whose Raft log holds 7 of 8 entries and 70 of 80 bytes, took no write for 250 ms and was
+    /// compacted once for want of room to come, and which sent one copy of 900 bytes, gave up on
+    /// another, and refused one it was sent. Expect: each under its own name and labels, and every
+    /// other value of a label at zero.
+    #[test]
+    fn w46a_a_raft_logs_room_and_its_copies_are_rendered() {
+        use crate::meter::CompactionReason;
+        let meter = crate::meter::ReplicaMeter::default();
+        meter.raft_log((7, 8), (70, 80));
+        meter.raft_log_stalled(Duration::from_millis(250));
+        meter.compacted(CompactionReason::Filling);
+        let counters = ReplicaCounters {
+            snapshots: crate::replication::SnapshotStreamStats {
+                outbound_completed: 1,
+                outbound_cancelled: 1,
+                outbound_bytes: 900,
+                inbound_rejected: 1,
+                ..Default::default()
+            },
+            ..meter.counters()
+        };
+        let mut body = String::new();
+        render_replicas(&mut body, &[("postgres", counters)]);
+        for line in [
+            "raft_log_entries{db=\"postgres\"} 7",
+            "raft_log_limit_entries{db=\"postgres\"} 8",
+            "raft_log_bytes{db=\"postgres\"} 70",
+            "raft_log_limit_bytes{db=\"postgres\"} 80",
+            "raft_log_stalled_seconds_total{db=\"postgres\"} 0.25",
+            "compactions_total{db=\"postgres\",reason=\"image\"} 0",
+            "compactions_total{db=\"postgres\",reason=\"filling\"} 1",
+            "compactions_total{db=\"postgres\",reason=\"stalled\"} 0",
+            "compactions_total{db=\"postgres\",reason=\"asked\"} 0",
+            "snapshots_total{db=\"postgres\",direction=\"out\",outcome=\"completed\"} 1",
+            "snapshots_total{db=\"postgres\",direction=\"out\",outcome=\"cancelled\"} 1",
+            "snapshots_total{db=\"postgres\",direction=\"in\",outcome=\"completed\"} 0",
+            "snapshots_total{db=\"postgres\",direction=\"in\",outcome=\"cancelled\"} 0",
+            "snapshots_total{db=\"postgres\",direction=\"in\",outcome=\"rejected\"} 1",
+            "snapshot_bytes_total{db=\"postgres\",direction=\"out\"} 900",
+            "snapshot_bytes_total{db=\"postgres\",direction=\"in\"} 0",
+        ] {
+            let line = format!("\namphora_replica_{line}\n");
+            assert!(body.contains(&line), "{line} of:\n{body}");
         }
     }
 }

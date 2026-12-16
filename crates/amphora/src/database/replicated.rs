@@ -10,8 +10,10 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::time::Duration;
 
+pub(crate) use super::compacting::retained_entries;
 use crate::meter::{
-    FloorCounters, FloorMeter, FloorRefusal, LocalRefusal, ReplicaCounters, ReplicaMeter,
+    CompactionReason, FloorCounters, FloorMeter, FloorRefusal, LocalRefusal, ReplicaCounters,
+    ReplicaMeter,
 };
 use api::replication::{
     CatchUp, Durability, FlappingStatus, MemberChange, Outbound, QuorumPolicy, ReplicaConfig,
@@ -386,6 +388,78 @@ struct Wave {
     last: u64,
     proposed: Instant,
     committed: Option<Instant>,
+}
+
+/// This member's Raft log against its bounds (replication.md, "Decision (W47B)").
+struct LogRoom {
+    /// The most entries and bytes it retains (`hyper_log::Config`): past either it refuses a write.
+    entries: u64,
+    bytes: u64,
+    filling: super::compacting::Filling,
+    index: super::compacting::Index,
+    /// What its index holds of the memory budget's room for caches.
+    charge: Option<crate::memory::Charge>,
+    /// The log's last entry and the bytes applied, as the last tick read them.
+    seen: (u64, u64),
+    /// The compaction due or on its way.
+    compacting: Option<Compacting>,
+    /// The stall under way, as last counted.
+    stalled: Option<Instant>,
+}
+
+impl LogRoom {
+    fn of(config: hyper_log::Config, last: u64, applied_bytes: u64) -> Self {
+        Self {
+            entries: config.group_entries,
+            bytes: config.group_bytes,
+            filling: super::compacting::Filling::default(),
+            index: super::compacting::Index::default(),
+            charge: None,
+            seen: (last, applied_bytes),
+            compacting: None,
+            stalled: None,
+        }
+    }
+
+    /// What came to the log since the last tick, `nanos` ago.
+    fn ticked(&mut self, last: u64, applied_bytes: u64, nanos: u64) {
+        let (entries, bytes) = std::mem::replace(&mut self.seen, (last, applied_bytes));
+        self.filling.came(
+            last.saturating_sub(entries),
+            applied_bytes.saturating_sub(bytes),
+            nanos,
+        );
+    }
+
+    /// Charges the memory that finds the log's `held` entries, and what moving to a longer ring in the
+    /// next `nanos` would take.
+    fn charged(&mut self, held: u64, nanos: u64) {
+        let coming = self
+            .filling
+            .coming(nanos)
+            .min(self.entries.saturating_sub(held));
+        let takes = self.index.bytes(held, coming);
+        if self.charge.as_ref().map(crate::memory::Charge::bytes) != Some(takes) {
+            self.charge = None;
+            self.charge = crate::memory::process()
+                .take(crate::memory::Use::Caches, takes)
+                .ok();
+        }
+    }
+}
+
+/// A compaction from coming due until its start is durable.
+struct Compacting {
+    began: Instant,
+    /// Where the log starts until then.
+    from: u64,
+    /// The flush of the database it waits for, and the entry that makes durable.
+    flush: Option<(
+        amphora_engine::storage::versioned::switch::DurableFence,
+        Point,
+    )>,
+    /// Whether its start went to the log.
+    sent: bool,
 }
 
 struct PgWaiter {
@@ -2203,6 +2277,8 @@ struct Actor<F: BlockFile + 'static = LogDevice> {
     // (replication.md, "Decision (lane constants): the compaction's expansion learned where it
     // runs"; CT.1).
     compacting: super::compacting::Costs,
+    // This member's Raft log against its bounds, and the compaction that keeps it within them.
+    log_room: LogRoom,
     // While the database's log is past its room: why, for the submits this member refuses.
     log_full: Option<String>,
     // The input queued as this step began, its own envelope among it: what a restart in the
@@ -2644,6 +2720,8 @@ struct Flushed {
     redo_bytes: u64,
     copied: bool,
     pass: Option<Pass>,
+    /// How long it took, if it had anything to make durable.
+    took: Option<Duration>,
 }
 /// What a checkpoint pass said of the database's log.
 #[derive(Debug, Clone)]
@@ -2709,6 +2787,7 @@ impl Flushing {
                                         redo_bytes,
                                         copied: copy,
                                         pass: None,
+                                        took: Some(began.elapsed()),
                                     })
                                 })
                         }
@@ -2720,11 +2799,12 @@ impl Flushing {
                                 redo_bytes,
                                 copied: copy,
                                 pass: None,
+                                took: None,
                             })
                         }
                     });
-                    if result.is_ok() && fence.is_some() {
-                        meter.flushed(began.elapsed());
+                    if let Some(took) = result.as_ref().ok().and_then(|flushed| flushed.took) {
+                        meter.flushed(took);
                     }
                     let due =
                         copy || copied_at.is_none_or(|then| then.elapsed() >= CHECKPOINT_EVERY);
@@ -3740,7 +3820,10 @@ impl ReplicaHandle {
     /// The replicated class's counters (`crate::meter::REPLICA_METRICS`), for the host to export:
     /// read without asking the owner, and no wire type.
     pub fn counters(&self) -> ReplicaCounters {
-        self.shared.meter.counters()
+        ReplicaCounters {
+            snapshots: self.snapshot_stats(),
+            ..self.shared.meter.counters()
+        }
     }
 
     /// The application floor's counters (`crate::meter::FLOOR_METRICS`), for the host to export:
@@ -4793,6 +4876,12 @@ impl<F: BlockFile + 'static> MemberLog<F> {
             Self::Shared(opener) => opener.entry_room(),
         }
     }
+    fn config(&self) -> hyper_log::Config {
+        match self {
+            Self::Own { log, .. } => log.config(),
+            Self::Shared(opener) => opener.config(),
+        }
+    }
 }
 
 fn open_log<F: BlockFile + 'static>(
@@ -4816,6 +4905,24 @@ fn open_log<F: BlockFile + 'static>(
     }
 }
 
+// The memory a test's owners keep their own logs' recent entries in: a test on one thread opens its
+// owners there.
+#[cfg(test)]
+thread_local! {
+    static LOG_MEMORY: std::cell::Cell<u64> = const { std::cell::Cell::new(64 << 20) };
+}
+/// The memory an owner keeps its own log's recent entries in: in a test, what it set.
+#[cfg(test)]
+fn log_memory() -> u64 {
+    LOG_MEMORY.with(std::cell::Cell::get)
+}
+/// The memory an owner keeps its own log's recent entries in, and as much again what finds every
+/// entry the log retains.
+#[cfg(not(test))]
+fn log_memory() -> u64 {
+    64 << 20
+}
+
 /// A member's own log on `file`, made or recovered, and its one group claimed.
 fn open_own_log<F: BlockFile + 'static>(
     file: F,
@@ -4826,13 +4933,13 @@ fn open_own_log<F: BlockFile + 'static>(
         segment_bytes: 64 << 20,
         max_segments: 16,
         max_groups: 1,
-        group_entries: 65_536,
+        group_entries: retained_entries(log_memory())?,
         // A 256 MiB seed needs its chunk envelopes and election/configuration entries too.
         // 512 MiB payload admission stays below the 16 x 64 MiB segment ring (plus fixed
         // persist metadata). Even one 32 MiB chunk per segment uses at most nine segments;
         // seven remain, including hyper-log's final segment reserved for making room.
         group_bytes: 512 << 20,
-        group_cache: 64 << 20,
+        group_cache: log_memory(),
         queue_submissions: 16,
         waits: hyper_log::Waits::Never,
     };
@@ -5034,6 +5141,13 @@ fn open_on<F: BlockFile + 'static>(
     let members = replica.core().raft.config().limits.members;
     let slots = super::slot::Slots::new(slot_bounds(election, TICK)?);
     let (sender, receiver) = mpsc::channel();
+    let last = replica
+        .core()
+        .raft
+        .log()
+        .last_index()
+        .map_err(unavailable)?;
+    let log_room = LogRoom::of(log.config(), last, replica.machine().applied_bytes());
     let mut actor = Actor {
         published: replica.applied().index,
         flushing,
@@ -5080,6 +5194,7 @@ fn open_on<F: BlockFile + 'static>(
         returning: 0,
         behind: Behind::Nobody,
         compacting: super::compacting::Costs::default(),
+        log_room,
         log_full: None,
         step_queued: 0,
         answers: patience::Answers::new(election, members),
@@ -5982,7 +6097,10 @@ impl<F: BlockFile + 'static> Actor<F> {
         }
         if at.saturating_duration_since(self.ticked) >= self.pace.period() {
             // A delayed owner does not invent missed heartbeats or run an unbounded catchup.
-            self.ticked = at;
+            let since = nanos_between(std::mem::replace(&mut self.ticked, at), at);
+            let (_, last) = self.log_span()?;
+            self.log_room
+                .ticked(last, self.replica.machine().applied_bytes(), since);
             if self.idle() {
                 self.returning = 0;
             }
@@ -6100,6 +6218,7 @@ impl<F: BlockFile + 'static> Actor<F> {
             .replayed(replayed, nanos_between(began, (self.clock)()));
         if let Some((submitted, taken)) = driven.flushed {
             self.pace.flushed(submitted, taken);
+            self.log_room.filling.wrote(taken.saturating_sub(submitted));
         }
         #[cfg(test)]
         if let (Some(stalls), Some((submitted, taken))) = (&self.stalls, driven.flushed) {
@@ -6181,40 +6300,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                 "bootstrap exhausted replication log admission before publication",
             ));
         }
-        // The log is due by Ongaro's rule at the expansion this owner learned from its own images
-        // and replays (`compacting`; replication.md, "Decision (lane constants): the compaction's
-        // expansion learned where it runs"; CT.1), or at once while it stalls admission: a
-        // compaction is what frees its room. An image past its room is refused (`owner_image_room`),
-        // so a due compaction waits for one within it; a stall still compacts, and fences on it.
-        let ready = !self.replica.machine().bootstrap_pending();
-        let due = ready
-            && self.replica.compaction_due(self.compacting.rule())
-            && self.replica.machine_mut().image_fits()?;
-        if due || (ready && self.replica.is_stalled()) {
-            // Compaction-driven durability kick (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7` §1.4): when
-            // running with a live flushing thread, kick `Versioned`'s durable flusher through the
-            // latest applied ts so compaction can trim past flushed watermarks without stalling.
-            if matches!(self.flushing, Flushing::Thread { .. })
-                && let Some((fence, _)) = self.replica.machine().unflushed_fence()
-            {
-                self.replica
-                    .machine()
-                    .storage()
-                    .kick_durable_flusher_through(fence.ts);
-            }
-            let keep = self.compact_keep();
-            let nanos = self.now()?;
-            let began = (self.clock)();
-            let imaged = self
-                .replica
-                .compact(keep, nanos, &self.waker)
-                .map_err(raft_error)?;
-            if imaged {
-                let bytes = self.replica.machine().imaged_bytes();
-                self.compacting
-                    .imaged(bytes, nanos_between(began, (self.clock)()));
-            }
-        }
+        self.keep_log()?;
         #[cfg(test)]
         if let Some(stalls) = &self.stalls {
             let (term, leader, id) = (
@@ -6239,6 +6325,146 @@ impl<F: BlockFile + 'static> Actor<F> {
             commits.classic,
         );
         Ok(())
+    }
+    /// Where this member's log starts, and its last entry.
+    fn log_span(&self) -> Result<(u64, u64), Refusal> {
+        let log = self.replica.core().raft.log();
+        let first = log.first_index().map_err(unavailable)?;
+        Ok((
+            first.saturating_sub(1),
+            log.last_index().map_err(unavailable)?,
+        ))
+    }
+    /// Compacts this member's log once it is due: at once while it stalls admission, as a
+    /// compaction is what frees its room; by Ongaro's rule at the expansion this owner learned from
+    /// its own images and replays (`compacting`; replication.md, "Decision (lane constants): the
+    /// compaction's expansion learned where it runs"; CT.1); or once what comes while one runs would
+    /// no longer fit (`compacting::Filling`; "Decision (W47B)"). An image past its room is refused
+    /// (`owner_image_room`), so a due compaction waits for one within it; a stall still compacts,
+    /// and fences on it.
+    ///
+    /// A start passes nothing the database has not flushed (I8). Where that would leave more than
+    /// half of what the log holds, the database is asked for one flush, whose end wakes this owner
+    /// (`flush`), and the compaction waits for it unless the log stalls.
+    fn keep_log(&mut self) -> Result<(), Refusal> {
+        let (start, last) = self.log_span()?;
+        let entries = super::compacting::Held {
+            now: last.saturating_sub(start),
+            most: self.log_room.entries,
+        };
+        let bytes = super::compacting::Held {
+            now: self.replica.compactable_bytes(),
+            most: self.log_room.bytes,
+        };
+        self.control
+            .meter
+            .raft_log((entries.now, entries.most), (bytes.now, bytes.most));
+        let now = (self.clock)();
+        let stalled = self.replica.is_stalled();
+        if let Some(since) = self.log_room.stalled.take() {
+            self.control
+                .meter
+                .raft_log_stalled(now.saturating_duration_since(since));
+        }
+        self.log_room.stalled = if stalled { Some(now) } else { None };
+        if let Some(done) = self
+            .log_room
+            .compacting
+            .take_if(|compacting| start > compacting.from)
+        {
+            self.log_room
+                .filling
+                .compacted(nanos_between(done.began, now));
+        }
+        if self.replica.machine().bootstrap_pending() {
+            return Ok(());
+        }
+        let due = if stalled {
+            Some(CompactionReason::Stalled)
+        } else if self.replica.compaction_due(self.compacting.rule()) {
+            Some(CompactionReason::Image)
+        } else if self.log_room.filling.due(entries, bytes) {
+            Some(CompactionReason::Filling)
+        } else {
+            None
+        };
+        let Some(reason) = due else {
+            self.log_room
+                .compacting
+                .take_if(|compacting| !compacting.sent);
+            return Ok(());
+        };
+        if !stalled {
+            let sent = self
+                .log_room
+                .compacting
+                .as_ref()
+                .is_some_and(|compacting| compacting.sent);
+            if sent || !self.replica.machine_mut().image_fits()? {
+                return Ok(());
+            }
+        }
+        if self.flushes_first(start, entries.now, now) && !stalled {
+            return Ok(());
+        }
+        let keep = self.compact_keep();
+        let nanos = self.now()?;
+        let began = (self.clock)();
+        let compacted = self
+            .replica
+            .compact(keep, nanos, &self.waker)
+            .map_err(raft_error)?;
+        if compacted {
+            let image = self.replica.machine().imaged_bytes();
+            self.compacting
+                .imaged(image, nanos_between(began, (self.clock)()));
+            self.control.meter.compacted(reason);
+            if let Some(compacting) = self.log_room.compacting.as_mut() {
+                compacting.sent = true;
+            }
+        }
+        Ok(())
+    }
+    /// Whether the compaction due at `now` of a log that starts at `start` and holds `held` entries
+    /// waits for a flush of the database: it asks for one, once, where what is flushed would leave
+    /// more than half of them.
+    fn flushes_first(&mut self, start: u64, held: u64, now: Instant) -> bool {
+        use amphora_engine::storage::versioned::switch::DurableFence;
+        let compacting = self.log_room.compacting.get_or_insert(Compacting {
+            began: now,
+            from: start,
+            flush: None,
+            sent: false,
+        });
+        let machine = self.replica.machine_mut();
+        if let Some((fence, at)) = compacting.flush {
+            let storage = machine.storage();
+            let durable = DurableFence::new(storage.storage_gen(), storage.durable_published());
+            if !fence.is_satisfied_by(durable) {
+                return true;
+            }
+            compacting.flush = None;
+            if fence.gen_id == durable.gen_id {
+                machine.flushed_through(at);
+            }
+            return false;
+        }
+        if !matches!(self.flushing, Flushing::Thread { .. }) {
+            return false;
+        }
+        machine.sync_durable_from_storage();
+        let flushed = hyper_durable::StateMachine::durable(machine)
+            .index
+            .saturating_sub(start);
+        if flushed >= held.div_ceil(2) {
+            return false;
+        }
+        let Some((fence, at)) = machine.unflushed_fence() else {
+            return false;
+        };
+        machine.storage().kick_durable_flusher_through(fence.ts);
+        compacting.flush = Some((fence, at));
+        true
     }
     /// Passive `Versioned` durability advance + background flushing/checkpoint pass (`§1.4`):
     /// zero extra apply-path barriers; advances `StateMachine::durable()` passively when
@@ -6268,12 +6494,20 @@ impl<F: BlockFile + 'static> Actor<F> {
                     *cached_redo_bytes = storage_redo_bytes(self.replica.machine().storage())
                         .map_err(unavailable)?;
                 }
-                if self.durable_sub.try_advance().ok().flatten().is_some() {
+                // Asked until it has nothing new to say, which leaves it this owner's waker: the
+                // next flush to end rings the bell there and then, whoever asked for it. Each turn
+                // past the first takes another flush ended meanwhile.
+                while let Ok(Some(_)) = self.durable_sub.poll_next(&self.waker) {
                     self.replica.machine_mut().sync_durable_from_storage();
                 }
                 match done.try_recv() {
                     Ok(Ok(flushed)) => {
                         self.replica.machine_mut().flushed_through(flushed.at);
+                        if let Some(took) = flushed.took {
+                            self.log_room
+                                .filling
+                                .flushed(u64::try_from(took.as_nanos()).unwrap_or(u64::MAX));
+                        }
                         *cached_redo_bytes = flushed.redo_bytes;
                         *covered = flushed.applied_bytes;
                         *out = false;
@@ -6546,6 +6780,10 @@ impl<F: BlockFile + 'static> Actor<F> {
         self.queues = crate::memory::process()
             .take(crate::memory::Use::Queues, queued.saturating_add(held))
             .ok();
+        // Past the bounds, which are of the room as this tick found it.
+        let (start, last) = self.log_span()?;
+        let period = u64::try_from(self.pace.period().as_nanos()).unwrap_or(u64::MAX);
+        self.log_room.charged(last.saturating_sub(start), period);
         self.carry_with(direct_samples.as_deref())
     }
     /// The window to each member under `Window::Carried` (lane constants-21; hyper-raft's rule,
@@ -6616,36 +6854,52 @@ impl<F: BlockFile + 'static> Actor<F> {
         }
         Ok(())
     }
-    /// Entries to keep past `durable` on a leader's scheduled compaction (never during an
-    /// admission stall): retains the tail still needed by live, unsuspected `Replicate` peers
-    /// whose progress is still within the log (`at >= start.max(1)`) and whose missing tail
-    /// `(at + 1)..=applied` fits within one learned compaction threshold (`image * expansion`,
-    /// Ongaro's thesis §5.1.2) — or within one wire page (`max_size_per_msg`, the exact bound
-    /// of a single forwarded batch `BatchRoom`) when that tail still contains entries forwarded
-    /// by the peer itself (`entry.context[..8] == member.to_le_bytes()`). This keeps a follower
-    /// actively streaming its own batched entries on `MsgAppend` rather than replacing them with
-    /// a snapshot that erases their contexts, even when a compressed `Versioned` snapshot is
-    /// smaller than one forwarded batch, while guaranteeing no slow or dead peer can pin the log.
+    /// The entries a compaction keeps before what this member's database has flushed. Its start is
+    /// the lesser of that point and the later of two: the oldest entry a live follower still needs,
+    /// and the middle of the log's bound. So a follower that streams is sent the entries it lacks,
+    /// not the database, while a slow one never pins the log: each compaction of a full log frees
+    /// half of it, which no later one has to free again (a dynamic table's contraction, Cormen,
+    /// Leiserson, Rivest and Stein, *Introduction to Algorithms*, §17.4).
+    ///
+    /// A live follower is an unsuspected one in `Replicate` whose progress the log still reaches. It
+    /// needs its entries while they take no more than the image it would be sent in their place
+    /// (one learned compaction threshold, Ongaro's thesis §5.1.2); or than one wire page, the bound
+    /// of one forwarded batch (`BatchRoom`), where some are its own, whose contexts an image would
+    /// erase; and no more than half the log's bytes. Only a leader keeps any.
     fn compact_keep(&self) -> u64 {
-        if !self.replica.is_leader() || self.replica.is_stalled() {
+        if !self.replica.is_leader() {
             return 0;
         }
+        let Ok((start, last)) = self.log_span() else {
+            return 0;
+        };
         let durable = hyper_durable::StateMachine::durable(self.replica.machine()).index;
-        let applied = self.replica.applied().index;
         let image = match self.replica.machine().imaged_bytes() {
             0 => hyper_durable::StateMachine::image_bytes(self.replica.machine()).unwrap_or(0),
             bytes => bytes,
         };
-        let threshold = image.saturating_mul(self.compacting.rule().expansion);
         let raft = &self.replica.core().raft;
-        let own_cap = threshold.max(raft.config().max_size_per_msg);
-        let log = raft.log();
-        let start = log.first_index().unwrap_or(1).saturating_sub(1);
-        let id = raft.id();
-        let Some(high) = applied.checked_add(1) else {
-            return 0;
+        let half = self.log_room.bytes / 2;
+        let threshold = image
+            .saturating_mul(self.compacting.rule().expansion)
+            .min(half);
+        let page = raft.config().max_size_per_msg.min(half);
+        let applied = self.replica.applied().index;
+        // Read only where the count leaves the question open: no more than a page of them.
+        let forwarded = |member: u64, at: u64| {
+            let origin = member.to_le_bytes();
+            let ends = (at.checked_add(1), applied.checked_add(1));
+            let (Some(low), Some(high)) = ends else {
+                return false;
+            };
+            raft.log()
+                .any_entry(low, high, |entry| {
+                    entry.context.get(..8) == Some(origin.as_slice())
+                })
+                .unwrap_or(false)
         };
-        let keep_from = raft
+        let id = raft.id();
+        let needed = raft
             .tracker()
             .iter()
             .filter(|&(member, progress)| {
@@ -6659,29 +6913,13 @@ impl<F: BlockFile + 'static> Actor<F> {
             .map(|(member, progress)| (member, progress.matched.max(progress.held)))
             .filter(|&(_, at)| at >= start.max(1) && at < durable)
             .filter(|&(member, at)| {
-                let Some(low) = at.checked_add(1) else {
-                    return false;
-                };
-                if low >= high {
-                    return true;
-                }
-                let origin = member.to_le_bytes();
-                let mut bytes = 0u64;
-                let mut has_own = false;
-                match log.any_entry(low, high, |entry| {
-                    bytes = bytes.saturating_add(hyper_raft::proto::encoded_bytes(entry));
-                    if entry.context.get(..8) == Some(origin.as_slice()) {
-                        has_own = true;
-                    }
-                    bytes > own_cap
-                }) {
-                    Ok(false) => bytes <= if has_own { own_cap } else { threshold },
-                    Ok(true) | Err(_) => false,
-                }
+                let lacks = self.replica.bytes_after(at);
+                lacks <= threshold || (lacks <= page && forwarded(member, at))
             })
             .map(|(_, at)| at)
             .min();
-        keep_from.map_or(0, |at| durable.saturating_sub(at))
+        let middle = last.saturating_sub(self.log_room.entries / 2);
+        needed.map_or(0, |at| durable.saturating_sub(at.max(middle)))
     }
     /// Advances any `Phase::Answered` prefix whose exact-context committed index is already
     /// covered through `through`: each such write was already answered from its own committed
@@ -8445,6 +8683,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                             let bytes = self.replica.machine().imaged_bytes();
                             self.compacting
                                 .imaged(bytes, nanos_between(began, (self.clock)()));
+                            self.control.meter.compacted(CompactionReason::Asked);
                         }
                         Ok(compacted)
                     })();
@@ -12774,10 +13013,14 @@ impl<F: BlockFile + 'static> Actor<F> {
             .unwrap_or(usize::MAX)
             .min(wire.saturating_sub(RECORD_BYTES));
         let unstable = raft.log().unstable().entries().len();
+        // No more than one compaction frees, so a batch the log refused for want of room fits once
+        // it has some.
+        let freed = usize::try_from(self.log_room.entries / 2).unwrap_or(usize::MAX);
         let entries = config
             .limits
             .entries_per_message
-            .min(config.limits.unstable_entries.saturating_sub(unstable));
+            .min(config.limits.unstable_entries.saturating_sub(unstable))
+            .min(freed.max(1));
         let uncommitted = match config.max_uncommitted_size {
             u64::MAX => usize::MAX,
             bound => usize::try_from(bound)
@@ -33728,6 +33971,8 @@ mod tests {
     /// room, each answered well once it has, and every row on every member.
     #[test]
     fn w40a_calls_of_a_member_whose_log_has_no_room_wait_for_it() {
+        // A log bound of 65,536 entries.
+        let _memory = LogMemory::of(4 << 20);
         let dir = tempfile::tempdir().unwrap();
         let (mut driven, _powers, _gates, clients) = gated_postgres(dir.path(), &fated());
         let mut pump = Pump::new(&clients);
@@ -33786,6 +34031,286 @@ mod tests {
         let rows = kept_everywhere(&mut driven, &mut pump, &clients, leader);
         assert_eq!(rows, vec![(1..=5).collect::<Vec<i64>>(); 3]);
         driven.quiet(&mut pump);
+        driven.drain(&mut pump);
+        pump.finish();
+    }
+
+    /// The memory the owners a test opens keep their logs' recent entries in, until it drops.
+    struct LogMemory(u64);
+    impl LogMemory {
+        fn of(bytes: u64) -> Self {
+            Self(LOG_MEMORY.with(|memory| memory.replace(bytes)))
+        }
+    }
+    impl Drop for LogMemory {
+        fn drop(&mut self) {
+            LOG_MEMORY.with(|memory| memory.set(self.0));
+        }
+    }
+    /// Three PostgreSQL voters, a table and four rows, the leader's database flushes held and no
+    /// flush out, so that no compaction frees its log: its index, and that of a follower.
+    fn unflushed_postgres(
+        driven: &mut Driven<Gated>,
+        pump: &mut Pump<'_>,
+        clients: &[Client],
+    ) -> (usize, usize) {
+        let leader = kept_in_postgres(driven, pump, clients);
+        driven.drain_held_reads(pump);
+        driven.hold_flushes(leader);
+        pump.stalls = true;
+        (leader, (leader + 1) % clients.len())
+    }
+    /// `count` entries of no command proposed at `leader`, a batch at a time, until its log takes
+    /// no more.
+    fn propose_small(driven: &mut Driven<Gated>, pump: &mut Pump<'_>, leader: usize, count: usize) {
+        let mut left = count;
+        while left > 0 && !driven.owner(leader).replica.is_stalled() {
+            let batch = left.min(8_192);
+            driven
+                .owner_mut(leader)
+                .propose_entries(vec![Default::default(); batch])
+                .unwrap();
+            driven.quiet(pump);
+            left -= batch;
+        }
+    }
+    /// Ticks of the leader until `follower` has applied all it has, every flush out done between.
+    fn applies_all(
+        driven: &mut Driven<Gated>,
+        pump: &mut Pump<'_>,
+        leader: usize,
+        follower: usize,
+    ) {
+        for _ in 0..ROUNDS {
+            let (led, followed) = (driven.owner(leader), driven.owner(follower));
+            if followed.replica.applied().index >= led.replica.applied().index {
+                return;
+            }
+            driven.drain_held_reads(pump);
+            driven.tick(pump, leader);
+        }
+        panic!("member {follower} did not catch up in {ROUNDS} ticks");
+    }
+    /// The copies of the database any member sent or received.
+    fn copies(clients: &[Client]) -> u64 {
+        clients
+            .iter()
+            .map(|client| client.handle().snapshot_stats())
+            .map(|stats| stats.outbound_started + stats.inbound_started)
+            .sum()
+    }
+
+    /// CP-T1.8 (AC-T1.8.5; replication.md, "Decision (W47B)"): small entries fill no log, as what
+    /// bounds their number is the memory that finds them. Do: three PostgreSQL voters, a table and
+    /// four rows; the leader's database flushes held, so that nothing frees its log; 70,000 entries
+    /// of no command, the last 100 of them lost on the way to one follower; then the link whole
+    /// again. Expect: no stall, and no copy of the database begun; the follower caught up by entries.
+    #[test]
+    fn w46a_small_entries_never_fill_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driven, _powers, _gates, clients) = gated_postgres(dir.path(), &fated());
+        let mut pump = Pump::new(&clients);
+        let (leader, behind) = unflushed_postgres(&mut driven, &mut pump, &clients);
+        propose_small(&mut driven, &mut pump, leader, 69_900);
+        assert!(!driven.owner(leader).replica.is_stalled());
+        pump.lost.push(u64::try_from(behind + 1).unwrap());
+        propose_small(&mut driven, &mut pump, leader, 100);
+        assert!(!driven.owner(leader).replica.is_stalled());
+        let applied = driven.owner(leader).replica.applied().index;
+        assert!(applied > 70_000);
+        assert!(driven.owner(behind).replica.applied().index < applied);
+        pump.lost.clear();
+        applies_all(&mut driven, &mut pump, leader, behind);
+        assert_eq!(copies(&clients), 0);
+        for client in &clients {
+            let counters = client.handle().counters();
+            assert_eq!(counters.raft_log_stalled, Duration::ZERO);
+            assert_eq!(counters.compacted(CompactionReason::Stalled), 0);
+        }
+        let rows = kept_everywhere(&mut driven, &mut pump, &clients, leader);
+        assert_eq!(rows, vec![(1..=4).collect::<Vec<i64>>(); 3]);
+        driven.quiet(&mut pump);
+        driven.drain(&mut pump);
+        pump.finish();
+    }
+
+    /// CP-T1.8 (AC-T1.8.5; replication.md, "Decision (W47B)"): a full log keeps what a live follower
+    /// lacks. Do: the same group over a small log; entries of no command, the last of them lost on
+    /// the way to one follower, until the leader's log has no room; then one flush of its database and
+    /// the link whole again. Expect: the log has room again, its start past none of the follower's
+    /// entries; the follower caught up by entries, with no copy of the database begun.
+    #[test]
+    fn w46a_a_stall_keeps_a_live_followers_tail() {
+        let _memory = LogMemory::of(4 << 20);
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driven, _powers, _gates, clients) = gated_postgres(dir.path(), &fated());
+        let mut pump = Pump::new(&clients);
+        let (leader, behind) = unflushed_postgres(&mut driven, &mut pump, &clients);
+        let room = {
+            let (start, last) = driven.owner(leader).log_span().unwrap();
+            usize::try_from(driven.owner(leader).log_room.entries - (last - start)).unwrap()
+        };
+        propose_small(&mut driven, &mut pump, leader, room - 100);
+        assert!(!driven.owner(leader).replica.is_stalled());
+        pump.lost.push(u64::try_from(behind + 1).unwrap());
+        propose_small(&mut driven, &mut pump, leader, 100);
+        propose_small(&mut driven, &mut pump, leader, usize::MAX);
+        assert!(driven.owner(leader).replica.is_stalled());
+        let held = driven.owner(behind).replica.applied().index;
+        assert!(held < driven.owner(leader).replica.applied().index);
+        driven.flush(leader);
+        driven.step();
+        driven.quiet(&mut pump);
+        assert!(!driven.owner(leader).replica.is_stalled());
+        let (start, _) = driven.owner(leader).log_span().unwrap();
+        assert!(start > 0 && start <= held, "{start} past {held}");
+        pump.lost.clear();
+        applies_all(&mut driven, &mut pump, leader, behind);
+        assert_eq!(copies(&clients), 0);
+        driven.quiet(&mut pump);
+        driven.drain(&mut pump);
+        pump.finish();
+    }
+
+    /// CP-T1.8 (AC-T1.8.5; replication.md, "Decision (W47B)"): a follower the log can no longer wait
+    /// for never pins it. Do: the same group over a small log; one follower cut off, still led as a
+    /// live one, then entries of no command until the leader's log has no room; then one flush of its
+    /// database. Expect: the log has room again, and holds no more than half its bound.
+    #[test]
+    fn w46a_a_slow_member_never_pins_the_log() {
+        let _memory = LogMemory::of(4 << 20);
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driven, _powers, _gates, clients) = gated_postgres(dir.path(), &fated());
+        let mut pump = Pump::new(&clients);
+        let (leader, behind) = unflushed_postgres(&mut driven, &mut pump, &clients);
+        let member = u64::try_from(behind + 1).unwrap();
+        pump.lost.push(member);
+        propose_small(&mut driven, &mut pump, leader, usize::MAX);
+        let owner = driven.owner(leader);
+        assert!(owner.replica.is_stalled());
+        assert!(!owner.detected.contains(&member));
+        driven.flush(leader);
+        driven.step();
+        driven.quiet(&mut pump);
+        let owner = driven.owner(leader);
+        assert!(!owner.replica.is_stalled());
+        let (start, last) = owner.log_span().unwrap();
+        assert!(last - start <= owner.log_room.entries / 2, "{start} {last}");
+        driven.drain(&mut pump);
+        pump.finish();
+    }
+
+    /// CP-T1.8 (replication.md, "Decision (W47B)"): what a member lacks is counted as the log holds it.
+    /// Do: three PostgreSQL voters, a table and four rows, and 64 entries of no command; then ask what
+    /// lies past each index the log holds. Expect: the bytes the log's own entries take there, read one
+    /// by one, all of them at its start and none at the last applied.
+    #[test]
+    fn w46a_what_a_member_lacks_is_what_its_log_holds_past_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driven, _powers, _gates, clients) = gated_postgres(dir.path(), &fated());
+        let mut pump = Pump::new(&clients);
+        let (leader, _) = unflushed_postgres(&mut driven, &mut pump, &clients);
+        propose_small(&mut driven, &mut pump, leader, 64);
+        let owner = driven.owner(leader);
+        let applied = owner.replica.applied().index;
+        let (start, _) = owner.log_span().unwrap();
+        assert!(applied - start >= 64);
+        for index in start..=applied {
+            let mut held = 0;
+            if index < applied {
+                let log = owner.replica.core().raft.log();
+                log.any_entry(index + 1, applied + 1, |entry| {
+                    held += hyper_raft::proto::encoded_bytes(entry);
+                    false
+                })
+                .unwrap();
+            }
+            assert_eq!(owner.replica.bytes_after(index), held, "past {index}");
+        }
+        assert_eq!(
+            owner.replica.bytes_after(start),
+            owner.replica.compactable_bytes()
+        );
+        assert_eq!(owner.replica.bytes_after(applied + 1), 0);
+        driven.quiet(&mut pump);
+        driven.drain(&mut pump);
+        pump.finish();
+    }
+
+    /// CP-T1.8 (MB.1; replication.md, "Decision (W47B)"): a log retains the entries its memory finds,
+    /// and that memory is charged while it is held. Do: open a group under a memory budget of its own
+    /// with two log memories, one four times the other; tick; then drop it. Expect: limits in the same
+    /// proportion, each what its memory finds; each owner's index charged to the caches, and nothing
+    /// once they are gone.
+    #[test]
+    fn w46a_the_entry_limit_follows_the_memory_budget() {
+        use crate::memory::Use;
+        let fed = crate::memory::tests::Fed::new(Some(1 << 40), Some(0));
+        let (budget, _unset) = crate::memory::tests::budget(&fed);
+        let mut limits = Vec::new();
+        for bytes in [1 << 20, 4 << 20] {
+            let _memory = LogMemory::of(bytes);
+            let dir = tempfile::tempdir().unwrap();
+            let before = budget.held(Use::Caches);
+            let (mut driven, _powers, _gates, clients) = gated_postgres(dir.path(), &fated());
+            let mut pump = Pump::new(&clients);
+            let leader = kept_in_postgres(&mut driven, &mut pump, &clients);
+            driven.tick(&mut pump, leader);
+            let room = &driven.owner(leader).log_room;
+            assert_eq!(room.entries, retained_entries(bytes).unwrap());
+            limits.push(room.entries);
+            let charged = room.charge.as_ref().map(crate::memory::Charge::bytes);
+            assert!(charged.is_some_and(|charged| charged > 0));
+            assert!(budget.held(Use::Caches) >= before + charged.unwrap());
+            let owner = driven.owner(leader);
+            let (start, last) = owner.log_span().unwrap();
+            assert_eq!(
+                clients[leader].handle().counters().raft_log_entries,
+                last - start
+            );
+            driven.drain(&mut pump);
+            pump.finish();
+            drop(driven);
+            drop(clients);
+            assert_eq!(budget.held(Use::Caches), before);
+        }
+        assert_eq!(limits[1], 4 * limits[0]);
+    }
+
+    /// CP-T1.8 (AC-T1.8.5; replication.md, "Decision (W47B)"): the end of a database's flush wakes the
+    /// owner, whoever asked for it, so a compaction that waits for one goes on there and then. Do: a
+    /// PostgreSQL group, its leader's flushing thread held; a write, applied and not flushed; then the
+    /// database asked to flush through it, as a compaction asks, and no clock moved. Expect: the
+    /// owner's bell rung by the flush alone, and what it made durable known at the step it wakes.
+    #[test]
+    fn w47b_flush_end_wakes_owner_without_tick() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driven, _powers, _gates, clients) = gated_postgres(dir.path(), &fated());
+        let mut pump = Pump::new(&clients);
+        let leader = kept_in_postgres(&mut driven, &mut pump, &clients);
+        driven.drain_held_reads(&mut pump);
+        let gate = driven.owner(leader).replica.machine().flush_gate();
+        gate.hold();
+        let write = pg_write(&driven, &clients, leader, "INSERT INTO kept VALUES (5)");
+        let answer = driven.settled_or_stall(&mut pump, || pg_answer(&write));
+        assert!(matches!(answer, Some(Ok(_))), "{answer:?}");
+        driven.quiet(&mut pump);
+        driven.step();
+        let owner = driven.owner(leader);
+        let bell = Arc::clone(&owner.control.bell);
+        let (fence, at) = owner.replica.machine().unflushed_fence().unwrap();
+        while bell.wait(Duration::ZERO).unwrap() {}
+        let storage = owner.replica.machine().storage();
+        storage.kick_durable_flusher_through(fence.ts);
+        assert!(
+            bell.wait(crate::transport::HANG).unwrap(),
+            "the flush ended and nothing rang"
+        );
+        driven.step();
+        let durable =
+            hyper_durable::StateMachine::durable(driven.owner(leader).replica.machine()).index;
+        assert!(durable >= at.index, "{durable} short of {}", at.index);
+        gate.open();
         driven.drain(&mut pump);
         pump.finish();
     }

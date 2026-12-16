@@ -30,7 +30,7 @@ use hyper_log::{
     LogStats, Waits as HyperLogWaits,
 };
 
-use crate::database::replicated::RaftLog;
+use crate::database::replicated::{RaftLog, retained_entries};
 use crate::database::{AnswerMax, Database, LogDevice, WeakDatabase};
 use crate::meter::Counters;
 use crate::placement::copyset::{DomainKind, FailureDomain};
@@ -1408,8 +1408,10 @@ fn derive_shared_log_config(
         .checked_div(groups_u64)
         .unwrap_or(entry_u64)
         .max(entry_u64);
-    let cadence_entries = cadence_bytes
-        .checked_div(u64::try_from(std::mem::size_of::<u64>()).unwrap_or(8))
+    // A group retains two cadences and what is uncommitted past them (`HyperLogConfig::derive`):
+    // three in all, which its share of the node's memory finds, as a member's own log's does.
+    let cadence_entries = retained_entries(cadence_bytes)?
+        .checked_div(3)
         .unwrap_or(1)
         .max(1);
     let facts = HyperLogFacts {

@@ -61,6 +61,7 @@ pub use format::{HardState, Start};
 pub use group::GroupLog;
 pub use growth::Growth;
 pub use seal::Sealing;
+pub use state::ENTRY_INDEX_BYTES;
 pub use stats::LogStats;
 pub use ticket::{Fetching, Pending};
 

@@ -294,6 +294,14 @@ Enabling `--metrics 127.0.0.1:9090` serves three lock-free HTTP endpoints direct
 | `amphora_replica_write_slot_held_seconds_total` | `counter` | `db` | Seconds this leader held its own writes for those turns. |
 | `amphora_replica_write_slot_length_seconds` | `gauge` | `db` | Length of the last such turn. |
 | `amphora_replica_apply_yields_total` | `counter` | `db` | Times this replica stopped applying committed entries to take a record from a peer. It rises with write load on a follower, whose applies come in bursts after each log flush. |
+| `amphora_replica_raft_log_entries` | `gauge` | `db` | Entries this replica's Raft log holds. |
+| `amphora_replica_raft_log_limit_entries` | `gauge` | `db` | The most entries its Raft log retains: what 64 MiB of index finds, 1,048,576. A replica compacts its log before it reaches this. |
+| `amphora_replica_raft_log_bytes` | `gauge` | `db` | Bytes of applied entries its Raft log holds. |
+| `amphora_replica_raft_log_limit_bytes` | `gauge` | `db` | The most bytes of entries its Raft log retains, 512 MiB. |
+| `amphora_replica_raft_log_stalled_seconds_total` | `counter` | `db` | Seconds its Raft log took no write for want of room. Every write waits meanwhile, so a healthy group stays at 0; if it rises, the database's flushes are slower than the writes. |
+| `amphora_replica_compactions_total` | `counter` | `db`, `reason="image"\|"filling"\|"stalled"\|"asked"` | Raft log compactions, by why each began. `stalled` is one that came too late. |
+| `amphora_replica_snapshots_total` | `counter` | `db`, `direction="out"\|"in"`, `outcome="completed"\|"cancelled"\|"rejected"` | Copies of the whole database sent to a member (`out`) or received (`in`), by how each ended. A member that is new, was away for long, or can't keep up is sent one; a healthy member needs none. |
+| `amphora_replica_snapshot_bytes_total` | `counter` | `db`, `direction="out"\|"in"` | Bytes of those copies. |
 
 The five replica histograms are served beside them, each as its `_bucket`, `_sum` and `_count` series with `db`: `amphora_replica_flush_seconds`, `amphora_replica_checkpoint_seconds`, `amphora_replica_batch_writes`, `amphora_replica_wave_seconds`, which adds `part`, and `amphora_replica_record_wait_seconds` ([replication.md, "Metrics"](design/replication.md)).
 

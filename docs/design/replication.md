@@ -544,6 +544,12 @@ goes, and its host reads the counts through `ReplicaHandle::counters`, a plain s
 | `amphora_replica_wave_seconds{part}` | histogram | each wave of PostgreSQL writes the member proposed together as leader, by part: `line` (its first write sealed to the wave proposed), `quorum` (proposed to the leader finding it committed) and `apply` (from there to its writes answered); on the flush's buckets ("Decision (W46B)") |
 | `amphora_replica_record_wait_seconds` | histogram | each wire record from a peer, from its link queueing it to the owner beginning it, a pause's wait with it: how long a peer waits to be heard, seen where it waits; on the flush's buckets ("Decision (W47A)") |
 | `amphora_replica_apply_yields_total` | counter | times the owner stopped an apply, entries left, for a record that waited ("Decision (W47A)") |
+| `amphora_replica_raft_log_entries`, `amphora_replica_raft_log_limit_entries` | gauge | entries the member's Raft log holds past its start, and the most it retains: what the memory that finds them holds ("Decision (W47B)") |
+| `amphora_replica_raft_log_bytes`, `amphora_replica_raft_log_limit_bytes` | gauge | bytes of the applied entries the log holds past its start, which a compaction may free, and the most bytes it retains |
+| `amphora_replica_raft_log_stalled_seconds_total` | counter | seconds the log took no write for want of room; every write waits meanwhile |
+| `amphora_replica_compactions_total{reason}` | counter | compactions begun, by why: `image` (the log outgrew its last image), `filling` (what comes while one runs would no longer fit), `stalled` (it took no write), `asked` (the host asked) |
+| `amphora_replica_snapshots_total{direction,outcome}` | counter | streamed copies of the database ended: `out`, sent to a member, or `in`, received; `completed`, `cancelled`, and for `in` `rejected` |
+| `amphora_replica_snapshot_bytes_total{direction}` | counter | their bytes |
 
 - The names are the Kiln Metrics agent's agreement (kiln agent 01a14bf7, message key
   `amphora-class-metrics/names/v1`, 2026-11-06): "Agreed on all three names, with one change to (2)'s buckets".
@@ -565,8 +571,9 @@ goes, and its host reads the counts through `ReplicaHandle::counters`, a plain s
   file names. Its `/metrics` serves every family of `meter::REPLICA_METRICS`, histograms among them
   (`metrics_http::render_replicas`), so every panel below reads its scrape.
 - `amphora_replica_wave_seconds` adds `part`, three values (`meter::WavePart`). Its name and help, and those of
-  `amphora_replica_record_wait_seconds` and `amphora_replica_apply_yields_total`, are still to be agreed with Kiln
-  Metrics.
+  `amphora_replica_record_wait_seconds`, `amphora_replica_apply_yields_total` and the eight of the Raft log and its
+  copies ("Decision (W47B)"), are still to be agreed with Kiln Metrics. Their labels are closed sets: `reason`
+  (`meter::CompactionReason`), `direction` and `outcome`.
 
 Dashboard row **Amphora replicated class**, one panel each, in PromQL (any host's form) and in kiln's own
 queries. kiln carries it as a group of a built-in "Stores" dashboard (crates/kiln/src/observe/dashboards.rs) and
@@ -584,6 +591,10 @@ in its Grafana overview (deploy/grafana/dashboards/kiln-overview.json):
 | A PostgreSQL wave's parts, seconds p50 / p99 | `histogram_quantile(0.5 / 0.99, sum by (le, db, part) (rate(amphora_replica_wave_seconds_bucket[5m])))` | `p50:` and `p99:amphora_replica_wave_seconds{$host} by {db,part}` |
 | A peer's record waiting for the owner, seconds p50 / p99 | `histogram_quantile(0.5 / 0.99, sum by (le, db) (rate(amphora_replica_record_wait_seconds_bucket[5m])))` | `p50:` and `p99:amphora_replica_record_wait_seconds{$host} by {db}` |
 | Applies stopped for a record, a second | `sum by (db) (rate(amphora_replica_apply_yields_total[5m]))` | `sum:amphora_replica_apply_yields_total{$host} by {db}.as_count()` |
+| Raft log filled, the share of its entries and of its bytes | `max by (instance, db) (amphora_replica_raft_log_entries / amphora_replica_raft_log_limit_entries)` and the same of `amphora_replica_raft_log_bytes` | `max:amphora_replica_raft_log_entries{$host} by {host,db}` over its limit's, and the bytes' |
+| Raft log stalled (seconds a second), 0 on a healthy group | `max by (instance, db) (rate(amphora_replica_raft_log_stalled_seconds_total[5m]))` | `max:amphora_replica_raft_log_stalled_seconds_total{$host} by {host,db}.as_count()` |
+| Compactions by why, and copies of the database by direction and outcome | `sum by (db, reason) (rate(amphora_replica_compactions_total[5m]))` and `sum by (db, direction, outcome) (rate(amphora_replica_snapshots_total[5m]))` | `sum:amphora_replica_compactions_total{$host} by {db,reason}.as_count()` and `sum:amphora_replica_snapshots_total{$host} by {db,direction,outcome}.as_count()` |
+| Bytes of copies of the database, a second | `sum by (db, direction) (rate(amphora_replica_snapshot_bytes_total[5m]))` | `sum:amphora_replica_snapshot_bytes_total{$host} by {db,direction}.as_count()` |
 
 Its tests: the counts a host reads, through a held flush and the flushing thread's, and in the persisted class its
 own thread's flushes and no held commit (`the_replicated_class_counts_its_backlog_flushes_and_commits`); the buckets
@@ -2897,8 +2908,8 @@ wire records queued beside them (`Control::called`).
 **Still picked in the replication code (lane constants-20's survey), each with what it should come from.**
 - `max_inflight_msgs` (4) and `max_inflight_bytes` (64 MiB), the window to each member: now the control of an A/B
   (lane constants-21, "The window to each member", below).
-- hyper-log's settings at open (`segment_bytes` 64 MiB, `max_segments` 16, `group_entries` 65 536, `group_bytes`
-  512 MiB, `group_cache` 64 MiB, `queue_submissions` 16): the log's disk room (`log_bound::log_room`) and an image's
+- hyper-log's settings at open (`segment_bytes` 64 MiB, `max_segments` 16, `group_bytes` 512 MiB, `group_cache` 64 MiB,
+  which `group_entries` now follows ("Decision (W47B)"), `queue_submissions` 16): the log's disk room (`log_bound::log_room`) and an image's
   share, the memory budget's room for caches, and the device's measured queue depth.
 - `quiet` is now the learned election timeout (lane constants-21; was focal F17's picked 50 ms): the core's election
   ticks of the start pace at open, and of the learned pace at each repace (`quiet_period`, `Replica::set_quiet`), so a
@@ -6182,6 +6193,101 @@ an owner looked at what its queues held before it asked to be rung, so the drain
   (`an_owner_that_asked_is_rung_as_the_last_batch_is_finished` in `serve.rs`,
   `an_owner_hears_the_drain_behind_its_look_and_is_fenced_past_the_room` in `replicated.rs`).
 
+## Decision (W47B): a log bounded by what it costs, compacted before it is full (2026-12-16, CP-T1.8, AC-T1.8.5, MB.1, QB.1; hyper-raft patches 0053 and 0054)
+
+### What was wrong
+
+hyper-log refuses a write past a count of entries or a number of bytes. The count was a picked 65,536, and a PostgreSQL
+transaction is one entry of about 200 bytes, so the log was full at 13 MB, every 2.6 s at 25,000 writes a second. Nothing
+watched that bound: `Compaction::due` weighs the log against its last image alone. So a member compacted only once it had
+refused a write, with every write waiting: its database flushed, then the log's new start, then the entries that waited,
+one after another, 60 to 100 ms a fill ("Decision (W47A)", "What the slowest waited for"). Three more faults met there:
+
+- A stalled leader kept nothing for its followers, so one a few entries behind was sent the whole database.
+- What a follower lacks was summed by reading every kept entry on the owner's thread.
+- The owner looked for the end of its database's flush only when something else woke it, and two followers of one fill
+  sat 7.5 and 8.5 ms after it ended.
+
+A node's shared log had the count's fault the other way: its cache's bytes over 8, so 64 MiB allowed 25 million entries,
+whose index would take 1.4 GB that nothing charged.
+
+### What is built
+
+- **The entry limit is what the memory that finds entries holds.** hyper-log keeps 56 bytes to find an entry
+  (`hyper_log::ENTRY_INDEX_BYTES`) and hyper-durable 4 to count its length, in rings that double. `retained_entries` gives
+  the largest power of two that fits the log's cache budget: 1,048,576 entries in 64 MiB. A member's own log and a node's
+  shared one follow it. Each tick charges the ring to `Use::Caches`, with the longer one it is about to move to, and the
+  charge goes with the owner.
+- **A log is due before it is full** (`compacting::Filling`): once the entries or the bytes that come while one compaction
+  runs would no longer fit. Their rates decay as the compaction's costs do. A compaction's time, from coming due to its
+  start being durable, is bounded by its mean and four deviations (RFC 9002, section 6.2.1); before one was timed, by the
+  last database flush and the last log write. Ongaro's rule stays beside it, and a full log still compacts at once.
+- **One rule for what is kept, full or not** (`Actor::compact_keep`). The new start is the lesser of what the database has
+  flushed and the later of two: the oldest entry a live follower still needs, and the middle of the log's bound. So a
+  follower that streams is sent entries, and a slow one never pins the log, as each compaction of a full log frees half of
+  it. What a follower lacks is summed from counts held in memory (`Replica::bytes_after`). It is kept, as before, while it
+  takes no more than the image that would replace it, or than one wire page where some of it is the follower's own; only
+  that last question reads entries, at most a page of them.
+- **The end of a database flush wakes the owner** (`DurableAdvanceSubscription::poll_next` with the owner's bell). A due
+  compaction asks for one flush, once, only where what is flushed would leave more than half the log, and goes on as it
+  ends. Before, each step of a due compaction asked again, so a second flush followed the first.
+- A batch holds at most half the entry limit, so one refused for want of room fits after one compaction.
+
+### Alternatives
+
+- The log's bytes over its smallest entry, 5 bytes, as the entry limit: 107 million entries in 512 MiB, whose index would
+  take 6.4 GB.
+- A fixed share of the bound, such as 90%: early for a slow writer, and late for one that fills the last tenth while a
+  compaction runs.
+- Sending a lagging follower the database at every full log, as before: a copy in place of the entries it lacks.
+
+### Evidence
+
+- Red with the old rules put back in a build that is not committed: 70,000 small entries stalled the log
+  (`w46a_small_entries_never_fill_the_log`), a full log dropped what a follower 100 entries behind lacked
+  (`w46a_a_stall_keeps_a_live_followers_tail`), two memory budgets gave one limit
+  (`w46a_the_entry_limit_follows_the_memory_budget`), and the end of a flush rang nothing in 120 s
+  (`w47b_flush_end_wakes_owner_without_tick`).
+- Three processes of one Mac, the base (`9e14581e`) and this build in turn, three rounds of 8 s cells, two for one client;
+  nothing compiling, the load at 7 to 11. Each figure is every round's. Latency leaves out a group's first 0.45 s, whose
+  stalls have another cause ("Decision (W47A)"). Records: `~/.astack/amphora/logging/metrics/w47b_bytelog_eventwake_3d000/ab/`.
+
+  | `simple_update` | p99.9, ms | longest, ms | stretches over 20 ms with no commit | transactions a second |
+  |---|---|---|---|---|
+  | Unix socket, 32 clients, before | 24.5, 28.9, 11.7 | 70.6, 67.9, 59.6 | 8, 6, 3 | 24,438, 26,297, 21,481 |
+  | after | 9.8, 8.6, 9.4 | 18.1, 61.5, 20.8 | 0, 1, 0 | 26,646, 27,655, 27,272 |
+  | TCP, 64 clients, before | 42.1, 56.2, 37.6 | 60.7, 66.7, 70.1 | 7, 7, 7 | 19,079, 25,165, 24,215 |
+  | after | 22.0, 20.7, 20.6 | 37.2, 35.6, 40.6 | 2, 3, 3 | 24,837, 25,992, 26,883 |
+  | Unix socket, 1 client, before | 0.54, 0.60 | 21.2, 29.3 | 1, 1 | 5,635, 5,588 |
+  | after | 0.67, 0.67 | 6.7, 10.7 | 0, 0 | 5,571, 5,460 |
+
+  No member stalled, and none sent or took a copy of the database. Every compaction was Ongaro's (`image`). The waits of
+  20 to 60 ms that are left are not explained, and three rounds are too few to settle throughput.
+
+### What it costs
+
+- Memory: the index of a full log takes 60 MiB, where one of 65,536 entries took 3.75, and 90 for the moment it doubles. A
+  small database's log stays short, as Ongaro's rule compacts it first. In the rounds above, whose logs held up to 238,000
+  entries, a follower's resident memory after the TCP cell was 296 to 324 MB, where it had been 221 to 249.
+- A restart reads every entry the log retains (`Replica::open`), up to 16 times as many. A follower stopped after 5 s of load
+  answered again 2.0 s after it was started, where it had been 1.2 s (one restart of each).
+
+### What is left
+
+- The log's 64 MiB of cache, which the limit follows, and its 512 MiB of entries are still picked ("Still picked in the
+  replication code").
+- A group that was idle still waits for flushes for its first 0.2 to 0.4 s ("Decision (W47A)").
+- The bytes counted are those applied: entries on their way to being applied fill the log uncounted until they are, and
+  the stall stays as the backstop.
+
+### Falsified by
+
+- A stalled second on a group whose disks keep up with its writes (`amphora_replica_raft_log_stalled_seconds_total`), or a
+  copy of the database begun for a follower that lacks less than half the log.
+- A log that holds more than half its entry limit after a compaction its database's flush did not hold back
+  (`w46a_a_slow_member_never_pins_the_log`).
+- A member's index charged less than its ring takes, or anything left charged once it is gone.
+
 ## Decision (W47A): a peer's record stops an apply (2026-12-16, CP-T1.8, AC-T1.8.5, QB.1; hyper-raft patches 0050 and 0051)
 
 ### What was wrong
@@ -6274,7 +6380,7 @@ Raw rows, scripts and logs: `~/.astack/amphora/logging/metrics/w47a_quorum_tail_
     transaction ended for 44 to 56 ms at a stretch, 60 to 100 ms a fill. `Compaction::due` weighs the log's bytes against its
     image's and never its entries against their bound, and 65,536 entries of this load are 13 MB, so a member compacts only
     once it has refused a write for room. It then flushes its database, the log's new start and the entries that waited, one
-    after another. Each member's log fills by its own start, so one fill can stop the group more than once. By the
+    after another. "Decision (W47B)" ends this. Each member's log fills by its own start, so one fill can stop the group more than once. By the
     transactions each run counted, it filled during the Unix socket's cell above in 8 of this tree's 8 rounds and in 1 of the
     base's 7, which had written less by then.
 

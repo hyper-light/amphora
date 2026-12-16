@@ -4,6 +4,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use crate::replication::SnapshotStreamStats;
 use crate::striped::{stripes, thread_number};
 
 /// How long reads waited for their answer, counted by power of two of milliseconds: under 1 ms,
@@ -360,7 +361,7 @@ pub fn batch_bound(bucket: usize) -> Option<u64> {
 
 /// The replicated class's metrics, as their host exports them: name, type and help, in the
 /// order of [`ReplicaCounters`]' fields (docs/design/replication.md, "Metrics").
-pub const REPLICA_METRICS: [(&str, &str, &str); 20] = [
+pub const REPLICA_METRICS: [(&str, &str, &str); 28] = [
     (
         "amphora_replica_flush_backlog_entries",
         "gauge",
@@ -472,7 +473,85 @@ pub const REPLICA_METRICS: [(&str, &str, &str); 20] = [
         "counter",
         "Times this member's owner stopped an apply, with entries left, to begin a record from a peer.",
     ),
+    (
+        "amphora_replica_raft_log_entries",
+        "gauge",
+        "Entries this member's Raft log holds past its start.",
+    ),
+    (
+        "amphora_replica_raft_log_limit_entries",
+        "gauge",
+        "The most entries this member's Raft log retains; past it a write waits for a compaction.",
+    ),
+    (
+        "amphora_replica_raft_log_bytes",
+        "gauge",
+        "Bytes of the applied entries this member's Raft log holds past its start: what a compaction may free.",
+    ),
+    (
+        "amphora_replica_raft_log_limit_bytes",
+        "gauge",
+        "The most bytes of entries this member's Raft log retains; past it a write waits for a compaction.",
+    ),
+    (
+        "amphora_replica_raft_log_stalled_seconds_total",
+        "counter",
+        "Seconds this member's Raft log took no write for want of room.",
+    ),
+    (
+        "amphora_replica_compactions_total",
+        "counter",
+        "Compactions of this member's Raft log begun, by why (image: it outgrew its last image; filling: what comes while one runs would no longer fit; stalled: it took no write for want of room; asked: its host asked).",
+    ),
+    (
+        "amphora_replica_snapshots_total",
+        "counter",
+        "Streamed copies of the database ended, by direction (out: sent to a member; in: received) and outcome (completed, cancelled, rejected).",
+    ),
+    (
+        "amphora_replica_snapshot_bytes_total",
+        "counter",
+        "Bytes of streamed copies of the database, by direction (out: sent to a member; in: received).",
+    ),
 ];
+
+/// Why a member's Raft log was compacted: `amphora_replica_compactions_total`'s `reason`, a closed
+/// set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactionReason {
+    /// Its applied entries outgrew its last image.
+    Image,
+    /// What comes while a compaction runs would no longer fit.
+    Filling,
+    /// It took no write for want of room.
+    Stalled,
+    /// Its host asked.
+    Asked,
+}
+
+impl CompactionReason {
+    pub const ALL: [Self; 4] = [Self::Image, Self::Filling, Self::Stalled, Self::Asked];
+
+    /// Its `reason` label.
+    #[must_use]
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::Filling => "filling",
+            Self::Stalled => "stalled",
+            Self::Asked => "asked",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::Image => 0,
+            Self::Filling => 1,
+            Self::Stalled => 2,
+            Self::Asked => 3,
+        }
+    }
+}
 
 /// A part of a wave's time: `amphora_replica_wave_seconds`'s `part`, a closed set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -596,6 +675,12 @@ pub struct ReplicaMeter {
     record_waits: [AtomicU64; FLUSH_BUCKETS],
     record_wait_ns: AtomicU64,
     apply_yields: AtomicU64,
+    raft_log_entries: AtomicU64,
+    raft_log_limit_entries: AtomicU64,
+    raft_log_bytes: AtomicU64,
+    raft_log_limit_bytes: AtomicU64,
+    raft_log_stalled_ns: AtomicU64,
+    compactions: [AtomicU64; 4],
 }
 
 /// What one family of [`REPLICA_METRICS`] says now.
@@ -604,6 +689,8 @@ pub enum Reading {
     Count(u64),
     /// One count for each value of the family's one label.
     CountBy(&'static str, Vec<(&'static str, u64)>),
+    /// One count for each pair of values the family's two labels take together.
+    CountByTwo([&'static str; 2], Vec<([&'static str; 2], u64)>),
     Seconds(Duration),
     /// How many times fell in each bucket ([`flush_bound`]), and their sum.
     Times([u64; FLUSH_BUCKETS], Duration),
@@ -667,6 +754,17 @@ pub struct ReplicaCounters {
     pub record_wait_time: Duration,
     /// The applies stopped short for a record.
     pub apply_yields: u64,
+    /// The entries the Raft log holds, and the bytes of those applied; and the most it retains.
+    pub raft_log_entries: u64,
+    pub raft_log_limit_entries: u64,
+    pub raft_log_bytes: u64,
+    pub raft_log_limit_bytes: u64,
+    /// How long the Raft log took no write for want of room, in all.
+    pub raft_log_stalled: Duration,
+    /// The Raft log's compactions begun, by [`CompactionReason::ALL`]'s order.
+    pub compactions: [u64; 4],
+    /// The streamed copies of the database sent and received.
+    pub snapshots: SnapshotStreamStats,
 }
 
 impl ReplicaCounters {
@@ -718,7 +816,41 @@ impl ReplicaCounters {
             ),
             Reading::Times(self.record_waits, self.record_wait_time),
             Reading::Count(self.apply_yields),
+            Reading::Count(self.raft_log_entries),
+            Reading::Count(self.raft_log_limit_entries),
+            Reading::Count(self.raft_log_bytes),
+            Reading::Count(self.raft_log_limit_bytes),
+            Reading::Seconds(self.raft_log_stalled),
+            Reading::CountBy(
+                "reason",
+                CompactionReason::ALL
+                    .map(|reason| (reason.reason(), self.compacted(reason)))
+                    .to_vec(),
+            ),
+            Reading::CountByTwo(
+                ["direction", "outcome"],
+                vec![
+                    (["out", "completed"], self.snapshots.outbound_completed),
+                    (["out", "cancelled"], self.snapshots.outbound_cancelled),
+                    (["in", "completed"], self.snapshots.inbound_completed),
+                    (["in", "cancelled"], self.snapshots.inbound_cancelled),
+                    (["in", "rejected"], self.snapshots.inbound_rejected),
+                ],
+            ),
+            Reading::CountBy(
+                "direction",
+                vec![
+                    ("out", self.snapshots.outbound_bytes),
+                    ("in", self.snapshots.inbound_bytes),
+                ],
+            ),
         ]
+    }
+
+    /// The Raft log's compactions begun for `reason`.
+    #[must_use]
+    pub fn compacted(&self, reason: CompactionReason) -> u64 {
+        self.compactions.get(reason.index()).copied().unwrap_or(0)
     }
 
     /// How many waves' `part` fell in each bucket, and how long it took in all.
@@ -880,6 +1012,30 @@ impl ReplicaMeter {
         self.apply_yields.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// What the Raft log holds and the most it retains, in `entries` and in `bytes`.
+    pub fn raft_log(&self, entries: (u64, u64), bytes: (u64, u64)) {
+        self.raft_log_entries.store(entries.0, Ordering::Relaxed);
+        self.raft_log_limit_entries
+            .store(entries.1, Ordering::Relaxed);
+        self.raft_log_bytes.store(bytes.0, Ordering::Relaxed);
+        self.raft_log_limit_bytes.store(bytes.1, Ordering::Relaxed);
+    }
+
+    /// The Raft log took no write for want of room for `span` more.
+    pub fn raft_log_stalled(&self, span: Duration) {
+        self.raft_log_stalled_ns.fetch_add(
+            u64::try_from(span.as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// A compaction of the Raft log began, for `reason`.
+    pub fn compacted(&self, reason: CompactionReason) {
+        if let Some(count) = self.compactions.get(reason.index()) {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     #[must_use]
     pub fn counters(&self) -> ReplicaCounters {
         ReplicaCounters {
@@ -944,6 +1100,20 @@ impl ReplicaMeter {
             }),
             record_wait_time: Duration::from_nanos(self.record_wait_ns.load(Ordering::Relaxed)),
             apply_yields: self.apply_yields.load(Ordering::Relaxed),
+            raft_log_entries: self.raft_log_entries.load(Ordering::Relaxed),
+            raft_log_limit_entries: self.raft_log_limit_entries.load(Ordering::Relaxed),
+            raft_log_bytes: self.raft_log_bytes.load(Ordering::Relaxed),
+            raft_log_limit_bytes: self.raft_log_limit_bytes.load(Ordering::Relaxed),
+            raft_log_stalled: Duration::from_nanos(
+                self.raft_log_stalled_ns.load(Ordering::Relaxed),
+            ),
+            compactions: std::array::from_fn(|i| {
+                self.compactions
+                    .get(i)
+                    .map_or(0, |count| count.load(Ordering::Relaxed))
+            }),
+            // The snapshot workers count their own (`ReplicaHandle::counters`).
+            snapshots: SnapshotStreamStats::default(),
         }
     }
 }

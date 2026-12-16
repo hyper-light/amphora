@@ -3276,6 +3276,27 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
         self.compactable
     }
 
+    /// The bytes of the applied entries past `index`, as [`Replica::compactable_bytes`] counts them:
+    /// what a member that holds through `index` still lacks of them, and what a compaction to
+    /// `index` leaves. Summed from the counts kept of them, never from the store, from whichever end
+    /// `index` is nearer.
+    pub fn bytes_after(&self, index: u64) -> u64 {
+        let before = index
+            .saturating_add(1)
+            .saturating_sub(self.sizes_from)
+            .min(bytes(self.sizes.len()));
+        let before = usize::try_from(before).unwrap_or(usize::MAX);
+        let sum = |counts: std::collections::vec_deque::Iter<'_, u32>| {
+            counts.fold(0u64, |sum, &size| sum.saturating_add(u64::from(size)))
+        };
+        if before <= self.sizes.len() / 2 {
+            self.compactable
+                .saturating_sub(sum(self.sizes.range(..before)))
+        } else {
+            sum(self.sizes.range(before..))
+        }
+    }
+
     /// Counts the applied entries the log holds past `after` into [`Replica::compactable`], each
     /// into `sizes` as well, as the core counts an entry's: those the store holds, and a leader's
     /// own past them, applied before its write is durable (`Config::apply_unpersisted`), where the

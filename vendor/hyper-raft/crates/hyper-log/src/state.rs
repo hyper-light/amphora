@@ -24,6 +24,11 @@ pub(crate) struct Slot {
     pub(crate) cached: Option<Vec<u8>>,
 }
 
+/// The bytes the log keeps in memory to find one retained entry, whatever its length and beside its
+/// cached bytes. A group's are a ring that doubles as it fills, so [`crate::Config::group_entries`]
+/// of them take what the next power of two does.
+pub const ENTRY_INDEX_BYTES: usize = std::mem::size_of::<Slot>();
+
 /// An entry the group approved by itself on the fast track.
 #[derive(Debug, Clone)]
 pub(crate) struct Proposal {
@@ -353,7 +358,10 @@ impl Replayed {
     pub(crate) fn finish(mut self) -> Option<Group> {
         let first = self.start.index.checked_add(1)?;
         let held = self.entries.split_off(&first);
-        let mut entries = VecDeque::with_capacity(held.len());
+        // The power of two a ring that grew to them has: doubled from their own number, the ring
+        // would pass what `ENTRY_INDEX_BYTES` says the entries retained take.
+        let slots = held.len().checked_next_power_of_two();
+        let mut entries = VecDeque::with_capacity(slots.unwrap_or(held.len()));
         let mut bytes = 0u64;
         for (expected, (index, slot)) in (first..).zip(held) {
             if index != expected {

@@ -1,0 +1,43 @@
+Subject: hyper-log: what finding an entry takes in memory is stated
+Why: W47B (CP-T1.8, MB.1; R46 section 2.2, A1): an owner derives the entries a group may retain from the memory that finds them, and charges that memory, so the log states what one takes (ENTRY_INDEX_BYTES). A group's index is a ring that doubles as it fills; one recovered at open was made as long as the entries it held, so it doubled to lengths no power of two bounds (700,000 entries to 1,400,000 slots, past the 1,048,576 a limit of that many allows). It is now made at the power of two that a ring grown to those entries has.
+
+diff --git a/crates/hyper-log/src/lib.rs b/crates/hyper-log/src/lib.rs
+index b9849bca717526ac87f12e736e1fa98ed06d91d0..8a417b8f62a0b7fab6b4c4037bda2c4c2b12c5a6 100644
+--- a/crates/hyper-log/src/lib.rs
++++ b/crates/hyper-log/src/lib.rs
+@@ -61,6 +61,7 @@ pub use format::{HardState, Start};
+ pub use group::GroupLog;
+ pub use growth::Growth;
+ pub use seal::Sealing;
++pub use state::ENTRY_INDEX_BYTES;
+ pub use stats::LogStats;
+ pub use ticket::{Fetching, Pending};
+ 
+diff --git a/crates/hyper-log/src/state.rs b/crates/hyper-log/src/state.rs
+index 11a5a9e2e66ef3261c4ec4bbec3e3630c8fddc5c..a409d9ede4456f80cb515e0db501b36f68e61fe2 100644
+--- a/crates/hyper-log/src/state.rs
++++ b/crates/hyper-log/src/state.rs
+@@ -24,6 +24,11 @@ pub(crate) struct Slot {
+     pub(crate) cached: Option<Vec<u8>>,
+ }
+ 
++/// The bytes the log keeps in memory to find one retained entry, whatever its length and beside its
++/// cached bytes. A group's are a ring that doubles as it fills, so [`crate::Config::group_entries`]
++/// of them take what the next power of two does.
++pub const ENTRY_INDEX_BYTES: usize = std::mem::size_of::<Slot>();
++
+ /// An entry the group approved by itself on the fast track.
+ #[derive(Debug, Clone)]
+ pub(crate) struct Proposal {
+@@ -353,7 +358,10 @@ impl Replayed {
+     pub(crate) fn finish(mut self) -> Option<Group> {
+         let first = self.start.index.checked_add(1)?;
+         let held = self.entries.split_off(&first);
+-        let mut entries = VecDeque::with_capacity(held.len());
++        // The power of two a ring that grew to them has: doubled from their own number, the ring
++        // would pass what `ENTRY_INDEX_BYTES` says the entries retained take.
++        let slots = held.len().checked_next_power_of_two();
++        let mut entries = VecDeque::with_capacity(slots.unwrap_or(held.len()));
+         let mut bytes = 0u64;
+         for (expected, (index, slot)) in (first..).zip(held) {
+             if index != expected {
