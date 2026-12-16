@@ -181,7 +181,7 @@ impl Room {
         api::bound("replica command queue bytes", bytes, alone)?;
         let own = match turn.take() {
             Some(own) => {
-                own.wakes(waker)?;
+                own.wakes(waker, until)?;
                 own
             }
             None => {
@@ -591,13 +591,21 @@ impl TaskTurn {
             turn,
         })
     }
-    /// The task is woken by `waker` from here on. What came before this is seen by the look after it,
-    /// as both took the line's lock.
-    fn wakes(&self, waker: &Waker) -> Result<(), Refusal> {
+    /// The task is woken by `waker` from here on, and overdue at `until`. What came before this is
+    /// seen by the look after it, as both took the line's lock.
+    fn wakes(&self, waker: &Waker, until: Instant) -> Result<(), Refusal> {
         let mut turns = locked(&self.room.line.turns)?;
         let before = match turns.line.get_mut(&self.turn) {
-            Some(Caller::Task { waker: kept, .. }) if !kept.will_wake(waker) => {
-                Some(std::mem::replace(kept, waker.clone()))
+            Some(Caller::Task {
+                waker: kept,
+                until: deadline,
+            }) => {
+                *deadline = until;
+                if kept.will_wake(waker) {
+                    None
+                } else {
+                    Some(std::mem::replace(kept, waker.clone()))
+                }
             }
             _ => None,
         };

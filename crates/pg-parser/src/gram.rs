@@ -1005,8 +1005,10 @@ fn ported(rule: i32) -> Option<(u64, Action)> {
         1860 => (0x35dd_dca3_624f_7135, aliased_relation),
         // table_ref: func_table func_alias_clause
         1862 => (0x86e4_091c_e124_8a20, function_table),
+        // table_ref: select_with_parens opt_alias_clause
+        1866 => (0x3e36_ab5f_8f61_bde7, |r| subselect(r, false, 1, 2)),
         // table_ref: LATERAL_P select_with_parens opt_alias_clause
-        1867 => (0xa2b8_3f93_88bc_e040, lateral_subselect),
+        1867 => (0xa2b8_3f93_88bc_e040, |r| subselect(r, true, 2, 3)),
         // table_ref: joined_table
         1868 => (0x14fd_3bb9_6f1d_61e0, top),
         // joined_table: table_ref CROSS JOIN table_ref
@@ -1016,9 +1018,13 @@ fn ported(rule: i32) -> Option<(u64, Action)> {
         // joined_table: table_ref JOIN table_ref join_qual
         1875 => (0xe461_6ad1_6cd3_fe21, inner_join),
         // alias_clause: AS ColId '(' name_list ')'
-        1878 => (0xe7be_9fd2_ff3e_ffb5, alias_columns),
+        1878 => (0xe7be_9fd2_ff3e_ffb5, |r| alias_columns(r, 2, 4)),
         // alias_clause: AS ColId
-        1879 => (0x59f2_2c8a_f16a_a2ef, alias),
+        1879 => (0x59f2_2c8a_f16a_a2ef, |r| alias(r, 2)),
+        // alias_clause: ColId '(' name_list ')'
+        1880 => (0xe7be_9fd2_ff3e_ffb5, |r| alias_columns(r, 1, 3)),
+        // alias_clause: ColId
+        1881 => (0x59f2_2c8a_f16a_a2ef, |r| alias(r, 1)),
         // opt_alias_clause: alias_clause
         1882 => (0x9e57_90c4_a176_5385, top),
         // opt_alias_clause: /* EMPTY */
@@ -2251,9 +2257,9 @@ fn func_alias(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
     })
 }
 
-/// `alias_clause: AS ColId`.
-fn alias(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
-    let aliasname = r.string(2)?;
+/// `alias_clause: [AS] ColId`, with the alias name at `name_pos`.
+fn alias(r: &mut Reduce<'_>, name_pos: usize) -> Result<Value, Refusal> {
+    let aliasname = r.string(name_pos)?;
     r.make(Node::Alias {
         aliasname,
         colnames: Vec::new(),
@@ -2651,12 +2657,17 @@ fn group_by(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
     })
 }
 
-/// `table_ref: LATERAL_P select_with_parens opt_alias_clause`.
-fn lateral_subselect(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
-    let subquery = r.node(2)?;
-    let alias = r.node(3)?;
+/// `table_ref: [LATERAL_P] select_with_parens opt_alias_clause`.
+fn subselect(
+    r: &mut Reduce<'_>,
+    lateral: bool,
+    query_pos: usize,
+    alias_pos: usize,
+) -> Result<Value, Refusal> {
+    let subquery = r.node(query_pos)?;
+    let alias = r.node(alias_pos)?;
     r.make(Node::RangeSubselect {
-        lateral: true,
+        lateral,
         subquery,
         alias,
     })
@@ -2707,10 +2718,11 @@ fn inner_join(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
     join(r, 0, larg, rarg, quals)
 }
 
-/// `alias_clause: AS ColId '(' name_list ')'`.
-fn alias_columns(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
-    let aliasname = r.string(2)?;
-    let colnames = r.list(4)?;
+/// `alias_clause: [AS] ColId '(' name_list ')'`, with the alias at `name_pos` and columns at
+/// `cols_pos`.
+fn alias_columns(r: &mut Reduce<'_>, name_pos: usize, cols_pos: usize) -> Result<Value, Refusal> {
+    let aliasname = r.string(name_pos)?;
+    let colnames = r.list(cols_pos)?;
     r.make(Node::Alias {
         aliasname,
         colnames,
@@ -4215,7 +4227,7 @@ mod tests {
                 n += 1;
             }
         }
-        assert_eq!(n, 576);
+        assert_eq!(n, 579);
     }
 
     /// T-PG.6.3: DELETE parses to 19's DeleteStmt (parsenodes.h field order, outfuncs' text, byte
@@ -4933,5 +4945,136 @@ mod tests {
             clause(sql, ":targetList ", " :whereClause"),
             "({RESTARGET :name a :indirection <> :val {A_CONST :val 1 :location 17} :location 13} {RESTARGET :name b :indirection <> :val {A_CONST :val 2 :location 24} :location 20})"
         );
+    }
+
+    /// T-PG.6.3, T-PG.5.1: bare `alias_clause` (`ColId` / `ColId '(' name_list ')'`) and
+    /// `table_ref: select_with_parens opt_alias_clause` match PG 19's `AS` ASTs and never misparse
+    /// clause keywords as aliases.
+    #[test]
+    fn t_pg_6_3_bare_table_and_subquery_aliases_parse_to_19s_tree() {
+        assert_eq!(
+            clause(
+                "SELECT d.datname FROM pg_catalog.pg_database d",
+                ":fromClause ",
+                " :whereClause"
+            ),
+            clause(
+                "SELECT d.datname FROM pg_catalog.pg_database AS d",
+                ":fromClause ",
+                " :whereClause"
+            )
+        );
+        assert_eq!(
+            clause(
+                "SELECT d.datname FROM pg_catalog.\"pg_database\" d",
+                ":fromClause ",
+                " :whereClause"
+            ),
+            "({RANGEVAR :catalogname <> :schemaname pg_catalog :relname pg_database :inh true :relpersistence p :alias {ALIAS :aliasname d :colnames <>} :location 22})"
+        );
+        assert_eq!(
+            clause("SELECT x.a FROM t x", ":fromClause ", " :whereClause"),
+            clause("SELECT x.a FROM t AS x", ":fromClause ", " :whereClause")
+        );
+        assert_eq!(
+            clause(
+                "SELECT x.a FROM t x (a, b)",
+                ":fromClause ",
+                " :whereClause"
+            ),
+            clause(
+                "SELECT x.a FROM t AS x (a, b)",
+                ":fromClause ",
+                " :whereClause"
+            )
+        );
+        assert_eq!(
+            clause(
+                "SELECT 1 AS pg_database FROM (SELECT 1) AS t",
+                ":fromClause ",
+                " :whereClause"
+            ),
+            "({RANGESUBSELECT :lateral false :subquery {SELECTSTMT :distinctClause <> :intoClause <> :targetList ({RESTARGET :name <> :indirection <> :val {A_CONST :val 1 :location 37} :location 37}) :fromClause <> :whereClause <> :groupClause <> :groupDistinct false :havingClause <> :windowClause <> :valuesLists <> :sortClause <> :limitOffset <> :limitCount <> :limitOption 0 :lockingClause <> :withClause <> :op 0 :all false :larg <> :rarg <>} :alias {ALIAS :aliasname t :colnames <>}})"
+        );
+        assert_eq!(
+            clause(
+                "SELECT * FROM (SELECT 1) t",
+                ":fromClause ",
+                " :whereClause"
+            ),
+            clause(
+                "SELECT * FROM (SELECT 1) AS t",
+                ":fromClause ",
+                " :whereClause"
+            )
+        );
+        assert_eq!(
+            clause(
+                "SELECT a FROM (SELECT 1) t (a)",
+                ":fromClause ",
+                " :whereClause"
+            ),
+            clause(
+                "SELECT a FROM (SELECT 1) AS t (a)",
+                ":fromClause ",
+                " :whereClause"
+            )
+        );
+        assert_eq!(
+            clause(
+                "WITH c AS (SELECT 1 AS a) SELECT x.a FROM c x",
+                ":fromClause ",
+                " :whereClause"
+            ),
+            "({RANGEVAR :catalogname <> :schemaname <> :relname c :inh true :relpersistence p :alias {ALIAS :aliasname x :colnames <>} :location 42})"
+        );
+        assert_eq!(
+            clause(
+                "SELECT i FROM generate_series(1, 3) g (i)",
+                ":fromClause ",
+                " :whereClause"
+            ),
+            clause(
+                "SELECT i FROM generate_series(1, 3) AS g (i)",
+                ":fromClause ",
+                " :whereClause"
+            )
+        );
+
+        // Clause keywords must keep their grammar roles and never become bare table aliases.
+        for sql in [
+            "SELECT a FROM t WHERE a = 1",
+            "SELECT a FROM t ORDER BY a",
+            "SELECT a FROM t GROUP BY a",
+            "SELECT a FROM t LIMIT 1",
+            "SELECT a FROM t JOIN u ON t.a = u.a",
+        ] {
+            let from = clause(sql, ":fromClause ", " :whereClause");
+            assert!(
+                from.contains(":relname t :inh true :relpersistence p :alias <>"),
+                "unexpected alias in `{sql}`: {from}"
+            );
+        }
+        assert!(
+            text("UPDATE t SET a = 1 RETURNING a")
+                .contains(":relname t :inh true :relpersistence p :alias <>")
+        );
+        assert!(
+            text("INSERT INTO t VALUES (1) RETURNING a")
+                .contains(":relname t :inh true :relpersistence p :alias <>")
+        );
+        for bad in [
+            "SELECT 1 FROM t WHERE",
+            "SELECT 1 FROM t JOIN",
+            "SELECT 1 FROM t ORDER",
+            "SELECT 1 FROM t GROUP",
+            "SELECT 1 FROM t LIMIT",
+            "SELECT 1 FROM t UNION",
+            "SELECT 1 FROM t ON",
+            "SELECT 1 FROM t USING",
+            "SELECT 1 FROM t RETURNING",
+        ] {
+            assert_eq!(refused(bad).0, "42601", "expected 42601 for `{bad}`");
+        }
     }
 }

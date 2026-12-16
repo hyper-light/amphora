@@ -6,7 +6,6 @@
 //! leader [`NodeId`], its lifecycle [`DatabaseState`], and an Option-B-ready [`RangeMap`] (empty
 //! in Option A, meaning every table resides at `home`).
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -116,14 +115,16 @@ pub const PG_DATABASE_COLUMNS: [PgDatabaseColumn; 18] = [
         type_oid: type_oid::INT4,
         not_null: true,
     },
+    // PostgreSQL 19 declares `datfrozenxid` and `datminmxid` as `xid` (OID 28); Amphora emits
+    // both as unsigned 32-bit `oid` (OID 26) until `pg-analysis` lowers native `xid` I/O.
     PgDatabaseColumn {
         name: "datfrozenxid",
-        type_oid: type_oid::XID,
+        type_oid: type_oid::OID,
         not_null: true,
     },
     PgDatabaseColumn {
         name: "datminmxid",
-        type_oid: type_oid::XID,
+        type_oid: type_oid::OID,
         not_null: true,
     },
     PgDatabaseColumn {
@@ -450,8 +451,8 @@ impl PgCatalog {
 }
 
 /// Internal CTE name injected after `refuse_reserved_amphora_names` when a query scans
-/// `pg_catalog.pg_database`.
-const PG_DATABASE_CTE: &str = "__pg_cat_database";
+/// `pg_catalog.pg_database`. Reserved under `__amphora_*` so user tables/CTEs cannot collide.
+const PG_DATABASE_CTE: &str = "__amphora_pg_database";
 
 /// Fast case-insensitive ASCII needle check so queries unrelated to `pg_database` /
 /// `current_database()` skip AST rewriting in O(sql.len()) with zero allocations.
@@ -481,150 +482,6 @@ pub fn may_need_catalog_rewrite(sql: &str) -> bool {
     contains_ascii_ci(sql, b"database")
         || contains_ascii_ci(sql, b"pg_get_userbyid")
         || contains_ascii_ci(sql, b"pg_encoding_to_char")
-}
-
-fn is_ident_start(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'_'
-}
-
-fn is_ident_cont(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
-}
-
-fn is_clause_keyword(word: &str) -> bool {
-    matches!(
-        word.to_ascii_uppercase().as_str(),
-        "AS" | "WHERE"
-            | "ORDER"
-            | "GROUP"
-            | "HAVING"
-            | "LIMIT"
-            | "OFFSET"
-            | "JOIN"
-            | "LEFT"
-            | "RIGHT"
-            | "INNER"
-            | "OUTER"
-            | "CROSS"
-            | "FULL"
-            | "NATURAL"
-            | "ON"
-            | "USING"
-            | "UNION"
-            | "INTERSECT"
-            | "EXCEPT"
-            | "FOR"
-            | "FETCH"
-            | "WINDOW"
-            | "SET"
-            | "VALUES"
-    )
-}
-
-/// Inserts explicit `AS` before a bare table alias on `pg_database` (e.g. `psql \l`'s
-/// `FROM pg_catalog.pg_database d` -> `FROM pg_catalog.pg_database AS d`), since
-/// `amphora-pg-parser` currently ports `alias_clause: AS ColId` and not bare `ColId`.
-///
-/// Returns [`Cow::Borrowed`] with zero allocations for any query that does not mention
-/// `pg_database`.
-#[must_use]
-pub fn normalize_pg_database_alias(sql: &str) -> Cow<'_, str> {
-    if !contains_ascii_ci(sql, b"pg_database") {
-        return Cow::Borrowed(sql);
-    }
-    let bytes = sql.as_bytes();
-    let needle = b"pg_database";
-    let nlen = needle.len();
-    let mut out = String::new();
-    let mut copied = 0usize;
-    let mut i = 0usize;
-    let mut in_single = false;
-    let mut in_double = false;
-    while i < bytes.len() {
-        let b = bytes.get(i).copied().unwrap_or(0);
-        if in_single {
-            if b == b'\'' {
-                in_single = false;
-            }
-            i = i.saturating_add(1);
-            continue;
-        }
-        if in_double {
-            if b == b'"' {
-                in_double = false;
-            }
-            i = i.saturating_add(1);
-            continue;
-        }
-        if b == b'\'' {
-            in_single = true;
-            i = i.saturating_add(1);
-            continue;
-        }
-        if b == b'"' {
-            in_double = true;
-            i = i.saturating_add(1);
-            continue;
-        }
-        let end = i.saturating_add(nlen);
-        let prev_ok = i == 0
-            || bytes
-                .get(i.saturating_sub(1))
-                .is_none_or(|p| !is_ident_cont(*p));
-        let next_ok = bytes.get(end).is_none_or(|n| !is_ident_cont(*n));
-        if prev_ok
-            && next_ok
-            && let Some(slice) = bytes.get(i..end)
-            && slice
-                .iter()
-                .zip(needle.iter())
-                .all(|(a, b)| a.to_ascii_lowercase() == *b)
-        {
-            let mut ws = end;
-            while let Some(&c) = bytes.get(ws) {
-                if c.is_ascii_whitespace() {
-                    ws = ws.saturating_add(1);
-                } else {
-                    break;
-                }
-            }
-            if ws > end
-                && let Some(&first) = bytes.get(ws)
-                && is_ident_start(first)
-            {
-                let mut wend = ws.saturating_add(1);
-                while let Some(&c) = bytes.get(wend) {
-                    if is_ident_cont(c) {
-                        wend = wend.saturating_add(1);
-                    } else {
-                        break;
-                    }
-                }
-                if let Some(word) = sql.get(ws..wend)
-                    && !is_clause_keyword(word)
-                {
-                    if let Some(prefix) = sql.get(copied..ws) {
-                        out.push_str(prefix);
-                    }
-                    out.push_str("AS ");
-                    copied = ws;
-                    i = wend;
-                    continue;
-                }
-            }
-            i = end;
-            continue;
-        }
-        i = i.saturating_add(1);
-    }
-    if copied == 0 {
-        Cow::Borrowed(sql)
-    } else {
-        if let Some(tail) = sql.get(copied..) {
-            out.push_str(tail);
-        }
-        Cow::Owned(out)
-    }
 }
 
 /// Matches a 1-part (`name`) or 2-part (`pg_catalog.name`) function name in `FuncCall::funcname`.
@@ -661,15 +518,167 @@ fn is_plain_func(fc: &FuncCall, expected_args: usize) -> bool {
         && !fc.func_variadic
 }
 
-fn column_ref_last_name(tree: &Tree, id: ParseNodeId) -> Option<&str> {
-    let Node::ColumnRef { fields, .. } = tree.get(id).ok()? else {
-        return None;
-    };
-    let last = *fields.last()?;
-    match tree.get(last).ok()? {
+struct QueryScope {
+    parent: Option<usize>,
+    pg_database_cte_in_scope: bool,
+    pg_db_aliases: Vec<String>,
+    other_aliases: Vec<String>,
+    has_other_relations: bool,
+}
+
+impl QueryScope {
+    fn root() -> Self {
+        Self {
+            parent: None,
+            pg_database_cte_in_scope: false,
+            pg_db_aliases: Vec::new(),
+            other_aliases: Vec::new(),
+            has_other_relations: false,
+        }
+    }
+
+    fn child(parent: Option<usize>, pg_database_cte_in_scope: bool) -> Self {
+        Self {
+            parent,
+            pg_database_cte_in_scope,
+            pg_db_aliases: Vec::new(),
+            other_aliases: Vec::new(),
+            has_other_relations: false,
+        }
+    }
+}
+
+fn node_string<'a>(tree: &'a Tree, id: ParseNodeId) -> Option<&'a str> {
+    match tree.get(id).ok()? {
         Node::String(s) => Some(s.as_str()),
         _ => None,
     }
+}
+
+/// Returns whether `col_id` is a `ColumnRef` naming `want_col` that resolves to a rewritten
+/// `pg_catalog.pg_database` relation in `scopes[scope_idx]` (or an unshadowed outer scope).
+fn column_ref_targets_pg_database(
+    tree: &Tree,
+    col_id: ParseNodeId,
+    scopes: &[QueryScope],
+    scope_idx: usize,
+    want_col: &str,
+) -> bool {
+    let Ok(Node::ColumnRef { fields, .. }) = tree.get(col_id) else {
+        return false;
+    };
+    match fields.as_slice() {
+        [col] => {
+            if node_string(tree, *col) != Some(want_col) {
+                return false;
+            }
+            let mut cur = Some(scope_idx);
+            while let Some(idx) = cur {
+                let Some(scope) = scopes.get(idx) else {
+                    return false;
+                };
+                if !scope.pg_db_aliases.is_empty() && !scope.has_other_relations {
+                    return true;
+                }
+                if scope.has_other_relations || !scope.pg_db_aliases.is_empty() {
+                    return false;
+                }
+                cur = scope.parent;
+            }
+            false
+        }
+        [rel, col] => {
+            let (Some(rel), Some(col)) = (node_string(tree, *rel), node_string(tree, *col)) else {
+                return false;
+            };
+            if col != want_col {
+                return false;
+            }
+            let mut cur = Some(scope_idx);
+            while let Some(idx) = cur {
+                let Some(scope) = scopes.get(idx) else {
+                    return false;
+                };
+                if scope.other_aliases.iter().any(|a| a == rel) {
+                    return false;
+                }
+                if scope.pg_db_aliases.iter().any(|a| a == rel) {
+                    return true;
+                }
+                cur = scope.parent;
+            }
+            false
+        }
+        [schema, rel, col] => {
+            let (Some(schema), Some(rel), Some(col)) = (
+                node_string(tree, *schema),
+                node_string(tree, *rel),
+                node_string(tree, *col),
+            ) else {
+                return false;
+            };
+            if schema != "pg_catalog" || rel != "pg_database" || col != want_col {
+                return false;
+            }
+            let mut cur = Some(scope_idx);
+            while let Some(idx) = cur {
+                let Some(scope) = scopes.get(idx) else {
+                    return false;
+                };
+                if scope.other_aliases.iter().any(|a| a == "pg_database") {
+                    return false;
+                }
+                if scope.pg_db_aliases.iter().any(|a| a == "pg_database") {
+                    return true;
+                }
+                cur = scope.parent;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn push_cast_expr(
+    tree: &mut Tree,
+    arg: ParseNodeId,
+    pg_type: &str,
+) -> Result<ParseNodeId, TreeFault> {
+    let type_name = push_type_name(tree, pg_type, false)?;
+    tree.push(Node::TypeCast {
+        arg: Some(arg),
+        type_name: Some(type_name),
+        location: -1,
+    })
+}
+
+/// Builds `CASE WHEN <cast_arg> IS NULL THEN NULL::name ELSE <fallback>::name END` so
+/// `pg_encoding_to_char` and `pg_get_userbyid` obey PostgreSQL 19 `STRICT` (`NULL -> NULL`).
+fn push_strict_else(
+    tree: &mut Tree,
+    cast_arg: ParseNodeId,
+    fallback: &str,
+) -> Result<ParseNodeId, TreeFault> {
+    let is_null = tree.push(Node::NullTest {
+        arg: Some(cast_arg),
+        nulltesttype: 0,
+        argisrow: false,
+        location: -1,
+    })?;
+    let null_name = push_cast_const(tree, None, "name", false)?;
+    let null_when = tree.push(Node::CaseWhen {
+        expr: Some(is_null),
+        result: Some(null_name),
+        location: -1,
+    })?;
+    let fallback_name =
+        push_cast_const(tree, Some(Val::String(fallback.to_owned())), "name", false)?;
+    tree.push(Node::CaseExpr {
+        arg: None,
+        args: vec![null_when],
+        defresult: Some(fallback_name),
+        location: -1,
+    })
 }
 
 fn push_type_name(
@@ -826,26 +835,30 @@ fn build_pg_database_cte(tree: &mut Tree, catalog: &PgCatalog) -> Result<ParseNo
     let datcollversion_expr = push_cast_const(tree, None, "text", false)?;
     let datacl_expr = push_cast_const(tree, None, "aclitem", true)?;
 
-    let target_list = vec![
-        push_target(tree, "oid", oid_expr)?,
-        push_target(tree, "datname", datname_expr)?,
-        push_target(tree, "datdba", datdba_expr)?,
-        push_target(tree, "encoding", encoding_expr)?,
-        push_target(tree, "datlocprovider", datlocprovider_expr)?,
-        push_target(tree, "datistemplate", datistemplate_expr)?,
-        push_target(tree, "datallowconn", datallowconn_expr)?,
-        push_target(tree, "dathasloginevt", dathasloginevt_expr)?,
-        push_target(tree, "datconnlimit", datconnlimit_expr)?,
-        push_target(tree, "datfrozenxid", datfrozenxid_expr)?,
-        push_target(tree, "datminmxid", datminmxid_expr)?,
-        push_target(tree, "dattablespace", dattablespace_expr)?,
-        push_target(tree, "datcollate", datcollate_expr)?,
-        push_target(tree, "datctype", datctype_expr)?,
-        push_target(tree, "datlocale", datlocale_expr)?,
-        push_target(tree, "daticurules", daticurules_expr)?,
-        push_target(tree, "datcollversion", datcollversion_expr)?,
-        push_target(tree, "datacl", datacl_expr)?,
+    let exprs = [
+        oid_expr,
+        datname_expr,
+        datdba_expr,
+        encoding_expr,
+        datlocprovider_expr,
+        datistemplate_expr,
+        datallowconn_expr,
+        dathasloginevt_expr,
+        datconnlimit_expr,
+        datfrozenxid_expr,
+        datminmxid_expr,
+        dattablespace_expr,
+        datcollate_expr,
+        datctype_expr,
+        datlocale_expr,
+        daticurules_expr,
+        datcollversion_expr,
+        datacl_expr,
     ];
+    let mut target_list = Vec::with_capacity(PG_DATABASE_COLUMNS.len());
+    for (col, expr) in PG_DATABASE_COLUMNS.iter().zip(exprs) {
+        target_list.push(push_target(tree, col.name, expr)?);
+    }
 
     let count = i32::try_from(rows.len()).unwrap_or(i32::MAX);
     let from_clause = if count == 1 {
@@ -903,6 +916,7 @@ fn build_owner_case(
     arg: ParseNodeId,
     catalog: &PgCatalog,
 ) -> Result<Node, TreeFault> {
+    let cast_arg = push_cast_expr(tree, arg, "oid")?;
     let mut owners: BTreeMap<u32, &str> = BTreeMap::new();
     owners.insert(BOOTSTRAP_SUPERUSER_OID, POSTGRES_DB_NAME);
     for row in catalog.databases.values() {
@@ -918,9 +932,9 @@ fn build_owner_case(
             location: -1,
         })?);
     }
-    let defresult = push_cast_const(tree, Some(Val::String("unknown".to_owned())), "name", false)?;
+    let defresult = push_strict_else(tree, cast_arg, "unknown")?;
     Ok(Node::CaseExpr {
-        arg: Some(arg),
+        arg: Some(cast_arg),
         args: whens,
         defresult: Some(defresult),
         location: -1,
@@ -928,6 +942,7 @@ fn build_owner_case(
 }
 
 fn build_encoding_case(tree: &mut Tree, arg: ParseNodeId) -> Result<Node, TreeFault> {
+    let cast_arg = push_cast_expr(tree, arg, "int4")?;
     let utf8_code = tree.push(Node::AConst {
         val: Val::Integer(PG_UTF8_ENCODING),
         location: -1,
@@ -953,99 +968,58 @@ fn build_encoding_case(tree: &mut Tree, arg: ParseNodeId) -> Result<Node, TreeFa
         result: Some(ascii_name),
         location: -1,
     })?;
-    let defresult = push_cast_const(tree, Some(Val::String("UTF8".to_owned())), "name", false)?;
+    // PostgreSQL 19 `pg_encoding_to_char` returns `''` for unknown encoding IDs
+    // (`vendor/postgres/src/test/regress/sql/opr_sanity.sql:528`) and `NULL` for `NULL` (`strict`).
+    let defresult = push_strict_else(tree, cast_arg, "")?;
     Ok(Node::CaseExpr {
-        arg: Some(arg),
+        arg: Some(cast_arg),
         args: vec![w1, w2],
         defresult: Some(defresult),
         location: -1,
     })
 }
 
-/// Pushes all direct child `NodeId`s of `node` onto `stack` for flat iterative traversal
-/// (`CLAUDE.md §11`).
-fn push_children(node: &Node, stack: &mut Vec<ParseNodeId>) {
+/// Pushes direct non-query child `NodeId`s of `node` onto `stack` with `scope_idx` for flat
+/// iterative traversal (`CLAUDE.md §11`).
+fn push_expr_children(node: &Node, scope_idx: usize, stack: &mut Vec<(ParseNodeId, usize)>) {
+    let mut push = |id: ParseNodeId| stack.push((id, scope_idx));
     match node {
-        Node::RawStmt { stmt, .. } => stack.extend(*stmt),
-        Node::SelectStmt(s) => {
-            stack.extend(&s.distinct_clause);
-            stack.extend(s.into_clause);
-            stack.extend(&s.target_list);
-            stack.extend(&s.from_clause);
-            stack.extend(s.where_clause);
-            stack.extend(&s.group_clause);
-            stack.extend(s.having_clause);
-            stack.extend(&s.window_clause);
-            stack.extend(&s.values_lists);
-            stack.extend(&s.sort_clause);
-            stack.extend(s.limit_offset);
-            stack.extend(s.limit_count);
-            stack.extend(&s.locking_clause);
-            stack.extend(s.with_clause);
-            stack.extend(s.larg);
-            stack.extend(s.rarg);
-        }
-        Node::InsertStmt {
-            cols,
-            select_stmt,
-            on_conflict_clause,
-            returning_clause,
-            with_clause,
-            ..
-        } => {
-            stack.extend(cols);
-            stack.extend(*select_stmt);
-            stack.extend(*on_conflict_clause);
-            stack.extend(*returning_clause);
-            stack.extend(*with_clause);
-        }
-        Node::UpdateStmt {
-            target_list,
-            where_clause,
-            from_clause,
-            returning_clause,
-            with_clause,
-            ..
-        } => {
-            stack.extend(target_list);
-            stack.extend(*where_clause);
-            stack.extend(from_clause);
-            stack.extend(*returning_clause);
-            stack.extend(*with_clause);
-        }
-        Node::DeleteStmt {
-            using_clause,
-            where_clause,
-            returning_clause,
-            with_clause,
-            ..
-        } => {
-            stack.extend(using_clause);
-            stack.extend(*where_clause);
-            stack.extend(*returning_clause);
-            stack.extend(*with_clause);
+        Node::RawStmt { stmt, .. } => {
+            if let Some(s) = stmt {
+                push(*s);
+            }
         }
         Node::ReturningClause { options, exprs } => {
-            stack.extend(options);
-            stack.extend(exprs);
+            for id in options {
+                push(*id);
+            }
+            for id in exprs {
+                push(*id);
+            }
         }
         Node::List(items) => {
             for item in items.iter().flatten() {
-                stack.push(*item);
+                push(*item);
             }
         }
         Node::ResTarget {
             indirection, val, ..
         } => {
-            stack.extend(indirection);
-            stack.extend(*val);
+            for id in indirection {
+                push(*id);
+            }
+            if let Some(v) = val {
+                push(*v);
+            }
         }
         Node::AExprOp { lexpr, rexpr, .. } | Node::AExpr { lexpr, rexpr, .. } => {
-            stack.extend(*lexpr);
-            stack.extend(*rexpr);
+            if let Some(l) = lexpr {
+                push(*l);
+            }
+            if let Some(r) = rexpr {
+                push(*r);
+            }
         }
-        Node::WithClause { ctes, .. } => stack.extend(ctes),
-        Node::CommonTableExpr { ctequery, .. } => stack.extend(*ctequery),
         Node::WindowDef {
             partition_clause,
             order_clause,
@@ -1053,10 +1027,18 @@ fn push_children(node: &Node, stack: &mut Vec<ParseNodeId>) {
             end_offset,
             ..
         } => {
-            stack.extend(partition_clause);
-            stack.extend(order_clause);
-            stack.extend(*start_offset);
-            stack.extend(*end_offset);
+            for id in partition_clause {
+                push(*id);
+            }
+            for id in order_clause {
+                push(*id);
+            }
+            if let Some(s) = start_offset {
+                push(*s);
+            }
+            if let Some(e) = end_offset {
+                push(*e);
+            }
         }
         Node::OnConflictClause {
             infer,
@@ -1064,20 +1046,32 @@ fn push_children(node: &Node, stack: &mut Vec<ParseNodeId>) {
             where_clause,
             ..
         } => {
-            stack.extend(*infer);
-            stack.extend(target_list);
-            stack.extend(*where_clause);
+            if let Some(i) = infer {
+                push(*i);
+            }
+            for id in target_list {
+                push(*id);
+            }
+            if let Some(w) = where_clause {
+                push(*w);
+            }
         }
         Node::InferClause {
             index_elems,
             where_clause,
             ..
         } => {
-            stack.extend(index_elems);
-            stack.extend(*where_clause);
+            for id in index_elems {
+                push(*id);
+            }
+            if let Some(w) = where_clause {
+                push(*w);
+            }
         }
         Node::BooleanTest { arg, .. } | Node::NullTest { arg, .. } | Node::TypeCast { arg, .. } => {
-            stack.extend(*arg)
+            if let Some(a) = arg {
+                push(*a);
+            }
         }
         Node::CaseExpr {
             arg,
@@ -1085,53 +1079,379 @@ fn push_children(node: &Node, stack: &mut Vec<ParseNodeId>) {
             defresult,
             ..
         } => {
-            stack.extend(*arg);
-            stack.extend(args);
-            stack.extend(*defresult);
+            if let Some(a) = arg {
+                push(*a);
+            }
+            for id in args {
+                push(*id);
+            }
+            if let Some(d) = defresult {
+                push(*d);
+            }
         }
         Node::CaseWhen { expr, result, .. } => {
-            stack.extend(*expr);
-            stack.extend(*result);
+            if let Some(e) = expr {
+                push(*e);
+            }
+            if let Some(r) = result {
+                push(*r);
+            }
         }
         Node::CoalesceExpr { args, .. }
         | Node::MinMaxExpr { args, .. }
         | Node::RowExpr { args, .. }
-        | Node::BoolExpr { args, .. } => stack.extend(args),
-        Node::AArrayExpr { elements, .. } => stack.extend(elements),
+        | Node::BoolExpr { args, .. } => {
+            for id in args {
+                push(*id);
+            }
+        }
+        Node::AArrayExpr { elements, .. } => {
+            for id in elements {
+                push(*id);
+            }
+        }
         Node::SubLink {
             testexpr,
             subselect,
             ..
         } => {
-            stack.extend(*testexpr);
-            stack.extend(*subselect);
+            if let Some(t) = testexpr {
+                push(*t);
+            }
+            if let Some(s) = subselect {
+                push(*s);
+            }
         }
         Node::FuncCall(fc) => {
-            stack.extend(&fc.args);
-            stack.extend(&fc.agg_order);
-            stack.extend(fc.agg_filter);
-            stack.extend(fc.over);
+            for id in &fc.args {
+                push(*id);
+            }
+            for id in &fc.agg_order {
+                push(*id);
+            }
+            if let Some(f) = fc.agg_filter {
+                push(f);
+            }
+            if let Some(o) = fc.over {
+                push(o);
+            }
         }
         Node::JoinExpr {
             larg, rarg, quals, ..
         } => {
-            stack.extend(*larg);
-            stack.extend(*rarg);
-            stack.extend(*quals);
+            if let Some(l) = larg {
+                push(*l);
+            }
+            if let Some(r) = rarg {
+                push(*r);
+            }
+            if let Some(q) = quals {
+                push(*q);
+            }
         }
-        Node::RangeSubselect { subquery, .. } => stack.extend(*subquery),
-        Node::RangeFunction { functions, .. } => stack.extend(functions),
-        Node::SortBy { node, .. } => stack.extend(*node),
+        Node::RangeSubselect { subquery, .. } => {
+            if let Some(s) = subquery {
+                push(*s);
+            }
+        }
+        Node::RangeFunction { functions, .. } => {
+            for id in functions {
+                push(*id);
+            }
+        }
+        Node::SortBy { node, .. } => {
+            if let Some(n) = node {
+                push(*n);
+            }
+        }
         Node::CopyStmt {
             query,
             where_clause,
             ..
         } => {
-            stack.extend(*query);
-            stack.extend(*where_clause);
+            if let Some(q) = query {
+                push(*q);
+            }
+            if let Some(w) = where_clause {
+                push(*w);
+            }
         }
         _ => {}
     }
+}
+
+fn alias_name_of(tree: &Tree, alias: Option<ParseNodeId>) -> Result<Option<String>, TreeFault> {
+    let Some(alias_id) = alias else {
+        return Ok(None);
+    };
+    match tree.get(alias_id)? {
+        Node::Alias { aliasname, .. } => Ok(Some(aliasname.clone())),
+        _ => Ok(None),
+    }
+}
+
+fn record_target_relation(
+    tree: &Tree,
+    relation: Option<ParseNodeId>,
+    scope: &mut QueryScope,
+) -> Result<(), TreeFault> {
+    let Some(rel_id) = relation else {
+        return Ok(());
+    };
+    if let Node::RangeVar { relname, alias, .. } = tree.get(rel_id)? {
+        let name = alias_name_of(tree, *alias)?.unwrap_or_else(|| relname.clone());
+        scope.has_other_relations = true;
+        scope.other_aliases.push(name);
+    }
+    Ok(())
+}
+
+/// Schedules CTE bodies in `with_clause` onto `stack` with exact PostgreSQL lexical CTE scoping,
+/// returning whether `"pg_database"` is in scope as a CTE for the enclosing query body.
+fn schedule_with_clause(
+    tree: &Tree,
+    with_clause: Option<ParseNodeId>,
+    parent_cte_in_scope: bool,
+    scopes: &mut Vec<QueryScope>,
+    stack: &mut Vec<(ParseNodeId, usize)>,
+) -> Result<bool, TreeFault> {
+    let Some(with_id) = with_clause else {
+        return Ok(parent_cte_in_scope);
+    };
+    let Node::WithClause {
+        ctes, recursive, ..
+    } = tree.get(with_id)?
+    else {
+        return Ok(parent_cte_in_scope);
+    };
+    let ctes = ctes.clone();
+    let recursive = *recursive;
+    let mut entries: Vec<(bool, Option<ParseNodeId>)> = Vec::with_capacity(ctes.len());
+    let mut any_pg_db = false;
+    for cte_id in ctes {
+        if let Node::CommonTableExpr {
+            ctename, ctequery, ..
+        } = tree.get(cte_id)?
+        {
+            let is_pg_db = ctename == "pg_database";
+            if is_pg_db {
+                any_pg_db = true;
+            }
+            entries.push((is_pg_db, *ctequery));
+        }
+    }
+    if recursive {
+        let in_scope = parent_cte_in_scope || any_pg_db;
+        for (_, ctequery) in entries {
+            if let Some(q) = ctequery {
+                let cte_scope_idx = scopes.len();
+                scopes.push(QueryScope::child(None, in_scope));
+                stack.push((q, cte_scope_idx));
+            }
+        }
+        return Ok(in_scope);
+    }
+    let mut cur_in_scope = parent_cte_in_scope;
+    for (is_pg_db, ctequery) in entries {
+        if let Some(q) = ctequery {
+            let cte_scope_idx = scopes.len();
+            scopes.push(QueryScope::child(None, cur_in_scope));
+            stack.push((q, cte_scope_idx));
+        }
+        if is_pg_db {
+            cur_in_scope = true;
+        }
+    }
+    Ok(cur_in_scope)
+}
+
+/// Scans immediate `FROM`/`USING` items of one query block, rewriting eligible `pg_database`
+/// `RangeVar`s to `PG_DATABASE_CTE`, populating `scopes[body_scope_idx]`, and scheduling nested
+/// join quals / subqueries / table functions onto `stack` once all relations in the block are known.
+fn process_from_items(
+    tree: &mut Tree,
+    from_items: &[ParseNodeId],
+    body_scope_idx: usize,
+    scopes: &mut [QueryScope],
+    shadows_pg_database: &impl Fn() -> bool,
+    stack: &mut Vec<(ParseNodeId, usize)>,
+    rewrote_pg_database: &mut bool,
+) -> Result<(), TreeFault> {
+    let body_cte_in_scope = scopes
+        .get(body_scope_idx)
+        .is_some_and(|s| s.pg_database_cte_in_scope);
+    let mut from_stack: Vec<ParseNodeId> = from_items.iter().copied().rev().collect();
+    let mut deferred_exprs: Vec<ParseNodeId> = Vec::new();
+
+    while let Some(from_id) = from_stack.pop() {
+        enum FromKind {
+            RewritePgDb {
+                effective_alias: String,
+                needs_alias: bool,
+            },
+            OtherRel {
+                alias_name: Option<String>,
+            },
+            Join {
+                larg: Option<ParseNodeId>,
+                rarg: Option<ParseNodeId>,
+                quals: Option<ParseNodeId>,
+            },
+            Subselect {
+                subquery: Option<ParseNodeId>,
+                alias_name: Option<String>,
+            },
+            Function {
+                functions: Vec<ParseNodeId>,
+                alias_name: Option<String>,
+            },
+            OtherExpr,
+        }
+        let kind = match tree.get(from_id)? {
+            Node::RangeVar {
+                catalogname,
+                schemaname,
+                relname,
+                alias,
+                ..
+            } => {
+                let explicit_alias = alias_name_of(tree, *alias)?;
+                let qualifies = catalogname.is_none()
+                    && relname == "pg_database"
+                    && match schemaname.as_deref() {
+                        Some("pg_catalog") => true,
+                        None => !body_cte_in_scope && !shadows_pg_database(),
+                        Some(_) => false,
+                    };
+                if qualifies {
+                    let needs_alias = explicit_alias.is_none();
+                    let effective_alias =
+                        explicit_alias.unwrap_or_else(|| "pg_database".to_owned());
+                    FromKind::RewritePgDb {
+                        effective_alias,
+                        needs_alias,
+                    }
+                } else {
+                    let alias_name = Some(explicit_alias.unwrap_or_else(|| relname.clone()));
+                    FromKind::OtherRel { alias_name }
+                }
+            }
+            Node::JoinExpr {
+                larg, rarg, quals, ..
+            } => FromKind::Join {
+                larg: *larg,
+                rarg: *rarg,
+                quals: *quals,
+            },
+            Node::RangeSubselect {
+                subquery, alias, ..
+            } => {
+                let subquery = *subquery;
+                let alias_name = alias_name_of(tree, *alias)?;
+                FromKind::Subselect {
+                    subquery,
+                    alias_name,
+                }
+            }
+            Node::RangeFunction {
+                functions, alias, ..
+            } => {
+                let functions = functions.clone();
+                let alias_name = alias_name_of(tree, *alias)?;
+                FromKind::Function {
+                    functions,
+                    alias_name,
+                }
+            }
+            _ => FromKind::OtherExpr,
+        };
+
+        match kind {
+            FromKind::RewritePgDb {
+                effective_alias,
+                needs_alias,
+            } => {
+                let new_alias = if needs_alias {
+                    Some(tree.push(Node::Alias {
+                        aliasname: "pg_database".to_owned(),
+                        colnames: Vec::new(),
+                    })?)
+                } else {
+                    None
+                };
+                if let Node::RangeVar {
+                    schemaname,
+                    relname,
+                    alias,
+                    ..
+                } = tree.get_mut(from_id)?
+                {
+                    *schemaname = None;
+                    *relname = PG_DATABASE_CTE.to_owned();
+                    if let Some(a) = new_alias {
+                        *alias = Some(a);
+                    }
+                }
+                if let Some(scope) = scopes.get_mut(body_scope_idx) {
+                    scope.pg_db_aliases.push(effective_alias);
+                }
+                *rewrote_pg_database = true;
+            }
+            FromKind::OtherRel { alias_name } => {
+                if let Some(scope) = scopes.get_mut(body_scope_idx) {
+                    scope.has_other_relations = true;
+                    if let Some(name) = alias_name {
+                        scope.other_aliases.push(name);
+                    }
+                }
+            }
+            FromKind::Join { larg, rarg, quals } => {
+                if let Some(q) = quals {
+                    deferred_exprs.push(q);
+                }
+                if let Some(r) = rarg {
+                    from_stack.push(r);
+                }
+                if let Some(l) = larg {
+                    from_stack.push(l);
+                }
+            }
+            FromKind::Subselect {
+                subquery,
+                alias_name,
+            } => {
+                if let Some(scope) = scopes.get_mut(body_scope_idx) {
+                    scope.has_other_relations = true;
+                    if let Some(name) = alias_name {
+                        scope.other_aliases.push(name);
+                    }
+                }
+                if let Some(q) = subquery {
+                    deferred_exprs.push(q);
+                }
+            }
+            FromKind::Function {
+                functions,
+                alias_name,
+            } => {
+                if let Some(scope) = scopes.get_mut(body_scope_idx) {
+                    scope.has_other_relations = true;
+                    if let Some(name) = alias_name {
+                        scope.other_aliases.push(name);
+                    }
+                }
+                deferred_exprs.extend(functions);
+            }
+            FromKind::OtherExpr => {
+                deferred_exprs.push(from_id);
+            }
+        }
+    }
+
+    for id in deferred_exprs {
+        stack.push((id, body_scope_idx));
+    }
+    Ok(())
 }
 
 /// Rewrites `current_database()`, `pg_catalog.pg_database` scans, and `psql \l` helpers
@@ -1151,12 +1471,239 @@ pub fn rewrite_catalog_queries(
     if !may_need_catalog_rewrite(sql) {
         return Ok(());
     }
-    let mentions_pg_database = contains_ascii_ci(sql, b"pg_database");
-    let mut stack = vec![raw_stmt_id];
+    let mut scopes = vec![QueryScope::root()];
+    let mut stack = vec![(raw_stmt_id, 0usize)];
     let mut rewrote_pg_database = false;
 
-    while let Some(id) = stack.pop() {
-        // First preserve PostgreSQL default output column names on bare targets we rewrite.
+    while let Some((id, scope_idx)) = stack.pop() {
+        let parent_cte_in_scope = scopes
+            .get(scope_idx)
+            .is_some_and(|s| s.pg_database_cte_in_scope);
+
+        // Handle query blocks with their own `WITH` / `FROM` / `USING` scopes first so CTE
+        // shadowing and `pg_database` alias bindings are exact before inspecting expressions.
+        enum QueryBlock {
+            Select {
+                with_clause: Option<ParseNodeId>,
+                from_clause: Vec<ParseNodeId>,
+                rest: Vec<ParseNodeId>,
+            },
+            Insert {
+                with_clause: Option<ParseNodeId>,
+                relation: Option<ParseNodeId>,
+                rest: Vec<ParseNodeId>,
+            },
+            Update {
+                with_clause: Option<ParseNodeId>,
+                relation: Option<ParseNodeId>,
+                from_clause: Vec<ParseNodeId>,
+                rest: Vec<ParseNodeId>,
+            },
+            Delete {
+                with_clause: Option<ParseNodeId>,
+                relation: Option<ParseNodeId>,
+                using_clause: Vec<ParseNodeId>,
+                rest: Vec<ParseNodeId>,
+            },
+            Other,
+        }
+        let query_block = match tree.get(id)? {
+            Node::SelectStmt(s) => {
+                let mut rest = Vec::new();
+                rest.extend(&s.distinct_clause);
+                rest.extend(s.into_clause);
+                rest.extend(&s.target_list);
+                rest.extend(s.where_clause);
+                rest.extend(&s.group_clause);
+                rest.extend(s.having_clause);
+                rest.extend(&s.window_clause);
+                rest.extend(&s.values_lists);
+                rest.extend(&s.sort_clause);
+                rest.extend(s.limit_offset);
+                rest.extend(s.limit_count);
+                rest.extend(&s.locking_clause);
+                rest.extend(s.larg);
+                rest.extend(s.rarg);
+                QueryBlock::Select {
+                    with_clause: s.with_clause,
+                    from_clause: s.from_clause.clone(),
+                    rest,
+                }
+            }
+            Node::InsertStmt {
+                relation,
+                cols,
+                select_stmt,
+                on_conflict_clause,
+                returning_clause,
+                with_clause,
+                ..
+            } => {
+                let mut rest = Vec::new();
+                rest.extend(cols);
+                rest.extend(*select_stmt);
+                rest.extend(*on_conflict_clause);
+                rest.extend(*returning_clause);
+                QueryBlock::Insert {
+                    with_clause: *with_clause,
+                    relation: *relation,
+                    rest,
+                }
+            }
+            Node::UpdateStmt {
+                relation,
+                target_list,
+                where_clause,
+                from_clause,
+                returning_clause,
+                with_clause,
+            } => {
+                let mut rest = Vec::new();
+                rest.extend(target_list);
+                rest.extend(*where_clause);
+                rest.extend(*returning_clause);
+                QueryBlock::Update {
+                    with_clause: *with_clause,
+                    relation: *relation,
+                    from_clause: from_clause.clone(),
+                    rest,
+                }
+            }
+            Node::DeleteStmt {
+                relation,
+                using_clause,
+                where_clause,
+                returning_clause,
+                with_clause,
+            } => {
+                let mut rest = Vec::new();
+                rest.extend(*where_clause);
+                rest.extend(*returning_clause);
+                QueryBlock::Delete {
+                    with_clause: *with_clause,
+                    relation: *relation,
+                    using_clause: using_clause.clone(),
+                    rest,
+                }
+            }
+            _ => QueryBlock::Other,
+        };
+        match query_block {
+            QueryBlock::Select {
+                with_clause,
+                from_clause,
+                rest,
+            } => {
+                let body_cte_in_scope = schedule_with_clause(
+                    tree,
+                    with_clause,
+                    parent_cte_in_scope,
+                    &mut scopes,
+                    &mut stack,
+                )?;
+                let body_scope_idx = scopes.len();
+                scopes.push(QueryScope::child(Some(scope_idx), body_cte_in_scope));
+                process_from_items(
+                    tree,
+                    &from_clause,
+                    body_scope_idx,
+                    &mut scopes,
+                    &shadows_pg_database,
+                    &mut stack,
+                    &mut rewrote_pg_database,
+                )?;
+                for child in rest {
+                    stack.push((child, body_scope_idx));
+                }
+                continue;
+            }
+            QueryBlock::Insert {
+                with_clause,
+                relation,
+                rest,
+            } => {
+                let body_cte_in_scope = schedule_with_clause(
+                    tree,
+                    with_clause,
+                    parent_cte_in_scope,
+                    &mut scopes,
+                    &mut stack,
+                )?;
+                let body_scope_idx = scopes.len();
+                let mut scope = QueryScope::child(Some(scope_idx), body_cte_in_scope);
+                record_target_relation(tree, relation, &mut scope)?;
+                scopes.push(scope);
+                for child in rest {
+                    stack.push((child, body_scope_idx));
+                }
+                continue;
+            }
+            QueryBlock::Update {
+                with_clause,
+                relation,
+                from_clause,
+                rest,
+            } => {
+                let body_cte_in_scope = schedule_with_clause(
+                    tree,
+                    with_clause,
+                    parent_cte_in_scope,
+                    &mut scopes,
+                    &mut stack,
+                )?;
+                let body_scope_idx = scopes.len();
+                let mut scope = QueryScope::child(Some(scope_idx), body_cte_in_scope);
+                record_target_relation(tree, relation, &mut scope)?;
+                scopes.push(scope);
+                process_from_items(
+                    tree,
+                    &from_clause,
+                    body_scope_idx,
+                    &mut scopes,
+                    &shadows_pg_database,
+                    &mut stack,
+                    &mut rewrote_pg_database,
+                )?;
+                for child in rest {
+                    stack.push((child, body_scope_idx));
+                }
+                continue;
+            }
+            QueryBlock::Delete {
+                with_clause,
+                relation,
+                using_clause,
+                rest,
+            } => {
+                let body_cte_in_scope = schedule_with_clause(
+                    tree,
+                    with_clause,
+                    parent_cte_in_scope,
+                    &mut scopes,
+                    &mut stack,
+                )?;
+                let body_scope_idx = scopes.len();
+                let mut scope = QueryScope::child(Some(scope_idx), body_cte_in_scope);
+                record_target_relation(tree, relation, &mut scope)?;
+                scopes.push(scope);
+                process_from_items(
+                    tree,
+                    &using_clause,
+                    body_scope_idx,
+                    &mut scopes,
+                    &shadows_pg_database,
+                    &mut stack,
+                    &mut rewrote_pg_database,
+                )?;
+                for child in rest {
+                    stack.push((child, body_scope_idx));
+                }
+                continue;
+            }
+            QueryBlock::Other => {}
+        }
+
+        // Preserve PostgreSQL default output column names on bare targets we rewrite.
         if let Node::ResTarget {
             name: None,
             val: Some(val_id),
@@ -1172,26 +1719,35 @@ pub fn rewrite_catalog_queries(
                         Some("pg_encoding_to_char")
                     }
                     Some("array_to_string")
-                        if mentions_pg_database
-                            && is_plain_func(fc, 2)
-                            && fc.args.first().and_then(|a| column_ref_last_name(tree, *a))
-                                == Some("datacl") =>
+                        if is_plain_func(fc, 2)
+                            && fc.args.first().is_some_and(|a| {
+                                column_ref_targets_pg_database(
+                                    tree, *a, &scopes, scope_idx, "datacl",
+                                )
+                            }) =>
                     {
                         Some("array_to_string")
                     }
                     Some("array_length")
-                        if mentions_pg_database
-                            && is_plain_func(fc, 2)
-                            && fc.args.first().and_then(|a| column_ref_last_name(tree, *a))
-                                == Some("datacl") =>
+                        if is_plain_func(fc, 2)
+                            && fc.args.first().is_some_and(|a| {
+                                column_ref_targets_pg_database(
+                                    tree, *a, &scopes, scope_idx, "datacl",
+                                )
+                            }) =>
                     {
                         Some("array_length")
                     }
                     _ => None,
                 },
                 Node::ColumnRef { .. }
-                    if mentions_pg_database
-                        && column_ref_last_name(tree, val_id) == Some("daticulocale") =>
+                    if column_ref_targets_pg_database(
+                        tree,
+                        val_id,
+                        &scopes,
+                        scope_idx,
+                        "daticulocale",
+                    ) =>
                 {
                     Some("daticulocale")
                 }
@@ -1204,59 +1760,10 @@ pub fn rewrite_catalog_queries(
             }
         }
 
-        // Rewrite `RangeVar` targeting `pg_catalog.pg_database` (or unshadowed `pg_database`).
-        let rewrite_range_var = match tree.get(id)? {
-            Node::RangeVar {
-                catalogname: None,
-                schemaname,
-                relname,
-                alias,
-                ..
-            } if relname == "pg_database" => {
-                let qualifies = match schemaname.as_deref() {
-                    Some("pg_catalog") => true,
-                    None => !shadows_pg_database(),
-                    Some(_) => false,
-                };
-                if qualifies {
-                    Some(alias.is_none())
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        };
-        if let Some(needs_alias) = rewrite_range_var {
-            let new_alias = if needs_alias {
-                Some(tree.push(Node::Alias {
-                    aliasname: "pg_database".to_owned(),
-                    colnames: Vec::new(),
-                })?)
-            } else {
-                None
-            };
-            if let Node::RangeVar {
-                schemaname,
-                relname,
-                alias,
-                ..
-            } = tree.get_mut(id)?
-            {
-                *schemaname = None;
-                *relname = PG_DATABASE_CTE.to_owned();
-                if let Some(a) = new_alias {
-                    *alias = Some(a);
-                }
-            }
-            rewrote_pg_database = true;
-            continue;
-        }
-
-        // Rewrite legacy psql 16 `daticulocale` column reference on `pg_database` queries.
-        if mentions_pg_database
+        // Rewrite legacy psql 16 `daticulocale` strictly when referencing a rewritten `pg_database`.
+        if column_ref_targets_pg_database(tree, id, &scopes, scope_idx, "daticulocale")
             && let Node::ColumnRef { fields, .. } = tree.get(id)?
             && let Some(&last_id) = fields.last()
-            && matches!(tree.get(last_id)?, Node::String(s) if s == "daticulocale")
             && let Node::String(col) = tree.get_mut(last_id)?
         {
             *col = "datlocale".to_owned();
@@ -1273,18 +1780,18 @@ pub fn rewrite_catalog_queries(
                     Some((2u8, fc.args.first().copied()))
                 }
                 Some("array_to_string")
-                    if mentions_pg_database
-                        && is_plain_func(fc, 2)
-                        && fc.args.first().and_then(|a| column_ref_last_name(tree, *a))
-                            == Some("datacl") =>
+                    if is_plain_func(fc, 2)
+                        && fc.args.first().is_some_and(|a| {
+                            column_ref_targets_pg_database(tree, *a, &scopes, scope_idx, "datacl")
+                        }) =>
                 {
                     Some((3u8, None))
                 }
                 Some("array_length")
-                    if mentions_pg_database
-                        && is_plain_func(fc, 2)
-                        && fc.args.first().and_then(|a| column_ref_last_name(tree, *a))
-                            == Some("datacl") =>
+                    if is_plain_func(fc, 2)
+                        && fc.args.first().is_some_and(|a| {
+                            column_ref_targets_pg_database(tree, *a, &scopes, scope_idx, "datacl")
+                        }) =>
                 {
                     Some((4u8, None))
                 }
@@ -1310,14 +1817,14 @@ pub fn rewrite_catalog_queries(
                     if let Some(arg_id) = arg {
                         let case_node = build_owner_case(tree, arg_id, catalog)?;
                         *tree.get_mut(id)? = case_node;
-                        stack.push(arg_id);
+                        stack.push((arg_id, scope_idx));
                     }
                 }
                 2 => {
                     if let Some(arg_id) = arg {
                         let case_node = build_encoding_case(tree, arg_id)?;
                         *tree.get_mut(id)? = case_node;
-                        stack.push(arg_id);
+                        stack.push((arg_id, scope_idx));
                     }
                 }
                 3 => {
@@ -1343,16 +1850,20 @@ pub fn rewrite_catalog_queries(
             continue;
         }
 
-        push_children(tree.get(id)?, &mut stack);
+        push_expr_children(tree.get(id)?, scope_idx, &mut stack);
     }
 
     if rewrote_pg_database {
         let cte_id = build_pg_database_cte(tree, catalog)?;
-        let top_stmt_id = match tree.get(raw_stmt_id)? {
+        let raw_top = match tree.get(raw_stmt_id)? {
             Node::RawStmt { stmt: Some(s), .. } => *s,
             _ => return Ok(()),
         };
-        let existing_with = match tree.get(top_stmt_id)? {
+        let target_stmt_id = match tree.get(raw_top)? {
+            Node::CopyStmt { query: Some(q), .. } => *q,
+            _ => raw_top,
+        };
+        let existing_with = match tree.get(target_stmt_id)? {
             Node::SelectStmt(s) => s.with_clause,
             Node::InsertStmt { with_clause, .. }
             | Node::UpdateStmt { with_clause, .. }
@@ -1371,7 +1882,7 @@ pub fn rewrite_catalog_queries(
                     recursive: false,
                     location: -1,
                 })?;
-                match tree.get_mut(top_stmt_id)? {
+                match tree.get_mut(target_stmt_id)? {
                     Node::SelectStmt(s) => s.with_clause = Some(with_id),
                     Node::InsertStmt { with_clause, .. }
                     | Node::UpdateStmt { with_clause, .. }

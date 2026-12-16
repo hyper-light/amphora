@@ -516,6 +516,48 @@ struct Wave {
     committed: Option<Instant>,
 }
 
+/// Delta-adjusted `Use::Caches` charge for a replica's Raft log index ring: grows via
+/// `Budget::hold`, shrinks via `Budget::give`, preserves the existing charge when growth is
+/// refused under memory pressure, and returns all held bytes on drop.
+struct IndexCharge {
+    budget: Arc<crate::memory::Budget>,
+    bytes: u64,
+}
+
+impl IndexCharge {
+    fn new(budget: Arc<crate::memory::Budget>) -> Self {
+        Self { budget, bytes: 0 }
+    }
+
+    #[cfg(test)]
+    fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    fn set(&mut self, takes: u64) -> Result<(), Refusal> {
+        if takes == self.bytes {
+            return Ok(());
+        }
+        if let Some(grow) = takes.checked_sub(self.bytes) {
+            self.budget.hold(crate::memory::Use::Caches, grow)?;
+            self.bytes = takes;
+        } else if let Some(shrink) = self.bytes.checked_sub(takes) {
+            self.budget.give(crate::memory::Use::Caches, shrink);
+            self.bytes = takes;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for IndexCharge {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.budget.give(crate::memory::Use::Caches, self.bytes);
+            self.bytes = 0;
+        }
+    }
+}
+
 /// This member's Raft log against its bounds (replication.md, "Decision (W47B)").
 struct LogRoom {
     /// The most entries and bytes it retains (`hyper_log::Config`): past either it refuses a write.
@@ -524,7 +566,7 @@ struct LogRoom {
     filling: super::compacting::Filling,
     index: super::compacting::Index,
     /// What its index holds of the memory budget's room for caches.
-    charge: Option<crate::memory::Charge>,
+    charge: IndexCharge,
     /// The log's last entry and the bytes applied, as the last tick read them.
     seen: (u64, u64),
     /// The compaction due or on its way.
@@ -542,7 +584,7 @@ impl LogRoom {
             bytes: config.group_bytes,
             filling: super::compacting::Filling::default(),
             index: super::compacting::Index::default(),
-            charge: None,
+            charge: IndexCharge::new(crate::memory::process()),
             seen: (last, applied_bytes),
             compacting: None,
             stalled: None,
@@ -562,19 +604,14 @@ impl LogRoom {
     }
 
     /// Charges the memory that finds the log's `held` entries, and what moving to a longer ring in the
-    /// next `nanos` would take.
+    /// next `nanos` would take. Preserves the existing charge if a growth delta is refused.
     fn charged(&mut self, held: u64, nanos: u64) {
         let coming = self
             .filling
             .coming(nanos)
             .min(self.entries.saturating_sub(held));
         let takes = self.index.bytes(held, coming);
-        if self.charge.as_ref().map(crate::memory::Charge::bytes) != Some(takes) {
-            self.charge = None;
-            self.charge = crate::memory::process()
-                .take(crate::memory::Use::Caches, takes)
-                .ok();
-        }
+        let _ = self.charge.set(takes);
     }
 }
 
@@ -5433,10 +5470,25 @@ pub(crate) struct SharedPgLog {
 impl SharedPgLog {
     /// Opens or creates the shared PostgreSQL Raft log at `log_path` for `node_id`.
     pub(crate) fn open(log_path: &Path, node_id: u64) -> Result<Self, Refusal> {
+        struct RemoveOnErr {
+            path: Option<PathBuf>,
+        }
+        impl Drop for RemoveOnErr {
+            fn drop(&mut self) {
+                if let Some(path) = self.path.take() {
+                    let _ = std::fs::remove_file(&path);
+                    let _ = sync_folder_of(&path);
+                }
+            }
+        }
         let path = crate::database::resolved_path(log_path)?;
         let lease = crate::database::exclusive_file(&path)?;
         let made = log_made_before_machine(&path)?;
         let created = matches!(made, ReplicaLog::Made);
+        // Declared before `file`/`log` so reverse drop order closes handles before unlinking.
+        let mut cleanup = RemoveOnErr {
+            path: created.then(|| path.clone()),
+        };
         let file = log_device(&path, false)?;
         let block = BlockFile::layout_block(&file).get();
         let max_groups = single_block_group_capacity(block)?;
@@ -5468,6 +5520,7 @@ impl SharedPgLog {
         };
         let opener = log.opener();
         let incarnation = PG_LOG_INCARNATIONS.fetch_add(1, Ordering::Relaxed);
+        cleanup.path = None;
         Ok(Self {
             path,
             opener,
@@ -34861,7 +34914,7 @@ mod tests {
             let room = &driven.owner(leader).log_room;
             assert_eq!(room.entries, retained_entries(bytes).unwrap());
             limits.push(room.entries);
-            let charged = room.charge.as_ref().map(crate::memory::Charge::bytes);
+            let charged = Some(room.charge.bytes());
             assert!(charged.is_some_and(|charged| charged > 0));
             assert!(budget.held(Use::Caches) >= before + charged.unwrap());
             let owner = driven.owner(leader);
@@ -34886,7 +34939,7 @@ mod tests {
     /// charged once it is gone.
     #[test]
     fn w47b_a_reopened_logs_index_is_charged_from_its_open() {
-        use crate::memory::{Charge, Use};
+        use crate::memory::Use;
         let fed = crate::memory::tests::Fed::new(Some(1 << 40), Some(0));
         let (budget, _unset) = crate::memory::tests::budget(&fed);
         let dir = tempfile::tempdir().unwrap();
@@ -34908,7 +34961,7 @@ mod tests {
         let (start, last) = log_span(&owner.replica).unwrap();
         let held = last - start;
         assert!(held >= 100, "{held}");
-        let charged = owner.log_room.charge.as_ref().map_or(0, Charge::bytes);
+        let charged = owner.log_room.charge.bytes();
         let finds = held * u64::try_from(hyper_log::ENTRY_INDEX_BYTES).unwrap();
         assert!(charged >= finds, "{charged} of {finds}");
         drop(driven);
@@ -35564,6 +35617,165 @@ mod tests {
         driven.quiet(&mut pump);
         driven.drain(&mut pump);
         pump.finish();
+    }
+
+    /// REV-MAIN-L149-L151 (`P3 #4`, `event-driven`): when a parked DDL times out at `T1` and
+    /// `Parked::floor_of` extends its deadline to `T2` for `AdvancePgNextOid`, `TaskTurn`'s
+    /// deadline in `Line::turns` advances to `T2` so `line.overdue(now)` produces zero spurious
+    /// wakeup ticks while waiting under `T2`, and wakes cleanly once `T2` passes.
+    #[test]
+    fn w48a_2b_parked_floor_of_updates_task_turn_deadline_without_tick_storm() {
+        const SPENT: u32 = 30_000;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driven, _powers, _gates, clients) = gated_postgres(dir.path(), &fated());
+        let mut pump = Pump::new(&clients);
+        let leader = kept_in_postgres(&mut driven, &mut pump, &clients);
+        driven.drain_held_reads(&mut pump);
+        commands_bound(&driven, leader, 4);
+        let places = places_taken(&driven, leader);
+        let now0 = (clients[leader].handle().shared.clock)();
+        let t1 = now0 + Duration::from_secs(1);
+        let prepared = pg_prepare(
+            &driven,
+            leader,
+            "CREATE TABLE gone2(id INTEGER PRIMARY KEY)",
+        );
+        let handle = clients[leader].handle();
+        let before_submit = Instant::now();
+        let mut write = handle
+            .propose_pg_prepared_async(prepared, SPENT, t1)
+            .unwrap();
+        let max_again = t1.saturating_duration_since(before_submit);
+        let task = Arc::new(Woken::default());
+        assert!(task.look(&mut write).is_pending());
+
+        // Advance to T1: `overdue(now)` wakes the task, and polling transitions via
+        // `Parked::floor_of` to `AdvancePgNextOid` with extended deadline `T2 = T1 + again`.
+        driven.advance(leader, Duration::from_secs(1));
+        let now_t1 = (handle.shared.clock)();
+        driven.owner(leader).control.room.line.overdue(now_t1);
+        assert_eq!(task.times(), 1, "expected initial T1 timeout wakeup");
+        assert!(task.look(&mut write).is_pending());
+        let wakes_after_transition = task.times();
+
+        // Repeated owner ticks strictly before T2 must trigger zero overdue wakeups.
+        for step in 1..=5 {
+            driven.advance(leader, Duration::from_millis(100));
+            let now = (handle.shared.clock)();
+            driven.owner(leader).control.room.line.overdue(now);
+            assert_eq!(
+                task.times(),
+                wakes_after_transition,
+                "tick-storm wakeup at T1 + {}ms before T2",
+                step * 100
+            );
+        }
+
+        // Advancing past T2 wakes the parked floor cleanly, and polling while still full
+        // finishes with `Refusal::Full` and removes the turn from the line.
+        driven.advance(leader, max_again + Duration::from_millis(50));
+        let now_t2 = (handle.shared.clock)();
+        driven.owner(leader).control.room.line.overdue(now_t2);
+        assert_eq!(
+            task.times(),
+            wakes_after_transition + 1,
+            "expected single wakeup once extended deadline T2 passed"
+        );
+        let done = task.look(&mut write);
+        assert!(
+            matches!(
+                done,
+                std::task::Poll::Ready(Err(Refusal::Full { limit: 4 }))
+            ),
+            "{done:?}"
+        );
+        assert_eq!(
+            driven
+                .owner(leader)
+                .control
+                .room
+                .line
+                .waiting
+                .load(Ordering::Acquire),
+            0
+        );
+        drop(places);
+        driven.quiet(&mut pump);
+        driven.drain(&mut pump);
+        pump.finish();
+    }
+
+    /// REV-MAIN-L149-L151 (`P3 #5`, `fail-safely`): `LogRoom::charged` preserves its existing
+    /// `Use::Caches` charge when a growth delta is refused by the process memory budget, rather
+    /// than resetting the active log index ring's charge to `0`.
+    #[test]
+    fn w48a_2b_log_room_retains_existing_charge_on_cache_budget_refusal() {
+        use crate::memory::Use;
+        let mut idx = super::compacting::Index::default();
+        let small = idx.bytes(100, 0);
+        let big = idx.bytes(100_000, 0);
+        assert!(small > 0 && big > small, "small={small} big={big}");
+
+        let mut limit = small.saturating_mul(8).max(1 << 20);
+        let fed = crate::memory::tests::Fed::new(Some(limit), Some(0));
+        let (budget, _unset) = crate::memory::tests::budget(&fed);
+        let before = budget.held(Use::Caches);
+        while budget.room(Use::Caches).unwrap_or(0) < small {
+            limit = limit.saturating_mul(2);
+            fed.set(Some(limit), Some(0));
+        }
+        let room_now = budget.room(Use::Caches).unwrap();
+        let target_entries = (room_now / u64::try_from(hyper_log::ENTRY_INDEX_BYTES).unwrap())
+            .saturating_mul(4)
+            + 10_000;
+        let config = hyper_log::Config {
+            segment_bytes: 64 << 20,
+            max_segments: 16,
+            max_groups: 1,
+            group_entries: target_entries.saturating_mul(2),
+            group_bytes: 512 << 20,
+            group_cache: 1 << 20,
+            queue_submissions: 16,
+            waits: hyper_log::Waits::Never,
+        };
+        let mut log_room = LogRoom::of(config, (0, 100), 0);
+        assert_eq!(log_room.charge.bytes(), small);
+        assert_eq!(budget.held(Use::Caches), before + small);
+
+        // Attempt to grow beyond available `Use::Caches` room: must retain `small`, never `0`.
+        log_room.charged(target_entries, 0);
+        assert_eq!(
+            log_room.charge.bytes(),
+            small,
+            "existing charge dropped on budget refusal"
+        );
+        assert_eq!(budget.held(Use::Caches), before + small);
+
+        // Once memory headroom expands, growth succeeds (including moving-ring headroom) and
+        // subsequent shrink refunds cleanly via `Budget::give`.
+        fed.set(Some(1 << 40), Some(0));
+        log_room.charged(target_entries, 0);
+        let grown = log_room.charge.bytes();
+        assert!(grown > small, "grown={grown} small={small}");
+        assert_eq!(budget.held(Use::Caches), before + grown);
+
+        // Simulate rapid fill so `Index::bytes` charges moving-ring headroom, then quiesce so it
+        // shrinks back down to `grown`.
+        log_room.ticked(target_entries.saturating_mul(2), 0, 1);
+        log_room.charged(target_entries, 100);
+        let with_moving = log_room.charge.bytes();
+        assert!(
+            with_moving > grown,
+            "with_moving={with_moving} grown={grown}"
+        );
+        assert_eq!(budget.held(Use::Caches), before + with_moving);
+
+        log_room.charged(target_entries, 0);
+        assert_eq!(log_room.charge.bytes(), grown);
+        assert_eq!(budget.held(Use::Caches), before + grown);
+
+        drop(log_room);
+        assert_eq!(budget.held(Use::Caches), before);
     }
 
     /// QB.1 (replication.md, "Decision (W47C)"): what a wave's checks remember is charged as long as it

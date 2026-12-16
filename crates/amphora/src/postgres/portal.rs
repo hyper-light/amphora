@@ -3134,8 +3134,7 @@ impl Executor {
                 return Ok(());
             }
         }
-        let normalized = super::catalog::normalize_pg_database_alias(sql);
-        let (tree, statements) = gram::parse(normalized.as_bytes()).map_err(unparsed)?;
+        let (tree, statements) = gram::parse(sql.as_bytes()).map_err(unparsed)?;
         let statement = match statements.as_slice() {
             [] => None,
             [one] => Some(*one),

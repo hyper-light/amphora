@@ -882,7 +882,12 @@ pub(super) fn refuse_reserved_amphora_names(tree: &Tree, root: NodeId) -> Result
                 }
             }
             Node::WithClause { ctes, .. } => stack.extend(ctes),
-            Node::CommonTableExpr { ctequery, .. } => {
+            Node::CommonTableExpr {
+                ctename, ctequery, ..
+            } => {
+                if is_reserved_amphora_name(ctename) {
+                    return Err(reserved_name_error(ctename));
+                }
                 if let Some(q) = ctequery {
                     stack.push(*q);
                 }
@@ -4320,7 +4325,8 @@ impl Executor {
         if self.block == Block::Failed {
             return Err(aborted().into());
         }
-        refuse_reserved_amphora_names(tree, id)?;
+        // Callers (`run_query_body` and `portal::analyzed`) validate `refuse_reserved_amphora_names`
+        // BEFORE `rewrite_catalog_stmt` injects the reserved `__amphora_pg_database` CTE.
         let top = tree
             .get(*stmt)
             .map_err(|_| internal("a parse tree node is missing"))?;
@@ -6012,11 +6018,11 @@ impl Executor {
                     }
                     // exec_simple_query runs each statement in the unnamed portal.
                     self.close_portal("");
-                    if self.block != Block::Failed
-                        && super::catalog::may_need_catalog_rewrite(&query.sql)
-                    {
+                    if self.block != Block::Failed {
                         refuse_reserved_amphora_names(&query.tree, id)?;
-                        self.rewrite_catalog_stmt(&query.sql, &mut query.tree, id)?;
+                        if super::catalog::may_need_catalog_rewrite(&query.sql) {
+                            self.rewrite_catalog_stmt(&query.sql, &mut query.tree, id)?;
+                        }
                     }
                     self.statement(&query.sql, &query.tree, id, out)?;
                 }
@@ -7130,14 +7136,13 @@ impl Executor {
         if self.block == Block::Started {
             self.start_command()?;
         }
-        let normalized = super::catalog::normalize_pg_database_alias(sql);
-        let flow = match gram::parse(normalized.as_bytes()) {
+        let flow = match gram::parse(sql.as_bytes()) {
             Ok((tree, statements)) => {
                 if statements.is_empty() {
                     wire::message(out, b'I', |_| {})?;
                 }
                 let query = Query {
-                    sql: normalized.into_owned(),
+                    sql: sql.to_owned(),
                     tree,
                     statements,
                     at: 0,
@@ -11852,6 +11857,284 @@ ORDER BY 1";
         );
         assert_eq!(
             parse_data_rows(&ext_out),
+            vec![vec![Some("postgres".to_owned())]]
+        );
+    }
+
+    /// REV-MAIN-L149-L151 (`P1 #1`, `P1 #2`, `P2 #3`, `P4 #8`): zero pre-parse SQL mutation,
+    /// native bare table/subquery aliases, CTE shadowing, reserved `__amphora_pg_database` CTE,
+    /// alias-scoped `daticulocale`/`datacl` rewrites, PG 19 `STRICT` NULL / unknown-encoding
+    /// catalog helpers, and exact `PG_DATABASE_COLUMNS` wire OIDs.
+    #[test]
+    fn w48a_2b_audit_catalog_rewriter_aliases_scoping_and_strict_helpers() {
+        use super::super::catalog::PG_DATABASE_COLUMNS;
+        use super::super::runtime::PgRuntime;
+
+        fn parse_wire_rows(wire: &[u8]) -> Result<Vec<Vec<Option<String>>>, String> {
+            let mut rows = Vec::new();
+            let mut pos = 0usize;
+            while pos + 5 <= wire.len() {
+                let tag = wire[pos];
+                let len = u32::from_be_bytes(wire[pos + 1..pos + 5].try_into().unwrap()) as usize;
+                let body = &wire[pos + 5..pos + 1 + len];
+                pos += 1 + len;
+                if tag == b'E' {
+                    return Err(String::from_utf8_lossy(body).into_owned());
+                }
+                if tag == b'D' {
+                    let count = u16::from_be_bytes(body[0..2].try_into().unwrap()) as usize;
+                    let mut p = 2usize;
+                    let mut row = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        let flen = i32::from_be_bytes(body[p..p + 4].try_into().unwrap());
+                        p += 4;
+                        if flen < 0 {
+                            row.push(None);
+                        } else {
+                            let n = usize::try_from(flen).unwrap();
+                            row.push(Some(String::from_utf8(body[p..p + n].to_vec()).unwrap()));
+                            p += n;
+                        }
+                    }
+                    rows.push(row);
+                }
+            }
+            Ok(rows)
+        }
+
+        fn parse_wire_desc(wire: &[u8]) -> Vec<(String, u32)> {
+            let mut cols = Vec::new();
+            let mut pos = 0usize;
+            while pos + 5 <= wire.len() {
+                let tag = wire[pos];
+                let len = u32::from_be_bytes(wire[pos + 1..pos + 5].try_into().unwrap()) as usize;
+                let body = &wire[pos + 5..pos + 1 + len];
+                pos += 1 + len;
+                if tag == b'T' {
+                    let count = u16::from_be_bytes(body[0..2].try_into().unwrap()) as usize;
+                    let mut p = 2usize;
+                    for _ in 0..count {
+                        let nul = body[p..].iter().position(|&b| b == 0).unwrap();
+                        let name = String::from_utf8(body[p..p + nul].to_vec()).unwrap();
+                        p += nul + 1;
+                        let type_oid = u32::from_be_bytes(body[p + 6..p + 10].try_into().unwrap());
+                        p += 18;
+                        cols.push((name, type_oid));
+                    }
+                }
+            }
+            cols
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let budget = crate::memory::process();
+        let rt = PgRuntime::open(&dir.path().join("postgres.db"), &budget, 4, false).unwrap();
+        let dbs = PgDatabases::standalone(rt);
+        let role = SessionRole {
+            name: "postgres",
+            superuser: true,
+        };
+        let target = dbs.bind_login("postgres", "postgres").unwrap();
+        let mut exec = dbs
+            .control()
+            .home()
+            .db
+            .session(role, "UTC", 1)
+            .unwrap()
+            .with_database(target, Arc::clone(&dbs));
+
+        // 1. No literal/comment corruption & native bare/quoted aliases (P1 #1).
+        parse_wire_rows(&ran(
+            &mut exec,
+            "CREATE TABLE notes (id integer NOT NULL, body text); \
+             ALTER TABLE notes ADD PRIMARY KEY (id); \
+             INSERT INTO notes VALUES (1, $$ pg_database backup$$); \
+             /* user's note */ INSERT INTO notes VALUES (2, ' pg_database status');",
+        ))
+        .unwrap();
+        assert_eq!(
+            parse_wire_rows(&ran(&mut exec, "SELECT id, body FROM notes ORDER BY id")).unwrap(),
+            vec![
+                vec![Some("1".to_owned()), Some(" pg_database backup".to_owned())],
+                vec![Some("2".to_owned()), Some(" pg_database status".to_owned())],
+            ]
+        );
+        assert_eq!(
+            parse_wire_rows(&ran(&mut exec, "-- pg_database\nSELECT 1")).unwrap(),
+            vec![vec![Some("1".to_owned())]]
+        );
+        assert_eq!(
+            parse_wire_rows(&ran(
+                &mut exec,
+                "SELECT 1 AS pg_database FROM (SELECT 1) AS t"
+            ))
+            .unwrap(),
+            vec![vec![Some("1".to_owned())]]
+        );
+        assert_eq!(
+            parse_wire_rows(&ran(
+                &mut exec,
+                "SELECT d.datname FROM pg_catalog.\"pg_database\" d"
+            ))
+            .unwrap(),
+            vec![vec![Some("postgres".to_owned())]]
+        );
+        assert_eq!(
+            parse_wire_rows(&ran(
+                &mut exec,
+                "CREATE TABLE has_col (id integer NOT NULL, pg_database text); \
+                 ALTER TABLE has_col ADD PRIMARY KEY (id); \
+                 INSERT INTO has_col VALUES (1, 'ok'); \
+                 SELECT pg_database FROM has_col WHERE pg_database IS NOT NULL;"
+            ))
+            .unwrap(),
+            vec![vec![Some("ok".to_owned())]]
+        );
+
+        // 2. CTE shadowing, reserved `__amphora_pg_database` CTE, and scoped rewrites (P1 #2).
+        assert_eq!(
+            parse_wire_rows(&ran(
+                &mut exec,
+                "WITH pg_database AS (SELECT 'my_cte' AS datname) SELECT datname FROM pg_database"
+            ))
+            .unwrap(),
+            vec![vec![Some("my_cte".to_owned())]]
+        );
+        assert_eq!(
+            parse_wire_rows(&ran(
+                &mut exec,
+                "WITH pg_database AS (SELECT 'my_cte' AS datname) \
+                 SELECT datname FROM pg_catalog.pg_database"
+            ))
+            .unwrap(),
+            vec![vec![Some("postgres".to_owned())]]
+        );
+        let mut reserved_out = Vec::new();
+        assert_eq!(
+            exec.simple_query(
+                "WITH __amphora_pg_database AS (SELECT 1 AS x) SELECT datname FROM pg_catalog.pg_database",
+                &mut reserved_out,
+            )
+            .unwrap(),
+            Flow::Done
+        );
+        let reserved_cte = parse_wire_rows(&reserved_out).unwrap_err();
+        assert!(reserved_cte.contains("42939"), "{reserved_cte}");
+
+        parse_wire_rows(&ran(
+            &mut exec,
+            "CREATE TABLE __pg_cat_database (id integer NOT NULL, datname text); \
+             ALTER TABLE __pg_cat_database ADD PRIMARY KEY (id); \
+             INSERT INTO __pg_cat_database VALUES (1, 'USER_TABLE_ROW');",
+        ))
+        .unwrap();
+        assert_eq!(
+            parse_wire_rows(&ran(
+                &mut exec,
+                "SELECT u.datname AS user_val, d.datname AS sys_val \
+                 FROM __pg_cat_database AS u, pg_catalog.pg_database AS d"
+            ))
+            .unwrap(),
+            vec![vec![
+                Some("USER_TABLE_ROW".to_owned()),
+                Some("postgres".to_owned())
+            ]]
+        );
+        assert_eq!(
+            parse_wire_rows(&ran(
+                &mut exec,
+                "WITH __pg_cat_database AS (SELECT 'user_cte' AS x) \
+                 SELECT x, datname FROM __pg_cat_database, pg_catalog.pg_database"
+            ))
+            .unwrap(),
+            vec![vec![
+                Some("user_cte".to_owned()),
+                Some("postgres".to_owned())
+            ]]
+        );
+
+        parse_wire_rows(&ran(
+            &mut exec,
+            "CREATE TABLE t_loc (id integer NOT NULL, datlocale text, daticulocale text); \
+             ALTER TABLE t_loc ADD PRIMARY KEY (id); \
+             INSERT INTO t_loc VALUES (1, 'WRONG_COL', 'RIGHT_COL');",
+        ))
+        .unwrap();
+        assert_eq!(
+            parse_wire_rows(&ran(
+                &mut exec,
+                "SELECT 'pg_database' AS tag, daticulocale FROM t_loc"
+            ))
+            .unwrap(),
+            vec![vec![
+                Some("pg_database".to_owned()),
+                Some("RIGHT_COL".to_owned())
+            ]]
+        );
+        assert_eq!(
+            parse_wire_rows(&ran(
+                &mut exec,
+                "SELECT daticulocale FROM t_loc; SELECT datname FROM pg_catalog.pg_database;"
+            ))
+            .unwrap(),
+            vec![
+                vec![Some("RIGHT_COL".to_owned())],
+                vec![Some("postgres".to_owned())]
+            ]
+        );
+        assert_eq!(
+            parse_wire_rows(&ran(
+                &mut exec,
+                "SELECT d.daticulocale, t.daticulocale \
+                 FROM pg_catalog.pg_database d, t_loc t"
+            ))
+            .unwrap(),
+            vec![vec![None, Some("RIGHT_COL".to_owned())]]
+        );
+
+        // 3. PG 19 STRICT NULL & unknown-encoding helper semantics (P2 #3).
+        for (sql, want) in [
+            ("SELECT pg_encoding_to_char(NULL::integer) IS NULL", "t"),
+            ("SELECT pg_encoding_to_char(NULL) IS NULL", "t"),
+            ("SELECT pg_encoding_to_char(999) = ''", "t"),
+            ("SELECT pg_encoding_to_char(6) = 'UTF8'", "t"),
+            ("SELECT pg_encoding_to_char(0) = 'SQL_ASCII'", "t"),
+            ("SELECT pg_get_userbyid(NULL::oid) IS NULL", "t"),
+            ("SELECT pg_get_userbyid(NULL) IS NULL", "t"),
+            ("SELECT pg_get_userbyid(10::oid) = 'postgres'", "t"),
+            ("SELECT pg_get_userbyid(99999::oid) = 'unknown'", "t"),
+        ] {
+            assert_eq!(
+                parse_wire_rows(&ran(&mut exec, sql)).unwrap(),
+                vec![vec![Some(want.to_owned())]],
+                "{sql}"
+            );
+        }
+
+        // 4. PG_DATABASE_COLUMNS wire metadata matches live RowDescription 18/18 (P4 #8).
+        let desc = parse_wire_desc(&ran(&mut exec, "SELECT * FROM pg_catalog.pg_database"));
+        let expected: Vec<(String, u32)> = PG_DATABASE_COLUMNS
+            .iter()
+            .map(|c| (c.name.to_owned(), c.type_oid))
+            .collect();
+        assert_eq!(desc, expected);
+
+        // 5. Creating & altering a user table named `pg_database` works without syntax breakage;
+        // `public.pg_database` selects the user table while default search_path still resolves
+        // unqualified `pg_database` to `pg_catalog.pg_database` unless `public` precedes it.
+        parse_wire_rows(&ran(
+            &mut exec,
+            "CREATE TABLE pg_database (id integer NOT NULL, val text); \
+             ALTER TABLE pg_database ADD PRIMARY KEY (id); \
+             INSERT INTO pg_database VALUES (1, 'user_row');",
+        ))
+        .unwrap();
+        assert_eq!(
+            parse_wire_rows(&ran(&mut exec, "SELECT val FROM public.pg_database")).unwrap(),
+            vec![vec![Some("user_row".to_owned())]]
+        );
+        assert_eq!(
+            parse_wire_rows(&ran(&mut exec, "SELECT datname FROM pg_database")).unwrap(),
             vec![vec![Some("postgres".to_owned())]]
         );
     }
