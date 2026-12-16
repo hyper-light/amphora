@@ -848,6 +848,9 @@ fn c4_a_write_that_came_after_its_batchs_barrier_was_asked_waits_for_its_own() {
     for answer in &wave {
         driven.answer(&mut pump, answer).unwrap();
     }
+    // A record of theirs the leader takes between the two writes would leave the second behind it
+    // (`Waiting::cut`): its followers' answers to the batch come at their disks' pace.
+    driven.quiet(&mut pump);
     let before = driven.owner(leader).batched;
     let (taken, crossed, go, first, second) = late(&mut driven, &mut pump);
     assert_eq!(

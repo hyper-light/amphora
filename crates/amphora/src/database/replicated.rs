@@ -27922,6 +27922,8 @@ mod tests {
                 let frames = redo_bytes.div_ceil(log_bound::FRAME_BYTES);
                 (frames, room(&clients, owner))
             }));
+            // Past its room the voter refuses a write until its log's restart ends.
+            log_idle(&mut driven, &mut pump, 0);
         }
         let grew = seen
             .windows(2)
