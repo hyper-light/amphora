@@ -11598,8 +11598,8 @@ impl Executor {
         };
         let effective_sql = rewritten_owned.as_deref().unwrap_or(sql);
         if self.block != Block::Failed
-            && has_ascii_substr_ci(effective_sql, "returning")
-            && let Some(flow) = match self.try_exec_returning_dml(effective_sql, out) {
+            && has_top_level_returning_kw(effective_sql)
+            && let Some(flow) = match self.try_exec_returning_dml(effective_sql, true, out) {
                 Ok(flow) => flow,
                 Err(err) => {
                     self.record_routed_error(&err, out)?;
@@ -11612,10 +11612,18 @@ impl Executor {
         if self.block != Block::Failed
             && self.has_any_global_unique_indexes()
             && is_dml_candidate(effective_sql)
-            && let Some(target) = self.database_target.as_ref()
         {
-            let live = target.live_ranges();
-            let home = target.home_group();
+            let (live, home) = match self.database_target.as_ref() {
+                Some(target) => (target.live_ranges(), target.home_group()),
+                None => (
+                    Arc::new(LiveRanges {
+                        epoch: 0,
+                        ranges: super::catalog::RangeMap::default(),
+                        local_holders: BTreeSet::new(),
+                    }),
+                    super::catalog::CONTROL_GROUP_ID,
+                ),
+            };
             if let Some(flow) =
                 match self.try_exec_unique_or_multirow_dml_raw(effective_sql, &live, home, out) {
                     Ok(flow) => flow,
@@ -13571,7 +13579,10 @@ impl Statements for Executor {
         {
             return self.run_routed_extended(message, out);
         }
-        if self.has_database_target() {
+        if self.has_database_target()
+            || self.may_have_seq_defaults()
+            || self.has_any_global_unique_indexes()
+        {
             match &message {
                 Message::Parse {
                     statement,
@@ -13594,6 +13605,9 @@ impl Statements for Executor {
                 }
                 _ => {}
             }
+        }
+        if let Some(flow) = self.try_unsplit_extended_seq_or_unique(&message, out)? {
+            return Ok(flow);
         }
         if let Some(rep) = self.replica.clone() {
             if rep.published.has_active_pg_intents()
@@ -15823,8 +15837,8 @@ impl Executor {
         };
         let stmt_sql = rewritten_owned.as_deref().unwrap_or(stmt_sql);
         if self.block != Block::Failed
-            && has_ascii_substr_ci(stmt_sql, "returning")
-            && let Some(flow) = match self.try_exec_returning_dml(stmt_sql, out) {
+            && has_top_level_returning_kw(stmt_sql)
+            && let Some(flow) = match self.try_exec_returning_dml(stmt_sql, true, out) {
                 Ok(flow) => flow,
                 Err(err) => {
                     self.record_routed_error(&err, out)?;
@@ -15919,9 +15933,13 @@ impl Executor {
         }
         if let Node::CopyStmt { is_from, .. } = top {
             if !*is_from {
-                return self
-                    .exec_copy_to_stdout(&tree, *stmt_node, stmt_sql, out)
-                    .map(RoutedStepOutcome::Done);
+                return match self.exec_copy_to_stdout(&tree, *stmt_node, stmt_sql, out) {
+                    Ok(flow) => Ok(RoutedStepOutcome::Done(flow)),
+                    Err(err) => {
+                        self.record_routed_error(&err, out)?;
+                        Ok(RoutedStepOutcome::Done(Flow::Done))
+                    }
+                };
             }
             if let Some(target) = self.database_target.as_ref() {
                 let live = target.live_ranges();
@@ -20525,6 +20543,12 @@ impl Executor {
         let live = target.live_ranges();
         let home = target.home_group();
 
+        if is_dml_candidate(&spec.sql)
+            && let Some(flow) = self.try_exec_extended_dml_shared(spec, &live, home, out)?
+        {
+            return Ok(flow);
+        }
+
         if matches!(top, Node::SelectStmt(_)) && needs_gather_rewrite(&tree, *stmt_node) {
             return match self.dispatch_multi_group_select(
                 MultiGroupSelectCall {
@@ -22680,18 +22704,73 @@ impl Executor {
     }
 
     fn has_any_global_unique_indexes(&self) -> bool {
-        let Some(target) = self.database_target.as_ref() else {
-            return false;
-        };
-        if target.range_epoch() != 0 || target.schema_version() != 0 {
-            return true;
+        if let Some(target) = self.database_target.as_ref() {
+            if target.range_epoch() != 0 || target.schema_version() != 0 {
+                return true;
+            }
+            if !target.live_schema().state.unique_indexes.is_empty() {
+                return true;
+            }
         }
-        !target.live_schema().state.unique_indexes.is_empty()
+        self.internal_table_exists("__amphora_pg_unique_index_meta")
+            .unwrap_or(false)
+    }
+
+    fn persist_local_unique_index_meta(
+        &mut self,
+        spec: &GlobalUniqueIndexSpec,
+    ) -> Result<(), PgError> {
+        if !self.internal_table_exists("__amphora_pg_unique_index_meta")? {
+            self.change_schema(
+                "CREATE TABLE IF NOT EXISTS \"__amphora_pg_unique_index_meta\" (\
+                 table_name TEXT NOT NULL, \
+                 index_name TEXT NOT NULL, \
+                 columns_spec TEXT NOT NULL, \
+                 nulls_not_distinct INTEGER NOT NULL, \
+                 PRIMARY KEY (table_name, index_name))",
+            )?;
+        }
+        let cols_spec = spec
+            .columns
+            .iter()
+            .map(|(n, oid)| format!("{oid}:{n}"))
+            .collect::<Vec<_>>()
+            .join("\0");
+        let mut ins = self.prepare(
+            "INSERT OR REPLACE INTO \"__amphora_pg_unique_index_meta\" \
+             (table_name, index_name, columns_spec, nulls_not_distinct) \
+             VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        ins.bind_at(
+            NonZero::<usize>::MIN,
+            Value::build_text(spec.table_name.clone()),
+        )
+        .map_err(engine)?;
+        ins.bind_at(
+            NonZero::new(2).unwrap_or(NonZero::<usize>::MIN),
+            Value::build_text(spec.index_name.clone()),
+        )
+        .map_err(engine)?;
+        ins.bind_at(
+            NonZero::new(3).unwrap_or(NonZero::<usize>::MIN),
+            Value::build_text(cols_spec),
+        )
+        .map_err(engine)?;
+        ins.bind_at(
+            NonZero::new(4).unwrap_or(NonZero::<usize>::MIN),
+            Value::Numeric(amphora_engine::Numeric::Integer(i64::from(
+                spec.nulls_not_distinct,
+            ))),
+        )
+        .map_err(engine)?;
+        let _ = ins.run_collect_rows().map_err(engine)?;
+        Ok(())
     }
 
     /// Resolves all active non-PK global `UNIQUE` secondary indexes on `table_name` (`W49-5b`),
     /// merging durable `SchemaF1State::unique_indexes` (carrying `nulls_not_distinct`) with any
-    /// non-PK `CREATE UNIQUE INDEX` present in `sqlite_schema`. Zero heap allocations when empty.
+    /// local `NULLS NOT DISTINCT` metadata and non-PK `CREATE UNIQUE INDEX` present in
+    /// `sqlite_schema`. Zero heap allocations when empty.
     pub(super) fn resolve_table_global_unique_indexes(
         &self,
         table_oid: u32,
@@ -22709,6 +22788,58 @@ impl Executor {
                     && (is_split || spec.nulls_not_distinct)
                 {
                     out.push(spec.clone());
+                }
+            }
+        }
+        if self
+            .internal_table_exists("__amphora_pg_unique_index_meta")
+            .unwrap_or(false)
+            && let Ok(mut sel) = self.prepare(
+                "SELECT index_name, columns_spec, nulls_not_distinct \
+                 FROM \"__amphora_pg_unique_index_meta\" WHERE lower(table_name) = lower(?1)",
+            )
+            && sel
+                .bind_at(
+                    NonZero::<usize>::MIN,
+                    Value::build_text(table_name.to_owned()),
+                )
+                .is_ok()
+            && let Ok(rows) = sel.run_collect_rows()
+        {
+            for row in rows {
+                let (Some(idx_name), Some(cols_spec)) = (text_of(row.first()), text_of(row.get(1)))
+                else {
+                    continue;
+                };
+                let nnd = matches!(
+                    row.get(2),
+                    Some(Value::Numeric(amphora_engine::Numeric::Integer(v))) if *v != 0
+                );
+                if !(is_split || nnd) {
+                    continue;
+                }
+                if out
+                    .iter()
+                    .any(|s| s.index_name.eq_ignore_ascii_case(&idx_name))
+                {
+                    continue;
+                }
+                let mut columns = Vec::new();
+                for part in cols_spec.split('\0') {
+                    if let Some((oid_s, cname)) = part.split_once(':')
+                        && let Ok(col_oid) = oid_s.parse::<u32>()
+                        && !cname.is_empty()
+                    {
+                        columns.push((cname.to_owned(), col_oid));
+                    }
+                }
+                if !columns.is_empty() {
+                    out.push(GlobalUniqueIndexSpec {
+                        table_name: table_name.to_owned(),
+                        index_name: idx_name,
+                        columns,
+                        nulls_not_distinct: nnd,
+                    });
                 }
             }
         }
@@ -23497,39 +23628,44 @@ impl Executor {
                     .collect();
                 let mut claim_ops = Vec::new();
                 if nulls_not_distinct {
-                    let mut sel_cols: Vec<String> = vec!["rowid".to_owned()];
-                    for pkc in &pk_cols {
-                        sel_cols.push(quote_sql_ident(pkc));
-                    }
-                    for (cn, _) in &typed_cols {
-                        sel_cols.push(quote_sql_ident(cn));
-                    }
-                    let sel_sql = format!(
-                        "SELECT {} FROM {}",
-                        sel_cols.join(", "),
-                        quote_sql_ident(&table)
-                    );
-                    let (_, existing_rows) = self.collect_rows_for_copy_out(&sel_sql, Some(oid))?;
+                    let existing_rows: Vec<(String, Vec<Option<String>>)> = if !pk_cols.is_empty() {
+                        let mut sel_cols: Vec<String> =
+                            Vec::with_capacity(pk_cols.len().saturating_add(typed_cols.len()));
+                        for pkc in &pk_cols {
+                            sel_cols.push(quote_sql_ident(pkc));
+                        }
+                        for (cn, _) in &typed_cols {
+                            sel_cols.push(quote_sql_ident(cn));
+                        }
+                        let sel_sql = format!(
+                            "SELECT {} FROM {}",
+                            sel_cols.join(", "),
+                            quote_sql_ident(&table)
+                        );
+                        let (_, rows) = self.collect_rows_for_copy_out(&sel_sql, Some(oid))?;
+                        let pk_len = pk_cols.len();
+                        rows.into_iter()
+                            .map(|row| {
+                                let owner_pk = row
+                                    .get(..pk_len)
+                                    .unwrap_or_default()
+                                    .iter()
+                                    .map(|c| c.clone().unwrap_or_default())
+                                    .collect::<Vec<_>>()
+                                    .join("\0");
+                                let vals = row.get(pk_len..).unwrap_or_default().to_vec();
+                                (owner_pk, vals)
+                            })
+                            .collect()
+                    } else {
+                        self.scan_keyless_unique_index_rows_local(&table, &typed_cols)?
+                    };
                     let idx_key = unique_index_key(&table, &index);
                     let mut seen = BTreeSet::new();
-                    for row in existing_rows {
-                        let pk_end = 1usize.saturating_add(pk_cols.len());
-                        let owner_pk = if pk_cols.is_empty() {
-                            row.first()
-                                .and_then(Option::as_deref)
-                                .unwrap_or("0")
-                                .to_owned()
-                        } else {
-                            row.get(1..pk_end)
-                                .unwrap_or_default()
-                                .iter()
-                                .map(|c| c.clone().unwrap_or_default())
-                                .collect::<Vec<_>>()
-                                .join("\0")
-                        };
+                    for (owner_pk, val_cells) in existing_rows {
                         let mut parsed = Vec::with_capacity(typed_cols.len());
                         for (j, (_, col_oid)) in typed_cols.iter().enumerate() {
-                            let cell = row.get(pk_end.saturating_add(j)).and_then(Option::as_deref);
+                            let cell = val_cells.get(j).and_then(Option::as_deref);
                             match cell {
                                 None => parsed.push(None),
                                 Some(t) => parsed.push(Some(
@@ -23612,18 +23748,22 @@ impl Executor {
                             return Ok(Some(Flow::Done));
                         }
                     }
+                    let spec = GlobalUniqueIndexSpec {
+                        table_name: table,
+                        index_name: index,
+                        columns: typed_cols,
+                        nulls_not_distinct: true,
+                    };
                     if let Some(dbs) = self.databases.clone() {
                         let db_name = self.session_database_name().to_owned();
-                        let spec = GlobalUniqueIndexSpec {
-                            table_name: table,
-                            index_name: index,
-                            columns: typed_cols,
-                            nulls_not_distinct: true,
-                        };
+                        let spec_cat = spec.clone();
                         let _ = commit_catalog_update(&dbs, until, move |cat| {
-                            let next = cat.register_unique_index(&db_name, spec.clone())?;
+                            let next = cat.register_unique_index(&db_name, spec_cat.clone())?;
                             Ok(Some((next, ())))
                         });
+                    }
+                    if self.databases.is_none() || self.replica.is_none() {
+                        let _ = self.persist_local_unique_index_meta(&spec);
                     }
                 }
                 complete(out, "CREATE INDEX")?;
@@ -24122,9 +24262,13 @@ impl Executor {
     fn try_exec_returning_dml(
         &mut self,
         stmt_sql: &str,
+        include_row_description: bool,
         out: &mut Vec<u8>,
     ) -> Result<Option<Flow>, PgError> {
         let trimmed = stmt_sql.trim().trim_end_matches(';').trim();
+        let Some((_, _)) = split_top_level_returning(trimmed) else {
+            return Ok(None);
+        };
         let mut lex = PgLexer::new(trimmed.as_bytes());
         let Ok(Some(first)) = lex.next_token() else {
             return Ok(None);
@@ -24148,11 +24292,17 @@ impl Executor {
                 return Ok(None);
             };
             let unique_indexes = self.resolve_table_global_unique_indexes(table_oid, &table_name);
-            let Some(target) = self.database_target.as_ref() else {
-                return Ok(None);
+            let (live, home) = match self.database_target.as_ref() {
+                Some(target) => (target.live_ranges(), target.home_group()),
+                None => (
+                    Arc::new(LiveRanges {
+                        epoch: 0,
+                        ranges: super::catalog::RangeMap::default(),
+                        local_holders: BTreeSet::new(),
+                    }),
+                    super::catalog::CONTROL_GROUP_ID,
+                ),
             };
-            let live = target.live_ranges();
-            let home = target.home_group();
             return self
                 .exec_unique_or_multirow_insert(
                     UniqueInsertArgs {
@@ -24162,6 +24312,7 @@ impl Executor {
                         live: &live,
                         home,
                         unique_indexes: &unique_indexes,
+                        include_row_description,
                     },
                     out,
                 )
@@ -24200,10 +24351,6 @@ impl Executor {
             };
             let q_tbl = quote_sql_ident(&table_name);
             let where_clause = extract_top_level_where_clause(plain_update_sql);
-            let select_sql = match where_clause {
-                Some(ref w) => format!("SELECT {ret_list} FROM {q_tbl} WHERE {w}"),
-                None => format!("SELECT {ret_list} FROM {q_tbl}"),
-            };
             let target_info = self
                 .database_target
                 .as_ref()
@@ -24214,11 +24361,39 @@ impl Executor {
                     || !self.is_home_local_leader()
             });
             if !use_group_txn {
-                // Local unsplit execution inside the session's active local transaction.
+                // Local unsplit execution: capture matching engine `_rowid_`s BEFORE the UPDATE
+                // so mutating columns referenced by `WHERE` still returns every mutated row
+                // (works for both keyed and keyless tables, `W49-5c` B7).
                 let was_autocommit = self.block == Block::None;
                 if was_autocommit {
                     let mut b_out = Vec::new();
                     self.exec_local_pg_sql("BEGIN", &mut b_out)?;
+                }
+                let matched_rowids = match self.capture_matching_rowids_local(
+                    &table_name,
+                    where_clause.as_deref(),
+                    now,
+                ) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        if was_autocommit {
+                            let mut r_out = Vec::new();
+                            let _ = self.exec_local_pg_sql("ROLLBACK", &mut r_out);
+                        }
+                        self.record_routed_error(&err, out)?;
+                        return Ok(Some(Flow::Done));
+                    }
+                };
+                // Validate RETURNING projection BEFORE mutating so unknown columns never modify rows.
+                let ret_check =
+                    self.select_returning_by_rowids_local(&table_name, ret_list, &[], now);
+                if let Err(err) = ret_check {
+                    if was_autocommit {
+                        let mut r_out = Vec::new();
+                        let _ = self.exec_local_pg_sql("ROLLBACK", &mut r_out);
+                    }
+                    self.record_routed_error(&err, out)?;
+                    return Ok(Some(Flow::Done));
                 }
                 let mut upd_out = Vec::new();
                 self.exec_local_pg_sql(plain_update_sql, &mut upd_out)?;
@@ -24227,19 +24402,25 @@ impl Executor {
                         let mut r_out = Vec::new();
                         let _ = self.exec_local_pg_sql("ROLLBACK", &mut r_out);
                     }
-                    wire::error_response(out, &err)?;
+                    self.record_routed_error(&err, out)?;
                     return Ok(Some(Flow::Done));
                 }
-                let mut sel_out = Vec::new();
-                self.exec_local_pg_sql(&select_sql, &mut sel_out)?;
-                if let Some(err) = extract_wire_error(&sel_out) {
-                    if was_autocommit {
-                        let mut r_out = Vec::new();
-                        let _ = self.exec_local_pg_sql("ROLLBACK", &mut r_out);
+                let (col_descs, ret_rows) = match self.select_returning_by_rowids_local(
+                    &table_name,
+                    ret_list,
+                    &matched_rowids,
+                    now,
+                ) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        if was_autocommit {
+                            let mut r_out = Vec::new();
+                            let _ = self.exec_local_pg_sql("ROLLBACK", &mut r_out);
+                        }
+                        self.record_routed_error(&err, out)?;
+                        return Ok(Some(Flow::Done));
                     }
-                    wire::error_response(out, &err)?;
-                    return Ok(Some(Flow::Done));
-                }
+                };
                 if was_autocommit {
                     let mut c_out = Vec::new();
                     self.exec_local_pg_sql("COMMIT", &mut c_out)?;
@@ -24248,12 +24429,13 @@ impl Executor {
                         return Ok(Some(Flow::Done));
                     }
                 }
-                let dec = decode_wire_select_result(&sel_out)?;
-                encode_wire_row_description(&dec.columns, out)?;
-                for row in &dec.rows {
+                if include_row_description {
+                    encode_wire_row_description(&col_descs, out)?;
+                }
+                for row in &ret_rows {
                     super::remote::encode_wire_data_row(row, out)?;
                 }
-                complete(out, &format!("UPDATE {}", dec.rows.len()))?;
+                complete(out, &format!("UPDATE {}", ret_rows.len()))?;
                 return Ok(Some(Flow::Done));
             }
             let Some((live, home)) = target_info else {
@@ -24280,6 +24462,16 @@ impl Executor {
             let was_autocommit = self.block == Block::None;
             let unique_indexes = self.resolve_table_global_unique_indexes(table_oid, &table_name);
             let table_cols = self.catalog.columns(table_oid);
+            let pk_attnums = self.catalog.read_primary_key(table_oid);
+            let pk_cols: Vec<(String, u32)> = pk_attnums
+                .iter()
+                .filter_map(|att| {
+                    att.checked_sub(1)
+                        .and_then(|i| table_cols.get(i))
+                        .map(|c| (c.name.clone(), c.type_oid))
+                })
+                .collect();
+            let mutates_pk = query.targets.iter().any(|t| pk_attnums.contains(&t.attnum));
             let touches_unique = query.targets.iter().any(|t| {
                 t.attnum
                     .checked_sub(1)
@@ -24293,6 +24485,50 @@ impl Executor {
                     })
             });
             let sel_wire_res: Result<Vec<u8>, PgError> = (|| {
+                let post_select_sql = if !pk_cols.is_empty() && !mutates_pk {
+                    let q_pks = pk_cols
+                        .iter()
+                        .map(|(n, _)| quote_sql_ident(n))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let pre_pk_sql = match where_clause {
+                        Some(ref w) => format!("SELECT {q_pks} FROM {q_tbl} WHERE {w}"),
+                        None => format!("SELECT {q_pks} FROM {q_tbl}"),
+                    };
+                    let pre_wire = self.exec_in_multi_group_participant(
+                        target_group,
+                        home,
+                        &live,
+                        fences.clone(),
+                        RemoteStmt::Simple { sql: pre_pk_sql },
+                    )?;
+                    let pre_dec = decode_wire_select_result(&pre_wire)?;
+                    if pre_dec.rows.is_empty() {
+                        format!("SELECT {ret_list} FROM {q_tbl} WHERE false")
+                    } else {
+                        let mut ors = Vec::with_capacity(pre_dec.rows.len());
+                        for row in &pre_dec.rows {
+                            let mut ands = Vec::with_capacity(pk_cols.len());
+                            for (i, (cname, coid)) in pk_cols.iter().enumerate() {
+                                let q_c = quote_sql_ident(cname);
+                                match row.get(i).and_then(Option::as_deref) {
+                                    Some(txt) => ands.push(format!(
+                                        "{q_c} = {}",
+                                        pg_text_to_sql_literal(*coid, txt)
+                                    )),
+                                    None => ands.push(format!("{q_c} IS NULL")),
+                                }
+                            }
+                            ors.push(format!("({})", ands.join(" AND ")));
+                        }
+                        format!("SELECT {ret_list} FROM {q_tbl} WHERE {}", ors.join(" OR "))
+                    }
+                } else {
+                    match where_clause {
+                        Some(ref w) => format!("SELECT {ret_list} FROM {q_tbl} WHERE {w}"),
+                        None => format!("SELECT {ret_list} FROM {q_tbl}"),
+                    }
+                };
                 if touches_unique {
                     let mut u_out = Vec::new();
                     let prev = self.block;
@@ -24333,7 +24569,9 @@ impl Executor {
                     home,
                     &live,
                     fences,
-                    RemoteStmt::Simple { sql: select_sql },
+                    RemoteStmt::Simple {
+                        sql: post_select_sql,
+                    },
                 )
             })();
             let sel_wire = match sel_wire_res {
@@ -24358,7 +24596,9 @@ impl Executor {
                 }
             }
             let dec = decode_wire_select_result(&sel_wire)?;
-            encode_wire_row_description(&dec.columns, out)?;
+            if include_row_description {
+                encode_wire_row_description(&dec.columns, out)?;
+            }
             for row in &dec.rows {
                 super::remote::encode_wire_data_row(row, out)?;
             }
@@ -24450,6 +24690,7 @@ impl Executor {
                         live,
                         home,
                         unique_indexes: &unique_indexes,
+                        include_row_description: true,
                     },
                     out,
                 )
@@ -24619,6 +24860,7 @@ impl Executor {
             live,
             home,
             unique_indexes,
+            include_row_description,
         } = args;
         let parsed = match parse_insert_values_rows(stmt_sql, &self.catalog.columns(table_oid))? {
             Some(p) => p,
@@ -24793,14 +25035,23 @@ impl Executor {
             returning_proj.map(|proj| proj.into_iter().map(|(_, desc)| desc).collect());
         let total_rows = parsed.rows.len();
 
-        let use_local_unsplit = unique_ops_by_group.is_empty()
-            && live.ranges.tables.is_empty()
+        let use_local_unsplit = live.ranges.tables.is_empty()
             && matches!(self.group_txn, ActiveGroupTxn::None)
             && self.is_home_local_leader()
             && rows_by_group.len() == 1
-            && rows_by_group.contains_key(&home);
+            && rows_by_group.contains_key(&home)
+            && (unique_ops_by_group.is_empty()
+                || (self.database_target.is_none()
+                    && unique_ops_by_group.len() == 1
+                    && unique_ops_by_group.contains_key(&home)));
 
         if use_local_unsplit {
+            let local_ops = unique_ops_by_group.get(&home);
+            let wrap_txn = was_autocommit && local_ops.is_some();
+            if wrap_txn {
+                let mut b_out = Vec::new();
+                self.exec_local_pg_sql("BEGIN", &mut b_out)?;
+            }
             if let Some(tuples) = rows_by_group.get(&home) {
                 let ins_sql = format!(
                     "INSERT INTO {q_tbl} ({q_cols}) VALUES {}",
@@ -24809,7 +25060,29 @@ impl Executor {
                 let mut ins_out = Vec::new();
                 self.exec_local_pg_sql(&ins_sql, &mut ins_out)?;
                 if let Some(err) = extract_wire_error(&ins_out) {
-                    wire::error_response(out, &err)?;
+                    if wrap_txn {
+                        let mut r_out = Vec::new();
+                        let _ = self.exec_local_pg_sql("ROLLBACK", &mut r_out);
+                    }
+                    self.record_routed_error(&err, out)?;
+                    return Ok(Flow::Done);
+                }
+            }
+            if let Some(ops) = local_ops
+                && let Err(err) = self.exec_unique_ops_in_open_txn(ops)
+            {
+                if wrap_txn {
+                    let mut r_out = Vec::new();
+                    let _ = self.exec_local_pg_sql("ROLLBACK", &mut r_out);
+                }
+                self.record_routed_error(&err, out)?;
+                return Ok(Flow::Done);
+            }
+            if wrap_txn {
+                let mut c_out = Vec::new();
+                self.exec_local_pg_sql("COMMIT", &mut c_out)?;
+                if let Some(err) = extract_wire_error(&c_out) {
+                    self.record_routed_error(&err, out)?;
                     return Ok(Flow::Done);
                 }
             }
@@ -24877,7 +25150,9 @@ impl Executor {
         }
         let tag = format!("INSERT 0 {total_rows}");
         if let Some(cols) = returning_cols {
-            encode_wire_row_description(&cols, out)?;
+            if include_row_description {
+                encode_wire_row_description(&cols, out)?;
+            }
             for row in &returning_rows {
                 super::remote::encode_wire_data_row(row, out)?;
             }
@@ -25403,6 +25678,540 @@ impl Executor {
         }
     }
 
+    pub(super) fn table_column_default_exprs(
+        &self,
+        table_name: &str,
+    ) -> Result<Vec<(String, String)>, PgError> {
+        let conn = self.conn()?;
+        if let Some(storage) = conn.versioned_storage() {
+            if conn.schema_version() != storage.schema_cookie() {
+                conn.maybe_reparse_schema().map_err(engine)?;
+            }
+        } else {
+            conn.maybe_reparse_schema().map_err(engine)?;
+        }
+        let schema = conn.current_schema();
+        let Some(table) = schema.get_table(table_name) else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for col in table.columns() {
+            if let (Some(name), Some(default_expr)) = (col.name.as_deref(), col.default.as_deref())
+            {
+                out.push((name.to_owned(), default_expr.to_string()));
+            }
+        }
+        Ok(out)
+    }
+
+    pub(super) fn eval_table_column_default_text(
+        &self,
+        table_name: &str,
+        col_name: &str,
+        col_type_oid: u32,
+        default_sql: &str,
+        now: i64,
+    ) -> Result<Option<String>, PgError> {
+        let synthetic_sql = format!(
+            "INSERT INTO {} ({}) VALUES ({})",
+            quote_sql_ident(table_name),
+            quote_sql_ident(col_name),
+            default_sql
+        );
+        let (tree, stmts) = gram::parse(synthetic_sql.as_bytes()).map_err(unparsed)?;
+        let Some(&raw_id) = stmts.first() else {
+            return Ok(None);
+        };
+        let session = self.analysis(Some(now));
+        let analyzed =
+            analyze(&tree, raw_id, &session, &[]).map_err(|e| refusal(e, &synthetic_sql))?;
+        let Some(target) = analyzed.targets.first() else {
+            return Ok(None);
+        };
+        let val_opt = amphora_pg_analysis::func::eval(&analyzed.exprs, target.expr, &session, &[])
+            .map_err(|e| refusal(e, &synthetic_sql))?;
+        match val_opt {
+            None => Ok(None),
+            Some(val) => {
+                let text = amphora_pg_analysis::func::output(col_type_oid, &val, &session)
+                    .map_err(|e| refusal(e, &synthetic_sql))?;
+                Ok(Some(text))
+            }
+        }
+    }
+
+    fn capture_matching_rowids_local(
+        &self,
+        table_name: &str,
+        where_clause: Option<&str>,
+        now: i64,
+    ) -> Result<Vec<i64>, PgError> {
+        let q_tbl = quote_sql_ident(table_name);
+        let sel_sql = match where_clause {
+            Some(w) => format!("SELECT 1 FROM {q_tbl} WHERE {w}"),
+            None => format!("SELECT 1 FROM {q_tbl}"),
+        };
+        let (tree, stmts) = gram::parse(sel_sql.as_bytes()).map_err(unparsed)?;
+        let Some(&raw_id) = stmts.first() else {
+            return Ok(Vec::new());
+        };
+        let session = self.analysis(Some(now));
+        let analyzed = analyze(&tree, raw_id, &session, &[]).map_err(|e| refusal(e, &sel_sql))?;
+        let lowered = amphora_pg_analysis::lower(&analyzed, &session, &[])
+            .map_err(|e| refusal(e, &sel_sql))?;
+        let rest = lowered
+            .sql
+            .strip_prefix("SELECT ")
+            .or_else(|| lowered.sql.strip_prefix("select "))
+            .ok_or_else(|| internal("unexpected lowered SELECT prefix in UPDATE RETURNING"))?;
+        let rowid_sql = format!("SELECT _rowid_, {rest}");
+        let mut stmt = self.prepare(&rowid_sql)?;
+        for (idx, (oid, val_opt)) in lowered.binds.iter().enumerate() {
+            let pos = NonZero::new(idx.saturating_add(1)).unwrap_or(NonZero::<usize>::MIN);
+            let eng_val = match val_opt {
+                None => Value::Null,
+                Some(v) => to_engine(*oid, v).map_err(engine)?,
+            };
+            stmt.bind_at(pos, eng_val).map_err(engine)?;
+        }
+        let rows = stmt.run_collect_rows().map_err(engine)?;
+        let mut rowids = Vec::with_capacity(rows.len());
+        for row in rows {
+            if let Some(Value::Numeric(amphora_engine::Numeric::Integer(rid))) = row.first() {
+                rowids.push(*rid);
+            }
+        }
+        Ok(rowids)
+    }
+
+    fn select_returning_by_rowids_local(
+        &self,
+        table_name: &str,
+        ret_list: &str,
+        rowids: &[i64],
+        now: i64,
+    ) -> Result<(Vec<super::remote::WireColumnDesc>, Vec<Vec<Option<String>>>), PgError> {
+        let q_tbl = quote_sql_ident(table_name);
+        let sel_sql = format!("SELECT {ret_list} FROM {q_tbl}");
+        let (tree, stmts) = gram::parse(sel_sql.as_bytes()).map_err(unparsed)?;
+        let Some(&raw_id) = stmts.first() else {
+            return Err(internal("empty RETURNING projection"));
+        };
+        let session = self.analysis(Some(now));
+        let analyzed = analyze(&tree, raw_id, &session, &[]).map_err(|e| refusal(e, &sel_sql))?;
+        let lowered = amphora_pg_analysis::lower(&analyzed, &session, &[])
+            .map_err(|e| refusal(e, &sel_sql))?;
+        let col_descs: Vec<super::remote::WireColumnDesc> = lowered
+            .fields
+            .iter()
+            .map(|f| super::remote::WireColumnDesc {
+                name: f.name.clone(),
+                table_oid: f.table,
+                attnum: i16::try_from(f.attnum).unwrap_or(0),
+                type_oid: f.type_oid,
+                type_len: -1,
+                type_mod: f.typmod,
+                format: 0,
+            })
+            .collect();
+        if rowids.is_empty() {
+            return Ok((col_descs, Vec::new()));
+        }
+        let rid_param_pos = lowered.binds.len().saturating_add(1);
+        let by_rid_sql = format!("{} WHERE _rowid_ = ?{rid_param_pos}", lowered.sql);
+        let mut stmt = self.prepare(&by_rid_sql)?;
+        for (idx, (oid, val_opt)) in lowered.binds.iter().enumerate() {
+            let pos = NonZero::new(idx.saturating_add(1)).unwrap_or(NonZero::<usize>::MIN);
+            let eng_val = match val_opt {
+                None => Value::Null,
+                Some(v) => to_engine(*oid, v).map_err(engine)?,
+            };
+            stmt.bind_at(pos, eng_val).map_err(engine)?;
+        }
+        let rid_nz = NonZero::new(rid_param_pos).unwrap_or(NonZero::<usize>::MIN);
+        let mut out_rows = Vec::with_capacity(rowids.len());
+        for &rid in rowids {
+            stmt.bind_at(
+                rid_nz,
+                Value::Numeric(amphora_engine::Numeric::Integer(rid)),
+            )
+            .map_err(engine)?;
+            let batch = stmt.run_collect_rows().map_err(engine)?;
+            for row in batch {
+                let mut cells = Vec::with_capacity(lowered.fields.len());
+                for (col_idx, field) in lowered.fields.iter().enumerate() {
+                    let stored = row.get(col_idx).unwrap_or(&Value::Null);
+                    let cell = match self.column(field, 0, stored, &session)? {
+                        None => None,
+                        Some(bytes) => Some(String::from_utf8(bytes).map_err(|_| {
+                            internal("non-UTF8 PostgreSQL text output in UPDATE RETURNING")
+                        })?),
+                    };
+                    cells.push(cell);
+                }
+                out_rows.push(cells);
+            }
+            stmt.reset().map_err(engine)?;
+        }
+        Ok((col_descs, out_rows))
+    }
+
+    fn scan_keyless_unique_index_rows_local(
+        &self,
+        table_name: &str,
+        typed_cols: &[(String, u32)],
+    ) -> Result<Vec<(String, Vec<Option<String>>)>, PgError> {
+        let mut sel_cols = Vec::with_capacity(typed_cols.len().saturating_add(1));
+        sel_cols.push("_rowid_".to_owned());
+        for (cn, _) in typed_cols {
+            sel_cols.push(quote_sql_ident(cn));
+        }
+        let eng_sql = format!(
+            "SELECT {} FROM {}",
+            sel_cols.join(", "),
+            quote_sql_ident(table_name)
+        );
+        let mut stmt = self.prepare(&eng_sql)?;
+        let rows = stmt.run_collect_rows().map_err(engine)?;
+        let now = if self.block == Block::None {
+            (self.clock)()
+        } else {
+            self.began
+        };
+        let session = self.analysis(Some(now));
+        let fields: Vec<Field> = typed_cols
+            .iter()
+            .map(|(name, oid)| Field {
+                name: name.clone(),
+                table: 0,
+                attnum: 0,
+                type_oid: *oid,
+                typmod: -1,
+            })
+            .collect();
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let rid = match row.first() {
+                Some(Value::Numeric(amphora_engine::Numeric::Integer(id))) => *id,
+                _ => continue,
+            };
+            let mut vals = Vec::with_capacity(fields.len());
+            for (i, field) in fields.iter().enumerate() {
+                let stored = row.get(i.saturating_add(1)).unwrap_or(&Value::Null);
+                let cell = match self.column(field, 0, stored, &session)? {
+                    None => None,
+                    Some(bytes) => Some(String::from_utf8(bytes).map_err(|_| {
+                        internal("non-UTF8 PostgreSQL text output during unique scan")
+                    })?),
+                };
+                vals.push(cell);
+            }
+            out.push((rid.to_string(), vals));
+        }
+        Ok(out)
+    }
+
+    fn try_unsplit_extended_seq_or_unique(
+        &mut self,
+        message: &Message<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<Flow>, PgError> {
+        if !(self.may_have_seq_defaults()
+            || self.has_any_global_unique_indexes()
+            || !self.remote_portals.is_empty())
+        {
+            return Ok(None);
+        }
+        match message {
+            Message::Bind {
+                portal,
+                statement,
+                values,
+            } => {
+                if self.block == Block::Failed {
+                    return Ok(None);
+                }
+                let Some(source) = self.remote_prepared.get(*statement).cloned() else {
+                    return Ok(None);
+                };
+                if !is_dml_candidate(&source.sql) {
+                    return Ok(None);
+                }
+                if !self.extended_dml_needs_override(&source.sql, None)? {
+                    return Ok(None);
+                }
+                let raw_bind_bytes = values.into_bytes().to_vec();
+                let resolved_types = match self.resolve_remote_param_types(&source) {
+                    Ok(t) => t,
+                    Err(err) => {
+                        self.record_routed_error(&err, out)?;
+                        return Ok(Some(Flow::Refused));
+                    }
+                };
+                let (params, result_formats) =
+                    match decode_bind_routing_params(self, &resolved_types, &raw_bind_bytes) {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            self.record_routed_error(&err, out)?;
+                            return Ok(Some(Flow::Refused));
+                        }
+                    };
+                self.remote_portals.insert(
+                    (*portal).to_owned(),
+                    RemoteBoundPortal {
+                        spec: RemoteBoundPortalSpec {
+                            sql: source.sql,
+                            requested_types: source.requested_types,
+                            resolved_types,
+                            raw_bind_bytes,
+                            params,
+                            result_formats,
+                        },
+                        cursor: None,
+                    },
+                );
+                wire::message(out, b'2', |_| {})?;
+                Ok(Some(Flow::Done))
+            }
+            Message::Describe(Object::Portal(name)) => {
+                let Some(spec) = self.remote_portals.get(*name).map(|b| b.spec.clone()) else {
+                    return Ok(None);
+                };
+                self.describe_remote_bound_portal(&spec, out).map(Some)
+            }
+            Message::Execute { portal, .. } => {
+                let Some(spec) = self.remote_portals.get(*portal).map(|b| b.spec.clone()) else {
+                    return Ok(None);
+                };
+                if self.block == Block::Failed {
+                    let err = aborted();
+                    wire::error_response(out, &err)?;
+                    return Ok(Some(Flow::Refused));
+                }
+                let (live, home) = match self.database_target.as_ref() {
+                    Some(target) => (target.live_ranges(), target.home_group()),
+                    None => (
+                        Arc::new(LiveRanges {
+                            epoch: 0,
+                            ranges: super::catalog::RangeMap::default(),
+                            local_holders: BTreeSet::new(),
+                        }),
+                        super::catalog::CONTROL_GROUP_ID,
+                    ),
+                };
+                self.try_exec_extended_dml_shared(&spec, &live, home, out)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn extended_dml_needs_override(
+        &mut self,
+        sql: &str,
+        live: Option<&LiveRanges>,
+    ) -> Result<bool, PgError> {
+        if has_top_level_returning_kw(sql) || has_ascii_substr_ci(sql, "nextval") {
+            return Ok(true);
+        }
+        let Ok(Parsed::Tree { tree, statements }) = gram::parse_tree(sql.as_bytes()) else {
+            return Ok(false);
+        };
+        let Some(&raw_id) = statements.first() else {
+            return Ok(false);
+        };
+        let Ok(Node::RawStmt {
+            stmt: Some(stmt_node),
+            ..
+        }) = tree.get(raw_id)
+        else {
+            return Ok(false);
+        };
+        let Some(rel_id) = (match tree.get(*stmt_node) {
+            Ok(Node::InsertStmt { relation, .. }) => *relation,
+            Ok(Node::UpdateStmt { relation, .. }) => *relation,
+            Ok(Node::DeleteStmt { relation, .. }) => *relation,
+            _ => return Ok(false),
+        }) else {
+            return Ok(false);
+        };
+        let Ok(Node::RangeVar { relname, .. }) = tree.get(rel_id) else {
+            return Ok(false);
+        };
+        if leading_ascii_word(sql).eq_ignore_ascii_case("insert")
+            && self.may_have_seq_defaults()
+            && !self.fetch_table_seq_defaults(relname)?.is_empty()
+        {
+            return Ok(true);
+        }
+        if let Ok((oid, _)) = self.resolve_public_table_columns(relname) {
+            if !self
+                .resolve_table_global_unique_indexes(oid, relname)
+                .is_empty()
+            {
+                return Ok(true);
+            }
+            if live.is_some_and(|l| l.ranges.tables.contains_key(&oid))
+                && leading_ascii_word(sql).eq_ignore_ascii_case("insert")
+                && count_insert_values_tuples(sql).unwrap_or(1) > 1
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn try_exec_extended_dml_shared(
+        &mut self,
+        spec: &RemoteBoundPortalSpec,
+        live: &LiveRanges,
+        home: GroupId,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<Flow>, PgError> {
+        if !self.extended_dml_needs_override(&spec.sql, Some(live))? {
+            return Ok(None);
+        }
+        let now = if self.block == Block::None {
+            (self.clock)()
+        } else {
+            self.began
+        };
+        let materialized = {
+            let session = self.analysis(Some(now));
+            match materialize_bound_params_sql(
+                &spec.sql,
+                &spec.params,
+                &spec.resolved_types,
+                &session,
+            ) {
+                Ok(s) => s,
+                Err(err) => {
+                    self.record_routed_error(&err, out)?;
+                    return Ok(Some(Flow::Refused));
+                }
+            }
+        };
+        let rewritten_owned = if leading_ascii_word(&materialized).eq_ignore_ascii_case("insert")
+            && (has_ascii_substr_ci(&materialized, "nextval") || self.may_have_seq_defaults())
+        {
+            match self.maybe_rewrite_insert_sequences(&materialized) {
+                Ok(r) => r,
+                Err(err) => {
+                    self.record_routed_error(&err, out)?;
+                    return Ok(Some(Flow::Refused));
+                }
+            }
+        } else {
+            None
+        };
+        let effective_sql = rewritten_owned.as_deref().unwrap_or(&materialized);
+        if has_top_level_returning_kw(effective_sql) {
+            match self.try_exec_returning_dml(effective_sql, false, out) {
+                Ok(Some(flow)) => {
+                    self.pipelining = true;
+                    return Ok(Some(flow));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    self.record_routed_error(&err, out)?;
+                    return Ok(Some(Flow::Refused));
+                }
+            }
+        }
+        match self.try_exec_unique_or_multirow_dml_raw(effective_sql, live, home, out) {
+            Ok(Some(flow)) => {
+                self.pipelining = true;
+                return Ok(Some(flow));
+            }
+            Ok(None) => {}
+            Err(err) => {
+                self.record_routed_error(&err, out)?;
+                return Ok(Some(Flow::Refused));
+            }
+        }
+        // Plain rewritten SERIAL/nextval INSERT without global UNIQUE or RETURNING:
+        // execute on the single owning shard (split) or locally (unsplit).
+        if live.ranges.tables.is_empty() && self.is_home_local_leader() {
+            let mut local_out = Vec::new();
+            let flow = self.exec_local_pg_sql(effective_sql, &mut local_out)?;
+            let until = self.effective_deadline();
+            let _ = drive_executor_flow(self, flow, &mut local_out, until)?;
+            if let Some(err) = extract_wire_error(&local_out) {
+                self.record_routed_error(&err, out)?;
+                return Ok(Some(Flow::Refused));
+            }
+            out.extend_from_slice(&local_out);
+            self.pipelining = true;
+            return Ok(Some(Flow::Done));
+        }
+        let (tree, stmts) = match gram::parse(effective_sql.as_bytes()) {
+            Ok(p) => p,
+            Err(e) => {
+                self.record_routed_error(&unparsed(e), out)?;
+                return Ok(Some(Flow::Refused));
+            }
+        };
+        let Some(&raw_id) = stmts.first() else {
+            return Ok(None);
+        };
+        let query = {
+            let session = self.analysis(Some(now));
+            match analyze(&tree, raw_id, &session, &[]) {
+                Ok(q) => q,
+                Err(e) => {
+                    self.record_routed_error(&refusal(e, effective_sql), out)?;
+                    return Ok(Some(Flow::Refused));
+                }
+            }
+        };
+        let plan = StatementKeyExtractor::extract(&query, &self.catalog);
+        let decision = route_statement_with_inputs(
+            &live.ranges,
+            &live.local_holders,
+            home,
+            &plan,
+            &RouteInputs {
+                txn_group: self.group_txn.group(),
+                params: &[],
+                array_params: &[],
+                tz: &self.time_zone,
+            },
+        );
+        let target_group = match decision {
+            RouteDecision::Home(g) | RouteDecision::SingleGroup { group: g, .. } => g,
+            _ => return Ok(None),
+        };
+        let fences = query
+            .tables
+            .first()
+            .map(|t| Self::fences_for_table_on_group(live, t.oid, target_group))
+            .unwrap_or_default();
+        let outcome = self.dispatch_single_group_stmt(
+            SingleGroupCall {
+                group: target_group,
+                home,
+                live,
+                fences,
+                local_write: true,
+                stmt: RemoteStmt::Simple {
+                    sql: effective_sql.to_owned(),
+                },
+                origin: RemoteRpcOrigin::ExtendedExecute,
+                retry_sql: None,
+                schema_retries: 0,
+                range_retries: 0,
+            },
+            out,
+        )?;
+        let flow = match outcome {
+            RoutedStepOutcome::Done(f) => f,
+            RoutedStepOutcome::RetrySchema { .. } | RoutedStepOutcome::RetryRange { .. } => {
+                Flow::Refused
+            }
+        };
+        self.pipelining = true;
+        Ok(Some(flow))
+    }
+
     fn eval_single_insert_row_text(
         &self,
         single_sql: &str,
@@ -25417,6 +26226,7 @@ impl Executor {
         let analyzed = analyze(&tree, raw_id, &session, &[]).map_err(|e| refusal(e, single_sql))?;
         let table_cols = self.catalog.columns(table_oid);
         let mut full_row: Vec<Option<String>> = vec![None; table_cols.len()];
+        let mut explicit_cols: BTreeSet<usize> = BTreeSet::new();
         for target in &analyzed.targets {
             let Some(col_idx) = target.attnum.checked_sub(1) else {
                 continue;
@@ -25424,6 +26234,7 @@ impl Executor {
             let Some(col) = table_cols.get(col_idx) else {
                 continue;
             };
+            explicit_cols.insert(col_idx);
             let val_opt =
                 amphora_pg_analysis::func::eval(&analyzed.exprs, target.expr, &session, &[])
                     .map_err(|e| refusal(e, single_sql))?;
@@ -25432,6 +26243,33 @@ impl Executor {
                     .map_err(|e| refusal(e, single_sql))?;
                 if let Some(slot) = full_row.get_mut(col_idx) {
                     *slot = Some(text);
+                }
+            }
+        }
+        // Populate omitted columns that carry ordinary SQL DEFAULT expressions (`W49-5c` B7).
+        if explicit_cols.len() < table_cols.len()
+            && let Some((_, table_name)) = self.catalog.name(table_oid)
+        {
+            let defaults = self.table_column_default_exprs(&table_name)?;
+            if !defaults.is_empty() {
+                for (col_idx, col) in table_cols.iter().enumerate() {
+                    if explicit_cols.contains(&col_idx) {
+                        continue;
+                    }
+                    if let Some((_, default_sql)) = defaults
+                        .iter()
+                        .find(|(n, _)| n.eq_ignore_ascii_case(&col.name))
+                        && let Some(text) = self.eval_table_column_default_text(
+                            &table_name,
+                            &col.name,
+                            col.type_oid,
+                            default_sql,
+                            now,
+                        )?
+                        && let Some(slot) = full_row.get_mut(col_idx)
+                    {
+                        *slot = Some(text);
+                    }
                 }
             }
         }
@@ -25532,12 +26370,13 @@ impl Executor {
             if args.own {
                 let mut commit_scratch = Vec::new();
                 let flow = self.commit_active_multi_or_single(&mut commit_scratch)?;
+                let _ = drive_executor_flow(self, flow, &mut commit_scratch, until)?;
                 if let Some(err) = extract_wire_error(&commit_scratch) {
                     if err.code == SqlState::new("40001") && Instant::now() < until {
                         continue;
                     }
                     wire::error_response(out, &err)?;
-                    return Ok(flow);
+                    return Ok(Flow::Done);
                 }
             }
             break;
@@ -25548,6 +26387,10 @@ impl Executor {
 
     /// Collects all rows for `COPY ... TO STDOUT` across either the local home group (unsplit)
     /// or all active range groups + local holders (split) (`W49-5b`).
+    ///
+    /// For `COPY (<query>) TO STDOUT` (`table_oid == None`) on a split database, routes through
+    /// the distributed gather planner (`gather.rs`) so aggregates, `GROUP BY`, `ORDER BY`,
+    /// `LIMIT`, and cross-shard joins produce exact global results (`W49-5c` B12).
     pub(super) fn collect_rows_for_copy_out(
         &mut self,
         select_sql: &str,
@@ -25558,6 +26401,59 @@ impl Executor {
         };
         let live = target.live_ranges();
         let home = target.home_group();
+        if table_oid.is_none() && (!live.ranges.is_empty() || !live.local_holders.is_empty()) {
+            let (tree, stmts) = gram::parse(select_sql.as_bytes()).map_err(unparsed)?;
+            let Some(&raw_id) = stmts.first() else {
+                return Ok((Vec::new(), Vec::new()));
+            };
+            if let Ok(Node::RawStmt {
+                stmt: Some(stmt_node),
+                ..
+            }) = tree.get(raw_id)
+                && matches!(tree.get(*stmt_node), Ok(Node::SelectStmt(_)))
+            {
+                let mut wire_buf = Vec::new();
+                let outcome = self.dispatch_multi_group_select(
+                    MultiGroupSelectCall {
+                        tree: &tree,
+                        stmt_node: *stmt_node,
+                        routed_groups: None,
+                        home,
+                        live: &live,
+                        params: &[],
+                        param_oids: &[],
+                        requested_types: &[],
+                        raw_bind_bytes: None,
+                        include_row_description: true,
+                        portal_name: None,
+                        max_rows: 0,
+                        origin: RemoteRpcOrigin::Simple,
+                        retry_sql: None,
+                        schema_retries: 0,
+                        range_retries: 0,
+                    },
+                    &mut wire_buf,
+                )?;
+                let flow = match outcome {
+                    RoutedStepOutcome::Done(f) => f,
+                    RoutedStepOutcome::RetrySchema { .. }
+                    | RoutedStepOutcome::RetryRange { .. } => {
+                        return Err(PgError::error(
+                            SqlState::new("40001"),
+                            "COPY query retry required after schema or range change",
+                        ));
+                    }
+                };
+                let until = self.effective_deadline();
+                let _ = drive_executor_flow(self, flow, &mut wire_buf, until)?;
+                if let Some(err) = extract_wire_error(&wire_buf) {
+                    return Err(err);
+                }
+                let dec = decode_wire_select_result(&wire_buf)?;
+                let cols = dec.columns.into_iter().map(|c| c.name).collect();
+                return Ok((cols, dec.rows));
+            }
+        }
         let mut groups: BTreeSet<GroupId> = BTreeSet::new();
         if let Some(oid) = table_oid {
             if let Some(tr) = live.ranges.tables.get(&oid) {
@@ -25721,6 +26617,7 @@ struct UniqueInsertArgs<'a> {
     live: &'a LiveRanges,
     home: GroupId,
     unique_indexes: &'a [GlobalUniqueIndexSpec],
+    include_row_description: bool,
 }
 
 struct UniqueMutateArgs<'a> {
@@ -25919,6 +26816,70 @@ fn resolve_returning_projection(
                 format: 0,
             },
         ));
+    }
+    Ok(out)
+}
+
+/// True only when `sql` contains a top-level `RETURNING` SQL keyword outside string literals
+/// and quoted identifiers (`W49-5c` S4). Uses a zero-alloc ASCII pre-filter before lexing.
+fn has_top_level_returning_kw(sql: &str) -> bool {
+    has_ascii_substr_ci(sql, "returning") && split_top_level_returning(sql).is_some()
+}
+
+/// Replaces `$1..$N` parameter tokens outside string literals and quoted identifiers with exact
+/// PostgreSQL SQL literals so Extended-protocol DML shares sequence & global-UNIQUE execution
+/// cleanly with Simple protocol (`W49-5c` B8).
+fn materialize_bound_params_sql(
+    sql: &str,
+    params: &[Option<PgValue>],
+    param_oids: &[u32],
+    session: &amphora_pg_analysis::Session<'_>,
+) -> Result<String, PgError> {
+    let mut lex = PgLexer::new(sql.as_bytes());
+    let mut out = String::with_capacity(sql.len());
+    let mut last = 0usize;
+    while let Some(tok) = lex.next_token().map_err(|e| unparsed(e.into()))? {
+        if let PgLexValue::Int(n) = tok.value
+            && sql.as_bytes().get(tok.offset) == Some(&b'$')
+        {
+            let idx = usize::try_from(n).ok().and_then(|v| v.checked_sub(1));
+            let Some(i) = idx else {
+                return Err(PgError::error(
+                    SqlState::new("08P01"),
+                    format!("invalid parameter index ${n}"),
+                ));
+            };
+            let Some(param_opt) = params.get(i) else {
+                return Err(PgError::error(
+                    SqlState::new("08P01"),
+                    format!(
+                        "bind message supplies {} parameters, but statement requires ${n}",
+                        params.len()
+                    ),
+                ));
+            };
+            let oid = param_oids
+                .get(i)
+                .copied()
+                .unwrap_or(amphora_pg_catalog::data::type_oid::TEXT);
+            let lit = match param_opt {
+                None => "NULL".to_owned(),
+                Some(v) => {
+                    let rendered = amphora_pg_analysis::func::output(oid, v, session)
+                        .map_err(|e| refusal(e, sql))?;
+                    pg_text_to_sql_literal(oid, &rendered)
+                }
+            };
+            if let Some(prefix) = sql.get(last..tok.offset) {
+                out.push_str(prefix);
+            }
+            out.push_str(&lit);
+            let digits = n.to_string().len();
+            last = tok.offset.saturating_add(1).saturating_add(digits);
+        }
+    }
+    if let Some(tail) = sql.get(last..) {
+        out.push_str(tail);
     }
     Ok(out)
 }

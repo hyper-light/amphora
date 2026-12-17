@@ -2422,8 +2422,26 @@ impl Executor {
                 omitted_seq_defaults.push((col_idx, def.clone()));
             }
         }
-        // Also defer NOT NULL checks for omitted columns that have SQL defaults in `pg_attribute`.
+        // Also defer NOT NULL checks for omitted columns that have SQL defaults in `pg_attribute`,
+        // and capture ordinary (non-sequence) column DEFAULT expressions so split COPY evaluates
+        // them BEFORE computing global UNIQUE secondary index keys (`W49-5c` B12).
         let _ = self.allow_omitted_defaults(&mut spec);
+        let schema_defaults = self.table_column_default_exprs(&table_name)?;
+        let mut omitted_plain_defaults: Vec<(usize, String, String, u32)> = Vec::new();
+        for (col_idx, col) in spec.columns.iter().enumerate() {
+            if spec.fields.contains(&col_idx)
+                || omitted_seq_defaults.iter().any(|(i, _)| *i == col_idx)
+            {
+                continue;
+            }
+            if let Some(default_sql) = schema_defaults
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(&col.name))
+                .map(|(_, expr)| expr.clone())
+            {
+                omitted_plain_defaults.push((col_idx, col.name.clone(), default_sql, col.type_oid));
+            }
+        }
 
         let table_ranges = live.ranges.tables.get(&table_oid).cloned();
         let pk_attnums = self.catalog_primary_key_attnums(table_oid);
@@ -2436,8 +2454,12 @@ impl Executor {
             }
         }
         let unique_indexes = self.resolve_table_global_unique_indexes(table_oid, &table_name);
-        let mut all_target_col_names =
-            Vec::with_capacity(spec.fields.len().saturating_add(omitted_seq_defaults.len()));
+        let mut all_target_col_names = Vec::with_capacity(
+            spec.fields
+                .len()
+                .saturating_add(omitted_seq_defaults.len())
+                .saturating_add(omitted_plain_defaults.len()),
+        );
         for &at in &spec.fields {
             if let Some(col) = spec.columns.get(at) {
                 all_target_col_names.push(col.name.clone());
@@ -2445,6 +2467,9 @@ impl Executor {
         }
         for (_, def) in &omitted_seq_defaults {
             all_target_col_names.push(def.column_name.clone());
+        }
+        for (_, col_name, _, _) in &omitted_plain_defaults {
+            all_target_col_names.push(col_name.clone());
         }
 
         let format_code: u8 = match spec.format {
@@ -2472,6 +2497,7 @@ impl Executor {
             pk_indices,
             unique_indexes,
             omitted_seq_defaults,
+            omitted_plain_defaults,
             all_target_col_names,
             rows_by_group: BTreeMap::new(),
             unique_ops_by_group: BTreeMap::new(),
@@ -2494,10 +2520,22 @@ impl Executor {
         let ended: Result<Option<Flow>, PgError> = match message {
             Copy::Data(data) => {
                 if !copy.eof_seen {
-                    let charge = self.lease_charge(data.len())?;
+                    let charge = match self.lease_charge(data.len()) {
+                        Ok(c) => c,
+                        Err(err) => {
+                            for c in copy.held.drain(..) {
+                                self.refund_charge(c);
+                            }
+                            self.record_routed_error_pub(&err, out)?;
+                            return Ok(Flow::Done);
+                        }
+                    };
                     copy.held.push(charge);
                     copy.reader.push(data);
                     if let Err(err) = self.split_copy_drain(&mut copy, false) {
+                        for c in copy.held.drain(..) {
+                            self.refund_charge(c);
+                        }
                         Err(err)
                     } else {
                         self.split_copying = Some(copy);
@@ -2509,6 +2547,9 @@ impl Executor {
                 }
             }
             Copy::Fail(reason) => {
+                for c in copy.held.drain(..) {
+                    self.refund_charge(c);
+                }
                 let line = copy.reader.number().saturating_add(1);
                 let ctx = copy.spec.at_line(line);
                 Err(PgError::error(
@@ -2520,6 +2561,9 @@ impl Executor {
             Copy::Done => {
                 if !copy.eof_seen {
                     if let Err(err) = self.split_copy_drain(&mut copy, true) {
+                        for c in copy.held.drain(..) {
+                            self.refund_charge(c);
+                        }
                         Err(err)
                     } else {
                         self.finish_split_copy(*copy, out).map(Some)
@@ -2579,11 +2623,13 @@ impl Executor {
         let mut tuple_literals: Vec<String> = Vec::with_capacity(copy.all_target_col_names.len());
         {
             let session = self.analysis(Some(self.began));
-            for (field_pos, &col_idx) in copy.spec.fields.iter().enumerate() {
+            for &col_idx in &copy.spec.fields {
                 let col = copy.spec.columns.get(col_idx).ok_or_else(|| {
                     PgError::error(SqlState::INTERNAL_ERROR, "COPY column out of bounds")
                 })?;
-                let val_opt = values.get(field_pos).and_then(Option::as_ref);
+                // `Event::Row.values` is indexed by table column index (`col_idx`), NOT COPY
+                // field position (`W49-5c` B3).
+                let val_opt = values.get(col_idx).and_then(Option::as_ref);
                 match val_opt {
                     None => {
                         tuple_literals.push("NULL".to_owned());
@@ -2607,6 +2653,33 @@ impl Executor {
                 *slot = Some(text.clone());
             }
             tuple_literals.push(text);
+        }
+        // Evaluate omitted ordinary SQL DEFAULTs BEFORE routing and global UNIQUE claims (`W49-5c` B12).
+        if !copy.omitted_plain_defaults.is_empty() {
+            let now = if self.block == Block::None {
+                (self.clock)()
+            } else {
+                self.began
+            };
+            for &(col_idx, ref col_name, ref default_sql, type_oid) in &copy.omitted_plain_defaults
+            {
+                let rendered = self.eval_table_column_default_text(
+                    &copy.spec.relname,
+                    col_name,
+                    type_oid,
+                    default_sql,
+                    now,
+                )?;
+                match rendered {
+                    None => tuple_literals.push("NULL".to_owned()),
+                    Some(text) => {
+                        if let Some(slot) = full_row_text.get_mut(col_idx) {
+                            *slot = Some(text.clone());
+                        }
+                        tuple_literals.push(pg_text_to_sql_literal(type_oid, &text));
+                    }
+                }
+            }
         }
 
         // Compute owning range group and canonical PK bytes.
@@ -2771,10 +2844,8 @@ impl Executor {
             held,
             ..
         } = copy;
-        for c in held {
-            self.refund_charge(c);
-        }
-        self.exec_split_copy_commit(
+        // Hold memory charges until the split COPY commit settles (`W49-5c` S6, `CLAUDE.md §2`).
+        let res = self.exec_split_copy_commit(
             SplitCopyCommitArgs {
                 table_oid: spec.relation,
                 table_name: spec.relname,
@@ -2790,7 +2861,11 @@ impl Executor {
                 own,
             },
             out,
-        )
+        );
+        for c in held {
+            self.refund_charge(c);
+        }
+        res
     }
 
     /// Executes `COPY <table> [(cols)] TO STDOUT [WITH (...)]` on unsplit or split tables
@@ -2928,6 +3003,7 @@ pub(super) struct SplitCopyIn {
     pk_indices: Vec<(usize, u32)>,
     unique_indexes: Vec<GlobalUniqueIndexSpec>,
     omitted_seq_defaults: Vec<(usize, TableSeqDefault)>,
+    omitted_plain_defaults: Vec<(usize, String, String, u32)>,
     all_target_col_names: Vec<String>,
     rows_by_group: BTreeMap<GroupId, Vec<(u64, String)>>,
     unique_ops_by_group: BTreeMap<GroupId, Vec<(u64, UniqueKeyOp)>>,
