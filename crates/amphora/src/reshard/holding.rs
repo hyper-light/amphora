@@ -8,7 +8,7 @@
 //! grow, so one number, the last operation that ended here, tells a stale action from a live one.
 
 use super::{OpId, Pos, Refused, Seq, Span};
-use crate::meta::{RangeDescriptor, RouteRefusal};
+use crate::meta::{RangeDescriptor, RangeEpoch, RouteRefusal};
 
 /// Why a group doesn't answer a position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,8 +63,15 @@ pub struct Holding {
     owned: Option<Span>,
     fenced: Option<Fence>,
     incoming: Option<Incoming>,
-    /// The last operation that ended here: anything from it or before is stale.
+    /// The last operation that ended here (including abandoned ones): anything from it or before
+    /// is stale.
     ended: OpId,
+    /// Committed span version (`OpId` of the last `activate`/`release` that mutated `owned`).
+    #[serde(default)]
+    version: u64,
+    /// Replica-configuration version for the current span (reset to `0` on span flip).
+    #[serde(default)]
+    conf_version: u64,
 }
 
 /// Whether a change at `entry` in the old group's log is replayed over a row stamped `stored`
@@ -85,6 +92,41 @@ impl Holding {
             owned,
             ..Self::default()
         }
+    }
+
+    /// A group holding `owned` at explicit [`RangeEpoch`].
+    #[must_use]
+    pub fn owning_at(owned: Option<Span>, epoch: RangeEpoch) -> Self {
+        Self {
+            owned,
+            version: epoch.version,
+            conf_version: epoch.conf_version,
+            ended: OpId(epoch.version),
+            ..Self::default()
+        }
+    }
+
+    /// Current committed `(version, conf_version)` of this holding's owned span.
+    #[must_use]
+    pub fn epoch(&self) -> RangeEpoch {
+        RangeEpoch {
+            version: self.version,
+            conf_version: self.conf_version,
+        }
+    }
+
+    /// Advances this holding's replica configuration version on the current span (`AC-T1.14.3`).
+    pub fn set_conf_version(&mut self, conf_version: u64) -> Result<(), Refused> {
+        if self.fenced.is_some() || self.incoming.is_some() {
+            return Err(Refused::Invalid("the group is in a cutover"));
+        }
+        if conf_version < self.conf_version {
+            return Err(Refused::Invalid(
+                "replica configuration version cannot move backwards",
+            ));
+        }
+        self.conf_version = conf_version;
+        Ok(())
     }
 
     #[must_use]
@@ -116,11 +158,13 @@ impl Holding {
     }
 
     /// Whether a request for `pos`, routed by `seen` (the descriptor a gateway cached for it), is
-    /// taken here (docs/design/DISTRIBUTED.md, item 14.2). A position fenced or still being taken
-    /// in is held for the cutover. One this group doesn't hold, or a descriptor whose span is none
-    /// of this holding's views of itself, is a stale route: the span held, the span left once the
-    /// fenced part goes, or the span held joined with the one taken in. Each view is the
-    /// directory's at some moment of a cutover, and in each this group alone answers `pos`.
+    /// taken here (`docs/design/DISTRIBUTED.md`, item 14.2; `AC-T1.14.3`). A position fenced or
+    /// still being taken in is held for the cutover. Otherwise `seen` must match BOTH span AND
+    /// full [`RangeEpoch`] (`version`, `conf_version`) of one of this holding's legal cutover
+    /// views:
+    /// - current `owned` at `(self.version, self.conf_version)`
+    /// - post-flip `left` (while fenced by `f.op`) at `(f.op.0, 0)`
+    /// - post-flip `joined` (while taking in `i.op`) at `(i.op.0, 0)`
     pub fn admit(&self, pos: Pos, seen: &RangeDescriptor) -> Result<(), RouteRefusal> {
         let holding = RouteRefusal::RangeHolding {
             range_id: seen.range_id,
@@ -132,20 +176,46 @@ impl Holding {
             Err(Away::Fenced(_)) => return Err(holding),
             Err(Away::Elsewhere) => {}
             Ok(()) => {
-                let owned = self.owned;
-                let left = self
-                    .fenced
-                    .and_then(|f| owned?.without(&f.span).ok().flatten());
-                let joined = self.incoming.and_then(|i| owned?.join(&i.span));
-                if [owned, left, joined].contains(&Some(seen.span)) {
+                let current_epoch = RangeEpoch {
+                    version: self.version,
+                    conf_version: self.conf_version,
+                };
+                if self.owned == Some(seen.span) && seen.epoch == current_epoch {
+                    return Ok(());
+                }
+                if let Some(f) = self.fenced
+                    && let Some(owned) = self.owned
+                    && let Ok(Some(left)) = owned.without(&f.span)
+                    && seen.span == left
+                    && seen.epoch
+                        == (RangeEpoch {
+                            version: f.op.0,
+                            conf_version: 0,
+                        })
+                {
+                    return Ok(());
+                }
+                if let Some(i) = self.incoming
+                    && let Some(owned) = self.owned
+                    && let Some(joined) = owned.join(&i.span)
+                    && seen.span == joined
+                    && seen.epoch
+                        == (RangeEpoch {
+                            version: i.op.0,
+                            conf_version: 0,
+                        })
+                {
                     return Ok(());
                 }
             }
         }
-        Err(RouteRefusal::StaleRange {
-            expected: self.ended.0,
-            got: seen.epoch.version,
-        })
+        let (expected, got) =
+            if seen.epoch.version == self.version && seen.epoch.conf_version != self.conf_version {
+                (self.conf_version, seen.epoch.conf_version)
+            } else {
+                (self.version, seen.epoch.version)
+            };
+        Err(RouteRefusal::StaleRange { expected, got })
     }
 
     /// Whether a row at `pos` is no longer this group's: neither held nor being taken in. Only
@@ -282,6 +352,8 @@ impl Holding {
         self.owned = Some(owned);
         self.incoming = None;
         self.ended = self.ended.max(op);
+        self.version = self.version.max(op.0);
+        self.conf_version = 0;
         Ok(())
     }
 
@@ -301,6 +373,8 @@ impl Holding {
         self.owned = owned.without(&f.span)?;
         self.fenced = None;
         self.ended = self.ended.max(op);
+        self.version = self.version.max(op.0);
+        self.conf_version = 0;
         Ok(())
     }
 
@@ -388,5 +462,74 @@ mod tests {
         assert!(replays(Some(4), 5));
         assert!(!replays(Some(5), 5));
         assert!(!replays(Some(6), 5));
+    }
+
+    /// AC-T1.14.3 / B6: `Holding::admit` validates FULL `(span, epoch.version, epoch.conf_version)`
+    /// rather than span-only fast accept: split-then-merge returning the original span rejects a
+    /// stale `(span, version=0)` descriptor with `StaleRange`.
+    #[test]
+    fn w49_2_holding_admit_rejects_stale_version_on_identical_span_after_split_and_merge() {
+        use crate::meta::{MAX_REPLICAS, RangeEpoch, RangeId};
+
+        let mut h = Holding::owning(Some(span(0, 99)));
+        let stale = RangeDescriptor {
+            range_id: RangeId(1),
+            span: span(0, 99),
+            epoch: RangeEpoch {
+                version: 0,
+                conf_version: 0,
+            },
+            replicas: [None; MAX_REPLICAS],
+        };
+        assert_eq!(h.admit(10, &stale), Ok(()));
+
+        // Split [50..=99] away at op 2, then merge [50..=99] back at op 3 -> span is [0..=99] again
+        // at version 3!
+        h.fence(OpId(2), span(50, 99), 1).unwrap();
+        h.release(OpId(2)).unwrap();
+        h.receive(OpId(3), span(50, 99)).unwrap();
+        h.copied(OpId(3), Some(99), true, 2).unwrap();
+        h.activate(OpId(3)).unwrap();
+        assert_eq!(h.owned(), Some(span(0, 99)));
+
+        assert_eq!(
+            h.admit(10, &stale),
+            Err(RouteRefusal::StaleRange {
+                expected: 3,
+                got: 0,
+            })
+        );
+
+        let current = RangeDescriptor {
+            epoch: RangeEpoch {
+                version: 3,
+                conf_version: 0,
+            },
+            ..stale
+        };
+        assert_eq!(h.admit(10, &current), Ok(()));
+
+        // Same-span `conf_version` bump refuses `(3, 0)` and admits `(3, 1)`.
+        h.set_conf_version(1).unwrap();
+        assert_eq!(
+            h.admit(10, &current),
+            Err(RouteRefusal::StaleRange {
+                expected: 1,
+                got: 0,
+            })
+        );
+        let moved = RangeDescriptor {
+            epoch: RangeEpoch {
+                version: 3,
+                conf_version: 1,
+            },
+            ..current
+        };
+        assert_eq!(h.admit(10, &moved), Ok(()));
+
+        // Abandoned op updates `ended` without mutating `version`/`conf_version`.
+        h.fence(OpId(4), span(50, 99), 3).unwrap();
+        h.unfence(OpId(4)).unwrap();
+        assert_eq!(h.admit(10, &moved), Ok(()));
     }
 }

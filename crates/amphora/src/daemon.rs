@@ -91,6 +91,7 @@ use crate::postgres::listener::{
     PgTransport, StoredRoles, log_ended, open_pg_executor, pg_seed, serve_pg_session,
     session_bytes,
 };
+use crate::postgres::remote::RemotePgHub;
 use crate::postgres::runtime::{
     PgRuntime, ReplicatedPgOpen, check_versioned_dir_accessible, resolve_standalone_pg_path,
     validate_replicated_storage,
@@ -108,15 +109,15 @@ use crate::postgres::wire::{self, PgError};
 use crate::replication::ReplicaHandle;
 #[cfg(feature = "cli")]
 use crate::replication::bootstrap::is_replica_unleased;
-use crate::reshard::GroupId;
+use crate::reshard::{GroupId, NodeId};
 #[cfg(feature = "cli")]
 use crate::serve;
 use crate::serve::{
     ALPN as SERVE_ALPN, CLIENT, CONTROL, Keys, LINE_MAX, MUX_CONTROL, MUX_FRAME_HEADER_BYTES,
-    MUX_GROUP_ID_BYTES, MUX_RECORDS, MUX_SNAPSHOT, Member, MuxHubPolicy, MuxPeerHub, NONCE,
-    PG_CONTROL, PG_RECORDS, PreparedSql, RECORDS, SECRET_MIN, SQL, SQL_VERSION, SQL_VERSION_MIN,
-    SQL_VERSION_SERIALIZATION, STATE_GROUP_ID, SqlAnswer, SqlPipe, SqlRequest, TAG, Table,
-    TlsFiles,
+    MUX_GROUP_ID_BYTES, MUX_PG_REMOTE, MUX_RECORDS, MUX_SNAPSHOT, Member, MuxHubPolicy, MuxPeerHub,
+    NONCE, PG_CONTROL, PG_RECORDS, PreparedSql, RECORDS, SECRET_MIN, SQL, SQL_VERSION,
+    SQL_VERSION_MIN, SQL_VERSION_SERIALIZATION, STATE_GROUP_ID, SqlAnswer, SqlPipe, SqlRequest,
+    TAG, Table, TlsFiles,
 };
 use crate::sqlite_wire::server::{run_native_q_loop, spawn_local_listener};
 use crate::sqlite_wire::{FrameWriter, Op, ROWS_MAX, Session, SqliteVersionedDb};
@@ -1808,6 +1809,7 @@ pub(crate) struct DaemonContext {
     peer_link_seq: AtomicU64,
     peer_links: std::sync::Mutex<BTreeMap<(u64, u8), u64>>,
     peer_hub: OnceLock<Arc<MuxPeerHub>>,
+    remote_pg_hub: OnceLock<Arc<RemotePgHub>>,
     session_handoff: Option<Arc<SessionHandoff>>,
     secret_refusals: crate::serve::SecretRefusals,
     pub(crate) deadline: Duration,
@@ -1833,6 +1835,10 @@ impl DaemonContext {
 
     fn pg_databases(&self) -> Option<&Arc<PgDatabases>> {
         self.hosted.get()?.pg_databases.as_ref()
+    }
+
+    fn remote_pg_hub(&self) -> Option<&Arc<RemotePgHub>> {
+        self.remote_pg_hub.get()
     }
 
     fn state_replica(&self) -> Option<ReplicaHandle> {
@@ -3040,6 +3046,98 @@ async fn run_mux_peer_loop(
     res
 }
 
+/// Multiplexed inbound remote PG execution frame loop (`MUX_PG_REMOTE`, `W49-2`).
+///
+/// Decodes `[len: u32][group_id: u64][payload]` frames from one authenticated peer link and
+/// dispatches each frame non-blockingly into [`RemotePgHub::on_inbound_frame`]. When the latest
+/// link for `from` closes, [`RemotePgHub::on_peer_disconnected`] fails any in-flight outbound
+/// RPCs waiting on `from` so gateways never hang on peer crashes.
+async fn run_mux_pg_remote_loop(
+    stream: &mut AsyncStream,
+    ctx: &Arc<DaemonContext>,
+) -> anyhow::Result<()> {
+    let mut from_buf = [0u8; 8];
+    if !stream.read_exact(&mut from_buf).await? {
+        return Ok(());
+    }
+    let from = u64::from_le_bytes(from_buf);
+    ensure!(
+        from != ctx.node_id && ctx.peer_ids.contains(&from),
+        "remote PG frames from {from}, not a configured peer"
+    );
+    let Some(remote_hub) = ctx.remote_pg_hub().cloned() else {
+        return Ok(());
+    };
+    let conn_id = ctx.peer_link_seq.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut links) = ctx.peer_links.lock() {
+        links.insert((from, MUX_PG_REMOTE), conn_id);
+    }
+    struct RemotePgLinkGuard<'a> {
+        ctx: &'a DaemonContext,
+        remote_hub: Arc<RemotePgHub>,
+        from: u64,
+        conn_id: u64,
+    }
+    impl Drop for RemotePgLinkGuard<'_> {
+        fn drop(&mut self) {
+            let is_latest = self.ctx.peer_links.lock().ok().is_some_and(|mut links| {
+                if links.get(&(self.from, MUX_PG_REMOTE)) == Some(&self.conn_id) {
+                    links.remove(&(self.from, MUX_PG_REMOTE));
+                    true
+                } else {
+                    false
+                }
+            });
+            if is_latest {
+                self.remote_hub.on_peer_disconnected(self.from);
+            }
+        }
+    }
+    let _link_guard = RemotePgLinkGuard {
+        ctx,
+        remote_hub: Arc::clone(&remote_hub),
+        from,
+        conn_id,
+    };
+    let mut reader = MuxStreamReader::new(stream);
+    let max_frame = remote_hub.max_frame_bytes();
+    let res: anyhow::Result<()> = loop {
+        let hdr = match reader.read_header().await {
+            Ok(Some(hdr)) => hdr,
+            Ok(None) => break Ok(()),
+            Err(err) => break Err(err),
+        };
+        let payload_len = usize::try_from(u32::from_be_bytes([
+            hdr.first().copied().unwrap_or(0),
+            hdr.get(1).copied().unwrap_or(0),
+            hdr.get(2).copied().unwrap_or(0),
+            hdr.get(3).copied().unwrap_or(0),
+        ]))?;
+        let body_len = payload_len.checked_sub(MUX_GROUP_ID_BYTES).ok_or_else(|| {
+            anyhow!("remote PG mux frame length {payload_len} below group header")
+        })?;
+        let group_id = GroupId(u64::from_be_bytes([
+            hdr.get(4).copied().unwrap_or(0),
+            hdr.get(5).copied().unwrap_or(0),
+            hdr.get(6).copied().unwrap_or(0),
+            hdr.get(7).copied().unwrap_or(0),
+            hdr.get(8).copied().unwrap_or(0),
+            hdr.get(9).copied().unwrap_or(0),
+            hdr.get(10).copied().unwrap_or(0),
+            hdr.get(11).copied().unwrap_or(0),
+        ]));
+        if body_len > max_frame {
+            break Err(anyhow!(
+                "remote PG mux frame length {body_len} past limit {max_frame}"
+            ));
+        }
+        let bytes = reader.read_payload(body_len).await?;
+        remote_hub.on_inbound_frame(from, group_id, &bytes);
+    };
+    drop(_link_guard);
+    res
+}
+
 async fn run_peer_records_loop(
     stream: &mut AsyncStream,
     ctx: &Arc<DaemonContext>,
@@ -3169,6 +3267,9 @@ async fn handle_native_connection(tcp: TcpStream, ctx: Arc<DaemonContext>) {
     match kind {
         [MUX_RECORDS] | [MUX_CONTROL] | [MUX_SNAPSHOT] => {
             let _ = run_mux_peer_loop(&mut stream, &ctx, kind[0]).await;
+        }
+        [MUX_PG_REMOTE] => {
+            let _ = run_mux_pg_remote_loop(&mut stream, &ctx).await;
         }
         [RECORDS] | [CONTROL] => {
             if let Some(replica) = ctx.state_replica() {
@@ -4206,6 +4307,7 @@ impl<S> Daemon<S> {
             peer_link_seq: AtomicU64::new(1),
             peer_links: std::sync::Mutex::new(BTreeMap::new()),
             peer_hub: OnceLock::new(),
+            remote_pg_hub: OnceLock::new(),
             session_handoff,
             secret_refusals: crate::serve::SecretRefusals::default(),
             deadline: spec.deadline,
@@ -4327,6 +4429,18 @@ impl<S> Daemon<S> {
                     .map_err(|e| anyhow!("attaching multiplexed peer sink for {db}: {e}"))?;
             }
             let _ = ctx.peer_hub.set(Arc::clone(&hub));
+            if let Some(pg_dbs) = ctx.pg_databases() {
+                let remote_hub = RemotePgHub::new(
+                    NodeId(node_id),
+                    ctx.deadline,
+                    session_limit,
+                    Arc::clone(&budget),
+                    Arc::downgrade(pg_dbs),
+                    Arc::clone(&hub),
+                );
+                pg_dbs.set_remote_hub(Arc::clone(&remote_hub));
+                let _ = ctx.remote_pg_hub.set(remote_hub);
+            }
             Some(hub)
         };
 
@@ -4594,6 +4708,12 @@ impl<S> Daemon<S> {
         self.ctx.pg_databases()
     }
 
+    /// Node-wide remote PostgreSQL execution hub (`None` on standalone or PG-disabled nodes).
+    #[must_use]
+    pub fn remote_pg_hub(&self) -> Option<&Arc<RemotePgHub>> {
+        self.ctx.remote_pg_hub()
+    }
+
     #[must_use]
     pub fn pg_shared_log_capacity(&self) -> Option<usize> {
         self.ctx.pg_databases()?.shared_log_capacity()
@@ -4705,6 +4825,9 @@ impl<S> Daemon<S> {
 
     fn teardown(&mut self) {
         self.ctx.lifecycle.begin_shutdown();
+        if let Some(remote_hub) = self.ctx.remote_pg_hub.get() {
+            remote_hub.shutdown();
+        }
         if let Some(mut host) = self.pg_host.take() {
             host.stop_and_join();
         }

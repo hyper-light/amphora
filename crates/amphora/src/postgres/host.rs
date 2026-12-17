@@ -28,8 +28,10 @@ use crate::postgres::databases::{PgDatabase, PgDatabases};
 use crate::postgres::execute::Database as PgExecDatabase;
 use crate::postgres::runtime::{PgRuntime, ReplicatedPgGroupOpen};
 use crate::postgres::wire::{PgError, SqlState};
-use crate::replication::Prepared as ReplicatedPrepared;
 use crate::replication::readsets::LogicalReadSet;
+use crate::replication::{
+    AppliedReadPoint, Prepared as ReplicatedPrepared, RangeFenceOp, ReplicaHandle,
+};
 use crate::reshard::{GroupId, NodeId};
 use crate::serve::MuxPeerHub;
 use hyper_durable::Point;
@@ -216,8 +218,28 @@ pub enum HostAction {
     TransferLeader { group: GroupId, target: NodeId },
 }
 
-/// Pure sans-IO reconciler (`R48 §4.2`, `CLAUDE.md §9`): same `(want, have)` always produces the
-/// exact same ordered list of [`HostAction`]s with zero I/O or hidden state.
+/// Resolves the desired Raft leader [`NodeId`] for `group` within `row`: `row.lead` for the
+/// database's home group, or the first matching [`crate::postgres::catalog::TableRanges::leader_of`]
+/// entry in `row.ranges`, falling back to `row.lead` for `local_holders` (`AC-T1.14.3`).
+#[must_use]
+pub fn desired_group_lead(row: &DatabaseRow, group: GroupId) -> NodeId {
+    if group == row.home {
+        return row.lead;
+    }
+    for table in row.ranges.tables.values() {
+        if let Some(lead) = table.leader_of(group) {
+            return lead;
+        }
+    }
+    row.lead
+}
+
+/// Pure sans-IO reconciler (`R48 §4.2`, `AC-T1.14.3`, `CLAUDE.md §9`): same `(want, have)` always
+/// produces the exact same ordered list of [`HostAction`]s with zero I/O or hidden state.
+///
+/// Reconciles ALL distinct non-control physical groups referenced by each database
+/// (`{row.home} ∪ row.ranges.all_groups() ∪ row.local_holders`) while staying 100% idle/unchanged
+/// when every database satisfies `is_home_only()`.
 ///
 /// Emits `Close` / `Remove` actions (for absent and confirmed/`FORCE`-dropping groups) BEFORE any
 /// `Open` actions so freed `SharedPgLog` group slots, file descriptors, and memory are reclaimed
@@ -230,11 +252,23 @@ pub fn reconcile(want: &PgCatalog, have: &BTreeMap<GroupId, Held>) -> Vec<HostAc
         if row.home != CONTROL_GROUP_ID {
             wanted.insert(row.home, row);
         }
+        if !row.is_home_only() {
+            for group in row.ranges.all_groups() {
+                if group != CONTROL_GROUP_ID && group != row.home {
+                    wanted.entry(group).or_insert(row);
+                }
+            }
+            for &group in &row.local_holders {
+                if group != CONTROL_GROUP_ID && group != row.home {
+                    wanted.entry(group).or_insert(row);
+                }
+            }
+        }
     }
 
     // Pass 1: any non-control group present locally on disk/WAL or open that is absent from `want`
-    // was dropped (including while this member was stopped); close and remove all local traces
-    // first so its shared WAL slot and descriptors are reclaimed before any `Open`.
+    // was dropped or retired (including while this member was stopped); close and remove all local
+    // traces first so its shared WAL slot and descriptors are reclaimed before any `Open`.
     for (&group, held) in have {
         if group == CONTROL_GROUP_ID || wanted.contains_key(&group) {
             continue;
@@ -256,38 +290,47 @@ pub fn reconcile(want: &PgCatalog, have: &BTreeMap<GroupId, Held>) -> Vec<HostAc
         let DatabaseState::Dropping { op, force: true } = row.state else {
             continue;
         };
+        let is_home = group == row.home;
         let held = have.get(&group);
         match held {
             Some(Held::Open { .. }) => {
                 actions.push(HostAction::Close(group));
                 actions.push(HostAction::Remove(group));
-                actions.push(HostAction::Report(Seen::DropRemoved {
-                    database: row.name.clone(),
-                    group,
-                    op,
-                }));
+                if is_home {
+                    actions.push(HostAction::Report(Seen::DropRemoved {
+                        database: row.name.clone(),
+                        group,
+                        op,
+                    }));
+                }
             }
             Some(Held::Failed { .. } | Held::Stale { .. }) => {
                 actions.push(HostAction::Remove(group));
-                actions.push(HostAction::Report(Seen::DropRemoved {
-                    database: row.name.clone(),
-                    group,
-                    op,
-                }));
+                if is_home {
+                    actions.push(HostAction::Report(Seen::DropRemoved {
+                        database: row.name.clone(),
+                        group,
+                        op,
+                    }));
+                }
             }
             Some(Held::Dropped { op: done }) if *done == op => {}
             None | Some(Held::Cleared { .. } | Held::Dropped { .. }) => {
-                actions.push(HostAction::Report(Seen::DropRemoved {
-                    database: row.name.clone(),
-                    group,
-                    op,
-                }));
+                if is_home {
+                    actions.push(HostAction::Report(Seen::DropRemoved {
+                        database: row.name.clone(),
+                        group,
+                        op,
+                    }));
+                }
             }
         }
     }
 
     // Pass 3: open/reconcile `Creating`, `Ready`, and non-`FORCE` `Dropping` groups.
     for (&group, row) in &wanted {
+        let is_home = group == row.home;
+        let target_lead = desired_group_lead(row, group);
         let held = have.get(&group);
         match row.state {
             DatabaseState::Creating { op } => match held {
@@ -323,27 +366,31 @@ pub fn reconcile(want: &PgCatalog, have: &BTreeMap<GroupId, Held>) -> Vec<HostAc
                     committed: true,
                     ..
                 }) => {
-                    let target = row.lead;
-                    if target == *node
-                        || !live_voters.contains(&target)
+                    if target_lead == *node
+                        || !live_voters.contains(&target_lead)
                         || *transfer
                             == (TransferGate::Exhausted {
                                 term: *term,
-                                target,
+                                target: target_lead,
                             })
                     {
-                        actions.push(HostAction::Report(Seen::Created {
-                            database: row.name.clone(),
-                            group,
-                            op,
-                        }));
+                        if is_home {
+                            actions.push(HostAction::Report(Seen::Created {
+                                database: row.name.clone(),
+                                group,
+                                op,
+                            }));
+                        }
                     } else if *transfer
                         != (TransferGate::Suppressed {
                             term: *term,
-                            target,
+                            target: target_lead,
                         })
                     {
-                        actions.push(HostAction::TransferLeader { group, target });
+                        actions.push(HostAction::TransferLeader {
+                            group,
+                            target: target_lead,
+                        });
                     }
                 }
                 Some(Held::Open { .. }) => {}
@@ -376,21 +423,23 @@ pub fn reconcile(want: &PgCatalog, have: &BTreeMap<GroupId, Held>) -> Vec<HostAc
                         },
                     ..
                 }) => {
-                    let target = row.lead;
-                    if target != *node
-                        && live_voters.contains(&target)
+                    if target_lead != *node
+                        && live_voters.contains(&target_lead)
                         && *transfer
                             != (TransferGate::Suppressed {
                                 term: *term,
-                                target,
+                                target: target_lead,
                             })
                         && *transfer
                             != (TransferGate::Exhausted {
                                 term: *term,
-                                target,
+                                target: target_lead,
                             })
                     {
-                        actions.push(HostAction::TransferLeader { group, target });
+                        actions.push(HostAction::TransferLeader {
+                            group,
+                            target: target_lead,
+                        });
                     }
                 }
                 Some(
@@ -404,20 +453,47 @@ pub fn reconcile(want: &PgCatalog, have: &BTreeMap<GroupId, Held>) -> Vec<HostAc
                     },
                 ) => {}
             },
-            DatabaseState::Dropping { op, force: false } => match held {
-                Some(Held::Open {
-                    sessions,
-                    reported_clear_op,
-                    ..
-                }) => {
-                    if *sessions > 0 {
-                        actions.push(HostAction::Report(Seen::DropInUse {
-                            database: row.name.clone(),
-                            group,
-                            op,
-                            sessions: *sessions,
-                        }));
-                    } else if *reported_clear_op != Some(op) {
+            DatabaseState::Dropping { op, force: false } => {
+                if !is_home {
+                    continue;
+                }
+                match held {
+                    Some(Held::Open {
+                        sessions,
+                        reported_clear_op,
+                        ..
+                    }) => {
+                        if *sessions > 0 {
+                            actions.push(HostAction::Report(Seen::DropInUse {
+                                database: row.name.clone(),
+                                group,
+                                op,
+                                sessions: *sessions,
+                            }));
+                        } else if *reported_clear_op != Some(op) {
+                            actions.push(HostAction::Report(Seen::DropClear {
+                                database: row.name.clone(),
+                                group,
+                                op,
+                            }));
+                        }
+                    }
+                    Some(
+                        Held::Failed {
+                            reported_clear_op, ..
+                        }
+                        | Held::Stale { reported_clear_op },
+                    ) => {
+                        if *reported_clear_op != Some(op) {
+                            actions.push(HostAction::Report(Seen::DropClear {
+                                database: row.name.clone(),
+                                group,
+                                op,
+                            }));
+                        }
+                    }
+                    Some(Held::Cleared { op: done }) if *done == op => {}
+                    None | Some(Held::Cleared { .. } | Held::Dropped { .. }) => {
                         actions.push(HostAction::Report(Seen::DropClear {
                             database: row.name.clone(),
                             group,
@@ -425,29 +501,7 @@ pub fn reconcile(want: &PgCatalog, have: &BTreeMap<GroupId, Held>) -> Vec<HostAc
                         }));
                     }
                 }
-                Some(
-                    Held::Failed {
-                        reported_clear_op, ..
-                    }
-                    | Held::Stale { reported_clear_op },
-                ) => {
-                    if *reported_clear_op != Some(op) {
-                        actions.push(HostAction::Report(Seen::DropClear {
-                            database: row.name.clone(),
-                            group,
-                            op,
-                        }));
-                    }
-                }
-                Some(Held::Cleared { op: done }) if *done == op => {}
-                None | Some(Held::Cleared { .. } | Held::Dropped { .. }) => {
-                    actions.push(HostAction::Report(Seen::DropClear {
-                        database: row.name.clone(),
-                        group,
-                        op,
-                    }));
-                }
-            },
+            }
             DatabaseState::Dropping { force: true, .. } => {}
         }
     }
@@ -810,6 +864,102 @@ where
                     "proposing control catalog update: {err}"
                 )));
             }
+        }
+    }
+}
+
+/// Durably commits a [`PgCatalog`] mutation through Group 1 (`__amphora_pg_databases`) and wakes
+/// [`GroupHost`] so every node reconciles immediately (`AC-T1.14.3`).
+pub fn commit_catalog_update<T, F>(
+    databases: &PgDatabases,
+    until: Instant,
+    f: F,
+) -> Result<(PgCatalog, T), PgError>
+where
+    F: Fn(&PgCatalog) -> Result<Option<(PgCatalog, T)>, CatalogError>,
+{
+    mutate_persisted_catalog(databases, until, |cat| match f(cat)? {
+        Some((next, val)) => Ok(CatalogStep::Write(next, Some(val))),
+        None => Ok(CatalogStep::NoOp(None)),
+    })
+    .map_err(|e| e.to_pg_error())
+    .and_then(|(cat, opt)| {
+        let val = opt.ok_or_else(|| {
+            PgError::error(
+                SqlState::INTERNAL_ERROR,
+                "catalog update returned no result",
+            )
+        })?;
+        Ok((cat, val))
+    })
+}
+
+/// Durably records `group` in `database`'s `DatabaseRow::local_holders` via
+/// [`PgCatalog::add_local_holder`] BEFORE acknowledging a first `KeyMap::Local` write to a
+/// non-home group (`AC-T1.14.3`, `safe-to-rerun`).
+pub(crate) fn ensure_local_holder_durable(
+    databases: &PgDatabases,
+    database: &str,
+    group: GroupId,
+    until: Instant,
+) -> Result<(), PgError> {
+    let max_groups = databases.shared_log_capacity();
+    let _ = mutate_persisted_catalog(databases, until, |cat| {
+        if let Some(row) = cat.databases.get(database)
+            && (group == row.home || row.local_holders.contains(&group))
+        {
+            return Ok(CatalogStep::NoOp(()));
+        }
+        let next = cat.add_local_holder(database, group, max_groups)?;
+        Ok(CatalogStep::Write(next, ()))
+    })
+    .map_err(|e| e.to_pg_error())?;
+    Ok(())
+}
+
+/// Durably replicates one or more `SetRangeFence` barrier ops inside `replica`'s Raft log
+/// (`AC-T1.14.3`, `safe-to-rerun`). Retries across concurrent writes or leadership changes until
+/// `until`.
+pub fn install_range_fence_sync(
+    replica: &ReplicaHandle,
+    fences: Vec<RangeFenceOp>,
+    until: Instant,
+) -> Result<AppliedReadPoint, Refusal> {
+    let published = replica.published_read_point();
+    loop {
+        if Instant::now() >= until {
+            return Err(Refusal::Timeout);
+        }
+        match replica.read_index_pg(until) {
+            Ok(_) => {}
+            Err(Refusal::NotLeader { .. } | Refusal::Unavailable(_)) => {
+                let past = replica
+                    .status()
+                    .map_or(0, |st| if st.leader == 0 { 0 } else { st.term });
+                replica.wait_leader(past, until)?;
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+        let (at, _) = published.load();
+        let prepared = ReplicatedPrepared::set_range_fence(
+            Point {
+                index: at.applied_index,
+                term: at.applied_term,
+            },
+            fences.clone(),
+        );
+        match replica.propose_pg_prepared_sync(prepared, 0, until) {
+            Ok(rp) => return Ok(rp),
+            Err(Refusal::Serialization { .. } | Refusal::Conflict { .. }) => continue,
+            Err(Refusal::NotLeader { .. } | Refusal::Unavailable(_)) => {
+                let past = replica
+                    .status()
+                    .map_or(0, |st| if st.leader == 0 { 0 } else { st.term });
+                replica.wait_leader(past, until)?;
+                continue;
+            }
+            Err(err) => return Err(err),
         }
     }
 }
@@ -1220,10 +1370,39 @@ impl TransferTracker {
     }
 }
 
+/// Whether an open non-control group is a database's primary home group or a non-home range /
+/// `KeyMap::Local` holder group (`AC-T1.14.3`, `no-implicit-states`).
+enum OpenGroupRuntime {
+    Home(Arc<PgDatabase>),
+    Range(Arc<PgRuntime>),
+}
+
+impl OpenGroupRuntime {
+    fn replica(&self) -> Option<&ReplicaHandle> {
+        match self {
+            Self::Home(db) => db.home().replica.as_ref(),
+            Self::Range(rt) => rt.replica.as_ref(),
+        }
+    }
+
+    fn sessions(&self) -> usize {
+        match self {
+            Self::Home(db) => db.sessions(),
+            Self::Range(_) => 0,
+        }
+    }
+
+    fn evict(&self) {
+        if let Self::Home(db) = self {
+            db.evict();
+        }
+    }
+}
+
 struct OpenGroupEntry {
     instance_id: u64,
     database: String,
-    db: Arc<PgDatabase>,
+    runtime: OpenGroupRuntime,
     join: Option<std::thread::JoinHandle<()>>,
     reported_clear_op: Option<u64>,
     /// Explicit bounded retry & backoff state for leader hand-over (`R48 §4.6`).
@@ -1258,7 +1437,8 @@ enum HostThreadState {
 }
 
 fn host_has_work(databases: &PgDatabases) -> bool {
-    if databases.catalog().databases.len() > 1 {
+    let cat = databases.catalog();
+    if cat.databases.len() > 1 || cat.databases.values().any(|r| !r.is_home_only()) {
         return true;
     }
     databases
@@ -1380,11 +1560,16 @@ impl GroupHost {
                 cfg.databases.default_lead(),
             )
             .context("loading persisted __amphora_pg_databases catalog")?;
-            let multi = initial_catalog.databases.len() > 1;
+            let multi = initial_catalog.databases.len() > 1
+                || initial_catalog
+                    .databases
+                    .values()
+                    .any(|r| !r.is_home_only());
             cfg.databases.set_catalog(Arc::new(initial_catalog));
             multi
         } else {
-            cfg.databases.catalog().databases.len() > 1
+            let cat = cfg.databases.catalog();
+            cat.databases.len() > 1 || cat.databases.values().any(|r| !r.is_home_only())
         };
 
         let wake = HostWake::new();
@@ -1619,7 +1804,7 @@ impl HostRunner {
         let groups: Vec<GroupId> = self.local.keys().copied().collect();
         for group in groups {
             if let Some(LocalGroup::Open(entry)) = self.local.remove(&group) {
-                if let Some(replica) = &entry.db.home().replica {
+                if let Some(replica) = entry.runtime.replica() {
                     replica.clear_on_change();
                     replica.supersede();
                 }
@@ -1627,7 +1812,7 @@ impl HostRunner {
                     rep.peer_hub.unregister_group(group);
                 }
                 self.databases.unregister_open(group);
-                drop(entry.db);
+                drop(entry.runtime);
                 if let Some(join) = entry.join {
                     let _ = join.join();
                 }
@@ -1654,18 +1839,18 @@ impl HostRunner {
             let Some(LocalGroup::Open(entry)) = self.local.remove(&group) else {
                 continue;
             };
-            if let Some(replica) = &entry.db.home().replica {
+            if let Some(replica) = entry.runtime.replica() {
                 replica.clear_on_change();
                 replica.supersede();
             }
             if let Some(rep) = &self.replicated {
                 rep.peer_hub.unregister_group(group);
             }
-            entry.db.evict();
+            entry.runtime.evict();
             self.databases.unregister_open(group);
             let database = entry.database;
             let reported_clear_op = entry.reported_clear_op;
-            drop(entry.db);
+            drop(entry.runtime);
             if let Some(join) = entry.join {
                 let _ = join.join();
             }
@@ -1852,13 +2037,27 @@ impl HostRunner {
         let mut desired_leads: BTreeMap<GroupId, NodeId> = BTreeMap::new();
         for row in want.databases.values() {
             desired_leads.insert(row.home, row.lead);
+            if !row.is_home_only() {
+                for g in row.ranges.all_groups() {
+                    if g != row.home {
+                        desired_leads.insert(g, desired_group_lead(row, g));
+                    }
+                }
+                for &g in &row.local_holders {
+                    if g != row.home {
+                        desired_leads
+                            .entry(g)
+                            .or_insert_with(|| desired_group_lead(row, g));
+                    }
+                }
+            }
         }
         let mut have = BTreeMap::new();
         let mut next_wake: Option<Instant> = None;
         for (&group, entry) in &mut self.local {
             let held = match entry {
                 LocalGroup::Open(open) => {
-                    let (leadership, committed) = match &open.db.home().replica {
+                    let (leadership, committed) = match open.runtime.replica() {
                         Some(replica) => match replica.status() {
                             Ok(st) if st.leader == node_id && st.fenced.is_none() => {
                                 let completed = replica.transfer_completed();
@@ -1936,7 +2135,7 @@ impl HostRunner {
                     std::sync::atomic::fence(Ordering::SeqCst);
                     Held::Open {
                         database: open.database.clone(),
-                        sessions: open.db.sessions(),
+                        sessions: open.runtime.sessions(),
                         leadership,
                         committed,
                         reported_clear_op: open.reported_clear_op,
@@ -1984,8 +2183,14 @@ impl HostRunner {
             let actions = reconcile(&want, &have);
             if actions.is_empty() {
                 // Prune completed tracking entries for groups absent from `want`.
-                let active_groups: BTreeSet<GroupId> =
-                    want.databases.values().map(|r| r.home).collect();
+                let mut active_groups: BTreeSet<GroupId> = BTreeSet::new();
+                for r in want.databases.values() {
+                    active_groups.insert(r.home);
+                    if !r.is_home_only() {
+                        active_groups.extend(r.ranges.all_groups());
+                        active_groups.extend(r.local_holders.iter().copied());
+                    }
+                }
                 self.local.retain(|group, entry| {
                     active_groups.contains(group)
                         || !matches!(
@@ -2024,7 +2229,7 @@ impl HostRunner {
         let Some(LocalGroup::Open(open)) = self.local.get_mut(&group) else {
             return false;
         };
-        let Some(replica) = open.db.home().replica.clone() else {
+        let Some(replica) = open.runtime.replica().cloned() else {
             return false;
         };
         let Ok(st) = replica.status() else {
@@ -2174,14 +2379,22 @@ impl HostRunner {
             replica.set_on_change(Arc::new(move || wake_cb.ring()));
         }
 
-        let pg_db = PgDatabase::new(Arc::clone(&spec.row), runtime);
-        self.databases.register_open(Arc::clone(&pg_db));
+        let is_home = group == spec.row.home;
+        let open_runtime = if is_home {
+            let pg_db = PgDatabase::new(Arc::clone(&spec.row), runtime);
+            self.databases.register_open(Arc::clone(&pg_db));
+            OpenGroupRuntime::Home(pg_db)
+        } else {
+            let rt = Arc::new(runtime);
+            self.databases.register_range_group(group, Arc::clone(&rt));
+            OpenGroupRuntime::Range(rt)
+        };
         self.local.insert(
             group,
             LocalGroup::Open(OpenGroupEntry {
                 instance_id,
                 database: spec.database,
-                db: pg_db,
+                runtime: open_runtime,
                 join,
                 reported_clear_op: None,
                 transfer: TransferTracker::Idle,
@@ -2191,6 +2404,7 @@ impl HostRunner {
             target: TARGET,
             event = "group.opened",
             group = group.0,
+            is_home,
             "opened PostgreSQL database group"
         );
         true
@@ -2232,8 +2446,8 @@ impl HostRunner {
             return false;
         };
         if let LocalGroup::Open(entry) = existing {
-            entry.db.evict();
-            if let Some(replica) = &entry.db.home().replica {
+            entry.runtime.evict();
+            if let Some(replica) = entry.runtime.replica() {
                 replica.clear_on_change();
                 replica.supersede();
             }
@@ -2241,7 +2455,7 @@ impl HostRunner {
                 rep.peer_hub.unregister_group(group);
             }
             self.databases.unregister_open(group);
-            drop(entry.db);
+            drop(entry.runtime);
             if let Some(join) = entry.join {
                 let _ = join.join();
             }

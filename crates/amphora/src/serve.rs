@@ -122,6 +122,11 @@ pub(crate) const MUX_CONTROL: u8 = b'N';
 /// `Start`/`Data` chunks) for all Raft groups on a node (`R48 §4.5`), isolated from appends and
 /// control links.
 pub(crate) const MUX_SNAPSHOT: u8 = b'S';
+/// Multiplexed peer stateful PostgreSQL remote execution stream (`R48 §5.4`, `AC-T1.14.3`).
+/// Uses `b'X'` because `b'Q'` is already allocated to [`SQL`] for native SQLite wire clients.
+/// Frame layout matches `MUX_*`: `u32` BE payload length (`8 + payload.len()`) + `u64` BE `group_id`
+/// + `postcard`-encoded `RemotePgFrame`.
+pub(crate) const MUX_PG_REMOTE: u8 = b'X';
 /// Raft group ID of `<data_dir>/state.db` (`R48 §4.1`).
 pub(crate) const STATE_GROUP_ID: GroupId = GroupId(0);
 /// Size of the `u64` big-endian group ID prefix inside every multiplexed peer frame payload.
@@ -1475,16 +1480,136 @@ impl OutboundSink for MuxGroupSink {
     }
 }
 
+struct PgRemoteQueueState {
+    frames: VecDeque<(GroupId, Vec<u8>)>,
+    queued_bytes: usize,
+    closed: bool,
+}
+
+struct PgRemoteOutbound {
+    state: Mutex<PgRemoteQueueState>,
+    cv: Condvar,
+    max_bytes: usize,
+}
+
+impl PgRemoteOutbound {
+    fn new(max_bytes: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(PgRemoteQueueState {
+                frames: VecDeque::new(),
+                queued_bytes: 0,
+                closed: false,
+            }),
+            cv: Condvar::new(),
+            max_bytes: max_bytes.max(amphora_api::REQUEST_MAX),
+        })
+    }
+
+    fn push(&self, group: GroupId, payload: Vec<u8>) -> Result<(), Refusal> {
+        let len = payload.len();
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| Refusal::Unavailable("pg remote outbound queue poisoned".into()))?;
+        if guard.closed {
+            return Err(Refusal::Unavailable(
+                "pg remote outbound peer link closed".into(),
+            ));
+        }
+        let next = guard.queued_bytes.saturating_add(len);
+        if next > self.max_bytes && !guard.frames.is_empty() {
+            return Err(Refusal::Unavailable(format!(
+                "pg remote outbound queue full ({next} > {} bytes)",
+                self.max_bytes
+            )));
+        }
+        guard.queued_bytes = next;
+        guard.frames.push_back((group, payload));
+        self.cv.notify_one();
+        Ok(())
+    }
+
+    fn pop_batch(&self, out: &mut Vec<(GroupId, Vec<u8>)>, limit: usize) -> bool {
+        out.clear();
+        let mut guard = match self.state.lock() {
+            Ok(g) => g,
+            Err(_) => return false,
+        };
+        while guard.frames.is_empty() && !guard.closed {
+            guard = match self.cv.wait(guard) {
+                Ok(g) => g,
+                Err(_) => return false,
+            };
+        }
+        if guard.frames.is_empty() && guard.closed {
+            return false;
+        }
+        while out.len() < limit {
+            let Some((g, bytes)) = guard.frames.pop_front() else {
+                break;
+            };
+            guard.queued_bytes = guard.queued_bytes.saturating_sub(bytes.len());
+            out.push((g, bytes));
+        }
+        !out.is_empty()
+    }
+
+    fn close(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.closed = true;
+            guard.frames.clear();
+            guard.queued_bytes = 0;
+            self.cv.notify_all();
+        }
+    }
+}
+
+fn to_peer_pg_remote(
+    node: u64,
+    addr: &str,
+    keys: &Keys,
+    deadline: Duration,
+    outbound: &PgRemoteOutbound,
+) {
+    let Ok(mut sender) = PeerSender::<BufReader<Link>>::new(deadline) else {
+        return;
+    };
+    let mut batch: Vec<(GroupId, Vec<u8>)> = Vec::with_capacity(PEER_IOV_RECORDS);
+    let mut staging: Vec<u8> = Vec::new();
+    while outbound.pop_batch(&mut batch, PEER_IOV_RECORDS) {
+        let _ = sender.send_mux_batch(
+            &batch,
+            Instant::now,
+            rand_u64,
+            || {
+                let (mut s, _) = open(addr, keys, deadline, MUX_PG_REMOTE)?;
+                s.get_mut().write_all(&node.to_le_bytes())?;
+                Ok(s)
+            },
+            |s, frames| s.get_mut().write_mux_batch(frames, &mut staging),
+        );
+    }
+}
+
 /// Node-wide multiplexed peer transport owning ONE shared [`PeerRoom`], ONE inbound group
-/// registry, and a constant `3 * remote_peer_count` sender threads (`MUX_RECORDS`, `MUX_CONTROL`,
-/// `MUX_SNAPSHOT` — 6 threads & 12 sockets for a 3-node cluster at any group count; `R48 §4.5`).
+/// registry, a constant `3 * remote_peer_count` Raft sender threads (`MUX_RECORDS`, `MUX_CONTROL`,
+/// `MUX_SNAPSHOT` — 6 threads & 12 sockets for a 3-node cluster at any group count; `R48 §4.5`),
+/// and lazily spawned per-peer `MUX_PG_REMOTE` links for multi-range PG execution (`AC-T1.14.3`).
 pub(crate) struct MuxPeerHub {
+    node_id: u64,
+    member_addrs: BTreeMap<u64, String>,
+    keys: Keys,
+    deadline: Duration,
+    thread_prefix: String,
     room: Arc<PeerRoom>,
     links: BTreeMap<(u64, Route), Arc<PeerLink>>,
     inbound: RwLock<BTreeMap<GroupId, ReplicaHandle>>,
     policy: MuxHubPolicy,
     sender_threads: usize,
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    pg_remote_links: Mutex<BTreeMap<u64, Arc<PgRemoteOutbound>>>,
+    pg_remote_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    closed: AtomicBool,
 }
 
 impl MuxPeerHub {
@@ -1500,8 +1625,10 @@ impl MuxPeerHub {
     ) -> anyhow::Result<Arc<Self>> {
         let room = Arc::new(PeerRoom::default());
         let mut links: BTreeMap<(u64, Route), Arc<PeerLink>> = BTreeMap::new();
+        let mut member_addrs: BTreeMap<u64, String> = BTreeMap::new();
         let mut threads = Vec::new();
         for m in members.iter().filter(|m| m.node != node_id) {
+            member_addrs.insert(m.node, m.addr.clone());
             for (route, kind, label) in [
                 (Route::Log, MUX_RECORDS, "mux-records"),
                 (Route::Control, MUX_CONTROL, "mux-control"),
@@ -1519,13 +1646,73 @@ impl MuxPeerHub {
         }
         let sender_threads = threads.len();
         Ok(Arc::new(Self {
+            node_id,
+            member_addrs,
+            keys: keys.clone(),
+            deadline,
+            thread_prefix: thread_prefix.to_owned(),
             room,
             links,
             inbound: RwLock::new(BTreeMap::new()),
             policy,
             sender_threads,
             threads: Mutex::new(threads),
+            pg_remote_links: Mutex::new(BTreeMap::new()),
+            pg_remote_threads: Mutex::new(Vec::new()),
+            closed: AtomicBool::new(false),
         }))
+    }
+
+    /// Sends one multiplexed `MUX_PG_REMOTE` frame to `peer` for `group`, lazily starting the
+    /// per-peer sender link on first use so unsplit Option A databases spawn zero extra threads.
+    pub(crate) fn send_pg_remote(
+        &self,
+        peer: u64,
+        group: GroupId,
+        payload: Vec<u8>,
+    ) -> Result<(), Refusal> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Refusal::Unavailable("peer hub is closed".into()));
+        }
+        let outbound = {
+            let mut links = self
+                .pg_remote_links
+                .lock()
+                .map_err(|_| Refusal::Unavailable("pg_remote_links poisoned".into()))?;
+            if let Some(existing) = links.get(&peer) {
+                Arc::clone(existing)
+            } else {
+                let addr =
+                    self.member_addrs.get(&peer).cloned().ok_or_else(|| {
+                        Refusal::Unavailable(format!("unknown remote peer {peer}"))
+                    })?;
+                let peers_count = self.member_addrs.len().max(1);
+                let queue_budget = memory::process()
+                    .room(Use::Queues)
+                    .ok()
+                    .and_then(|room| usize::try_from(room).ok())
+                    .and_then(|room| room.checked_div(peers_count.saturating_mul(2)))
+                    .unwrap_or(amphora_api::REQUEST_MAX)
+                    .max(amphora_api::REQUEST_MAX);
+                let link = PgRemoteOutbound::new(queue_budget);
+                let rx = Arc::clone(&link);
+                let node_id = self.node_id;
+                let keys = self.keys.clone();
+                let deadline = self.deadline;
+                let th = std::thread::Builder::new()
+                    .name(format!("{}-mux-pg-remote-{peer}", self.thread_prefix))
+                    .spawn(move || to_peer_pg_remote(node_id, &addr, &keys, deadline, &rx))
+                    .map_err(|e| {
+                        Refusal::Unavailable(format!("spawning pg-remote sender thread: {e}"))
+                    })?;
+                if let Ok(mut ts) = self.pg_remote_threads.lock() {
+                    ts.push(th);
+                }
+                links.insert(peer, Arc::clone(&link));
+                link
+            }
+        };
+        outbound.push(group, payload)
     }
 
     /// Registers `group_id` onto every shared outbound [`PeerLink`] and the inbound dispatch table
@@ -1615,8 +1802,15 @@ impl MuxPeerHub {
     /// Closes every shared [`PeerLink`], releases all inbound [`ReplicaHandle`] references, and
     /// joins every sender thread cleanly.
     pub(crate) fn close_and_join(&self) {
+        self.closed.store(true, Ordering::Release);
         if let Ok(mut inbound) = self.inbound.write() {
             inbound.clear();
+        }
+        if let Ok(mut pg_links) = self.pg_remote_links.lock() {
+            for link in pg_links.values() {
+                link.close();
+            }
+            pg_links.clear();
         }
         for link in self.links.values() {
             link.close();
@@ -1629,10 +1823,26 @@ impl MuxPeerHub {
         for th in threads {
             let _ = th.join();
         }
+        let pg_threads = self
+            .pg_remote_threads
+            .lock()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .unwrap_or_default();
+        for th in pg_threads {
+            let _ = th.join();
+        }
     }
 
     pub(crate) fn sender_thread_count(&self) -> usize {
         self.sender_threads
+    }
+
+    pub(crate) fn peer_ids(&self) -> Vec<u64> {
+        self.member_addrs
+            .keys()
+            .copied()
+            .filter(|&id| id != self.node_id)
+            .collect()
     }
 
     #[cfg(test)]

@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -20,7 +20,10 @@ use crate::postgres::catalog::{
     ADMIN_SHUTDOWN, CANNOT_CONNECT_NOW, CONFIGURATION_LIMIT_EXCEEDED, DatabaseRow, DatabaseState,
     PgCatalog, RangeMap,
 };
-use crate::postgres::host::{DatabaseOpDone, run_create_database, run_drop_database};
+use crate::postgres::host::{
+    DatabaseOpDone, ensure_local_holder_durable, run_create_database, run_drop_database,
+};
+use crate::postgres::remote::RemotePgHub;
 use crate::postgres::runtime::{PgRuntime, ReplicatedPgOpen};
 use crate::postgres::wire::{PgError, SqlState};
 use crate::replication::ReplicaHandle;
@@ -109,7 +112,7 @@ pub struct LiveRanges {
 /// sessions bound to it (`R48 §4.2`, `AC-T1.14.2`).
 pub struct PgDatabase {
     pub row: Arc<DatabaseRow>,
-    pub home: PgRuntime,
+    pub home: Arc<PgRuntime>,
     sessions: AtomicUsize,
     /// Lock-free monotonic routing epoch: `0` ONLY when both `ranges` and `local_holders` are
     /// empty; strictly incremented on every change to `ranges` OR `local_holders`.
@@ -141,7 +144,7 @@ impl PgDatabase {
         });
         Arc::new(Self {
             row,
-            home,
+            home: Arc::new(home),
             sessions: AtomicUsize::new(0),
             range_epoch: AtomicU64::new(initial_epoch),
             live_ranges: RwLock::new(live),
@@ -240,6 +243,12 @@ impl PgDatabase {
     #[must_use]
     pub fn home(&self) -> &PgRuntime {
         &self.home
+    }
+
+    /// Cloned [`Arc<PgRuntime>`] handle for the home group.
+    #[must_use]
+    pub fn home_arc(&self) -> Arc<PgRuntime> {
+        Arc::clone(&self.home)
     }
 
     /// Exact count of currently bound client sessions (`DROP DATABASE` checks this in `W48A-3`).
@@ -516,6 +525,11 @@ pub struct PgDatabases {
     catalog_changed: (Mutex<u64>, Condvar),
     /// All databases open on this node, indexed by home [`GroupId`].
     open: RwLock<BTreeMap<GroupId, Arc<PgDatabase>>>,
+    /// Non-home range & `KeyMap::Local` holder runtimes hosted on this node (`AC-T1.14.3`),
+    /// empty for home-only Option A databases (zero duplicate per-DB control state).
+    range_groups: RwLock<BTreeMap<GroupId, Arc<PgRuntime>>>,
+    /// Node-wide remote PG execution hub attached once `MuxPeerHub` is live (`AC-T1.14.3`).
+    remote_hub: OnceLock<Arc<RemotePgHub>>,
     /// Serializes standalone `__amphora_pg_databases` commits.
     standalone_catalog_lock: Mutex<()>,
     /// Default preferred leader stored on newly created rows (`W48A-4` overrides via rebalance).
@@ -607,6 +621,8 @@ impl PgDatabases {
             catalog: RwLock::new(catalog),
             catalog_changed: (Mutex::new(0), Condvar::new()),
             open: RwLock::new(open),
+            range_groups: RwLock::new(BTreeMap::new()),
+            remote_hub: OnceLock::new(),
             standalone_catalog_lock: Mutex::new(()),
             default_lead: lead,
             node_id,
@@ -863,12 +879,92 @@ impl PgDatabases {
         self.notify_catalog_waiters();
     }
 
+    /// Attaches the node-wide [`RemotePgHub`] for stateful single-group remote execution
+    /// (`AC-T1.14.3`).
+    pub(crate) fn set_remote_hub(&self, hub: Arc<RemotePgHub>) {
+        let _ = self.remote_hub.set(hub);
+    }
+
+    /// Returns the attached [`RemotePgHub`], if running on a replicated node.
+    #[must_use]
+    pub fn remote_hub(&self) -> Option<&Arc<RemotePgHub>> {
+        self.remote_hub.get()
+    }
+
+    /// Registers an opened non-home range or `KeyMap::Local` holder runtime on this node without
+    /// duplicating per-DB control state (`AC-T1.14.3`).
+    pub fn register_range_group(&self, group: GroupId, runtime: Arc<PgRuntime>) {
+        if group == self.control.row.home {
+            return;
+        }
+        self.clear_group_open_failure(group);
+        self.range_groups
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(group, runtime);
+        self.notify_catalog_waiters();
+    }
+
+    /// Unregisters a closed non-home range or `KeyMap::Local` holder runtime on this node.
+    pub fn unregister_range_group(&self, group: GroupId) {
+        if group == self.control.row.home {
+            return;
+        }
+        self.range_groups
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&group);
+        self.notify_catalog_waiters();
+    }
+
+    /// Looks up the local [`PgRuntime`] for ANY hosted physical group (`control`, home `open`, or
+    /// non-home `range_groups`; `AC-T1.14.3`).
+    #[must_use]
+    pub fn group_runtime(&self, group: GroupId) -> Option<Arc<PgRuntime>> {
+        if group == self.control.row.home {
+            return Some(self.control.home_arc());
+        }
+        if let Some(db) = self
+            .open
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&group)
+        {
+            return Some(db.home_arc());
+        }
+        self.range_groups
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&group)
+            .cloned()
+    }
+
+    /// Durably records `group` in `database`'s `DatabaseRow::local_holders` via
+    /// `PgCatalog::add_local_holder` BEFORE acknowledging a first `KeyMap::Local` write to a
+    /// non-home group (`AC-T1.14.3`). Fast-path no-op once already recorded.
+    pub fn ensure_local_holder(&self, database: &str, group: GroupId) -> Result<(), PgError> {
+        let snap = self.catalog();
+        if let Some(row) = snap.databases.get(database)
+            && (group == row.home || row.local_holders.contains(&group))
+        {
+            return Ok(());
+        }
+        let until = Instant::now()
+            .checked_add(self.deadline)
+            .unwrap_or_else(Instant::now);
+        ensure_local_holder_durable(self, database, group, until)
+    }
+
     /// Removes `group` from the live open map (never removes the control group).
     pub fn unregister_open(&self, group: GroupId) {
         if group == self.control.row.home {
             return;
         }
         self.open
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&group);
+        self.range_groups
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&group);
@@ -889,6 +985,10 @@ impl PgDatabases {
         if let Some(db) = removed {
             db.evict();
         }
+        self.range_groups
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&group);
         self.notify_catalog_waiters();
     }
 
@@ -909,13 +1009,21 @@ impl PgDatabases {
         self.isolated_failures_drained.load(Ordering::Acquire)
     }
 
-    /// Returns `true` when `group` is currently open on this node.
+    /// Returns `true` when `group` is currently open on this node (home or range group).
     #[must_use]
     pub fn is_group_open(&self, group: GroupId) -> bool {
         if group == self.control.row.home {
             return true;
         }
-        self.open
+        if self
+            .open
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&group)
+        {
+            return true;
+        }
+        self.range_groups
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .contains_key(&group)
@@ -934,11 +1042,12 @@ impl PgDatabases {
             .cloned()
     }
 
-    /// All open non-control database Raft replica handles (`GroupId(2+)`) for graceful shutdown
-    /// settling (`Daemon::shutdown`).
+    /// All open non-control database and range Raft replica handles (`GroupId(2+)`) for graceful
+    /// shutdown settling (`Daemon::shutdown`).
     #[must_use]
     pub(crate) fn open_user_replicas(&self) -> Vec<(GroupId, ReplicaHandle)> {
-        self.open
+        let mut reps: Vec<(GroupId, ReplicaHandle)> = self
+            .open
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
@@ -949,7 +1058,20 @@ impl PgDatabases {
                     db.home().replica.clone().map(|rep| (group, rep))
                 }
             })
-            .collect()
+            .collect();
+        for (&group, rt) in self
+            .range_groups
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+        {
+            if group != self.control.row.home
+                && let Some(rep) = rt.replica.clone()
+            {
+                reps.push((group, rep));
+            }
+        }
+        reps
     }
 
     /// Marks catalog operation workers stopping and wakes any parked `wait_catalog_until` waits.

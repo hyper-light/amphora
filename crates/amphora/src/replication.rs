@@ -12,7 +12,7 @@
 //! monotonically through quorum-committed `amphora.pitr.v2\0` entries. Legacy `.v1` and untagged
 //! payloads fail closed before mutating any state.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -20,7 +20,7 @@ use std::sync::{Arc, mpsc};
 
 use amphora_api::{self as api, Refusal};
 use amphora_engine::Value;
-use amphora_engine::storage::versioned::cursor::rowid_key;
+use amphora_engine::storage::versioned::cursor::{key_rowid, rowid_key};
 #[cfg(test)]
 use amphora_engine::storage::versioned::disk::Disk as VersionedDisk;
 use amphora_engine::storage::versioned::durable::{
@@ -38,13 +38,17 @@ use amphora_engine::storage::versioned::txn_arena::HeaderDelta;
 use amphora_engine::storage::versioned::version::{
     ResolvedCommit, Snapshot as VersionedSnapshot, VersionedOverlay,
 };
-use amphora_engine::types::ImmutableRecord;
+use amphora_engine::types::{ImmutableRecord, ImmutableRecordRef};
+use amphora_pg_catalog::data::type_oid;
 use hyper_durable::{EntryRef, Fatal, Point, StateMachine};
 use hyper_raft::proto::{ConfChangeV2, ConfState};
 use hyper_raft::wire::Record;
 use serde::{Deserialize, Serialize};
 
 use crate::db::{Db, MachineDialect};
+use crate::postgres::catalog::{KeyMap, KeyType, TableRangeEpoch};
+use crate::postgres::ranges::{KeyValue, encode_key_pos};
+use crate::reshard::{Pos, Span};
 
 pub use crate::database::replicated::{ReceiveReceipt, ReplicaHandle, SnapshotStreamStats};
 pub use closed::{PITR_V2_MAGIC, PitrClose, PitrCut, resolve_pitr_cut};
@@ -941,6 +945,94 @@ impl From<WireHeaderDelta> for HeaderDelta {
     }
 }
 
+/// Canonical `Refusal::Serialization { what, .. }` marker emitted when Raft-apply range fencing
+/// rejects a stale or out-of-span write (`AC-T1.14.3`).
+pub const STALE_RANGE_WHAT: &str = "stale_range";
+
+/// Constructs the typed Raft-apply `StaleRange` refusal (`AC-T1.14.3`).
+#[must_use]
+pub fn stale_range_refusal(detail: String) -> Refusal {
+    Refusal::Serialization {
+        what: STALE_RANGE_WHAT.to_owned(),
+        why: detail,
+    }
+}
+
+/// Returns `true` when `refusal` is a Raft-apply `StaleRange` fence rejection.
+#[must_use]
+pub fn is_stale_range_refusal(refusal: &Refusal) -> bool {
+    matches!(refusal, Refusal::Serialization { what, .. } if what == STALE_RANGE_WHAT)
+}
+
+/// Trailing extension tag byte (`0x00`, disjoint from non-empty `Vec<Step>` varint length >= 1)
+/// marking optional `route_fences` / `set_range_fences` on `amphora.delta.v2\0`.
+const RANGE_EXT_TAG: u8 = 0x00;
+
+/// Durable range-fencing metadata table stored lazily inside a fenced group's `Versioned` DB.
+const RANGE_FENCES_TABLE: &str = "__amphora_range_fences";
+
+const CREATE_RANGE_FENCES_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS __amphora_range_fences (\
+    table_id INTEGER PRIMARY KEY, \
+    has_span INTEGER NOT NULL, \
+    span_lo TEXT NOT NULL, \
+    span_hi TEXT NOT NULL, \
+    version TEXT NOT NULL, \
+    conf_version TEXT NOT NULL, \
+    key_map BLOB\
+)";
+
+/// Per-table range route fence carried on replicated PostgreSQL write proposals (`AC-T1.14.3`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteFence {
+    pub table_id: u32,
+    pub span: Span,
+    pub epoch: TableRangeEpoch,
+}
+
+/// Durable replicated barrier op applied inside a target data group's Raft log on every
+/// ownership, first-split, subsequent-split, move, merge, or same-span `conf_version`/placement
+/// transition (`AC-T1.14.3`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RangeFenceOp {
+    SetRangeFence {
+        table_id: u32,
+        span: Option<Span>,
+        epoch: TableRangeEpoch,
+        #[serde(default)]
+        key_map: Option<KeyMap>,
+    },
+}
+
+/// Durably applied range ownership state for one table inside [`Machine`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppliedRangeFence {
+    pub table_id: u32,
+    pub span: Option<Span>,
+    pub epoch: TableRangeEpoch,
+    pub key_map: Option<KeyMap>,
+}
+
+#[derive(Clone, Debug)]
+struct FencedTreeInfo {
+    table_id: u32,
+    is_primary_table: bool,
+    rowid_alias_col: Option<usize>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct WireRangeExtension {
+    #[serde(default)]
+    route_fences: Vec<RouteFence>,
+    #[serde(default)]
+    set_range_fences: Vec<RangeFenceOp>,
+}
+
+#[derive(Serialize)]
+struct WireRangeExtensionRef<'a> {
+    route_fences: &'a [RouteFence],
+    set_range_fences: &'a [RangeFenceOp],
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct WireDeltaBody {
     baseline: Option<api::replication::Bootstrap>,
@@ -1016,6 +1108,10 @@ pub struct Prepared {
     /// The steps after the first of a READ COMMITTED transaction whose statements read snapshots of
     /// their own: none for any other.
     pub(crate) later: Vec<readsets::Step>,
+    /// Per-table route fences validated at Raft apply (empty `Vec` on unsplit DBs: 0 heap allocs).
+    pub(crate) route_fences: Vec<RouteFence>,
+    /// Durable `SetRangeFence` barriers applied atomically inside the target group's Raft log.
+    pub(crate) set_range_fences: Vec<RangeFenceOp>,
     /// Frozen budget-charged `VersionedOverlay` chainable under the next write in a `C4` batch.
     overlay: Option<Arc<VersionedOverlay>>,
 }
@@ -1089,6 +1185,8 @@ pub(crate) fn prepare_at<R>(
         escrow_specs: resolved.escrow_specs,
         read_set,
         later: Vec::new(),
+        route_fences: Vec::new(),
+        set_range_fences: Vec::new(),
         overlay: Some(resolved.overlay),
     };
     Ok((prepared, answer))
@@ -1294,8 +1392,39 @@ impl Prepared {
             escrow_specs,
             read_set,
             later,
+            route_fences: Vec::new(),
+            set_range_fences: Vec::new(),
             overlay: Some(resolved.overlay),
         })
+    }
+
+    /// Attaches deduplicated per-table [`RouteFence`]s to this prepared write proposal
+    /// (`AC-T1.14.3`).
+    #[must_use]
+    pub(crate) fn with_route_fences(mut self, route_fences: Vec<RouteFence>) -> Self {
+        self.route_fences = route_fences;
+        self
+    }
+
+    /// Builds a durable replicated `SetRangeFence` barrier proposal ordered inside the target
+    /// group's Raft log (`AC-T1.14.3`).
+    #[must_use]
+    pub fn set_range_fence(base: Point, fences: Vec<RangeFenceOp>) -> Self {
+        Self {
+            base_index: base.index,
+            base_term: base.term,
+            baseline: None,
+            lock: None,
+            orig_schema_cookie: 0,
+            ops: Vec::new(),
+            header_delta: None,
+            escrow_specs: Vec::new(),
+            read_set: Some(readsets::LogicalReadSet::default()),
+            later: Vec::new(),
+            route_fences: Vec::new(),
+            set_range_fences: fences,
+            overlay: None,
+        }
     }
 
     #[cfg(test)]
@@ -1315,12 +1444,17 @@ impl Prepared {
             escrow_specs: Vec::new(),
             read_set,
             later: Vec::new(),
+            route_fences: Vec::new(),
+            set_range_fences: Vec::new(),
             overlay: None,
         }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.ops.is_empty() && self.header_delta.is_none() && self.lock.is_none()
+        self.ops.is_empty()
+            && self.header_delta.is_none()
+            && self.lock.is_none()
+            && self.set_range_fences.is_empty()
     }
 
     /// Frozen budget-charged `VersionedOverlay` produced by this write's speculative capture,
@@ -1329,10 +1463,10 @@ impl Prepared {
         self.overlay.as_ref().map(Arc::clone)
     }
 
-    /// Whether a leader's batch ends after this write: DDL / schema cookie changes or cross-group
-    /// lock stamps (whose apply-time vote timestamp is written beyond `self.ops`).
+    /// Whether a leader's batch ends after this write: DDL / schema cookie changes, range fence
+    /// transitions, or cross-group lock stamps (whose apply-time state changes beyond `self.ops`).
     pub(crate) fn ends_batch(&self) -> bool {
-        if self.lock.is_some() {
+        if self.lock.is_some() || !self.set_range_fences.is_empty() {
             return true;
         }
         if self
@@ -1394,11 +1528,19 @@ impl Prepared {
                 escrow_specs: &escrow_specs,
                 read_set,
             };
-            let bytes = postcard::to_extend(&body, bytes).map_err(unavailable)?;
-            if read_set.is_none() || self.later.is_empty() {
-                return Ok(bytes);
+            let mut bytes = postcard::to_extend(&body, bytes).map_err(unavailable)?;
+            if read_set.is_some() && !self.later.is_empty() {
+                bytes = postcard::to_extend(&self.later, bytes).map_err(unavailable)?;
             }
-            postcard::to_extend(&self.later, bytes).map_err(unavailable)
+            if !self.route_fences.is_empty() || !self.set_range_fences.is_empty() {
+                bytes.push(RANGE_EXT_TAG);
+                let ext = WireRangeExtensionRef {
+                    route_fences: &self.route_fences,
+                    set_range_fences: &self.set_range_fences,
+                };
+                bytes = postcard::to_extend(&ext, bytes).map_err(unavailable)?;
+            }
+            Ok(bytes)
         };
 
         let mut bytes = encode_body(self.read_set.as_ref(), head)?;
@@ -1485,14 +1627,13 @@ impl Prepared {
                 .try_into()
                 .map_err(|_| api::invalid("replicated command", "invalid base_term"))?,
         );
-        let (body, trailing): (WireDeltaBody, &[u8]) = postcard::take_from_bytes(body_bytes)
+        let (body, mut trailing): (WireDeltaBody, &[u8]) = postcard::take_from_bytes(body_bytes)
             .map_err(|e| api::invalid("replicated command", &e.to_string()))?;
-        let later = if trailing.is_empty() {
+        let later = if trailing.is_empty() || trailing.first() == Some(&RANGE_EXT_TAG) {
             Vec::new()
         } else {
-            let (later, trailing): (Vec<readsets::Step>, &[u8]) =
-                postcard::take_from_bytes(trailing)
-                    .map_err(|e| api::invalid("replicated command", &e.to_string()))?;
+            let (later, rem): (Vec<readsets::Step>, &[u8]) = postcard::take_from_bytes(trailing)
+                .map_err(|e| api::invalid("replicated command", &e.to_string()))?;
             let counted = later
                 .iter()
                 .try_fold(0u64, |ops, step| ops.checked_add(step.ops));
@@ -1503,13 +1644,32 @@ impl Prepared {
                     "the steps count more operations than the delta holds",
                 ));
             }
-            if !trailing.is_empty() || later.is_empty() || body.read_set.is_none() {
+            if later.is_empty() || body.read_set.is_none() {
                 return Err(api::invalid(
                     "replicated command",
                     "trailing bytes after amphora.delta.v2 payload",
                 ));
             }
+            trailing = rem;
             later
+        };
+        let (route_fences, set_range_fences) = if trailing.is_empty() {
+            (Vec::new(), Vec::new())
+        } else if let Some(ext_bytes) = trailing.strip_prefix(&[RANGE_EXT_TAG]) {
+            let (ext, rem): (WireRangeExtension, &[u8]) = postcard::take_from_bytes(ext_bytes)
+                .map_err(|e| api::invalid("replicated command", &e.to_string()))?;
+            if !rem.is_empty() || (ext.route_fences.is_empty() && ext.set_range_fences.is_empty()) {
+                return Err(api::invalid(
+                    "replicated command",
+                    "trailing bytes after amphora.delta.v2 range extension",
+                ));
+            }
+            (ext.route_fences, ext.set_range_fences)
+        } else {
+            return Err(api::invalid(
+                "replicated command",
+                "trailing bytes after amphora.delta.v2 payload",
+            ));
         };
         let ops: Vec<Op> = body.ops.into_iter().map(Op::from).collect();
         let escrow_specs: Vec<EscrowSpec> = body
@@ -1528,6 +1688,8 @@ impl Prepared {
             escrow_specs,
             read_set: body.read_set,
             later,
+            route_fences,
+            set_range_fences,
             overlay: None,
         })
     }
@@ -1741,6 +1903,12 @@ pub struct Machine {
     floor_trees: Vec<u64>,
     /// Cached root tree IDs of the PostgreSQL multi-database catalog (`__amphora_pg_databases`).
     pg_databases_trees: Vec<u64>,
+    /// Durably applied per-table range ownership fences (`AC-T1.14.3`; empty on unsplit DBs for
+    /// a single `is_empty()` fast-path check with zero heap allocations).
+    applied_fences: BTreeMap<u32, AppliedRangeFence>,
+    /// Cached engine `tree_id -> FencedTreeInfo` lookup populated only when `applied_fences` is
+    /// non-empty (`AC-T1.14.3`).
+    fenced_trees: BTreeMap<u64, FencedTreeInfo>,
     /// [`Machine::changes`].
     changes: u64,
     /// The times this machine's own connection was asked SQL.
@@ -2339,8 +2507,251 @@ fn load_internal_trees(db: &Db) -> Vec<u64> {
             "__amphora_pitr_state",
             "__amphora_class",
             "__amphora_member_bound",
+            RANGE_FENCES_TABLE,
         ],
     )
+}
+
+fn load_applied_fences(db: &Db) -> Result<BTreeMap<u32, AppliedRangeFence>, anyhow::Error> {
+    let mut exists = false;
+    db.query(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = '__amphora_range_fences'",
+        [],
+        |_| {
+            exists = true;
+            Ok(false)
+        },
+    )?;
+    if !exists {
+        return Ok(BTreeMap::new());
+    }
+    let mut fences = BTreeMap::new();
+    db.query(
+        "SELECT table_id, has_span, span_lo, span_hi, version, conf_version, key_map FROM __amphora_range_fences",
+        [],
+        |row| {
+            let table_id = u32::try_from(row.get::<i64>(0)?)
+                .map_err(|_| anyhow::anyhow!("range fence table_id overflow"))?;
+            let has_span = row.get::<i64>(1)? != 0;
+            let parse_u64 = |idx: usize, field: &str| -> anyhow::Result<u64> {
+                let text = row.get::<String>(idx)?;
+                text.parse::<u64>()
+                    .map_err(|e| anyhow::anyhow!("invalid {field}: {e}"))
+            };
+            let span = if has_span {
+                let lo = parse_u64(2, "span_lo")?;
+                let hi = parse_u64(3, "span_hi")?;
+                Some(
+                    Span::new(lo, hi)
+                        .ok_or_else(|| anyhow::anyhow!("invalid persisted span [{lo}, {hi}]"))?,
+                )
+            } else {
+                None
+            };
+            let version = parse_u64(4, "version")?;
+            let conf_version = parse_u64(5, "conf_version")?;
+            let key_map = match row.get::<&Value>(6) {
+                Ok(Value::Blob(bytes)) if !bytes.is_empty() => Some(
+                    postcard::from_bytes::<KeyMap>(bytes)
+                        .map_err(|e| anyhow::anyhow!("decoding range fence key_map: {e}"))?,
+                ),
+                _ => None,
+            };
+            fences.insert(
+                table_id,
+                AppliedRangeFence {
+                    table_id,
+                    span,
+                    epoch: TableRangeEpoch {
+                        version,
+                        conf_version,
+                    },
+                    key_map,
+                },
+            );
+            Ok(true)
+        },
+    )?;
+    Ok(fences)
+}
+
+fn persist_range_fence_ops(db: &Db, ops: &[RangeFenceOp]) -> anyhow::Result<()> {
+    db.exec(CREATE_RANGE_FENCES_TABLE_SQL)?;
+    for op in ops {
+        let RangeFenceOp::SetRangeFence {
+            table_id,
+            span,
+            epoch,
+            key_map,
+        } = op;
+        let (has_span, span_lo, span_hi) = match span {
+            Some(s) => (1i64, s.lo().to_string(), s.hi().to_string()),
+            None => (0i64, "0".to_owned(), "0".to_owned()),
+        };
+        let key_map_val = match key_map {
+            Some(km) => Value::from_blob(
+                postcard::to_allocvec(km)
+                    .map_err(|e| anyhow::anyhow!("encoding range fence key_map: {e}"))?,
+            ),
+            None => Value::Null,
+        };
+        db.query(
+            "INSERT INTO __amphora_range_fences (table_id, has_span, span_lo, span_hi, version, conf_version, key_map) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+             ON CONFLICT(table_id) DO UPDATE SET \
+                has_span = excluded.has_span, \
+                span_lo = excluded.span_lo, \
+                span_hi = excluded.span_hi, \
+                version = excluded.version, \
+                conf_version = excluded.conf_version, \
+                key_map = COALESCE(excluded.key_map, __amphora_range_fences.key_map)",
+            [
+                Value::from_i64(i64::from(*table_id)),
+                Value::from_i64(has_span),
+                Value::from_text(span_lo),
+                Value::from_text(span_hi),
+                Value::from_text(epoch.version.to_string()),
+                Value::from_text(epoch.conf_version.to_string()),
+                key_map_val,
+            ],
+            |_| Ok(false),
+        )?;
+    }
+    Ok(())
+}
+
+fn build_fenced_trees(
+    db: &Db,
+    applied_fences: &BTreeMap<u32, AppliedRangeFence>,
+) -> BTreeMap<u64, FencedTreeInfo> {
+    if applied_fences.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut map = BTreeMap::new();
+    let has_pg_class = db.root_page("pg_class").is_ok();
+    for &table_id in applied_fences.keys() {
+        let mut tbl_name: Option<String> = None;
+        if has_pg_class {
+            let _ = db.query(
+                "SELECT relname FROM pg_class WHERE oid = ?1",
+                [Value::from_i64(i64::from(table_id))],
+                |row| {
+                    if let Ok(name) = row.get::<String>(0) {
+                        tbl_name = Some(name);
+                    }
+                    Ok(false)
+                },
+            );
+        }
+        if tbl_name.is_none() {
+            // Direct SQLite rootpage fallback for non-PG or pre-DDL tests.
+            let _ = db.query(
+                "SELECT tbl_name FROM sqlite_schema WHERE type = 'table' AND rootpage = ?1",
+                [Value::from_i64(i64::from(table_id))],
+                |row| {
+                    if let Ok(name) = row.get::<String>(0) {
+                        tbl_name = Some(name);
+                    }
+                    Ok(false)
+                },
+            );
+        }
+        if let Some(name) = tbl_name {
+            let mut primary_registered = false;
+            let _ = db.query(
+                "SELECT type, rootpage, sql FROM sqlite_schema WHERE tbl_name = ?1",
+                [Value::from_text(name)],
+                |row| {
+                    let kind = row.get::<String>(0).unwrap_or_default();
+                    let root = row
+                        .get::<i64>(1)
+                        .ok()
+                        .and_then(|r| u64::try_from(r).ok())
+                        .unwrap_or(0);
+                    if root == 0 {
+                        return Ok(true);
+                    }
+                    if kind == "table" {
+                        let sql = row.get::<String>(2).unwrap_or_default();
+                        let rowid_alias_col = if !has_pg_class
+                            && sql.to_ascii_uppercase().contains("INTEGER PRIMARY KEY")
+                        {
+                            Some(0)
+                        } else {
+                            None
+                        };
+                        map.insert(
+                            root,
+                            FencedTreeInfo {
+                                table_id,
+                                is_primary_table: true,
+                                rowid_alias_col,
+                            },
+                        );
+                        primary_registered = true;
+                    } else if kind == "index" {
+                        map.insert(
+                            root,
+                            FencedTreeInfo {
+                                table_id,
+                                is_primary_table: false,
+                                rowid_alias_col: None,
+                            },
+                        );
+                    }
+                    Ok(true)
+                },
+            );
+            if primary_registered {
+                continue;
+            }
+        }
+        map.insert(
+            u64::from(table_id),
+            FencedTreeInfo {
+                table_id,
+                is_primary_table: true,
+                rowid_alias_col: if has_pg_class { None } else { Some(0) },
+            },
+        );
+    }
+    map
+}
+
+fn ordered_key_type_oid(ty: KeyType) -> u32 {
+    match ty {
+        KeyType::Int2 => type_oid::INT2,
+        KeyType::Int4 => type_oid::INT4,
+        KeyType::Int8 => type_oid::INT8,
+        KeyType::Oid => type_oid::OID,
+        KeyType::Date => type_oid::DATE,
+        KeyType::Timestamp => type_oid::TIMESTAMP,
+        KeyType::Timestamptz => type_oid::TIMESTAMPTZ,
+    }
+}
+
+fn extract_record_column(
+    record_bytes: Option<&[u8]>,
+    key_bytes: &[u8],
+    col_idx: usize,
+    rowid_alias_col: Option<usize>,
+) -> Option<Value> {
+    if rowid_alias_col == Some(col_idx) {
+        return key_rowid(key_bytes).ok().map(Value::from_i64);
+    }
+    let bytes = record_bytes?;
+    let record = ImmutableRecordRef::from_bin_record(bytes);
+    let iter = record.iter().ok()?;
+    for (idx, val) in iter.enumerate() {
+        if idx == col_idx {
+            let v = val.ok()?.to_owned().ok()?;
+            if matches!(v, Value::Null) && rowid_alias_col == Some(col_idx) {
+                return key_rowid(key_bytes).ok().map(Value::from_i64);
+            }
+            return Some(v);
+        }
+    }
+    None
 }
 
 /// Root tree IDs of those of `tables` the database has.
@@ -2985,6 +3396,8 @@ impl Machine {
         } else {
             Vec::new()
         };
+        let applied_fences = load_applied_fences(&db).map_err(unavailable)?;
+        let fenced_trees = build_fenced_trees(&db, &applied_fences);
         Ok(Self {
             db,
             storage,
@@ -3005,6 +3418,8 @@ impl Machine {
             internal_trees,
             floor_trees,
             pg_databases_trees,
+            applied_fences,
+            fenced_trees,
             changes: 1,
             #[cfg(test)]
             asked: 0,
@@ -3601,6 +4016,7 @@ impl Machine {
         self.opened_bytes = installed_bytes;
         self.last_installed_meta = Some(restored);
         self.take_configuration(configuration);
+        self.applied_fences = load_applied_fences(&self.db).map_err(failed)?;
         self.load_roots();
         self.configuration_at = at.index;
         self.baseline.completed();
@@ -3868,6 +4284,8 @@ impl Machine {
                         escrow_specs: resolved.escrow_specs,
                         read_set: None,
                         later: Vec::new(),
+                        route_fences: Vec::new(),
+                        set_range_fences: Vec::new(),
                         overlay: None,
                     };
                     let encoded = prepared.encode()?;
@@ -3940,7 +4358,152 @@ impl Machine {
             self.pg_databases_trees =
                 load_trees(&self.db, &[crate::postgres::host::CATALOG_TABLE_NAME]);
         }
+        if !self.applied_fences.is_empty() {
+            self.fenced_trees = build_fenced_trees(&self.db, &self.applied_fences);
+        }
         self.changed();
+    }
+
+    /// Validates `prepared`'s explicit `route_fences` AND every op's `(table_id, key_position)`
+    /// against this group's durably applied range fences (`AC-T1.14.3`, closing B6 + colocated
+    /// multi-table commits + first-split delayed `epoch == 0` writes).
+    ///
+    /// Fast path: caller checks `!self.applied_fences.is_empty()` first so unsplit DBs pay one
+    /// branch and zero heap allocations.
+    fn validate_prepared_range_fences(&self, prepared: &Prepared) -> Result<(), Refusal> {
+        // 1. Validate EVERY explicit `RouteFence` carried by `prepared`.
+        for fence in &prepared.route_fences {
+            match self.applied_fences.get(&fence.table_id) {
+                Some(applied) => {
+                    if applied.epoch != fence.epoch || applied.span != Some(fence.span) {
+                        return Err(stale_range_refusal(format!(
+                            "table {} route fence ({:?}, {:?}) disagrees with applied ({:?}, {:?})",
+                            fence.table_id, fence.span, fence.epoch, applied.span, applied.epoch
+                        )));
+                    }
+                }
+                None => {
+                    if fence.epoch != TableRangeEpoch::default() {
+                        return Err(stale_range_refusal(format!(
+                            "table {} expects applied fence ({:?}, {:?}) but group holds no fence",
+                            fence.table_id, fence.span, fence.epoch
+                        )));
+                    }
+                }
+            }
+        }
+
+        // 2. Validate EVERY op in `prepared.ops` touching a fenced table: any touched fenced table
+        // absent from `prepared.route_fences` is treated as `epoch == (0, 0)` (unsplit), and every
+        // primary-table key position must lie inside the group's durably applied owned span.
+        for op in &prepared.ops {
+            let (tree, key_bytes, put_value) = match op {
+                Op::Put { tree, key, value } => (*tree, key.as_slice(), Some(value.as_slice())),
+                Op::Remove { tree, key } | Op::EscrowAdd { tree, key, .. } => {
+                    (*tree, key.as_slice(), None)
+                }
+                _ => continue,
+            };
+            let Some(info) = self.fenced_trees.get(&tree) else {
+                continue;
+            };
+            let Some(applied) = self.applied_fences.get(&info.table_id) else {
+                continue;
+            };
+            // Check carried fence presence (absent => epoch (0, 0) unsplit).
+            let carried = prepared
+                .route_fences
+                .iter()
+                .find(|f| f.table_id == info.table_id);
+            match carried {
+                None => {
+                    let unsplit = TableRangeEpoch::default();
+                    if applied.epoch != unsplit || applied.span.is_none() {
+                        return Err(stale_range_refusal(format!(
+                            "delayed unsplit write (epoch 0) on fenced table {} (applied {:?}, {:?})",
+                            info.table_id, applied.span, applied.epoch
+                        )));
+                    }
+                }
+                Some(rf) => {
+                    if applied.epoch != rf.epoch || applied.span != Some(rf.span) {
+                        return Err(stale_range_refusal(format!(
+                            "table {} route fence ({:?}, {:?}) disagrees with applied ({:?}, {:?})",
+                            info.table_id, rf.span, rf.epoch, applied.span, applied.epoch
+                        )));
+                    }
+                }
+            }
+            let Some(owned_span) = applied.span else {
+                return Err(stale_range_refusal(format!(
+                    "table {} span is fenced/released on this group",
+                    info.table_id
+                )));
+            };
+            if info.is_primary_table
+                && let Some(key_map) = applied.key_map.as_ref()
+                && !matches!(key_map, KeyMap::Local)
+            {
+                let pos = self
+                    .extract_op_key_pos(info, key_map, tree, key_bytes, put_value)
+                    .ok_or_else(|| {
+                        stale_range_refusal(format!(
+                            "could not verify key position on fenced table {}",
+                            info.table_id
+                        ))
+                    })?;
+                if !owned_span.contains(pos) {
+                    return Err(stale_range_refusal(format!(
+                        "table {} key position {pos} lies outside applied owned span {:?}",
+                        info.table_id, owned_span
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn extract_op_key_pos(
+        &self,
+        info: &FencedTreeInfo,
+        key_map: &KeyMap,
+        tree: u64,
+        key_bytes: &[u8],
+        put_value: Option<&[u8]>,
+    ) -> Option<Pos> {
+        let fetched_existing;
+        let record_bytes = match put_value {
+            Some(v) => Some(v),
+            None => {
+                fetched_existing = self.read_applied_row(tree, key_bytes);
+                fetched_existing.as_deref()
+            }
+        };
+        match key_map {
+            KeyMap::Local => None,
+            KeyMap::Ordered { column, ty } => {
+                let col_idx = usize::from(*column).checked_sub(1)?;
+                let val =
+                    extract_record_column(record_bytes, key_bytes, col_idx, info.rowid_alias_col)?;
+                let kv = KeyValue::from_engine(ordered_key_type_oid(*ty), &val)?;
+                encode_key_pos(key_map, &[kv]).ok()
+            }
+            KeyMap::Hashed { columns } => {
+                let mut kvs = Vec::with_capacity(columns.len());
+                for col in columns {
+                    let col_idx = usize::from(col.attnum).checked_sub(1)?;
+                    let val = extract_record_column(
+                        record_bytes,
+                        key_bytes,
+                        col_idx,
+                        info.rowid_alias_col,
+                    )?;
+                    let kv = KeyValue::from_engine(col.type_oid, &val)?;
+                    kvs.push(kv);
+                }
+                encode_key_pos(key_map, &kvs).ok()
+            }
+        }
     }
 
     /// Moves with every applied entry and image but an entry of plain row writes: one whose
@@ -4511,6 +5074,7 @@ impl Machine {
                 self.record_lifted(next);
                 self.pitr_state = closed::pitr_load_state(&self.db).map_err(failed)?;
                 self.pitr_history = closed::pitr_load_history(&self.db).map_err(failed)?;
+                self.applied_fences = load_applied_fences(&self.db).map_err(failed)?;
                 self.load_roots();
                 self.publish_read_point(self.storage.latest_sealed());
                 answers.push(Applied {
@@ -4667,31 +5231,56 @@ impl Machine {
         let mut user_ops = Vec::new();
         let mut lock = None;
         let mut applied_data = false;
+        let mut range_fence_ops: Vec<RangeFenceOp> = Vec::new();
         if !data.is_empty() {
             self.require_baseline().map_err(failed)?;
             let prepared = Prepared::decode(data).map_err(failed)?;
             if prepared.baseline.as_ref() != self.baseline.declaration() {
                 return Err(failed("resolved delta baseline identity differs"));
             }
-            result = on_base(prepared.base_index, prepared.base_term, self.point);
-            if result.is_ok() {
-                user_ops = prepared.ops;
-                lock = prepared.lock;
-                applied_data = true;
-            } else if self.dialect == MachineDialect::Postgres
-                && let Some(delta) = prepared.header_delta
-                && (delta.mask & HeaderDelta::BIT_PG_NEXT_OID) != 0
-                && delta.values.pg_next_oid > 0
-            {
-                user_ops.push(
-                    amphora_engine::storage::versioned::redo::encode_header_delta_op(
-                        HeaderDelta::pg_next_oid(delta.values.pg_next_oid),
-                    ),
-                );
+            if !prepared.set_range_fences.is_empty() {
+                result = on_base(prepared.base_index, prepared.base_term, self.point);
+                if result.is_ok() {
+                    range_fence_ops = prepared.set_range_fences;
+                    user_ops = prepared.ops;
+                    lock = prepared.lock;
+                    applied_data = true;
+                }
+            } else {
+                // CRITICAL Raft-apply range fence check (`AC-T1.14.3`, closing B6 + colocated
+                // multi-table commits + delayed unsplit `epoch == 0` writes after first split):
+                // Single `is_empty()` branch on unsplit DBs (0 heap allocations, 0 lookups).
+                let fence_check = if !self.applied_fences.is_empty() {
+                    self.validate_prepared_range_fences(&prepared)
+                } else {
+                    Ok(())
+                };
+                result = match fence_check {
+                    Err(stale) => Err(stale),
+                    Ok(()) => on_base(prepared.base_index, prepared.base_term, self.point),
+                };
+                if result.is_ok() {
+                    user_ops = prepared.ops;
+                    lock = prepared.lock;
+                    applied_data = true;
+                } else if self.dialect == MachineDialect::Postgres
+                    && let Some(delta) = prepared.header_delta
+                    && (delta.mask & HeaderDelta::BIT_PG_NEXT_OID) != 0
+                    && delta.values.pg_next_oid > 0
+                {
+                    user_ops.push(
+                        amphora_engine::storage::versioned::redo::encode_header_delta_op(
+                            HeaderDelta::pg_next_oid(delta.values.pg_next_oid),
+                        ),
+                    );
+                }
             }
         }
 
-        if lock.is_some() || !user_ops.iter().all(|op| self.writes_a_row(op)) {
+        if lock.is_some()
+            || !range_fence_ops.is_empty()
+            || !user_ops.iter().all(|op| self.writes_a_row(op))
+        {
             self.changed();
         }
 
@@ -4709,6 +5298,7 @@ impl Machine {
 
         let configuration = self.configuration.clone();
         let deferred_ts = if lock.is_none()
+            && range_fence_ops.is_empty()
             && let Some(roots) = self.meta_roots
         {
             buf.clear();
@@ -4724,12 +5314,29 @@ impl Machine {
             )?;
             let ts =
                 self.commit_resolved_ops(at, buf, &configuration, false, next.time, publish)?;
+            if !self.applied_fences.is_empty()
+                && buf.iter().any(|op| {
+                    matches!(
+                        op,
+                        Op::Put { tree: 1, .. }
+                            | Op::Remove { tree: 1, .. }
+                            | Op::Made { .. }
+                            | Op::Dropped { .. }
+                    )
+                })
+            {
+                self.fenced_trees = build_fenced_trees(&self.db, &self.applied_fences);
+            }
             if publish { None } else { Some(ts) }
         } else {
+            let applied_fence_updates = range_fence_ops;
             self.advance_with(at, &user_ops, &configuration, false, next.time, |db| {
                 closed::record(db, before, next.time)?;
                 if pitr_dirty {
                     closed::pitr_save_state(db, next_pitr)?;
+                }
+                if !applied_fence_updates.is_empty() {
+                    persist_range_fence_ops(db, &applied_fence_updates)?;
                 }
                 if let Some(txn) = lock {
                     let time = next.time.ok_or_else(|| {
@@ -4739,6 +5346,31 @@ impl Machine {
                 }
                 Ok(())
             })?;
+            if !applied_fence_updates.is_empty() {
+                for op in applied_fence_updates {
+                    let RangeFenceOp::SetRangeFence {
+                        table_id,
+                        span,
+                        epoch,
+                        key_map,
+                    } = op;
+                    let merged_km = key_map.or_else(|| {
+                        self.applied_fences
+                            .get(&table_id)
+                            .and_then(|prev| prev.key_map.clone())
+                    });
+                    self.applied_fences.insert(
+                        table_id,
+                        AppliedRangeFence {
+                            table_id,
+                            span,
+                            epoch,
+                            key_map: merged_km,
+                        },
+                    );
+                }
+                self.load_roots();
+            }
             None
         };
         self.pitr_state = next_pitr;
@@ -5197,6 +5829,8 @@ mod envelope_tests {
                 escrow_specs: Vec::new(),
                 read_set: None,
                 later: Vec::new(),
+                route_fences: Vec::new(),
+                set_range_fences: Vec::new(),
                 overlay: None,
             };
             let unlocked = prepared.encode().unwrap();
@@ -5281,6 +5915,8 @@ mod envelope_tests {
             escrow_specs: Vec::new(),
             read_set: None,
             later: Vec::new(),
+            route_fences: Vec::new(),
+            set_range_fences: Vec::new(),
             overlay: None,
         };
         let bytes = prepared.encode().unwrap();
@@ -5334,6 +5970,8 @@ mod envelope_tests {
                 escrow_specs: Vec::new(),
                 read_set: None,
                 later: Vec::new(),
+                route_fences: Vec::new(),
+                set_range_fences: Vec::new(),
                 overlay: None,
             };
             assert_eq!(prepared.encode().unwrap().len(), bytes);
@@ -5360,6 +5998,8 @@ mod envelope_tests {
                 schema_cookie_read: Some(1),
             }),
             later: Vec::new(),
+            route_fences: Vec::new(),
+            set_range_fences: Vec::new(),
             overlay: None,
         };
         assert!(wider.encode().unwrap().len() > Prepared::min_encoded_len(&at));
@@ -7457,5 +8097,325 @@ mod batch_tests {
             0,
             "cancelling adds across steps must not keep stale EscrowSpecs"
         );
+    }
+
+    /// AC-T1.14.3 / B6 / Rev-3 #4 / Rev-4: Raft apply validates BOTH explicit `route_fences` AND
+    /// every op's `(table_id, key_position)` against durably applied `SetRangeFence` barriers:
+    /// (a) delayed unsplit (`epoch = 0`, empty `route_fences`) write after first split -> StaleRange
+    /// (b) delayed write across subsequent cutover -> StaleRange
+    /// (c) same-span `conf_version` bump with identical `(base_index, base_term)` -> StaleRange
+    /// (d) colocated two-table commit `A + B` where only `B`'s fence changed -> StaleRange, 0 ops installed
+    /// (e) out-of-span key position even with matching epoch -> StaleRange
+    /// (f) durable across Machine reopen!
+    #[test]
+    fn w49_2_raft_apply_fences_all_four_cases_and_survives_reopen() {
+        use crate::postgres::ranges::signed_to_pos;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fenced");
+        let conf = ConfState {
+            voters: vec![1],
+            ..ConfState::default()
+        };
+        let mut machine = Machine::open(&path, conf.clone()).unwrap();
+        let base = machine.session_base().unwrap();
+        let ddl = staged(
+            &mut machine,
+            &base,
+            None,
+            "CREATE TABLE tbl_a (id INTEGER PRIMARY KEY, v INTEGER); \
+             CREATE TABLE tbl_b (id INTEGER PRIMARY KEY, v INTEGER);",
+        )
+        .encode()
+        .unwrap();
+        apply(&mut machine, Point { index: 1, term: 1 }, &ddl).unwrap();
+
+        let tree_a = machine.db.root_page("tbl_a").unwrap();
+        let tree_b = machine.db.root_page("tbl_b").unwrap();
+        let km_a = KeyMap::Ordered {
+            column: 1,
+            ty: KeyType::Int4,
+        };
+        let km_b = KeyMap::Ordered {
+            column: 1,
+            ty: KeyType::Int4,
+        };
+
+        // Case (a): Prepare an unsplit write (`route_fences = []`, epoch = 0) BEFORE first split.
+        let base1 = machine.session_base().unwrap();
+        let mut delayed_unsplit = staged(
+            &mut machine,
+            &base1,
+            None,
+            "INSERT INTO tbl_a VALUES (10, 100)",
+        );
+        assert!(delayed_unsplit.route_fences.is_empty());
+
+        // First split installs `SetRangeFence` for `tbl_a` owning [MIN..=pos(50)] at epoch (1, 0).
+        let span_a1 = Span::new(0, signed_to_pos(50)).unwrap();
+        let fence1 = Prepared::set_range_fence(
+            base1.point(),
+            vec![RangeFenceOp::SetRangeFence {
+                table_id: tree_a,
+                span: Some(span_a1),
+                epoch: TableRangeEpoch {
+                    version: 1,
+                    conf_version: 0,
+                },
+                key_map: Some(km_a.clone()),
+            }],
+        )
+        .encode()
+        .unwrap();
+        apply(&mut machine, Point { index: 2, term: 1 }, &fence1).unwrap();
+
+        // Even if the delayed unsplit write's `(base_index, base_term)` is rebased onto index 2,
+        // Raft apply MUST reject it with `StaleRange` before installing ANY op!
+        delayed_unsplit.base_index = 2;
+        delayed_unsplit.base_term = 1;
+        let err_a = apply(
+            &mut machine,
+            Point { index: 3, term: 1 },
+            &delayed_unsplit.encode().unwrap(),
+        )
+        .unwrap_err();
+        assert!(
+            is_stale_range_refusal(&err_a),
+            "Case (a) delayed unsplit write must fail StaleRange, got {err_a:?}"
+        );
+        let mut count_a = 0i64;
+        machine
+            .db
+            .query("SELECT COUNT(*) FROM tbl_a", [], |r| {
+                count_a = r.get::<i64>(0)?;
+                Ok(false)
+            })
+            .unwrap();
+        assert_eq!(count_a, 0, "Case (a) must install zero ops");
+
+        // Fresh write with matching fence (span_a1, (1, 0)) and in-span key 10 succeeds!
+        let base3 = machine.session_base().unwrap();
+        let good = staged(
+            &mut machine,
+            &base3,
+            None,
+            "INSERT INTO tbl_a VALUES (10, 100)",
+        )
+        .with_route_fences(vec![RouteFence {
+            table_id: tree_a,
+            span: span_a1,
+            epoch: TableRangeEpoch {
+                version: 1,
+                conf_version: 0,
+            },
+        }]);
+        apply(
+            &mut machine,
+            Point { index: 4, term: 1 },
+            &good.encode().unwrap(),
+        )
+        .unwrap();
+
+        // Case (e): Out-of-span key (aid = 99 > 50) rejected even with matching epoch!
+        let base4 = machine.session_base().unwrap();
+        let oos = staged(
+            &mut machine,
+            &base4,
+            None,
+            "INSERT INTO tbl_a VALUES (99, 999)",
+        )
+        .with_route_fences(vec![RouteFence {
+            table_id: tree_a,
+            span: span_a1,
+            epoch: TableRangeEpoch {
+                version: 1,
+                conf_version: 0,
+            },
+        }]);
+        let err_oos = apply(
+            &mut machine,
+            Point { index: 5, term: 1 },
+            &oos.encode().unwrap(),
+        )
+        .unwrap_err();
+        assert!(is_stale_range_refusal(&err_oos));
+
+        // Case (b): Subsequent cutover shrinks `tbl_a` to [0..=pos(25)] at epoch (2, 0).
+        let span_a2 = Span::new(0, signed_to_pos(25)).unwrap();
+        let base5 = machine.session_base().unwrap();
+        let fence2 = Prepared::set_range_fence(
+            base5.point(),
+            vec![RangeFenceOp::SetRangeFence {
+                table_id: tree_a,
+                span: Some(span_a2),
+                epoch: TableRangeEpoch {
+                    version: 2,
+                    conf_version: 0,
+                },
+                key_map: None,
+            }],
+        )
+        .encode()
+        .unwrap();
+        apply(&mut machine, Point { index: 6, term: 1 }, &fence2).unwrap();
+
+        let base6 = machine.session_base().unwrap();
+        let stale_b = staged(
+            &mut machine,
+            &base6,
+            None,
+            "INSERT INTO tbl_a VALUES (12, 120)",
+        )
+        .with_route_fences(vec![RouteFence {
+            table_id: tree_a,
+            span: span_a1,
+            epoch: TableRangeEpoch {
+                version: 1,
+                conf_version: 0,
+            },
+        }]);
+        let err_b = apply(
+            &mut machine,
+            Point { index: 7, term: 1 },
+            &stale_b.encode().unwrap(),
+        )
+        .unwrap_err();
+        assert!(is_stale_range_refusal(&err_b));
+
+        // Case (c): Same-span `conf_version` bump `(2, 0) -> (2, 1)` with identical `(base_index, base_term)`!
+        let base7 = machine.session_base().unwrap();
+        let fence_conf = Prepared::set_range_fence(
+            base7.point(),
+            vec![RangeFenceOp::SetRangeFence {
+                table_id: tree_a,
+                span: Some(span_a2),
+                epoch: TableRangeEpoch {
+                    version: 2,
+                    conf_version: 1,
+                },
+                key_map: None,
+            }],
+        )
+        .encode()
+        .unwrap();
+        apply(&mut machine, Point { index: 8, term: 1 }, &fence_conf).unwrap();
+
+        let base8 = machine.session_base().unwrap();
+        let stale_conf = staged(
+            &mut machine,
+            &base8,
+            None,
+            "INSERT INTO tbl_a VALUES (13, 130)",
+        )
+        .with_route_fences(vec![RouteFence {
+            table_id: tree_a,
+            span: span_a2,
+            epoch: TableRangeEpoch {
+                version: 2,
+                conf_version: 0,
+            },
+        }]);
+        assert_eq!(stale_conf.base_index, 8);
+        assert_eq!(stale_conf.base_term, 1);
+        let err_c = apply(
+            &mut machine,
+            Point { index: 9, term: 1 },
+            &stale_conf.encode().unwrap(),
+        )
+        .unwrap_err();
+        assert!(
+            is_stale_range_refusal(&err_c),
+            "Case (c) same-span conf_version drift must fail StaleRange even at exact base"
+        );
+
+        // Case (d): Colocated two-table commit `A + B` where `A`'s fence matches `(2, 1)` but `B`'s
+        // fence advanced to `(2, 0)` -> refuses ENTIRE transaction, installing NEITHER A NOR B!
+        let span_b = Span::new(0, signed_to_pos(50)).unwrap();
+        let base9 = machine.session_base().unwrap();
+        let fence_b = Prepared::set_range_fence(
+            base9.point(),
+            vec![RangeFenceOp::SetRangeFence {
+                table_id: tree_b,
+                span: Some(span_b),
+                epoch: TableRangeEpoch {
+                    version: 2,
+                    conf_version: 0,
+                },
+                key_map: Some(km_b),
+            }],
+        )
+        .encode()
+        .unwrap();
+        apply(&mut machine, Point { index: 10, term: 1 }, &fence_b).unwrap();
+
+        let base10 = machine.session_base().unwrap();
+        let colocated = staged(
+            &mut machine,
+            &base10,
+            None,
+            "INSERT INTO tbl_a VALUES (14, 140); INSERT INTO tbl_b VALUES (14, 240);",
+        )
+        .with_route_fences(vec![
+            RouteFence {
+                table_id: tree_a,
+                span: span_a2,
+                epoch: TableRangeEpoch {
+                    version: 2,
+                    conf_version: 1,
+                },
+            },
+            RouteFence {
+                table_id: tree_b,
+                span: span_b,
+                epoch: TableRangeEpoch {
+                    version: 1,
+                    conf_version: 0,
+                },
+            },
+        ]);
+        let err_d = apply(
+            &mut machine,
+            Point { index: 11, term: 1 },
+            &colocated.encode().unwrap(),
+        )
+        .unwrap_err();
+        assert!(is_stale_range_refusal(&err_d));
+        let mut rows_ab = (0i64, 0i64);
+        machine
+            .db
+            .query(
+                "SELECT (SELECT COUNT(*) FROM tbl_a WHERE id = 14), (SELECT COUNT(*) FROM tbl_b WHERE id = 14)",
+                [],
+                |r| {
+                    rows_ab = (r.get::<i64>(0)?, r.get::<i64>(1)?);
+                    Ok(false)
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            rows_ab,
+            (0, 0),
+            "Case (d) colocated commit must install zero ops when only B's fence disagreed"
+        );
+
+        // Case (f): Flush and reopen `Machine` from disk -> fences remain durably enforced!
+        machine.flush_durable().unwrap();
+        drop(machine);
+        let mut reopened = Machine::open(&path, conf).unwrap();
+        assert_eq!(reopened.applied_fences.len(), 2);
+        let base_re = reopened.session_base().unwrap();
+        let stale_after_reopen = staged(
+            &mut reopened,
+            &base_re,
+            None,
+            "INSERT INTO tbl_a VALUES (15, 150)",
+        );
+        let err_reopen = apply(
+            &mut reopened,
+            Point { index: 12, term: 1 },
+            &stale_after_reopen.encode().unwrap(),
+        )
+        .unwrap_err();
+        assert!(is_stale_range_refusal(&err_reopen));
     }
 }

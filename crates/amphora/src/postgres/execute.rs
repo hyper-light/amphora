@@ -77,7 +77,8 @@ use crate::database::replicated::ReplicaWaiter;
 use crate::memory::{Budget, Charge, Lease, Use};
 use crate::replication::readsets::LogicalReadSet;
 use crate::replication::{
-    AppliedReadPoint, Prepared as ReplicatedPrepared, PublishedReadPoint, ReplicaHandle, Written,
+    AppliedReadPoint, Prepared as ReplicatedPrepared, PublishedReadPoint, ReplicaHandle,
+    RouteFence, Written,
 };
 use hyper_durable::Point;
 
@@ -3109,7 +3110,7 @@ struct CoalesceSessionCache {
 enum SpeculativeFinish {
     ReadOnly,
     Prepared {
-        prepared: ReplicatedPrepared,
+        prepared: Box<ReplicatedPrepared>,
         spent_oid: u32,
     },
     Failed {
@@ -3283,6 +3284,9 @@ pub struct Executor {
     last_route: RefCell<Option<(u64, RouteDecision)>>,
     /// Count of live range-route evaluations / re-routings triggered on `range_epoch != 0`.
     route_reroutes: Cell<u64>,
+    /// Explicit `(table_id, span, epoch)` route fences attached to the next replicated commit
+    /// (`AC-T1.14.3`; empty on unsplit DBs for zero allocations).
+    route_fences: Vec<RouteFence>,
 }
 
 /// A Query's statements, the next one to run at `at`.
@@ -3490,6 +3494,7 @@ impl Executor {
             databases: None,
             last_route: RefCell::new(None),
             route_reroutes: Cell::new(0),
+            route_fences: Vec::new(),
         }
         .at_level(Level::ReadCommitted)
     }
@@ -3643,6 +3648,12 @@ impl Executor {
         if let Ok(mut slot) = self.last_route.try_borrow_mut() {
             *slot = Some((epoch, decision.clone()));
         }
+    }
+
+    /// Sets explicit `(table_id, span, epoch)` route fences carried onto the next replicated commit
+    /// proposed by this session (`AC-T1.14.3`).
+    pub(crate) fn set_route_fences(&mut self, fences: Vec<RouteFence>) {
+        self.route_fences = fences;
     }
 
     #[cfg(test)]
@@ -4778,9 +4789,14 @@ impl Executor {
         drop(spec.active_overlay);
         drop(spec.overlay);
         self.refund(held);
+        let route_fences = std::mem::take(&mut self.route_fences);
         match res {
             Ok(prepared) => SpeculativeFinish::Prepared {
-                prepared,
+                prepared: Box::new(if route_fences.is_empty() {
+                    prepared
+                } else {
+                    prepared.with_route_fences(route_fences)
+                }),
                 spent_oid,
             },
             Err(refusal) => SpeculativeFinish::Failed {
@@ -6992,7 +7008,7 @@ impl Executor {
                     spent_oid,
                 } => {
                     match rep.handle.propose_pg_prepared_async(
-                        prepared,
+                        *prepared,
                         spent_oid,
                         self.replicated_deadline(),
                     ) {
