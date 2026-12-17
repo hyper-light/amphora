@@ -77,6 +77,13 @@ pub enum UniqueKeyOp {
     DropTable { table_prefix: String },
     /// Probes whether `(index_key, ukey_hex)` is currently committed in `__amphora_pg_unique_keys`.
     Probe { index_key: String, ukey_hex: String },
+    /// Releases `(index_key, ukey_hex)` ONLY when still owned by `owner_pk` so stale backfill
+    /// cleanup can never delete a claim installed by a newer row (`W49-5c` B11, append-only).
+    ReleaseIfOwner {
+        index_key: String,
+        ukey_hex: String,
+        owner_pk: String,
+    },
 }
 
 /// Authoritative sequence DDL / control operation routed to the database's `home` group (`W49-5b`).
@@ -1832,6 +1839,7 @@ struct WorkerPoolState {
 
 struct ResolveWorkerPoolState {
     queue: VecDeque<AsyncResolveJob>,
+    ordered_queue: VecDeque<(AsyncResolveJob, Vec<GroupId>)>,
     stopped: bool,
     spawned: usize,
     max_workers: usize,
@@ -1936,6 +1944,7 @@ impl RemotePgHub {
             worker_cv: Condvar::new(),
             resolve_workers: Mutex::new(ResolveWorkerPoolState {
                 queue: VecDeque::new(),
+                ordered_queue: VecDeque::new(),
                 stopped: false,
                 spawned: 0,
                 max_workers,
@@ -2111,7 +2120,7 @@ impl RemotePgHub {
             if guard.stopped {
                 return;
             }
-            if guard.queue.len() >= guard.max_queue {
+            if guard.queue.len().saturating_add(guard.ordered_queue.len()) >= guard.max_queue {
                 Some(job)
             } else {
                 guard.queue.push_back(job);
@@ -2131,6 +2140,109 @@ impl RemotePgHub {
             self.async_resolves_sync_fallback
                 .fetch_add(1, Ordering::Relaxed);
             self.execute_async_resolve(job);
+        }
+    }
+
+    /// Enqueues an anchor-first post-ack resolution: finalizes `anchor` (`finalize_anchor = true`)
+    /// BEFORE resolving any non-anchor `followers` so no participant enters `Done(Committed)`
+    /// while the anchor is still `Staging`, and retries transient leader failures within
+    /// `self.deadline` (`W49-5c` B5).
+    pub fn enqueue_async_resolve_ordered(
+        self: &Arc<Self>,
+        anchor: AsyncResolveJob,
+        followers: Vec<GroupId>,
+    ) {
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        let fallback = {
+            let mut guard = self
+                .resolve_workers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if guard.stopped {
+                return;
+            }
+            if guard.queue.len().saturating_add(guard.ordered_queue.len()) >= guard.max_queue {
+                Some((anchor, followers))
+            } else {
+                guard.ordered_queue.push_back((anchor, followers));
+                if self.ensure_resolve_worker_locked(&mut guard) {
+                    self.async_resolves_dispatched
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.resolve_cv.notify_one();
+                    None
+                } else {
+                    guard.ordered_queue.pop_back()
+                }
+            }
+        };
+        if let Some((anchor, followers)) = fallback {
+            self.async_resolves_dispatched
+                .fetch_add(1, Ordering::Relaxed);
+            self.async_resolves_sync_fallback
+                .fetch_add(1, Ordering::Relaxed);
+            self.execute_async_resolve_ordered(anchor, followers);
+        }
+    }
+
+    fn execute_async_resolve_ordered(
+        self: &Arc<Self>,
+        anchor: AsyncResolveJob,
+        followers: Vec<GroupId>,
+    ) {
+        let until = Instant::now()
+            .checked_add(self.deadline)
+            .unwrap_or_else(Instant::now);
+        let mut resolved_anchor = false;
+        while !self.stopped.load(Ordering::Acquire) {
+            match self.resolve_intent_on_group(
+                &anchor.database,
+                anchor.group,
+                ResolveIntentParams {
+                    pg_txn: anchor.pg_txn,
+                    outcome: anchor.outcome,
+                    commit_ts: anchor.commit_ts,
+                    finalize_anchor: anchor.finalize_anchor,
+                },
+                until,
+            ) {
+                Ok(()) => {
+                    resolved_anchor = true;
+                    break;
+                }
+                Err(err) => {
+                    if Instant::now() >= until {
+                        tracing::warn!(
+                            target: TARGET,
+                            event = "async_resolve_failed",
+                            database = %anchor.database,
+                            group = anchor.group.0,
+                            sqlstate = %err.code.code(),
+                            error = %err.message,
+                            "post-ack anchor resolution deferred to reader/writer anchor barrier"
+                        );
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+            }
+        }
+        if !resolved_anchor {
+            return;
+        }
+        for group in followers {
+            if self.stopped.load(Ordering::Acquire) {
+                return;
+            }
+            self.execute_async_resolve(AsyncResolveJob {
+                database: anchor.database.clone(),
+                group,
+                pg_txn: anchor.pg_txn,
+                outcome: anchor.outcome,
+                commit_ts: anchor.commit_ts,
+                finalize_anchor: false,
+            });
         }
     }
 
@@ -2607,21 +2719,28 @@ impl RemotePgHub {
                     .resolve_workers
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                while guard.queue.is_empty() && !guard.stopped {
+                while guard.queue.is_empty() && guard.ordered_queue.is_empty() && !guard.stopped {
                     guard = self
                         .resolve_cv
                         .wait(guard)
                         .unwrap_or_else(PoisonError::into_inner);
                 }
-                if guard.stopped && guard.queue.is_empty() {
+                if guard.stopped && guard.queue.is_empty() && guard.ordered_queue.is_empty() {
                     return;
                 }
-                guard.queue.pop_front()
+                if let Some((anchor, followers)) = guard.ordered_queue.pop_front() {
+                    Some((anchor, Some(followers)))
+                } else {
+                    guard.queue.pop_front().map(|j| (j, None))
+                }
             };
-            let Some(job) = job else {
+            let Some((job, followers)) = job else {
                 continue;
             };
-            self.execute_async_resolve(job);
+            match followers {
+                Some(fs) => self.execute_async_resolve_ordered(job, fs),
+                None => self.execute_async_resolve(job),
+            }
         }
     }
 
@@ -4985,6 +5104,39 @@ impl RemotePgHub {
         }
     }
 
+    /// Runs a linearizable `ReadQueryAt(read_ts = None)` on `group` to verify a backfill source
+    /// row still exists with the exact scanned column values (`W49-5c` B11).
+    pub fn query_rows_linearizable_on_group(
+        self: &Arc<Self>,
+        database: &str,
+        group: GroupId,
+        select_sql: String,
+        until: Instant,
+    ) -> Result<Vec<Vec<Option<String>>>, PgError> {
+        match self.send_control_to_group(
+            database,
+            group,
+            RemoteReqKind::ReadQueryAt {
+                stmt: RemoteStmt::Simple { sql: select_sql },
+                read_ts: None,
+            },
+            until,
+        )? {
+            RemotePgReply::Wire { bytes, .. } => {
+                if let Some(err) = extract_wire_error(&bytes) {
+                    return Err(err);
+                }
+                let dec = decode_wire_select_result(&bytes)?;
+                Ok(dec.rows)
+            }
+            RemotePgReply::PgError(err) => Err(err.into_pg()),
+            other => Err(PgError::error(
+                SqlState::INTERNAL_ERROR,
+                format!("unexpected linearizable backfill verify reply: {other:?}"),
+            )),
+        }
+    }
+
     /// Allocates a durable monotonic sequence block from the database's `home` group leader.
     pub fn allocate_sequence_block_on_home(
         self: &Arc<Self>,
@@ -6295,6 +6447,7 @@ impl RemotePgHub {
                 .unwrap_or_else(PoisonError::into_inner);
             guard.stopped = true;
             guard.queue.clear();
+            guard.ordered_queue.clear();
             self.resolve_cv.notify_all();
             std::mem::take(&mut guard.threads)
         };

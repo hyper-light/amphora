@@ -4758,18 +4758,16 @@ impl Executor {
     }
 
     /// Waits event-driven for the cluster catalog and local home replica to reach at least
-    /// `min_version` before retrying an autocommit statement refused with `stale_schema`.
+    /// `min_version` before retrying an autocommit statement refused with `stale_schema`, bounded
+    /// directly by the caller's deadline (`no-picked-constants`, `W49-5c` N4).
     fn wait_for_schema_refresh(&mut self, min_version: u64) -> bool {
         let Some(databases) = self.databases.clone() else {
             return false;
         };
         let db_name = self.session_database_name().to_owned();
         let until = self.effective_deadline();
-        let bound = Instant::now()
-            .checked_add(Duration::from_secs(2))
-            .map_or(until, |cap| cap.min(until));
         let ok = databases
-            .wait_catalog_until(bound, |cat| {
+            .wait_catalog_until(until, |cat| {
                 cat.databases
                     .get(&db_name)
                     .filter(|r| r.schema_version() >= min_version)
@@ -6671,6 +6669,32 @@ impl Executor {
                     del.bind_at(
                         NonZero::new(2).unwrap_or(NonZero::<usize>::MIN),
                         Value::build_text(ukey_hex.clone()),
+                    )
+                    .map_err(engine)?;
+                    let _ = del.run_collect_rows().map_err(engine)?;
+                }
+                UniqueKeyOp::ReleaseIfOwner {
+                    index_key,
+                    ukey_hex,
+                    owner_pk,
+                } => {
+                    if !self.internal_table_exists("__amphora_pg_unique_keys")? {
+                        continue;
+                    }
+                    let mut del = self.prepare(
+                        "DELETE FROM \"__amphora_pg_unique_keys\" \
+                         WHERE index_key = ?1 AND ukey = ?2 AND owner_pk = ?3",
+                    )?;
+                    del.bind_at(NonZero::<usize>::MIN, Value::build_text(index_key.clone()))
+                        .map_err(engine)?;
+                    del.bind_at(
+                        NonZero::new(2).unwrap_or(NonZero::<usize>::MIN),
+                        Value::build_text(ukey_hex.clone()),
+                    )
+                    .map_err(engine)?;
+                    del.bind_at(
+                        NonZero::new(3).unwrap_or(NonZero::<usize>::MIN),
+                        Value::build_text(owner_pk.clone()),
                     )
                     .map_err(engine)?;
                     let _ = del.run_collect_rows().map_err(engine)?;
@@ -15748,15 +15772,22 @@ impl Executor {
             for (g, _) in tbl_map.directory.groups() {
                 group_set.insert(g);
             }
+            if matches!(tbl_map.key, KeyMap::Local) {
+                group_set.extend(live_ranges.local_holders.iter().copied());
+            }
+        } else {
+            group_set.extend(live_ranges.local_holders.iter().copied());
         }
-        let (pk_column, pk_columns, index_column_types) = {
+        let (pk_column, pk_columns, pk_column_types, index_column_types) = {
             let pk_attnums = self.catalog.read_primary_key(table_oid);
             let cols = self.catalog.columns(table_oid);
-            let pk_cols: Vec<String> = pk_attnums
+            let pk_pairs: Vec<(String, u32)> = pk_attnums
                 .iter()
                 .filter_map(|att| att.checked_sub(1).and_then(|idx| cols.get(idx)))
-                .map(|c| c.name.clone())
+                .map(|c| (c.name.clone(), c.type_oid))
                 .collect();
+            let pk_cols: Vec<String> = pk_pairs.iter().map(|(n, _)| n.clone()).collect();
+            let pk_types: Vec<u32> = pk_pairs.iter().map(|(_, o)| *o).collect();
             let first_pk = pk_cols.first().cloned();
             let idx_types = match &spec {
                 OnlineDdlSpec::CreateIndex { columns_sql, .. } => columns_sql
@@ -15769,7 +15800,7 @@ impl Executor {
                     .collect(),
                 _ => Vec::new(),
             };
-            (first_pk, pk_cols, idx_types)
+            (first_pk, pk_cols, pk_types, idx_types)
         };
         let target_groups: Vec<GroupId> = group_set.into_iter().collect();
         let _ = table_name;
@@ -15778,6 +15809,7 @@ impl Executor {
             table_oid,
             pk_column,
             pk_columns,
+            pk_column_types,
             index_column_types,
             spec,
             goal,
@@ -18115,20 +18147,27 @@ impl Executor {
         self.pending_unique_claims.clear();
 
         // ALL participants staged durably (and anchor holds `Staging { participants, commit_ts }`):
-        // transaction is atomically committed in ONE consensus round! Dispatch async resolve across
-        // all participants and immediately acknowledge `COMMIT` to the client (`Protocol::Parallel`).
+        // transaction is atomically committed in ONE consensus round! Dispatch anchor-first async
+        // resolve so the anchor finalizes `Committed` BEFORE non-anchor participants resolve
+        // (`W49-5c` B5), and immediately acknowledge `COMMIT` to the client (`Protocol::Parallel`).
         if let Some(hub) = &hub_opt {
             hub.record_parallel_commit(1);
-            for &g in &participant_groups {
-                hub.enqueue_async_resolve(AsyncResolveJob {
+            let followers: Vec<GroupId> = participant_groups
+                .iter()
+                .copied()
+                .filter(|&g| g != anchor_group)
+                .collect();
+            hub.enqueue_async_resolve_ordered(
+                AsyncResolveJob {
                     database: db_name.clone(),
-                    group: g,
+                    group: anchor_group,
                     pg_txn: mg.pg_txn,
                     outcome: PgIntentOutcome::Committed,
                     commit_ts,
-                    finalize_anchor: g == anchor_group,
-                });
-            }
+                    finalize_anchor: true,
+                },
+                followers,
+            );
         } else if let Some(databases) = &self.databases {
             // Standalone local multi-group fallback (no `RemotePgHub`): resolve directly on local replicas.
             for &g in &participant_groups {

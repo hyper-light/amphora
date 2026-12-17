@@ -799,9 +799,11 @@ impl PublishedReadPoint {
         active: &BTreeMap<PgIntentTxnId, StoredPgIntent>,
         anchors: &BTreeMap<PgIntentTxnId, PgAnchorStatus>,
         done: &BTreeMap<PgIntentTxnId, (PgIntentOutcome, u64)>,
-        done_floors: &BTreeMap<u64, (u64, u64)>,
+        aborted_floors: &BTreeMap<u64, (u64, u64)>,
+        committed_floors: &BTreeMap<u64, (u64, u64)>,
     ) {
-        self.pg_intents.sync(active, anchors, done, done_floors);
+        self.pg_intents
+            .sync(active, anchors, done, aborted_floors, committed_floors);
     }
 
     pub(crate) fn publish(&self, point: AppliedReadPoint, has_closed: bool) {
@@ -1213,6 +1215,7 @@ const PG_INTENTS_TABLE: &str = "__amphora_pg_intents";
 const PG_INTENT_ANCHORS_TABLE: &str = "__amphora_pg_intent_anchors";
 const PG_INTENT_DONE_TABLE: &str = "__amphora_pg_intent_done";
 const PG_INTENT_DONE_FLOORS_TABLE: &str = "__amphora_pg_intent_done_floors";
+const PG_INTENT_COMMITTED_FLOORS_TABLE: &str = "__amphora_pg_intent_committed_floors";
 
 const CREATE_PG_INTENTS_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS __amphora_pg_intents (\
     id INTEGER PRIMARY KEY, \
@@ -1237,6 +1240,11 @@ const CREATE_PG_INTENT_DONE_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS __amph
     applied_index INTEGER NOT NULL\
 )";
 const CREATE_PG_INTENT_DONE_FLOORS_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS __amphora_pg_intent_done_floors (\
+    coord INTEGER PRIMARY KEY, \
+    max_epoch INTEGER NOT NULL, \
+    max_seq INTEGER NOT NULL\
+)";
+const CREATE_PG_INTENT_COMMITTED_FLOORS_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS __amphora_pg_intent_committed_floors (\
     coord INTEGER PRIMARY KEY, \
     max_epoch INTEGER NOT NULL, \
     max_seq INTEGER NOT NULL\
@@ -1431,7 +1439,19 @@ struct PgIntentViewState {
     active: BTreeMap<PgIntentTxnId, ActivePgIntentSummary>,
     anchors: BTreeMap<PgIntentTxnId, PgAnchorStatus>,
     done: BTreeMap<PgIntentTxnId, PgIntentOutcome>,
-    done_floors: BTreeMap<u64, (u64, u64)>,
+    /// Contiguous evicted `Aborted`/`Prevented` prefixes per coordinator (never advances over
+    /// `Committed` entries or unseen open-transaction gaps; `W49-5c` B5, S1).
+    aborted_floors: BTreeMap<u64, (u64, u64)>,
+    /// Contiguous evicted `Committed` prefixes per coordinator (never advances over `Aborted`
+    /// entries or unseen gaps; preserves `Done(Committed)` across eviction, `W49-5c` B5).
+    committed_floors: BTreeMap<u64, (u64, u64)>,
+}
+
+/// True iff `cand` is the immediate contiguous successor of `prior` with zero skipped sequences
+/// (either `seq == 1` of a newer epoch or `seq == prior.1 + 1` in the same epoch).
+fn is_contiguous_floor_step(prior: (u64, u64), cand: (u64, u64)) -> bool {
+    (cand.1 == 1 && cand.0 > prior.0)
+        || (cand.0 == prior.0 && prior.1.checked_add(1) == Some(cand.1))
 }
 
 #[derive(Default)]
@@ -1468,11 +1488,18 @@ impl PgIntentView {
             return PgIntentParticipantState::Done(outcome);
         }
         if guard
-            .done_floors
+            .aborted_floors
             .get(&txn.coordinator)
             .is_some_and(|&floor| (txn.epoch, txn.seq) <= floor)
         {
             return PgIntentParticipantState::Done(PgIntentOutcome::Aborted);
+        }
+        if guard
+            .committed_floors
+            .get(&txn.coordinator)
+            .is_some_and(|&floor| (txn.epoch, txn.seq) <= floor)
+        {
+            return PgIntentParticipantState::Done(PgIntentOutcome::Committed);
         }
         PgIntentParticipantState::Absent
     }
@@ -1495,7 +1522,8 @@ impl PgIntentView {
         active: &BTreeMap<PgIntentTxnId, StoredPgIntent>,
         anchors: &BTreeMap<PgIntentTxnId, PgAnchorStatus>,
         done: &BTreeMap<PgIntentTxnId, (PgIntentOutcome, u64)>,
-        done_floors: &BTreeMap<u64, (u64, u64)>,
+        aborted_floors: &BTreeMap<u64, (u64, u64)>,
+        committed_floors: &BTreeMap<u64, (u64, u64)>,
     ) {
         let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
         guard.active.clear();
@@ -1507,7 +1535,8 @@ impl PgIntentView {
         for (&txn, &(outcome, _)) in done {
             guard.done.insert(txn, outcome);
         }
-        guard.done_floors = done_floors.clone();
+        guard.aborted_floors = aborted_floors.clone();
+        guard.committed_floors = committed_floors.clone();
         self.active_count
             .store(guard.active.len(), Ordering::Release);
     }
@@ -2820,10 +2849,10 @@ pub struct Machine {
     pg_intent_anchors: BTreeMap<PgIntentTxnId, PgAnchorStatus>,
     /// Bounded resolved participant tombstones (`(outcome, applied_index)`, `safe-to-rerun`).
     pg_intent_done: BTreeMap<PgIntentTxnId, (PgIntentOutcome, u64)>,
-    /// Monotonic per-coordinator evicted floor (`coord -> max evicted (epoch, seq)`) persisted
-    /// atomically whenever `pg_intent_done` evicts older entries so delayed `Stage` messages can
-    /// never resurrect an already-decided transaction.
+    /// Contiguous per-coordinator evicted `Aborted`/`Prevented` floor (`coord -> (epoch, seq)`).
     pg_intent_done_floors: BTreeMap<u64, (u64, u64)>,
+    /// Contiguous per-coordinator evicted `Committed` floor (`coord -> (epoch, seq)`).
+    pg_intent_committed_floors: BTreeMap<u64, (u64, u64)>,
     /// Bounded ring of recent committed write-sets (capped at `COMMAND_BYTES`) for cross-group
     /// `READ COMMITTED` lost-update prevention, `REPEATABLE READ`, and `SERIALIZABLE` (`40001`).
     recent_committed_writes: VecDeque<CommittedWriteRecord>,
@@ -3433,6 +3462,7 @@ fn load_internal_trees(db: &Db) -> Vec<u64> {
             PG_INTENT_ANCHORS_TABLE,
             PG_INTENT_DONE_TABLE,
             PG_INTENT_DONE_FLOORS_TABLE,
+            PG_INTENT_COMMITTED_FLOORS_TABLE,
         ],
     )
 }
@@ -3471,6 +3501,7 @@ struct LoadedPgIntentState {
     anchors: BTreeMap<PgIntentTxnId, PgAnchorStatus>,
     done: BTreeMap<PgIntentTxnId, (PgIntentOutcome, u64)>,
     done_floors: BTreeMap<u64, (u64, u64)>,
+    committed_floors: BTreeMap<u64, (u64, u64)>,
 }
 
 fn load_pg_intent_state(db: &Db) -> anyhow::Result<LoadedPgIntentState> {
@@ -3478,6 +3509,7 @@ fn load_pg_intent_state(db: &Db) -> anyhow::Result<LoadedPgIntentState> {
     let mut anchors = BTreeMap::new();
     let mut done = BTreeMap::new();
     let mut done_floors = BTreeMap::new();
+    let mut committed_floors = BTreeMap::new();
     if table_exists(db, PG_INTENTS_TABLE)? {
         db.query(
             "SELECT coord, epoch, seq, payload FROM __amphora_pg_intents",
@@ -3552,17 +3584,32 @@ fn load_pg_intent_state(db: &Db) -> anyhow::Result<LoadedPgIntentState> {
             },
         )?;
     }
+    if table_exists(db, PG_INTENT_COMMITTED_FLOORS_TABLE)? {
+        db.query(
+            "SELECT coord, max_epoch, max_seq FROM __amphora_pg_intent_committed_floors",
+            [],
+            |row| {
+                let coord = u64_from_sql_row(row, 0)?;
+                let max_epoch = u64_from_sql_row(row, 1)?;
+                let max_seq = u64_from_sql_row(row, 2)?;
+                committed_floors.insert(coord, (max_epoch, max_seq));
+                Ok(true)
+            },
+        )?;
+    }
     Ok(LoadedPgIntentState {
         active,
         anchors,
         done,
         done_floors,
+        committed_floors,
     })
 }
 
 struct DoneEvictionPlan {
     evict_done: Vec<PgIntentTxnId>,
-    floor_updates: Vec<(u64, u64, u64)>,
+    aborted_floor_updates: Vec<(u64, u64, u64)>,
+    committed_floor_updates: Vec<(u64, u64, u64)>,
 }
 
 enum PgIntentPersistPlan {
@@ -3593,6 +3640,7 @@ fn persist_pg_intent_plan(db: &Db, plan: &PgIntentPersistPlan) -> anyhow::Result
     db.exec(CREATE_PG_INTENT_ANCHORS_TABLE_SQL)?;
     db.exec(CREATE_PG_INTENT_DONE_TABLE_SQL)?;
     db.exec(CREATE_PG_INTENT_DONE_FLOORS_TABLE_SQL)?;
+    db.exec(CREATE_PG_INTENT_COMMITTED_FLOORS_TABLE_SQL)?;
     let write_anchor = |txn: PgIntentTxnId, status: &PgAnchorStatus| -> anyhow::Result<()> {
         let bytes = postcard::to_allocvec(status)
             .map_err(|e| anyhow::anyhow!("encoding pg_intent_anchor: {e}"))?;
@@ -3658,7 +3706,7 @@ fn persist_pg_intent_plan(db: &Db, plan: &PgIntentPersistPlan) -> anyhow::Result
                 |_| Ok(false),
             )?;
         }
-        for &(coord, max_epoch, max_seq) in &eviction.floor_updates {
+        for &(coord, max_epoch, max_seq) in &eviction.aborted_floor_updates {
             db.query(
                 "DELETE FROM __amphora_pg_intent_done_floors WHERE coord = ?1",
                 [u64_to_sql_i64(coord)],
@@ -3666,6 +3714,23 @@ fn persist_pg_intent_plan(db: &Db, plan: &PgIntentPersistPlan) -> anyhow::Result
             )?;
             db.query(
                 "INSERT INTO __amphora_pg_intent_done_floors (coord, max_epoch, max_seq) \
+                 VALUES (?1, ?2, ?3)",
+                [
+                    u64_to_sql_i64(coord),
+                    u64_to_sql_i64(max_epoch),
+                    u64_to_sql_i64(max_seq),
+                ],
+                |_| Ok(false),
+            )?;
+        }
+        for &(coord, max_epoch, max_seq) in &eviction.committed_floor_updates {
+            db.query(
+                "DELETE FROM __amphora_pg_intent_committed_floors WHERE coord = ?1",
+                [u64_to_sql_i64(coord)],
+                |_| Ok(false),
+            )?;
+            db.query(
+                "INSERT INTO __amphora_pg_intent_committed_floors (coord, max_epoch, max_seq) \
                  VALUES (?1, ?2, ?3)",
                 [
                     u64_to_sql_i64(coord),
@@ -4858,12 +4923,14 @@ impl Machine {
             anchors: pg_intent_anchors,
             done: pg_intent_done,
             done_floors: pg_intent_done_floors,
+            committed_floors: pg_intent_committed_floors,
         } = load_pg_intent_state(&db).map_err(unavailable)?;
         published.sync_pg_intents(
             &active_pg_intents,
             &pg_intent_anchors,
             &pg_intent_done,
             &pg_intent_done_floors,
+            &pg_intent_committed_floors,
         );
         Ok(Self {
             db,
@@ -4892,6 +4959,7 @@ impl Machine {
             pg_intent_anchors,
             pg_intent_done,
             pg_intent_done_floors,
+            pg_intent_committed_floors,
             recent_committed_writes: VecDeque::new(),
             recent_committed_bytes: 0,
             recent_committed_floor: 0,
@@ -5504,11 +5572,13 @@ impl Machine {
             anchors: intent_anchors,
             done: intent_done,
             done_floors: intent_done_floors,
+            committed_floors: intent_committed_floors,
         } = load_pg_intent_state(&self.db).map_err(failed)?;
         self.active_pg_intents = active_intents;
         self.pg_intent_anchors = intent_anchors;
         self.pg_intent_done = intent_done;
         self.pg_intent_done_floors = intent_done_floors;
+        self.pg_intent_committed_floors = intent_committed_floors;
         self.recent_committed_writes.clear();
         self.recent_committed_bytes = 0;
         self.recent_committed_floor = at.index;
@@ -5517,6 +5587,7 @@ impl Machine {
             &self.pg_intent_anchors,
             &self.pg_intent_done,
             &self.pg_intent_done_floors,
+            &self.pg_intent_committed_floors,
         );
         self.load_roots();
         self.configuration_at = at.index;
@@ -6114,6 +6185,7 @@ impl Machine {
             && self.pg_intent_anchors.is_empty()
             && self.pg_intent_done.is_empty()
             && self.pg_intent_done_floors.is_empty()
+            && self.pg_intent_committed_floors.is_empty()
         {
             return;
         }
@@ -6297,10 +6369,22 @@ impl Machine {
         Ok(())
     }
 
-    fn is_below_done_floor(&self, txn: PgIntentTxnId) -> bool {
-        self.pg_intent_done_floors
+    fn evicted_outcome_for(&self, txn: PgIntentTxnId) -> Option<PgIntentOutcome> {
+        if self
+            .pg_intent_done_floors
             .get(&txn.coordinator)
             .is_some_and(|&floor| (txn.epoch, txn.seq) <= floor)
+        {
+            return Some(PgIntentOutcome::Aborted);
+        }
+        if self
+            .pg_intent_committed_floors
+            .get(&txn.coordinator)
+            .is_some_and(|&floor| (txn.epoch, txn.seq) <= floor)
+        {
+            return Some(PgIntentOutcome::Committed);
+        }
+        None
     }
 
     fn plan_done_evictions(&self, inserting: PgIntentTxnId) -> DoneEvictionPlan {
@@ -6313,57 +6397,82 @@ impl Machine {
         if next_len <= cap {
             return DoneEvictionPlan {
                 evict_done: Vec::new(),
-                floor_updates: Vec::new(),
+                aborted_floor_updates: Vec::new(),
+                committed_floor_updates: Vec::new(),
             };
         }
-        // `self.pg_intent_done` is a `BTreeMap<PgIntentTxnId, _>` sorted by `(coordinator, epoch,
-        // seq)`, so grouping by coordinator naturally produces per-coordinator queues in strictly
-        // ascending `(epoch, seq)` order. Evicting the queue head with the oldest `applied_index`
-        // keeps `done_floor[coord]` monotonic without skipping older entries of a coordinator.
-        let mut by_coord: BTreeMap<u64, VecDeque<(u64, PgIntentTxnId)>> = BTreeMap::new();
-        for (&txn, &(_, idx)) in &self.pg_intent_done {
+        // `self.pg_intent_done` is sorted by `(coordinator, epoch, seq)`. Evict oldest entries
+        // per coordinator while maintaining disjoint, strictly contiguous `aborted_floors` and
+        // `committed_floors` so:
+        // 1. Evicting a `Committed` record NEVER marks it `Aborted` (`W49-5c` B5).
+        // 2. Neither floor ever jumps over an unseen open transaction gap (`W49-5c` S1).
+        let mut by_coord: BTreeMap<u64, VecDeque<(u64, PgIntentTxnId, PgIntentOutcome)>> =
+            BTreeMap::new();
+        for (&txn, &(outcome, idx)) in &self.pg_intent_done {
             if txn != inserting {
                 by_coord
                     .entry(txn.coordinator)
                     .or_default()
-                    .push_back((idx, txn));
+                    .push_back((idx, txn, outcome));
             }
         }
         let drop_count = next_len.saturating_sub(cap);
         let mut evict_done = Vec::with_capacity(drop_count);
-        let mut updated_floors: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+        let mut updated_aborted: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+        let mut updated_committed: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
         for _ in 0..drop_count {
             let best_coord = by_coord
                 .iter()
-                .filter_map(|(&coord, queue)| queue.front().map(|&(idx, txn)| (idx, txn, coord)))
+                .filter_map(|(&coord, queue)| queue.front().map(|&(idx, txn, _)| (idx, txn, coord)))
                 .min()
                 .map(|(_, _, coord)| coord);
             let Some(coord) = best_coord else {
                 break;
             };
             let dead = by_coord.get_mut(&coord).and_then(VecDeque::pop_front);
-            let Some((_, dead_txn)) = dead else {
+            let Some((_, dead_txn, dead_outcome)) = dead else {
                 break;
             };
             if by_coord.get(&coord).is_some_and(VecDeque::is_empty) {
                 by_coord.remove(&coord);
             }
             evict_done.push(dead_txn);
-            let prior = updated_floors
+            let cand = (dead_txn.epoch, dead_txn.seq);
+            let cur_aborted = updated_aborted
                 .get(&coord)
                 .copied()
                 .or_else(|| self.pg_intent_done_floors.get(&coord).copied())
                 .unwrap_or((0, 0));
-            let next = prior.max((dead_txn.epoch, dead_txn.seq));
-            updated_floors.insert(coord, next);
+            let cur_committed = updated_committed
+                .get(&coord)
+                .copied()
+                .or_else(|| self.pg_intent_committed_floors.get(&coord).copied())
+                .unwrap_or((0, 0));
+            match dead_outcome {
+                PgIntentOutcome::Aborted => {
+                    if is_contiguous_floor_step(cur_aborted, cand) && cand > cur_committed {
+                        updated_aborted.insert(coord, cand);
+                    }
+                }
+                PgIntentOutcome::Committed => {
+                    if is_contiguous_floor_step(cur_committed, cand) && cand > cur_aborted {
+                        updated_committed.insert(coord, cand);
+                    }
+                }
+            }
         }
-        let floor_updates = updated_floors
+        let aborted_floor_updates = updated_aborted
+            .into_iter()
+            .map(|(coord, (max_epoch, max_seq))| (coord, max_epoch, max_seq))
+            .collect();
+        let committed_floor_updates = updated_committed
             .into_iter()
             .map(|(coord, (max_epoch, max_seq))| (coord, max_epoch, max_seq))
             .collect();
         DoneEvictionPlan {
             evict_done,
-            floor_updates,
+            aborted_floor_updates,
+            committed_floor_updates,
         }
     }
 
@@ -6393,8 +6502,8 @@ impl Machine {
                     // Idempotent duplicate `Stage` retry for the same transaction.
                     return Ok((Vec::new(), None));
                 }
-                if self.is_below_done_floor(*txn) {
-                    return Err(pg_intent_late_refusal(*txn, PgIntentOutcome::Aborted));
+                if let Some(evicted_outcome) = self.evicted_outcome_for(*txn) {
+                    return Err(pg_intent_late_refusal(*txn, evicted_outcome));
                 }
                 if !self.applied_fences.is_empty() {
                     self.validate_ops_range_fences(&prepared.route_fences, &prepared.ops)?;
@@ -6499,7 +6608,14 @@ impl Machine {
                 } else {
                     None
                 };
-                if !self.active_pg_intents.contains_key(txn) && self.is_below_done_floor(*txn) {
+                if !self.active_pg_intents.contains_key(txn)
+                    && let Some(evicted) = self.evicted_outcome_for(*txn)
+                {
+                    if evicted != PgIntentOutcome::Committed {
+                        return Err(pg_intent_decision_mismatch_refusal(format!(
+                            "cannot commit transaction {txn:?} already decided {evicted:?}"
+                        )));
+                    }
                     let plan =
                         anchor.map(|anchor| PgIntentPersistPlan::AnchorOnly { txn: *txn, anchor });
                     return Ok((Vec::new(), plan));
@@ -6566,7 +6682,14 @@ impl Machine {
                 } else {
                     None
                 };
-                if !self.active_pg_intents.contains_key(txn) && self.is_below_done_floor(*txn) {
+                if !self.active_pg_intents.contains_key(txn)
+                    && let Some(evicted) = self.evicted_outcome_for(*txn)
+                {
+                    if evicted != PgIntentOutcome::Aborted {
+                        return Err(pg_intent_decision_mismatch_refusal(format!(
+                            "cannot abort transaction {txn:?} already decided {evicted:?}"
+                        )));
+                    }
                     let plan =
                         anchor.map(|anchor| PgIntentPersistPlan::AnchorOnly { txn: *txn, anchor });
                     return Ok((Vec::new(), plan));
@@ -6628,7 +6751,7 @@ impl Machine {
                         }
                     };
                 }
-                if self.is_below_done_floor(*txn) {
+                if self.evicted_outcome_for(*txn).is_some() {
                     return Ok((Vec::new(), None));
                 }
                 let eviction = self.plan_done_evictions(*txn);
@@ -6664,8 +6787,15 @@ impl Machine {
                 for dead in eviction.evict_done {
                     self.pg_intent_done.remove(&dead);
                 }
-                for (coord, max_epoch, max_seq) in eviction.floor_updates {
+                for (coord, max_epoch, max_seq) in eviction.aborted_floor_updates {
                     let entry = self.pg_intent_done_floors.entry(coord).or_insert((0, 0));
+                    *entry = (*entry).max((max_epoch, max_seq));
+                }
+                for (coord, max_epoch, max_seq) in eviction.committed_floor_updates {
+                    let entry = self
+                        .pg_intent_committed_floors
+                        .entry(coord)
+                        .or_insert((0, 0));
                     *entry = (*entry).max((max_epoch, max_seq));
                 }
                 self.pg_intent_done.insert(txn, (outcome, applied_index));
@@ -6684,8 +6814,15 @@ impl Machine {
                 for dead in eviction.evict_done {
                     self.pg_intent_done.remove(&dead);
                 }
-                for (coord, max_epoch, max_seq) in eviction.floor_updates {
+                for (coord, max_epoch, max_seq) in eviction.aborted_floor_updates {
                     let entry = self.pg_intent_done_floors.entry(coord).or_insert((0, 0));
+                    *entry = (*entry).max((max_epoch, max_seq));
+                }
+                for (coord, max_epoch, max_seq) in eviction.committed_floor_updates {
+                    let entry = self
+                        .pg_intent_committed_floors
+                        .entry(coord)
+                        .or_insert((0, 0));
                     *entry = (*entry).max((max_epoch, max_seq));
                 }
                 self.pg_intent_done
@@ -6697,6 +6834,7 @@ impl Machine {
             &self.pg_intent_anchors,
             &self.pg_intent_done,
             &self.pg_intent_done_floors,
+            &self.pg_intent_committed_floors,
         );
     }
 
@@ -7323,11 +7461,13 @@ impl Machine {
                     anchors: intent_anchors,
                     done: intent_done,
                     done_floors: intent_done_floors,
+                    committed_floors: intent_committed_floors,
                 } = load_pg_intent_state(&self.db).map_err(failed)?;
                 self.active_pg_intents = active_intents;
                 self.pg_intent_anchors = intent_anchors;
                 self.pg_intent_done = intent_done;
                 self.pg_intent_done_floors = intent_done_floors;
+                self.pg_intent_committed_floors = intent_committed_floors;
                 self.recent_committed_writes.clear();
                 self.recent_committed_bytes = 0;
                 self.recent_committed_floor = at.index;
@@ -7336,6 +7476,7 @@ impl Machine {
                     &self.pg_intent_anchors,
                     &self.pg_intent_done,
                     &self.pg_intent_done_floors,
+                    &self.pg_intent_committed_floors,
                 );
                 self.load_roots();
                 self.publish_read_point(self.storage.latest_sealed());

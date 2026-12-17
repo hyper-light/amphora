@@ -2402,11 +2402,14 @@ impl PgCatalog {
                 prior_lease_horizon_hlc: f1.prior_lease_horizon_hlc,
             });
 
-        if f1.active_jobs.contains_key(&(args.table_id, element_id)) {
+        // Serialize at most ONE active F1 online DDL job per database so a newer schema_version
+        // fence from a second job can never skip applying an earlier job's DDL on a shared group
+        // (`W49-5c` B10, `safe-to-rerun`).
+        if !f1.active_jobs.is_empty() {
             return Err(CatalogError::SchemaConflict {
                 reason: format!(
-                    "element {element_id} of table {} already has a schema job in flight",
-                    args.table_id
+                    "database \"{}\" already has an online schema job in flight",
+                    args.database
                 ),
             });
         }

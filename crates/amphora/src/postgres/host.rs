@@ -2729,6 +2729,7 @@ pub struct OnlineDdlRequest {
     pub table_oid: u32,
     pub pk_column: Option<String>,
     pub pk_columns: Vec<String>,
+    pub pk_column_types: Vec<u32>,
     pub index_column_types: Vec<u32>,
     pub spec: OnlineDdlSpec,
     pub goal: JobGoal,
@@ -3129,6 +3130,7 @@ struct MultiRangeBackfillTarget<'a> {
     write_only_version: u64,
     pk_column: Option<String>,
     pk_columns: Vec<String>,
+    pk_column_types: Vec<u32>,
     index_column_types: Vec<u32>,
     spec: OnlineDdlSpec,
     target_groups: Vec<GroupId>,
@@ -3141,10 +3143,86 @@ struct MultiRangeBackfillTarget<'a> {
     progress_seq: u64,
     last_batch_elapsed_ns: u64,
     last_error: Mutex<Option<PgError>>,
-    pending_unique_rows: Mutex<Vec<(String, Vec<Option<String>>)>>,
+    pending_unique_rows: Mutex<Vec<(GroupId, String, Vec<Option<String>>)>>,
 }
 
 impl MultiRangeBackfillTarget<'_> {
+    fn verify_source_row_matches(
+        &self,
+        hub: &Arc<RemotePgHub>,
+        source_group: GroupId,
+        table_name: &str,
+        columns_sql: &[String],
+        owner_pk: &str,
+        expected_cells: &[Option<String>],
+    ) -> Result<bool, PgError> {
+        if self.pk_columns.is_empty() {
+            // Keyless table: `owner_pk` is `"g<group>:<rowid>"`.
+            let Some((_, rid_str)) = owner_pk.split_once(':') else {
+                return Ok(true);
+            };
+            let Ok(rid) = rid_str.parse::<i64>() else {
+                return Ok(true);
+            };
+            let outcome = hub.run_backfill_batch_on_group(
+                &self.database,
+                source_group,
+                BackfillBatchArgs {
+                    expected_schema_version: self.write_only_version,
+                    table_name: table_name.to_owned(),
+                    pk_column: "rowid".to_owned(),
+                    after_pk: Some(rid.saturating_sub(1)),
+                    max_rows: 1,
+                    action: BackfillBatchAction::VerifyIndexRange {
+                        index_name: String::new(),
+                        columns: columns_sql.to_vec(),
+                        unique: true,
+                        nulls_not_distinct: true,
+                        pk_columns: Vec::new(),
+                    },
+                },
+                self.until,
+            )?;
+            return Ok(outcome
+                .unique_rows
+                .iter()
+                .any(|(pk, cells)| pk == owner_pk && cells == expected_cells));
+        }
+        let pk_parts: Vec<&str> = owner_pk.split('\0').collect();
+        if pk_parts.len() != self.pk_columns.len() {
+            return Ok(false);
+        }
+        let mut predicates = Vec::with_capacity(self.pk_columns.len());
+        for (idx, pk_col) in self.pk_columns.iter().enumerate() {
+            let oid = self
+                .pk_column_types
+                .get(idx)
+                .copied()
+                .unwrap_or(amphora_pg_catalog::data::type_oid::TEXT);
+            let lit = crate::postgres::copy::pg_text_to_sql_literal(
+                oid,
+                pk_parts.get(idx).copied().unwrap_or(""),
+            );
+            predicates.push(format!("{} = {lit}", quote_ddl_ident(pk_col)));
+        }
+        let sel_cols = columns_sql
+            .iter()
+            .map(|c| quote_ddl_ident(c))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let select_sql = format!(
+            "SELECT {sel_cols} FROM {} WHERE {}",
+            quote_ddl_ident(table_name),
+            predicates.join(" AND ")
+        );
+        let rows = hub.query_rows_linearizable_on_group(
+            &self.database,
+            source_group,
+            select_sql,
+            self.until,
+        )?;
+        Ok(rows.len() == 1 && rows.first().is_some_and(|row| row == expected_cells))
+    }
     fn record_error(&self, err: PgError) {
         let mut slot = self
             .last_error
@@ -3264,7 +3342,12 @@ impl BackfillTarget for MultiRangeBackfillTarget<'_> {
                 .pending_unique_rows
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            pending.extend(outcome.unique_rows);
+            pending.extend(
+                outcome
+                    .unique_rows
+                    .into_iter()
+                    .map(|(pk, cells)| (group, pk, cells)),
+            );
         }
 
         let min_key = match resume {
@@ -3328,10 +3411,11 @@ impl BackfillTarget for MultiRangeBackfillTarget<'_> {
     fn install_unless_newer(
         &mut self,
         _row: SnapshotRow,
-        _guard_hlc: u64,
+        guard_hlc: u64,
         fence: StorageFence,
     ) -> Result<InstallOutcome, SchemaRefusal> {
         self.admit_fence(fence)?;
+        let _ = advance_hlc_ns(guard_hlc);
         let rows = {
             let mut guard = self
                 .pending_unique_rows
@@ -3345,19 +3429,19 @@ impl BackfillTarget for MultiRangeBackfillTarget<'_> {
         let OnlineDdlSpec::CreateIndex {
             table_name,
             index_name,
+            columns_sql,
             unique: true,
             nulls_not_distinct,
-            ..
-        } = &self.spec
+        } = self.spec.clone()
         else {
             return Ok(InstallOutcome::Installed);
         };
-        let Some(hub) = self.hub.as_ref() else {
+        let Some(hub) = self.hub.clone() else {
             return Ok(InstallOutcome::Installed);
         };
-        let idx_key = unique_index_key(table_name, index_name);
-        let idx_id = unique_index_id(table_name, index_name);
-        for (owner_pk, cells) in rows {
+        let idx_key = unique_index_key(&table_name, &index_name);
+        let idx_id = unique_index_id(&table_name, &index_name);
+        for (source_group, owner_pk, cells) in rows {
             let mut parsed: Vec<Option<KeyValue>> = Vec::with_capacity(cells.len());
             for (pos, cell) in cells.iter().enumerate() {
                 let oid = self
@@ -3386,7 +3470,7 @@ impl BackfillTarget for MultiRangeBackfillTarget<'_> {
                     (oid, opt.as_ref())
                 })
                 .collect();
-            let norm = match encode_unique_key(&typed_refs, *nulls_not_distinct) {
+            let norm = match encode_unique_key(&typed_refs, nulls_not_distinct) {
                 Ok(Some(bytes)) => bytes,
                 Ok(None) => continue,
                 Err(_) => return Err(SchemaRefusal::StoreUnavailable),
@@ -3401,15 +3485,79 @@ impl BackfillTarget for MultiRangeBackfillTarget<'_> {
             let op = UniqueKeyOp::Claim {
                 index_key: idx_key.clone(),
                 constraint_name: index_name.clone(),
-                ukey_hex,
+                ukey_hex: ukey_hex.clone(),
                 key_slot,
-                owner_pk,
+                owner_pk: owner_pk.clone(),
             };
             match hub.unique_key_control_on_group(&self.database, owner_group, op, self.until) {
-                Ok(_) => {}
+                Ok(_) => {
+                    // Claim-then-verify (`W49-5c` B11): perform a linearizable re-read on
+                    // `source_group` strictly after `Claim` commits. If a concurrent `DELETE` or
+                    // `UPDATE` removed/mutated the source row before our claim landed, clean up
+                    // the stale claim with `ReleaseIfOwner` so zero phantom keys remain and a
+                    // newer row's claim is never disturbed.
+                    let still_matches = match self.verify_source_row_matches(
+                        &hub,
+                        source_group,
+                        &table_name,
+                        &columns_sql,
+                        &owner_pk,
+                        &cells,
+                    ) {
+                        Ok(matched) => matched,
+                        Err(err) => {
+                            let _ = hub.unique_key_control_on_group(
+                                &self.database,
+                                owner_group,
+                                UniqueKeyOp::ReleaseIfOwner {
+                                    index_key: idx_key.clone(),
+                                    ukey_hex: ukey_hex.clone(),
+                                    owner_pk: owner_pk.clone(),
+                                },
+                                self.until,
+                            );
+                            self.record_error(err);
+                            return Err(SchemaRefusal::StoreUnavailable);
+                        }
+                    };
+                    if !still_matches
+                        && let Err(err) = hub.unique_key_control_on_group(
+                            &self.database,
+                            owner_group,
+                            UniqueKeyOp::ReleaseIfOwner {
+                                index_key: idx_key.clone(),
+                                ukey_hex: ukey_hex.clone(),
+                                owner_pk: owner_pk.clone(),
+                            },
+                            self.until,
+                        )
+                    {
+                        self.record_error(err);
+                        return Err(SchemaRefusal::StoreUnavailable);
+                    }
+                }
                 Err(err) if err.code == SqlState::new("23505") => {
-                    self.record_error(err);
-                    return Ok(InstallOutcome::Violates);
+                    // Only treat `23505` as a real unique violation if `owner_pk` still exists on
+                    // `source_group` with the scanned key (if it was concurrently deleted and a
+                    // new row reused the key, this scan entry is stale, `W49-5c` B11).
+                    match self.verify_source_row_matches(
+                        &hub,
+                        source_group,
+                        &table_name,
+                        &columns_sql,
+                        &owner_pk,
+                        &cells,
+                    ) {
+                        Ok(true) => {
+                            self.record_error(err);
+                            return Ok(InstallOutcome::Violates);
+                        }
+                        Ok(false) => {}
+                        Err(verify_err) => {
+                            self.record_error(verify_err);
+                            return Err(SchemaRefusal::StoreUnavailable);
+                        }
+                    }
                 }
                 Err(err) => {
                     self.record_error(err);
@@ -3599,28 +3747,53 @@ pub(crate) fn run_online_ddl(
     };
     let coordinator = SchemaCoordinator::new(&store);
     let kind = req.spec.element_kind();
-    let job = match req.goal {
-        JobGoal::Add => coordinator.add(table_id, 0, kind),
-        JobGoal::Drop => {
-            let existing_id = databases
-                .catalog()
-                .databases
-                .get(&req.database)
-                .and_then(|r| {
-                    r.schema_f1()
-                        .find_element_id(table_id, kind, req.spec.element_name())
-                })
-                .unwrap_or(0);
-            store.begin_job(table_id, existing_id, kind, JobGoal::Drop)
+    // Serialize overlapping online DDL jobs on the same database event-driven via
+    // `wait_catalog_until` so a second job waits cleanly for the active job to finish (`W49-5c` B10).
+    let job = loop {
+        let db_wait = req.database.clone();
+        let _ = databases.wait_catalog_until(until, |cat| match cat.databases.get(&db_wait) {
+            Some(row) if row.schema_f1().active_jobs.is_empty() => Some(Ok(())),
+            None => Some(Ok(())),
+            _ => None,
+        });
+        let attempt = match req.goal {
+            JobGoal::Add => coordinator.add(table_id, 0, kind),
+            JobGoal::Drop => {
+                let existing_id = databases
+                    .catalog()
+                    .databases
+                    .get(&req.database)
+                    .and_then(|r| {
+                        r.schema_f1()
+                            .find_element_id(table_id, kind, req.spec.element_name())
+                    })
+                    .unwrap_or(0);
+                store.begin_job(table_id, existing_id, kind, JobGoal::Drop)
+            }
+            JobGoal::Revert(_) => {
+                return Err(PgError::error(
+                    SqlState::INTERNAL_ERROR,
+                    "cannot start online DDL directly in Revert goal",
+                ));
+            }
+        };
+        match attempt {
+            Ok(j) => break j,
+            Err(SchemaRefusal::TransitionInFlight { .. })
+                if Instant::now() < until
+                    && databases
+                        .catalog()
+                        .databases
+                        .get(&req.database)
+                        .is_some_and(|r| !r.schema_f1().active_jobs.is_empty()) =>
+            {
+                continue;
+            }
+            Err(err) => {
+                return Err(PgError::error(SqlState::new("40001"), err.to_string()));
+            }
         }
-        JobGoal::Revert(_) => {
-            return Err(PgError::error(
-                SqlState::INTERNAL_ERROR,
-                "cannot start online DDL directly in Revert goal",
-            ));
-        }
-    }
-    .map_err(|err| PgError::error(SqlState::new("40001"), err.to_string()))?;
+    };
 
     drive_schema_job_to_completion(
         databases,
@@ -3632,6 +3805,7 @@ pub(crate) fn run_online_ddl(
             job_id: job.job_id,
             pk_column: req.pk_column,
             pk_columns: req.pk_columns,
+            pk_column_types: req.pk_column_types,
             index_column_types: req.index_column_types,
             spec: req.spec,
             target_groups,
@@ -3684,6 +3858,7 @@ pub fn abort_and_revert_schema_job(
             job_id: active.job.job_id,
             pk_column: None,
             pk_columns: Vec::new(),
+            pk_column_types: Vec::new(),
             index_column_types: Vec::new(),
             spec: active.spec,
             target_groups: active.target_groups,
@@ -3701,6 +3876,7 @@ struct DriveSchemaJobArgs {
     job_id: u64,
     pk_column: Option<String>,
     pk_columns: Vec<String>,
+    pk_column_types: Vec<u32>,
     index_column_types: Vec<u32>,
     spec: OnlineDdlSpec,
     target_groups: Vec<GroupId>,
@@ -3741,6 +3917,7 @@ fn drive_schema_job_to_completion(
         write_only_version: databases.database_schema_version(&args.database),
         pk_column: args.pk_column,
         pk_columns: args.pk_columns,
+        pk_column_types: args.pk_column_types,
         index_column_types: args.index_column_types.clone(),
         spec: args.spec.clone(),
         target_groups: args.target_groups.clone(),
@@ -3813,14 +3990,50 @@ fn drive_schema_job_to_completion(
                     prior_lease_horizon_hlc,
                     ddl_sql,
                 };
-                if let Err(err) = propagate_schema_phase_to_groups(
+                let phase_res = propagate_schema_phase_to_groups(
                     databases,
                     hub.as_ref(),
                     &args.database,
                     &args.target_groups,
                     &phase_args,
                     args.until,
-                ) {
+                )
+                .and_then(|()| {
+                    // Advance `SetSchemaFence` (with `ddl_sql: None`) on ALL remaining active
+                    // sibling groups of this database (`ranges ∪ local_holders ∪ {home}`) so
+                    // sibling tables hosted on non-overlapping groups never hit permanent `40001`
+                    // `StaleSchema` after DDL on this table (`W49-5c` B4).
+                    let mut sibling_groups: Vec<GroupId> = Vec::new();
+                    if let Some(row) = cat.databases.get(&args.database) {
+                        let mut all_groups = BTreeSet::new();
+                        all_groups.insert(row.home);
+                        all_groups.extend(row.ranges.active_span_groups());
+                        all_groups.extend(row.local_holders.iter().copied());
+                        for g in all_groups {
+                            if !args.target_groups.contains(&g) {
+                                sibling_groups.push(g);
+                            }
+                        }
+                    }
+                    if sibling_groups.is_empty() {
+                        return Ok(());
+                    }
+                    let fence_only_args = ApplySchemaPhaseArgs {
+                        schema_version: version,
+                        lease_horizon_hlc,
+                        prior_lease_horizon_hlc,
+                        ddl_sql: None,
+                    };
+                    propagate_schema_phase_to_groups(
+                        databases,
+                        hub.as_ref(),
+                        &args.database,
+                        &sibling_groups,
+                        &fence_only_args,
+                        args.until,
+                    )
+                });
+                if let Err(err) = phase_res {
                     if current_goal == JobGoal::Add && to != SchemaElementState::Public {
                         revert_error = Some(err);
                         let _ = coordinator.cancel(args.table_id, args.element_id);
