@@ -2849,6 +2849,43 @@ sequenceDiagram
 
 **What would falsify it.** Any sequential or concurrent cross-range insert/update committing duplicate PostgreSQL-equal unique values (or duplicate `NULL`s under `NULLS NOT DISTINCT`) or leaving an orphaned row or key on `23505`; any `CREATE UNIQUE INDEX` succeeding over pre-existing cross-range duplicates; any `nextval` duplicate or post-restart regression across forwarding or cluster restart, or stale cached block surviving `setval`/`ALTER SEQUENCE RESTART`; any failed `COPY FROM STDIN` (bad type, PK/unique collision, `CopyFail`) leaving even 1 partial row on any range group; any 3-range wire suite answer diverging from the 1-range unsplit oracle; or any unsplit `range_epoch == 0 && schema_version == 0` routing path allocating `> 0` heap bytes.
 
+## Decision (W49-6): Online SQL Range Split, Merge, & Move with Safe Group & Local-Row Retirement
+
+**Decision** (`crates/amphora/src/postgres/{catalog,databases,host,remote,execute,ranges}.rs`, `crates/amphora/src/replication.rs`, `crates/amphora/src/reshard/plan.rs`, `crates/amphora/tests/w49_autosplit.rs`, 2026-12-17; Option B Wave 6, `AC-T1.14.6`). Replicated PostgreSQL tables now support online, crash-safe range `Split`, `Move`, and `Merge` driven off `hyper-rt` from durable Group 1 catalog state, with transparent autocommit `StaleRange` retry and strict four-invariant B8 safe physical-group and `KeyMap::Local` row retirement.
+
+**Choice.**
+- **Online 5-phase SQL state machine (`postgres/{catalog,host,remote,execute}.rs`):** `PgCatalog::begin_sql_reshard` allocates or validates the target group (enforcing `SharedPgLog` admission cap and allowing multi-table sharing inside the same DB via `RangeMap::shared_groups`), persists `SqlReshardJob` in `RangeMap::active_reshard_jobs`, and transitions durably through `Preparing -> Copying -> CatchingUp -> Fenced -> Flipped -> Done` (or pre-flip `Aborting -> Done`). Every step runs off `hyper-rt` and is idempotent and crash-resumable on Group 1 leader failover or restart via `HostRunner::maybe_drive_active_reshards_on_leader`.
+- **Exact OID cloning, bounded copy, exact catch-up, & sub-span cutover (`execute.rs`, `replication.rs`):** `reshard_prepare_target` clones exact `sqlite_schema` DDL preserving `pg_class.oid`, `pk=pg` layout, secondary indexes, and the database F1 schema fence. `Copying` and `CatchingUp` stream `SNAPSHOT_CHUNK_TARGET_BYTES` chunks with PK upserts and deleted-PK reconciliation. `Fenced` installs `RangeFenceOp::SetSubSpanFence` on `G_src` (fencing ONLY the migrating span while `[lo, cut)` and sibling tables keep serving writes), drains active Parallel Commits intents via `resolve_pg_intent_via_anchor`, runs an exact Final Tail sync, migrates global `__amphora_pg_unique_keys` entries, installs authoritative post-flip `SetRangeFence` on `G_dst` then `G_src`, and flips `PgCatalog` in Group 1.
+- **Transparent autocommit `StaleRange` retry (`execute.rs`):** Gateways wait event-driven on `PgDatabases::wait_catalog_until` for `range_epoch` advance (bounded by `self.effective_deadline()`) and retry iteratively (`RoutedStepOutcome::RetryRange`, zero recursion) across home-group, local-shard, remote-shard, and scatter-gather paths.
+- **B8 four-invariant physical retirement & `drain_local_holder_to_home` (`catalog.rs`, `host.rs`):** `reconcile()` emits `Close`/`Remove` ONLY when `G != row.home`, zero keyed table spans across ALL tables reference `G`, `has_active_intents == false`, and `!row.local_holders.contains(&G)`. `PgDatabases::drain_local_holder_to_home` exports all `KeyMap::Local` (`pgbench_history`) tables from `G` to `home` using atomic `__amphora_local_drain` rowid watermarks (crash-safe & duplicate-free), removes `G` from `local_holders`, and lets `GroupHost` reclaim `<data_dir>/pg/<G>/` and the `SharedPgLog` slot cleanly.
+
+```mermaid
+sequenceDiagram
+    participant C as PG Client
+    participant GW as Gateway (Executor)
+    participant G1 as Group 1 (PgCatalog + Driver)
+    participant Src as Source Group (G_src)
+    participant Dst as Target Group (G_dst)
+    G1->>Dst: PrepareTarget (preserve pg_class.oid + F1 fence) & SetIncoming([cut, hi))
+    G1->>Src: Copy + CatchUp bounded chunks -> Import into G_dst
+    G1->>Src: SetSubSpanFence([cut, hi))
+    C->>GW: UPDATE accounts SET ... WHERE aid >= cut
+    GW->>Src: Autocommit write (pre-flip epoch)
+    Src-->>GW: StaleRange (sub-span fenced)
+    Note over GW: Wait event-driven on wait_catalog_until(range_epoch > obs)
+    G1->>Src: Drain intents + Final Tail Sync -> G_dst
+    G1->>Dst: InstallRangeFence([cut, hi), post_flip_epoch)
+    G1->>Src: InstallRangeFence([lo, cut), post_flip_epoch)
+    G1->>G1: Commit Change::Flip (bumps range_epoch, wakes gateways)
+    GW->>Dst: Transparent retry at post_flip_epoch
+    Dst-->>C: CommandComplete (zero lost writes)
+    G1->>Src: Bounded garbage sweep ([cut, hi)) + Change::End -> B8 retire check
+```
+
+**Evidence.** `crates/amphora/tests/w49_autosplit.rs` (`w49_6_a_split_under_writes_loses_none`, `w49_6_move_and_merge_preserve_second_table_and_committed_local_history_rows_across_restart`, `w49_6_split_move_merge_crash_at_every_phase_recovers_cleanly`), `host::tests::reconcile_holds_group_with_active_intents_until_resolved`, and `db::allocs::` confirming `0` heap allocations on unsplit routing.
+
+**What would falsify it.** Any acknowledged write lost or duplicated across online `Split`/`Move`/`Merge` or crash/restart at any phase boundary; any stuck fence after crash recovery or pre-flip abort; any sibling table or `KeyMap::Local` (`pgbench_history`) row lost when `row.ranges` empties or across cold restart; any physical group retired while violating any of the 4 B8 invariants; or any unsplit `range_epoch == 0` query allocating extra heap bytes.
+
 ## Choices for Ada
 
 Ada answered all four on 2026-11-23. Her answers bind.

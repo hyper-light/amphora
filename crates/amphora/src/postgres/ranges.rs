@@ -1196,6 +1196,15 @@ pub enum RangePlan {
 }
 
 impl RangePlan {
+    /// Returns the single target table OID when this plan targets one user table.
+    #[must_use]
+    pub fn table_oid(&self) -> Option<u32> {
+        match self {
+            Self::SingleTable(plan) => Some(plan.table_oid),
+            Self::NoUserTables | Self::MultiTable { .. } | Self::Unsupported { .. } => None,
+        }
+    }
+
     /// Whether this statement targets a `KeyMap::Local` table.
     #[must_use]
     pub fn targets_local_table(&self) -> bool {

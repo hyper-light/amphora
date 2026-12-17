@@ -22,8 +22,8 @@ use crate::placement::shard_manager::{
     rebalance as shard_rebalance,
 };
 use crate::postgres::wire::{PgError, SqlState};
-use crate::reshard::directory::{Change, Directory};
-use crate::reshard::{GroupId, NodeId};
+use crate::reshard::directory::{Change, Directory, Kind, Phase, Proposal};
+use crate::reshard::{GroupId, NodeId, OpId, Span};
 use crate::schema_f1::{
     BackfillCursor, ElementSchema, JobGoal, LeaseGrant, RevertReason, SchemaDialect,
     SchemaElementKind, SchemaElementState, SchemaJob, SchemaJobPhase, SchemaLease, TableSchema,
@@ -799,10 +799,99 @@ pub struct GrantSchemaLeaseArgs {
     pub term_ns: u64,
 }
 
-/// Where a database's rows live (`R48 §4.1`, `§5.2`, `AC-T1.14.2`, `AC-T1.14.5`).
+/// Explicit durable phase of an active online SQL range reshard job (`AC-T1.14.6`,
+/// `no-implicit-states`, `safe-to-rerun`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReshardJobPhase {
+    /// Target group is opening/electing, DDL + unique-key table are being cloned, and
+    /// `Holding::receive` (`SetIncomingSpan`) is being installed on `to`.
+    Preparing,
+    /// Bounded-chunk snapshot row copy from `from` to `to` at `copy_seq` (`copy_last_rowid`).
+    Copying,
+    /// Incremental catch-up rounds advancing `last_synced_seq` toward `from`'s head.
+    CatchingUp,
+    /// `from` fenced on `span` at `fence_seq`; draining active intents, final tail sync, and
+    /// migrating affected global unique-key entries before atomic `Flip`.
+    Fenced,
+    /// Atomic `Change::Flip` committed in Group 1; sweeping migrated rows off `from` and ending.
+    Flipped,
+    /// Pre-flip abort: unfencing `from`, clearing `to`'s incoming span & copied rows, and ending.
+    Aborting,
+}
+
+/// Durable multi-phase SQL reshard job state persisted inside Group 1's [`PgCatalog`] so every
+/// phase transition is crash-recoverable and idempotent across leader failover and full cluster
+/// restarts (`AC-T1.14.6`, `safe-to-rerun`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SqlReshardJob {
+    pub op_id: OpId,
+    pub kind: Kind,
+    pub table_oid: u32,
+    pub table_name: String,
+    pub span: Span,
+    pub from: GroupId,
+    pub to: GroupId,
+    pub to_lead: NodeId,
+    pub phase: ReshardJobPhase,
+    /// Source Raft `applied_index` at initial copy start.
+    pub copy_seq: Option<u64>,
+    /// Last copied `_rowid_` cursor on `from` for crash-resumable chunked copy.
+    pub copy_last_rowid: Option<i64>,
+    /// Highest source Raft `applied_index` synced into `to`.
+    pub last_synced_seq: u64,
+    /// Source Raft `applied_index` of the durable `SetSubSpanFence` barrier.
+    pub fence_seq: Option<u64>,
+    /// Database F1 schema version installed on `to` during `Preparing`.
+    pub target_schema_version: u64,
+    /// Whether global `UNIQUE` index entries affected by this op have been migrated.
+    pub unique_keys_migrated: bool,
+    /// Last swept `_rowid_` cursor on `from` (or `to` on `Aborting`).
+    pub sweep_last_rowid: Option<i64>,
+    /// Table epoch prior to `Flip` (used on clean `Abort` restoration).
+    pub pre_flip_epoch: TableRangeEpoch,
+    /// Authoritative post-`Flip` table epoch (`pre_flip_epoch.version + 1`).
+    pub post_flip_epoch: TableRangeEpoch,
+    /// `true` if `to` already existed in this database before this op began (e.g., `Merge` or
+    /// `Move` onto a shared group), so `Aborting` never removes `to` from other tables.
+    pub target_was_existing: bool,
+    /// Optional diagnostic reason recorded when entering `Aborting`.
+    pub abort_reason: Option<String>,
+}
+
+/// Parameters for [`PgCatalog::begin_sql_reshard`].
+#[derive(Debug, Clone)]
+pub struct BeginSqlReshardArgs {
+    pub database: String,
+    pub table_oid: u32,
+    pub table_name: String,
+    pub key_map: KeyMap,
+    pub proposal: Proposal,
+    /// Optional existing or pre-chosen target group (`None` allocates a fresh group for
+    /// `Split`/`Move`; `None` for `Merge`).
+    pub explicit_target_group: Option<GroupId>,
+    /// Preferred leader node for `to` (`Split`/`Move`); ignored for `Merge`.
+    pub target_lead: Option<NodeId>,
+    /// Physical WAL admission cap (`SharedPgLog::max_groups`).
+    pub max_groups: Option<usize>,
+}
+
+/// Progress fields updated durably by [`PgCatalog::update_sql_reshard_progress`].
+#[derive(Debug, Clone, Default)]
+pub struct SqlReshardProgressUpdate {
+    pub phase: Option<ReshardJobPhase>,
+    pub copy_seq: Option<u64>,
+    pub copy_last_rowid: Option<Option<i64>>,
+    pub last_synced_seq: Option<u64>,
+    pub target_schema_version: Option<u64>,
+    pub unique_keys_migrated: Option<bool>,
+    pub sweep_last_rowid: Option<Option<i64>>,
+}
+
+/// Where a database's rows live (`R48 §4.1`, `§5.2`, `AC-T1.14.2`, `AC-T1.14.5`, `AC-T1.14.6`).
 ///
 /// Empty in Option A, meaning every table resides at the database's `home` group with
-/// `schema_version == 0` and empty `schema_f1` (zero heap allocations).
+/// `schema_version == 0` and empty `schema_f1` / `active_reshard_jobs` / `shared_groups`
+/// (exact `0` heap allocations).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RangeMap {
     pub tables: BTreeMap<u32, TableRanges>,
@@ -812,13 +901,21 @@ pub struct RangeMap {
     /// Durable F1 schema descriptors, active jobs, backfill cursors, and lease horizons.
     #[serde(default)]
     pub schema_f1: SchemaF1State,
+    /// Active multi-phase online SQL reshard jobs keyed by `table_oid` (`AC-T1.14.6`).
+    #[serde(default)]
+    pub active_reshard_jobs: BTreeMap<u32, SqlReshardJob>,
+    /// Non-home physical groups explicitly authorized to be shared by multiple tables within
+    /// this same database (never `CONTROL_GROUP_ID`, never cross-DB; `AC-T1.14.6`).
+    #[serde(default)]
+    pub shared_groups: BTreeSet<GroupId>,
 }
 
 impl RangeMap {
-    /// Returns `true` when no table is split out of the database's home group.
+    /// Returns `true` when no table is split out of the database's home group and no reshard job
+    /// is in flight.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.tables.is_empty()
+        self.tables.is_empty() && self.active_reshard_jobs.is_empty()
     }
 
     /// Every physical group referenced by any table in this map.
@@ -842,7 +939,10 @@ impl RangeMap {
     }
 
     /// Validates and installs `ranges` for `table_oid` in a database rooted at `home`
-    /// (`check-your-boundaries`, `AC-T1.14.2`).
+    /// (`check-your-boundaries`, `AC-T1.14.2`, `AC-T1.14.6`).
+    ///
+    /// Collisions on non-home groups are refused UNLESS the group is explicitly listed in
+    /// `self.shared_groups`.
     pub fn set_table(
         &mut self,
         home: GroupId,
@@ -856,7 +956,10 @@ impl RangeMap {
                 continue;
             }
             for group in other.all_groups() {
-                if group != home && new_groups.contains(&group) {
+                if group != home
+                    && new_groups.contains(&group)
+                    && !self.shared_groups.contains(&group)
+                {
                     return Err(CatalogError::InvalidRange {
                         reason: format!(
                             "table {table_oid} non-home group {} collides with table {other_oid}",
@@ -873,6 +976,22 @@ impl RangeMap {
     /// Removes `table_oid` from the range map (returning it if present).
     pub fn remove_table(&mut self, table_oid: u32) -> Option<TableRanges> {
         self.tables.remove(&table_oid)
+    }
+
+    /// Prunes any group in `shared_groups` that is no longer referenced by `>= 2` tables.
+    pub fn prune_shared_groups(&mut self) {
+        if self.shared_groups.is_empty() {
+            return;
+        }
+        let mut ref_counts: BTreeMap<GroupId, usize> = BTreeMap::new();
+        for tbl in self.tables.values() {
+            for g in tbl.all_groups() {
+                let c = ref_counts.entry(g).or_insert(0);
+                *c = c.saturating_add(1);
+            }
+        }
+        self.shared_groups
+            .retain(|g| ref_counts.get(g).copied().unwrap_or(0) >= 2);
     }
 }
 
@@ -1285,12 +1404,24 @@ impl PgCatalog {
                     });
                 }
             }
+            for &shared_g in &row.ranges.shared_groups {
+                if shared_g == CONTROL_GROUP_ID || shared_g == row.home {
+                    return Err(CatalogError::InvalidRange {
+                        reason: format!(
+                            "database \"{name}\" shared_groups cannot contain CONTROL_GROUP_ID or home {}",
+                            shared_g.0
+                        ),
+                    });
+                }
+            }
             let mut non_home_table_owner: BTreeMap<GroupId, u32> = BTreeMap::new();
             for (&table_oid, ranges) in &row.ranges.tables {
                 validate_table_ranges_entry(row.home, table_oid, ranges)?;
                 for group in ranges.all_groups() {
                     if group != row.home {
-                        if let Some(other_table) = non_home_table_owner.insert(group, table_oid) {
+                        if let Some(other_table) = non_home_table_owner.insert(group, table_oid)
+                            && !row.ranges.shared_groups.contains(&group)
+                        {
                             return Err(CatalogError::InvalidRange {
                                 reason: format!(
                                     "database \"{name}\" table {table_oid} non-home group {} collides with table {other_table}",
@@ -1309,6 +1440,43 @@ impl PgCatalog {
                             });
                         }
                     }
+                }
+            }
+            for (&table_oid, job) in &row.ranges.active_reshard_jobs {
+                if job.table_oid != table_oid {
+                    return Err(CatalogError::InvalidRange {
+                        reason: format!(
+                            "database \"{name}\" reshard job key {table_oid} disagrees with job.table_oid {}",
+                            job.table_oid
+                        ),
+                    });
+                }
+                let Some(tbl) = row.ranges.tables.get(&table_oid) else {
+                    return Err(CatalogError::InvalidRange {
+                        reason: format!(
+                            "database \"{name}\" active reshard job references unknown table {table_oid}"
+                        ),
+                    });
+                };
+                let Some(dir_op) = tbl.directory.op(job.op_id) else {
+                    return Err(CatalogError::InvalidRange {
+                        reason: format!(
+                            "database \"{name}\" table {table_oid} active reshard op {} missing from directory",
+                            job.op_id.0
+                        ),
+                    });
+                };
+                if dir_op.kind != job.kind
+                    || dir_op.from != job.from
+                    || dir_op.to != job.to
+                    || dir_op.span != job.span
+                {
+                    return Err(CatalogError::InvalidRange {
+                        reason: format!(
+                            "database \"{name}\" table {table_oid} active reshard job disagrees with directory op {}",
+                            job.op_id.0
+                        ),
+                    });
                 }
             }
             row.ranges.schema_f1.validate(row.ranges.schema_version)?;
@@ -1595,6 +1763,570 @@ impl PgCatalog {
         next.databases
             .insert(database.to_owned(), Arc::new(updated));
         Some(next)
+    }
+
+    /// Strict B8 physical-group retirement predicate (`AC-T1.14.6`):
+    /// returns `true` ONLY when ALL FOUR hold:
+    /// 1. `group != row.home` and `group != CONTROL_GROUP_ID`,
+    /// 2. ZERO keyed table spans/placed groups across ALL tables in `row.ranges` reference `group`,
+    /// 3. ZERO unresolved `xgroup` / PG intents remain on `group` (`!has_unresolved_intents`), AND
+    /// 4. ZERO `DatabaseRow::local_holders` (and `reserved_groups`) references remain on `group`!
+    #[must_use]
+    pub fn physical_group_retire_eligible(
+        &self,
+        database: &str,
+        group: GroupId,
+        has_unresolved_intents: bool,
+    ) -> bool {
+        if group == CONTROL_GROUP_ID || has_unresolved_intents {
+            return false;
+        }
+        if self.reserved_groups.contains_key(&group) {
+            return false;
+        }
+        let Some(row) = self.databases.get(database) else {
+            return !self.distinct_physical_groups().contains(&group);
+        };
+        if group == row.home {
+            return false;
+        }
+        if row.local_holders.contains(&group) {
+            return false;
+        }
+        if row.ranges.all_groups().contains(&group) {
+            return false;
+        }
+        true
+    }
+
+    /// Lists all active in-flight SQL reshard jobs across all `Ready` databases for leader crash
+    /// recovery (`safe-to-rerun`, `AC-T1.14.6`).
+    #[must_use]
+    pub fn active_sql_reshard_jobs(&self) -> Vec<(String, u32, SqlReshardJob)> {
+        let mut out = Vec::new();
+        for (db_name, row) in &self.databases {
+            if row.state != DatabaseState::Ready {
+                continue;
+            }
+            for (&table_oid, job) in &row.ranges.active_reshard_jobs {
+                out.push((db_name.clone(), table_oid, job.clone()));
+            }
+        }
+        out
+    }
+
+    /// Pure atomic start of an online SQL `Split`, `Move`, or `Merge` job (`AC-T1.14.6`):
+    /// enforces `max_groups` admission before allocating a new physical group, initializes
+    /// `TableRanges` on first split via `Directory::with_external_root`, proposes and commits
+    /// `Change::Begin`, authorizes shared group colocation when targeting an existing same-DB
+    /// non-home group, and stores [`SqlReshardJob`] in [`ReshardJobPhase::Preparing`].
+    pub fn begin_sql_reshard(
+        &self,
+        args: BeginSqlReshardArgs,
+    ) -> Result<(Self, SqlReshardJob), CatalogError> {
+        let Some(row) = self.databases.get(&args.database) else {
+            return Err(CatalogError::DoesNotExist {
+                name: args.database,
+            });
+        };
+        if row.state != DatabaseState::Ready {
+            return Err(CatalogError::ObjectInUse {
+                message: format!("database \"{}\" is not ready for resharding", args.database),
+            });
+        }
+        if row.ranges.active_reshard_jobs.contains_key(&args.table_oid) {
+            return Err(CatalogError::ObjectInUse {
+                message: format!(
+                    "table {} in database \"{}\" already has a reshard job in flight",
+                    args.table_name, args.database
+                ),
+            });
+        }
+        let mut next = self.clone();
+        let mut updated = (**row).clone();
+
+        // Ensure `TableRanges` exists for `table_oid` (first split starts at `home` spanning ALL).
+        let mut table_ranges = match updated.ranges.tables.get(&args.table_oid).cloned() {
+            Some(existing) => existing,
+            None => {
+                let first_next_group = updated
+                    .home
+                    .0
+                    .checked_add(1)
+                    .ok_or(CatalogError::Overflow { what: "group_id" })?;
+                let dir =
+                    Directory::with_external_root(updated.home, first_next_group, updated.lead)
+                        .map_err(|err| CatalogError::InvalidRange {
+                            reason: format!("initializing table directory: {err}"),
+                        })?;
+                TableRanges::new(args.key_map.clone(), dir)?
+            }
+        };
+
+        let existing_db_groups: BTreeSet<GroupId> = {
+            let mut g = updated.ranges.all_groups();
+            g.insert(updated.home);
+            g.extend(updated.local_holders.iter().copied());
+            g
+        };
+
+        let (made_group, target_was_existing, chosen_lead) = match args.proposal {
+            Proposal::Split { .. } | Proposal::Move { .. } => {
+                if let Some(explicit) = args.explicit_target_group {
+                    if explicit == CONTROL_GROUP_ID {
+                        return Err(CatalogError::InvalidRange {
+                            reason: "target range group cannot be CONTROL_GROUP_ID".to_owned(),
+                        });
+                    }
+                    // Verify `explicit` does not belong to another database.
+                    for (other_name, other_row) in &next.databases {
+                        if other_name == &args.database {
+                            continue;
+                        }
+                        if other_row.home == explicit
+                            || other_row.local_holders.contains(&explicit)
+                            || other_row.ranges.all_groups().contains(&explicit)
+                        {
+                            return Err(CatalogError::InvalidRange {
+                                reason: format!(
+                                    "target range group {} belongs to database \"{other_name}\"",
+                                    explicit.0
+                                ),
+                            });
+                        }
+                    }
+                    let already_in_db = existing_db_groups.contains(&explicit);
+                    if !already_in_db {
+                        if let Some(limit) = args.max_groups
+                            && next.distinct_physical_groups().len() >= limit
+                        {
+                            return Err(CatalogError::TooManyGroups {
+                                name: args.database.clone(),
+                                limit,
+                            });
+                        }
+                        if explicit.0 >= next.next_group_id {
+                            next.next_group_id = explicit
+                                .0
+                                .checked_add(1)
+                                .ok_or(CatalogError::Overflow { what: "group_id" })?;
+                        }
+                    }
+                    let existing_lead = updated
+                        .ranges
+                        .tables
+                        .values()
+                        .find_map(|t| t.leader_of(explicit))
+                        .or(args.target_lead)
+                        .unwrap_or(updated.lead);
+                    (Some(explicit), already_in_db, existing_lead)
+                } else {
+                    if let Some(limit) = args.max_groups
+                        && next.distinct_physical_groups().len() >= limit
+                    {
+                        return Err(CatalogError::TooManyGroups {
+                            name: args.database.clone(),
+                            limit,
+                        });
+                    }
+                    let allocated = GroupId(next.next_group_id);
+                    next.next_group_id = next
+                        .next_group_id
+                        .checked_add(1)
+                        .ok_or(CatalogError::Overflow { what: "group_id" })?;
+                    let lead = args.target_lead.unwrap_or(updated.lead);
+                    (Some(allocated), false, lead)
+                }
+            }
+            Proposal::Merge { into, .. } => {
+                let lead = table_ranges.leader_of(into).unwrap_or(updated.lead);
+                (None, true, lead)
+            }
+        };
+
+        let proposal = match args.proposal {
+            Proposal::Move { group, .. } => Proposal::Move {
+                group,
+                to: chosen_lead,
+            },
+            other => other,
+        };
+
+        let change = table_ranges
+            .directory
+            .propose_with_group(&proposal, made_group)
+            .map_err(|err| CatalogError::InvalidRange {
+                reason: format!("proposing sql reshard: {err}"),
+            })?;
+        let Change::Begin { op, place } = &change else {
+            return Err(CatalogError::InvalidRange {
+                reason: "reshard proposal did not produce Change::Begin".to_owned(),
+            });
+        };
+        let op_clone = op.clone();
+        let actual_change = if matches!(args.proposal, Proposal::Split { .. }) {
+            // Place newly split target group onto `chosen_lead` (least-loaded voter!) instead of
+            // forcing it onto `from`'s node.
+            Change::Begin {
+                op: op_clone.clone(),
+                place: Some(chosen_lead),
+            }
+        } else {
+            Change::Begin {
+                op: op_clone.clone(),
+                place: *place,
+            }
+        };
+
+        let pre_flip_epoch = table_ranges.epoch;
+        let post_flip_epoch = TableRangeEpoch {
+            version: pre_flip_epoch
+                .version
+                .checked_add(1)
+                .ok_or(CatalogError::Overflow {
+                    what: "table_range_epoch.version",
+                })?,
+            conf_version: pre_flip_epoch.conf_version,
+        };
+        table_ranges.apply_change(&actual_change)?;
+        if op_clone.to != updated.home
+            && updated
+                .ranges
+                .tables
+                .iter()
+                .any(|(&oid, t)| oid != args.table_oid && t.all_groups().contains(&op_clone.to))
+        {
+            updated.ranges.shared_groups.insert(op_clone.to);
+        }
+        updated
+            .ranges
+            .set_table(updated.home, args.table_oid, table_ranges)?;
+
+        let job = SqlReshardJob {
+            op_id: op_clone.id,
+            kind: op_clone.kind,
+            table_oid: args.table_oid,
+            table_name: args.table_name,
+            span: op_clone.span,
+            from: op_clone.from,
+            to: op_clone.to,
+            to_lead: chosen_lead,
+            phase: ReshardJobPhase::Preparing,
+            copy_seq: None,
+            copy_last_rowid: None,
+            last_synced_seq: 0,
+            fence_seq: None,
+            target_schema_version: updated.ranges.schema_version,
+            unique_keys_migrated: false,
+            sweep_last_rowid: None,
+            pre_flip_epoch,
+            post_flip_epoch,
+            target_was_existing,
+            abort_reason: None,
+        };
+        updated
+            .ranges
+            .active_reshard_jobs
+            .insert(args.table_oid, job.clone());
+
+        next.epoch = next
+            .epoch
+            .checked_add(1)
+            .ok_or(CatalogError::Overflow { what: "epoch" })?;
+        next.databases.insert(args.database, Arc::new(updated));
+        next.validate_ranges()?;
+        Ok((next, job))
+    }
+
+    /// Durably updates an active SQL reshard job's progress metadata (`copy_seq`, cursors,
+    /// phase `Preparing -> Copying -> CatchingUp`, `unique_keys_migrated`, `sweep_last_rowid`;
+    /// `safe-to-rerun`, `AC-T1.14.6`).
+    pub fn update_sql_reshard_progress(
+        &self,
+        database: &str,
+        table_oid: u32,
+        op_id: OpId,
+        update: SqlReshardProgressUpdate,
+    ) -> Result<(Self, SqlReshardJob), CatalogError> {
+        let Some(row) = self.databases.get(database) else {
+            return Err(CatalogError::DoesNotExist {
+                name: database.to_owned(),
+            });
+        };
+        let mut updated = (**row).clone();
+        let Some(job) = updated.ranges.active_reshard_jobs.get_mut(&table_oid) else {
+            return Err(CatalogError::InvalidRange {
+                reason: format!("no active reshard job for table {table_oid}"),
+            });
+        };
+        if job.op_id != op_id {
+            return Err(CatalogError::InvalidRange {
+                reason: format!(
+                    "reshard op {} does not match active op {}",
+                    op_id.0, job.op_id.0
+                ),
+            });
+        }
+        if let Some(phase) = update.phase {
+            job.phase = phase;
+        }
+        if let Some(seq) = update.copy_seq {
+            job.copy_seq = Some(seq);
+        }
+        if let Some(cursor) = update.copy_last_rowid {
+            job.copy_last_rowid = cursor;
+        }
+        if let Some(seq) = update.last_synced_seq {
+            job.last_synced_seq = job.last_synced_seq.max(seq);
+        }
+        if let Some(sv) = update.target_schema_version {
+            job.target_schema_version = sv;
+        }
+        if let Some(migrated) = update.unique_keys_migrated {
+            job.unique_keys_migrated = migrated;
+        }
+        if let Some(sweep) = update.sweep_last_rowid {
+            job.sweep_last_rowid = sweep;
+        }
+        let job_snap = job.clone();
+        let epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or(CatalogError::Overflow { what: "epoch" })?;
+        let mut next = self.clone();
+        next.epoch = epoch;
+        next.databases
+            .insert(database.to_owned(), Arc::new(updated));
+        next.validate_ranges()?;
+        Ok((next, job_snap))
+    }
+
+    /// Transitions an active SQL reshard job into `Phase::Cutover` / `ReshardJobPhase::Fenced`
+    /// with durable `fence_seq` (idempotent when already `Fenced`; `AC-T1.14.6`).
+    pub fn enter_sql_reshard_cutover(
+        &self,
+        database: &str,
+        table_oid: u32,
+        op_id: OpId,
+        fence_seq: u64,
+    ) -> Result<(Self, SqlReshardJob), CatalogError> {
+        let Some(row) = self.databases.get(database) else {
+            return Err(CatalogError::DoesNotExist {
+                name: database.to_owned(),
+            });
+        };
+        let mut updated = (**row).clone();
+        let Some(tbl) = updated.ranges.tables.get_mut(&table_oid) else {
+            return Err(CatalogError::InvalidRange {
+                reason: format!("table {table_oid} missing from RangeMap"),
+            });
+        };
+        let Some(dir_op) = tbl.directory.op(op_id) else {
+            return Err(CatalogError::InvalidRange {
+                reason: format!("reshard op {} missing from table directory", op_id.0),
+            });
+        };
+        if dir_op.phase == Phase::Copying {
+            tbl.apply_change(&Change::Cutover(op_id))?;
+        } else if dir_op.phase != Phase::Cutover {
+            return Err(CatalogError::InvalidRange {
+                reason: format!("cannot enter cutover from phase {:?}", dir_op.phase),
+            });
+        }
+        let Some(job) = updated.ranges.active_reshard_jobs.get_mut(&table_oid) else {
+            return Err(CatalogError::InvalidRange {
+                reason: format!("no active reshard job for table {table_oid}"),
+            });
+        };
+        if job.op_id != op_id {
+            return Err(CatalogError::InvalidRange {
+                reason: format!(
+                    "reshard op {} does not match active op {}",
+                    op_id.0, job.op_id.0
+                ),
+            });
+        }
+        job.phase = ReshardJobPhase::Fenced;
+        job.fence_seq = Some(job.fence_seq.map_or(fence_seq, |prev| prev.max(fence_seq)));
+        let job_snap = job.clone();
+        let epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or(CatalogError::Overflow { what: "epoch" })?;
+        let mut next = self.clone();
+        next.epoch = epoch;
+        next.databases
+            .insert(database.to_owned(), Arc::new(updated));
+        next.validate_ranges()?;
+        Ok((next, job_snap))
+    }
+
+    /// Commits the atomic `Change::Flip(op_id)` in Group 1 (`Directory::apply(Flip)` advances
+    /// spans, `leads`, and `TableRanges.epoch.version`; idempotent if already `Flipped`;
+    /// `AC-T1.14.6`).
+    pub fn flip_sql_reshard(
+        &self,
+        database: &str,
+        table_oid: u32,
+        op_id: OpId,
+    ) -> Result<(Self, SqlReshardJob), CatalogError> {
+        let Some(row) = self.databases.get(database) else {
+            return Err(CatalogError::DoesNotExist {
+                name: database.to_owned(),
+            });
+        };
+        let mut updated = (**row).clone();
+        let Some(tbl) = updated.ranges.tables.get_mut(&table_oid) else {
+            return Err(CatalogError::InvalidRange {
+                reason: format!("table {table_oid} missing from RangeMap"),
+            });
+        };
+        let Some(dir_op) = tbl.directory.op(op_id) else {
+            return Err(CatalogError::InvalidRange {
+                reason: format!("reshard op {} missing from table directory", op_id.0),
+            });
+        };
+        if dir_op.phase == Phase::Cutover {
+            tbl.apply_change(&Change::Flip(op_id))?;
+        } else if dir_op.phase != Phase::Flipped {
+            return Err(CatalogError::InvalidRange {
+                reason: format!("cannot flip reshard op from phase {:?}", dir_op.phase),
+            });
+        }
+        let Some(job) = updated.ranges.active_reshard_jobs.get_mut(&table_oid) else {
+            return Err(CatalogError::InvalidRange {
+                reason: format!("no active reshard job for table {table_oid}"),
+            });
+        };
+        if job.op_id != op_id {
+            return Err(CatalogError::InvalidRange {
+                reason: format!(
+                    "reshard op {} does not match active op {}",
+                    op_id.0, job.op_id.0
+                ),
+            });
+        }
+        job.phase = ReshardJobPhase::Flipped;
+        let job_snap = job.clone();
+        let epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or(CatalogError::Overflow { what: "epoch" })?;
+        let mut next = self.clone();
+        next.epoch = epoch;
+        next.databases
+            .insert(database.to_owned(), Arc::new(updated));
+        next.validate_ranges()?;
+        Ok((next, job_snap))
+    }
+
+    /// Aborts a pre-flip SQL reshard job (`Change::Abort(op_id)` -> `ReshardJobPhase::Aborting`;
+    /// refused after `Flip`; `AC-T1.14.6`).
+    pub fn abort_sql_reshard(
+        &self,
+        database: &str,
+        table_oid: u32,
+        op_id: OpId,
+        reason: String,
+    ) -> Result<(Self, SqlReshardJob), CatalogError> {
+        let Some(row) = self.databases.get(database) else {
+            return Err(CatalogError::DoesNotExist {
+                name: database.to_owned(),
+            });
+        };
+        let mut updated = (**row).clone();
+        let Some(tbl) = updated.ranges.tables.get_mut(&table_oid) else {
+            return Err(CatalogError::InvalidRange {
+                reason: format!("table {table_oid} missing from RangeMap"),
+            });
+        };
+        let Some(dir_op) = tbl.directory.op(op_id) else {
+            return Err(CatalogError::InvalidRange {
+                reason: format!("reshard op {} missing from table directory", op_id.0),
+            });
+        };
+        if matches!(dir_op.phase, Phase::Copying | Phase::Cutover) {
+            tbl.apply_change(&Change::Abort(op_id))?;
+        } else if dir_op.phase != Phase::Aborting {
+            return Err(CatalogError::InvalidRange {
+                reason: format!("cannot abort reshard op in phase {:?}", dir_op.phase),
+            });
+        }
+        let Some(job) = updated.ranges.active_reshard_jobs.get_mut(&table_oid) else {
+            return Err(CatalogError::InvalidRange {
+                reason: format!("no active reshard job for table {table_oid}"),
+            });
+        };
+        if job.op_id != op_id {
+            return Err(CatalogError::InvalidRange {
+                reason: format!(
+                    "reshard op {} does not match active op {}",
+                    op_id.0, job.op_id.0
+                ),
+            });
+        }
+        job.phase = ReshardJobPhase::Aborting;
+        job.abort_reason = Some(reason);
+        let job_snap = job.clone();
+        let epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or(CatalogError::Overflow { what: "epoch" })?;
+        let mut next = self.clone();
+        next.epoch = epoch;
+        next.databases
+            .insert(database.to_owned(), Arc::new(updated));
+        next.validate_ranges()?;
+        Ok((next, job_snap))
+    }
+
+    /// Ends a `Flipped` or `Aborting` SQL reshard job (`Change::End(op_id)`), clearing
+    /// `active_reshard_jobs`, pruning `shared_groups`, and optionally collapsing `table_oid` out
+    /// of `row.ranges.tables` when its only remaining span is `(Span::ALL, row.home)` (`AC-T1.14.6`).
+    pub fn finish_sql_reshard(
+        &self,
+        database: &str,
+        table_oid: u32,
+        op_id: OpId,
+        collapse_if_home_only: bool,
+    ) -> Result<Self, CatalogError> {
+        let Some(row) = self.databases.get(database) else {
+            return Err(CatalogError::DoesNotExist {
+                name: database.to_owned(),
+            });
+        };
+        let mut updated = (**row).clone();
+        if let Some(tbl) = updated.ranges.tables.get_mut(&table_oid)
+            && tbl.directory.op(op_id).is_some()
+        {
+            tbl.apply_change(&Change::End(op_id))?;
+        }
+        if updated
+            .ranges
+            .active_reshard_jobs
+            .get(&table_oid)
+            .is_some_and(|j| j.op_id == op_id)
+        {
+            updated.ranges.active_reshard_jobs.remove(&table_oid);
+        }
+        if collapse_if_home_only
+            && let Some(tbl) = updated.ranges.tables.get(&table_oid)
+            && tbl.directory.spans() == [(Span::ALL, updated.home)]
+            && tbl.directory.ops().next().is_none()
+        {
+            updated.ranges.tables.remove(&table_oid);
+        }
+        updated.ranges.prune_shared_groups();
+        let epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or(CatalogError::Overflow { what: "epoch" })?;
+        let mut next = self.clone();
+        next.epoch = epoch;
+        next.databases
+            .insert(database.to_owned(), Arc::new(updated));
+        next.validate_ranges()?;
+        Ok(next)
     }
 
     /// Opens an online F1 schema job on `(database, table_id)` (`AC-T1.14.5`, `check-your-boundaries`).
@@ -2565,6 +3297,20 @@ pub fn choose_initial_lead(
         }
         if let Some(slot) = counts.get_mut(&row.lead) {
             *slot = slot.saturating_add(1);
+        }
+        if !row.is_home_only() {
+            let mut counted_range_groups = BTreeSet::new();
+            for tbl in row.ranges.tables.values() {
+                for (group, _) in tbl.directory.groups() {
+                    if group != row.home
+                        && counted_range_groups.insert(group)
+                        && let Some(lead) = tbl.leader_of(group)
+                        && let Some(slot) = counts.get_mut(&lead)
+                    {
+                        *slot = slot.saturating_add(1);
+                    }
+                }
+            }
         }
     }
     counts

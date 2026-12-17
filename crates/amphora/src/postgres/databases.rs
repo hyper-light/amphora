@@ -19,16 +19,22 @@ use std::time::{Duration, Instant};
 use crate::database::replicated::{SharedPgLog, SharedPgLogStats};
 use crate::postgres::catalog::{
     ADMIN_SHUTDOWN, CANNOT_CONNECT_NOW, CONFIGURATION_LIMIT_EXCEEDED, DatabaseRow, DatabaseState,
-    PgCatalog, RangeMap, SchemaF1State,
+    PgCatalog, RangeMap, SchemaF1State, SqlReshardJob,
 };
 use crate::postgres::host::{
-    DatabaseOpDone, ensure_local_holder_durable, run_create_database, run_drop_database,
+    DatabaseOpDone, TriggerRangeSplitArgs, drive_sql_reshard_job, ensure_local_holder_durable,
+    run_create_database, run_drain_local_holder_to_home, run_drop_database,
+    run_trigger_range_merge, run_trigger_range_move, run_trigger_range_split,
 };
 use crate::postgres::remote::RemotePgHub;
 use crate::postgres::runtime::{PgRuntime, ReplicatedPgOpen};
 use crate::postgres::wire::{PgError, SqlState};
 use crate::replication::{ReplicaHandle, SNAPSHOT_CHUNK_TARGET_BYTES, advance_hlc_ns};
-use crate::reshard::{GroupId, NodeId};
+use crate::reshard::directory::Kind;
+use crate::reshard::plan::{
+    Cut, Weights, auto_split_admission_headroom, auto_split_range_bytes, weight_reservoir_bound,
+};
+use crate::reshard::{GroupId, NodeId, OpId, Pos};
 use crate::schema_f1::{LeaseInstall, SchemaLease, SchemaLeaseCache, SchemaRefusal};
 
 #[derive(Default)]
@@ -239,6 +245,131 @@ impl SequenceBlockCache {
     }
 }
 
+/// Phase boundary event emitted by the online SQL reshard driver (`AC-T1.14.6`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReshardPhaseEvent {
+    Preparing {
+        database: String,
+        table_oid: u32,
+        op_id: OpId,
+        kind: Kind,
+        from: GroupId,
+        to: GroupId,
+    },
+    CopyChunk {
+        database: String,
+        table_oid: u32,
+        op_id: OpId,
+        kind: Kind,
+        chunk_index: u64,
+        rows_copied: u64,
+    },
+    CatchUp {
+        database: String,
+        table_oid: u32,
+        op_id: OpId,
+        kind: Kind,
+        round: u64,
+    },
+    PostFencePreFlip {
+        database: String,
+        table_oid: u32,
+        op_id: OpId,
+        kind: Kind,
+        fence_seq: u64,
+    },
+    PostFlipPreRetire {
+        database: String,
+        table_oid: u32,
+        op_id: OpId,
+        kind: Kind,
+        from: GroupId,
+        to: GroupId,
+    },
+}
+
+/// Deterministic action returned by a registered [`ReshardPhaseHook`] (`tests-assert-behaviour`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReshardHookAction {
+    Continue,
+    /// Exits the current driver loop cleanly without committing the next phase (simulating a
+    /// coordinator crash at this exact phase boundary so failover/restart drives recovery).
+    StopDriver,
+    /// Injects a pre-flip failure to exercise `Abort -> Unfence -> Discard -> End`.
+    Fail(String),
+}
+
+/// Callback invoked at every durable SQL reshard phase boundary for deterministic crash & fault
+/// testing (`AC-T1.14.6`).
+pub type ReshardPhaseHook = Arc<dyn Fn(ReshardPhaseEvent) -> ReshardHookAction + Send + Sync>;
+
+/// Per-range live write/byte/row weight telemetry backed by [`Weights`] (`AC-T1.14.6`,
+/// `no-picked-constants`).
+#[derive(Debug, Clone, Default)]
+pub struct RangeWeightEntry {
+    pub weights: Weights,
+    pub approx_bytes: u64,
+    pub write_ops: u64,
+}
+
+/// Bounded per-database table-range weight tracker allocated lazily on first tracked write
+/// (`0` heap bytes when idle/unsplit; `CLAUDE.md §2`, `no-picked-constants`).
+#[derive(Default)]
+struct RangeWeightTracker {
+    entries: BTreeMap<(u32, GroupId), RangeWeightEntry>,
+}
+
+impl RangeWeightTracker {
+    fn max_entries() -> usize {
+        let entry_bytes = amphora_engine::storage::versioned::page::PAGE_SIZE.max(1);
+        SNAPSHOT_CHUNK_TARGET_BYTES
+            .checked_div(entry_bytes)
+            .unwrap_or(1)
+            .max(1)
+    }
+
+    fn record(&mut self, table_oid: u32, group: GroupId, pos: Pos, bytes: u64) {
+        let key = (table_oid, group);
+        if !self.entries.contains_key(&key) && self.entries.len() >= Self::max_entries() {
+            // Evict the lowest-byte tracked range to stay strictly within budget.
+            if let Some(evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| (e.approx_bytes, e.write_ops))
+                .map(|(k, _)| *k)
+            {
+                self.entries.remove(&evict_key);
+            }
+        }
+        let most = weight_reservoir_bound(amphora_engine::storage::versioned::page::PAGE_SIZE);
+        let entry = self.entries.entry(key).or_default();
+        let w = bytes.max(1);
+        entry.weights.add(pos, w, most);
+        entry.approx_bytes = entry.approx_bytes.saturating_add(w);
+        entry.write_ops = entry.write_ops.saturating_add(1);
+    }
+
+    fn clear_table_group(&mut self, table_oid: u32, group: GroupId) {
+        self.entries.remove(&(table_oid, group));
+    }
+}
+
+/// RAII deduplication guard ensuring at most one background driver executes a given
+/// `(database, table_oid, op_id)` reshard job on this node (`no-shared-writes`).
+pub(crate) struct ReshardDriverGuard {
+    key: (String, u32, u64),
+    active: Arc<Mutex<BTreeSet<(String, u32, u64)>>>,
+}
+
+impl Drop for ReshardDriverGuard {
+    fn drop(&mut self) {
+        self.active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.key);
+    }
+}
+
 /// Bounded lease cache slot count derived from `SNAPSHOT_CHUNK_TARGET_BYTES` (`no-picked-constants`).
 fn schema_lease_cache_capacity() -> NonZeroUsize {
     let slot_bytes = std::mem::size_of::<SchemaLease>().max(1);
@@ -276,6 +407,11 @@ pub struct PgDatabase {
     /// Lazily allocated set of range groups on which `__amphora_pg_unique_keys` was ensured
     /// (`0` bytes until a split table with non-PK `UNIQUE` indexes writes).
     ensured_unique_groups: OnceLock<RwLock<BTreeSet<GroupId>>>,
+    /// Inline lock-free written-bytes counter for unsplit replicated tables (`0` heap allocs).
+    unsplit_written_bytes: AtomicU64,
+    /// Lazily allocated bounded per-`(table_oid, GroupId)` [`Weights`] reservoir (`0` heap bytes
+    /// until first recorded write; `AC-T1.14.6`).
+    range_weights: OnceLock<Mutex<RangeWeightTracker>>,
     /// Set when `DROP DATABASE ... WITH (FORCE)` or isolated group failure retires this runtime so
     /// already-bound sessions immediately terminate cleanly (`57P01` / `57P03`).
     evicted: AtomicBool,
@@ -318,6 +454,8 @@ impl PgDatabase {
             sequence_cache: OnceLock::new(),
             table_seq_defaults: OnceLock::new(),
             ensured_unique_groups: OnceLock::new(),
+            unsplit_written_bytes: AtomicU64::new(0),
+            range_weights: OnceLock::new(),
             evicted: AtomicBool::new(false),
             terminate_gen: AtomicU64::new(0),
             evict_waiters: Mutex::new(EvictWaiters::default()),
@@ -508,6 +646,114 @@ impl PgDatabase {
         set.write()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(group);
+    }
+
+    /// Lock-free written-byte accumulation on unsplit replicated databases (`0` locks, `0` allocs).
+    #[inline]
+    pub fn record_unsplit_write_bytes(&self, bytes: u64) -> u64 {
+        self.unsplit_written_bytes
+            .fetch_add(bytes.max(1), Ordering::Relaxed)
+            .saturating_add(bytes.max(1))
+    }
+
+    /// Cumulative written bytes observed while unsplit (reset after auto-split trigger check).
+    #[must_use]
+    pub fn unsplit_written_bytes(&self) -> u64 {
+        self.unsplit_written_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Resets the inline unsplit written-bytes accumulator after an auto-split scan.
+    pub fn reset_unsplit_written_bytes(&self) {
+        self.unsplit_written_bytes.store(0, Ordering::Relaxed);
+    }
+
+    /// Records a write at key position `pos` of `bytes` weight for `(table_oid, group)` into this
+    /// database's bounded [`Weights`] reservoir (`AC-T1.14.6`).
+    pub fn record_range_write(&self, table_oid: u32, group: GroupId, pos: Pos, bytes: u64) {
+        let tracker = self
+            .range_weights
+            .get_or_init(|| Mutex::new(RangeWeightTracker::default()));
+        tracker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .record(table_oid, group, pos, bytes);
+    }
+
+    /// Clears recorded write-load weights for `(table_oid, group)` after a split/move/merge.
+    pub fn clear_range_weights(&self, table_oid: u32, group: GroupId) {
+        if let Some(tracker) = self.range_weights.get() {
+            tracker
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear_table_group(table_oid, group);
+        }
+    }
+
+    /// Computes the live [`Cut`] and `(approx_bytes, write_ops)` from recorded write weights for
+    /// `(table_oid, group)`, if any.
+    #[must_use]
+    pub fn range_weight_cut(&self, table_oid: u32, group: GroupId) -> Option<(Cut, u64, u64)> {
+        let tracker = self.range_weights.get()?;
+        let guard = tracker.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = guard.entries.get(&(table_oid, group))?;
+        let cut = entry.weights.cut()?;
+        Some((cut, entry.approx_bytes, entry.write_ops))
+    }
+
+    /// Returns `Some(Cut)` when `(table_oid, group)` exceeds the derived automatic split byte
+    /// threshold (`auto_split_range_bytes(SNAPSHOT_CHUNK_TARGET_BYTES, voter_count)`), has a
+    /// valid two-sided key cut, AND `SharedPgLog` retains admission headroom (`AC-T1.14.6`,
+    /// `no-picked-constants`).
+    #[must_use]
+    pub fn check_auto_split_eligible(
+        &self,
+        table_oid: u32,
+        group: GroupId,
+        voter_count: usize,
+        distinct_groups: usize,
+        max_groups: Option<usize>,
+    ) -> Option<Cut> {
+        if let Some(limit) = max_groups
+            && !auto_split_admission_headroom(distinct_groups, limit, voter_count)
+        {
+            return None;
+        }
+        let threshold = auto_split_range_bytes(SNAPSHOT_CHUNK_TARGET_BYTES, voter_count);
+        let (cut, approx_bytes, _) = self.range_weight_cut(table_oid, group)?;
+        if approx_bytes >= threshold && cut.left > 0 && cut.right > 0 {
+            Some(cut)
+        } else {
+            None
+        }
+    }
+
+    /// Returns any `(table_oid, GroupId, Cut)` across this database's tracked ranges currently
+    /// eligible for automatic online split (`AC-T1.14.6`).
+    #[must_use]
+    pub fn next_auto_split_candidate(
+        &self,
+        voter_count: usize,
+        distinct_groups: usize,
+        max_groups: Option<usize>,
+    ) -> Option<(u32, GroupId, Cut)> {
+        if let Some(limit) = max_groups
+            && !auto_split_admission_headroom(distinct_groups, limit, voter_count)
+        {
+            return None;
+        }
+        let threshold = auto_split_range_bytes(SNAPSHOT_CHUNK_TARGET_BYTES, voter_count);
+        let tracker = self.range_weights.get()?;
+        let guard = tracker.lock().unwrap_or_else(PoisonError::into_inner);
+        for (&(table_oid, group), entry) in &guard.entries {
+            if entry.approx_bytes >= threshold
+                && let Some(cut) = entry.weights.cut()
+                && cut.left > 0
+                && cut.right > 0
+            {
+                return Some((table_oid, group, cut));
+            }
+        }
+        None
     }
 
     /// Synchronizes live `(range_epoch, RangeMap, local_holders)` AND live F1 `(schema_version,
@@ -945,6 +1191,11 @@ pub struct PgDatabases {
     /// Bounded, cleanly joined worker pool for concurrent `CREATE DATABASE` / `DROP DATABASE`
     /// operations (derived from `max_groups`, never spawning unbounded detached OS threads).
     db_ops: DatabaseOpPool,
+    /// Optional deterministic reshard phase hook for integration & crash testing (`AC-T1.14.6`).
+    reshard_phase_hook: RwLock<Option<ReshardPhaseHook>>,
+    /// Deduplication set of `(database, table_oid, op_id)` reshard jobs currently being driven
+    /// on this node (`no-shared-writes`).
+    active_reshard_drivers: Arc<Mutex<BTreeSet<(String, u32, u64)>>>,
     /// Shared multi-group `postgres-raft.log` in replicated mode (`None` in standalone mode).
     /// Declared last so `control` and `open` release their group handles before the log closes.
     shared_log: Option<SharedPgLog>,
@@ -1028,6 +1279,8 @@ impl PgDatabases {
             isolated_failures_drained: AtomicU64::new(0),
             open_failures: Mutex::new(BTreeMap::new()),
             db_ops: DatabaseOpPool::new(max_db_ops),
+            reshard_phase_hook: RwLock::new(None),
+            active_reshard_drivers: Arc::new(Mutex::new(BTreeSet::new())),
             shared_log,
         })
     }
@@ -1503,6 +1756,188 @@ impl PgDatabases {
         F: FnOnce() -> Result<DatabaseOpDone, PgError> + Send + 'static,
     {
         self.db_ops.spawn(work)
+    }
+
+    /// Registers or clears a deterministic phase-boundary hook invoked by the online SQL reshard
+    /// driver (`AC-T1.14.6`, `tests-assert-behaviour`).
+    pub fn set_reshard_phase_hook(&self, hook: Option<ReshardPhaseHook>) {
+        *self
+            .reshard_phase_hook
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = hook;
+    }
+
+    /// Invokes the registered reshard phase hook (if any), returning [`ReshardHookAction::Continue`]
+    /// when unset.
+    #[must_use]
+    pub(crate) fn invoke_reshard_phase_hook(&self, event: ReshardPhaseEvent) -> ReshardHookAction {
+        let hook = self
+            .reshard_phase_hook
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        match hook {
+            Some(cb) => cb(event),
+            None => ReshardHookAction::Continue,
+        }
+    }
+
+    /// Claims exclusive local driver ownership for `(database, table_oid, op_id)` on this node.
+    pub(crate) fn try_claim_reshard_driver(
+        &self,
+        database: &str,
+        table_oid: u32,
+        op_id: OpId,
+    ) -> Option<ReshardDriverGuard> {
+        let key = (database.to_owned(), table_oid, op_id.0);
+        let mut guard = self
+            .active_reshard_drivers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !guard.insert(key.clone()) {
+            return None;
+        }
+        Some(ReshardDriverGuard {
+            key,
+            active: Arc::clone(&self.active_reshard_drivers),
+        })
+    }
+
+    /// Triggers an online SQL range `Split` of `table_name` on `source_group` (`AC-T1.14.6`):
+    /// computes the split cut via `reshard::plan::cut` on live key weights when `explicit_cut`
+    /// is `None`, allocates a fresh group (or uses `explicit_target_group` for colocated shared
+    /// groups) with least-loaded voter placement from `choose_initial_lead`, and drives all
+    /// phases (`Prepare -> Copy -> CatchUp -> Fence -> Final Tail -> Flip -> Cleanup`) cleanly.
+    pub fn trigger_range_split(
+        self: &Arc<Self>,
+        database: &str,
+        table_name: &str,
+        source_group: GroupId,
+        explicit_cut: Option<Pos>,
+        target_lead: Option<NodeId>,
+    ) -> Result<SqlReshardJob, PgError> {
+        let until = Instant::now()
+            .checked_add(self.deadline)
+            .unwrap_or_else(Instant::now);
+        run_trigger_range_split(
+            self,
+            TriggerRangeSplitArgs {
+                database,
+                table_name,
+                source_group,
+                explicit_cut,
+                explicit_target_group: None,
+                target_lead,
+                until,
+            },
+        )
+    }
+
+    /// Like [`Self::trigger_range_split`], allowing placement onto an explicit same-database
+    /// target group (including an existing shared non-home group for multi-table colocation;
+    /// `AC-T1.14.6`).
+    pub fn trigger_range_split_to_group(
+        self: &Arc<Self>,
+        database: &str,
+        table_name: &str,
+        source_group: GroupId,
+        explicit_cut: Option<Pos>,
+        explicit_target_group: Option<GroupId>,
+        target_lead: Option<NodeId>,
+    ) -> Result<SqlReshardJob, PgError> {
+        let until = Instant::now()
+            .checked_add(self.deadline)
+            .unwrap_or_else(Instant::now);
+        run_trigger_range_split(
+            self,
+            TriggerRangeSplitArgs {
+                database,
+                table_name,
+                source_group,
+                explicit_cut,
+                explicit_target_group,
+                target_lead,
+                until,
+            },
+        )
+    }
+
+    /// Resumes any durable in-flight [`SqlReshardJob`] for `(database, table_oid)` to completion
+    /// (`AC-T1.14.6`, crash-recovery test helper). Returns `Ok(None)` if no job is active.
+    pub fn resume_sql_reshard(
+        self: &Arc<Self>,
+        database: &str,
+        table_oid: u32,
+    ) -> Result<Option<SqlReshardJob>, PgError> {
+        let Some(job) = self
+            .catalog()
+            .databases
+            .get(database)
+            .and_then(|r| r.ranges.active_reshard_jobs.get(&table_oid))
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let until = Instant::now()
+            .checked_add(self.deadline)
+            .unwrap_or_else(Instant::now);
+        drive_sql_reshard_job(self, database, table_oid, job.op_id, None, until).map(Some)
+    }
+
+    /// Triggers an online SQL range `Move` of `table_name`'s span on `from_group` to a new or
+    /// existing destination group (`AC-T1.14.6`), preserving sibling tables and `local_holders`
+    /// on `from_group`.
+    pub fn trigger_range_move(
+        self: &Arc<Self>,
+        database: &str,
+        table_name: &str,
+        from_group: GroupId,
+        target_lead: Option<NodeId>,
+        target_group: Option<GroupId>,
+    ) -> Result<SqlReshardJob, PgError> {
+        let until = Instant::now()
+            .checked_add(self.deadline)
+            .unwrap_or_else(Instant::now);
+        run_trigger_range_move(
+            self,
+            database,
+            table_name,
+            from_group,
+            target_lead,
+            target_group,
+            until,
+        )
+    }
+
+    /// Triggers an online SQL range `Merge` of `table_name`'s span on `from_group` into adjacent
+    /// survivor `into_group` (`AC-T1.14.6`), preserving sibling tables and `local_holders` on
+    /// `from_group`.
+    pub fn trigger_range_merge(
+        self: &Arc<Self>,
+        database: &str,
+        table_name: &str,
+        from_group: GroupId,
+        into_group: GroupId,
+    ) -> Result<SqlReshardJob, PgError> {
+        let until = Instant::now()
+            .checked_add(self.deadline)
+            .unwrap_or_else(Instant::now);
+        run_trigger_range_merge(self, database, table_name, from_group, into_group, until)
+    }
+
+    /// Atomically and idempotently drains all committed `KeyMap::Local` rows from non-home
+    /// `source_group` into `database`'s `home` group, removes `source_group` from
+    /// `DatabaseRow::local_holders` in Group 1, and triggers physical retirement once all four
+    /// B8 retirement invariants hold (`AC-T1.14.6`). Returns the number of rows drained.
+    pub fn drain_local_holder_to_home(
+        self: &Arc<Self>,
+        database: &str,
+        source_group: GroupId,
+    ) -> Result<u64, PgError> {
+        let until = Instant::now()
+            .checked_add(self.deadline)
+            .unwrap_or_else(Instant::now);
+        run_drain_local_holder_to_home(self, database, source_group, until)
     }
 
     /// Current monotonic HLC nanoseconds observed by this node for F1 schema leases.

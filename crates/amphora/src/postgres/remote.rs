@@ -18,7 +18,9 @@ use hyper_durable::Point;
 use serde::{Deserialize, Serialize};
 
 use crate::memory::Budget;
-use crate::postgres::catalog::{ADMIN_SHUTDOWN, CONFIGURATION_LIMIT_EXCEEDED};
+use crate::postgres::catalog::{
+    ADMIN_SHUTDOWN, CONFIGURATION_LIMIT_EXCEEDED, KeyMap, TableRangeEpoch,
+};
 use crate::postgres::databases::{PgDatabases, TableSeqDefault};
 use crate::postgres::execute::{Executor, IndexBackfillScanArgs, SessionRole, StageIntentOutcome};
 use crate::postgres::extended::Message;
@@ -26,13 +28,13 @@ use crate::postgres::runtime::PgRuntime;
 use crate::postgres::session::{Flow, Statements};
 use crate::postgres::wire::{self, PgError, Severity, SqlState};
 use crate::replication::{
-    PG_INTENT_CONFLICT_WHAT, PG_INTENT_DECISION_MISMATCH_WHAT, PgAnchorStatus, PgIntentConflict,
-    PgIntentOp, PgIntentOutcome, PgIntentParticipantState, PgIntentPriority, PgIntentTxnId,
-    Prepared as ReplicatedPrepared, RangeFenceOp, RouteFence, SNAPSHOT_CHUNK_TARGET_BYTES,
-    STALE_SCHEMA_WHAT, advance_hlc_ns, decode_pg_intent_conflict, is_stale_range_refusal,
-    is_stale_schema_refusal,
+    ActivePgIntentSummary, PG_INTENT_CONFLICT_WHAT, PG_INTENT_DECISION_MISMATCH_WHAT,
+    PgAnchorStatus, PgIntentConflict, PgIntentOp, PgIntentOutcome, PgIntentParticipantState,
+    PgIntentPriority, PgIntentTxnId, Prepared as ReplicatedPrepared, RangeFenceOp, RouteFence,
+    SNAPSHOT_CHUNK_TARGET_BYTES, STALE_SCHEMA_WHAT, advance_hlc_ns, decode_pg_intent_conflict,
+    is_stale_range_refusal, is_stale_schema_refusal,
 };
-use crate::reshard::{GroupId, NodeId};
+use crate::reshard::{GroupId, NodeId, Pos, Span};
 use crate::schema_f1::SchemaLease;
 use crate::serve::MuxPeerHub;
 
@@ -176,6 +178,202 @@ pub enum BackfillBatchAction {
     },
 }
 
+/// Lossless engine-level cell value transferred during online SQL reshard copy, catch-up, and
+/// `KeyMap::Local` drain (`AC-T1.14.6`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum ExportCell {
+    Null,
+    Int(i64),
+    FloatBits(u64),
+    Text(String),
+    Blob(Vec<u8>),
+}
+
+impl ExportCell {
+    /// Converts an `amphora_engine::Value` bit-for-bit losslessly into [`ExportCell`].
+    #[must_use]
+    pub fn from_engine(v: &amphora_engine::Value) -> Self {
+        match v {
+            amphora_engine::Value::Null => Self::Null,
+            amphora_engine::Value::Numeric(amphora_engine::Numeric::Integer(i)) => Self::Int(*i),
+            amphora_engine::Value::Numeric(amphora_engine::Numeric::Float(f)) => {
+                Self::FloatBits(f64::from(*f).to_bits())
+            }
+            amphora_engine::Value::Text(t) => Self::Text(t.as_str().to_owned()),
+            amphora_engine::Value::Blob(b) => Self::Blob(b.clone()),
+        }
+    }
+
+    /// Reconstructs the exact `amphora_engine::Value`.
+    #[must_use]
+    pub fn to_engine(&self) -> amphora_engine::Value {
+        match self {
+            Self::Null => amphora_engine::Value::Null,
+            Self::Int(i) => amphora_engine::Value::from_i64(*i),
+            Self::FloatBits(bits) => amphora_engine::Value::from_f64(f64::from_bits(*bits)),
+            Self::Text(s) => amphora_engine::Value::build_text(s.clone()),
+            Self::Blob(b) => amphora_engine::Value::from_blob(b.clone()),
+        }
+    }
+
+    /// Approximate serialized byte footprint for chunk-budget pacing (`SNAPSHOT_CHUNK_TARGET_BYTES`).
+    #[must_use]
+    pub fn approx_bytes(&self) -> usize {
+        match self {
+            Self::Null => 1,
+            Self::Int(_) | Self::FloatBits(_) => 9,
+            Self::Text(s) => s.len().saturating_add(5),
+            Self::Blob(b) => b.len().saturating_add(5),
+        }
+    }
+}
+
+/// One exported SQL table row with its source `_rowid_` and lossless column cells (`AC-T1.14.6`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportRow {
+    pub rowid: i64,
+    pub cells: Vec<ExportCell>,
+}
+
+impl ExportRow {
+    #[must_use]
+    pub fn approx_bytes(&self) -> usize {
+        self.cells
+            .iter()
+            .fold(16usize, |acc, c| acc.saturating_add(c.approx_bytes()))
+    }
+}
+
+/// Metadata & key-weight snapshot of one table on a source shard for online resharding (`AC-T1.14.6`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReshardTableInfo {
+    pub table_oid: u32,
+    pub table_name: String,
+    pub table_sql: String,
+    pub index_sqls: Vec<String>,
+    pub columns: Vec<(String, u32)>,
+    pub pk_columns: Vec<String>,
+    pub key_map: KeyMap,
+    pub key_weights: Vec<(Pos, u64)>,
+    pub row_count: u64,
+    pub approx_bytes: u64,
+    pub applied_index: u64,
+}
+
+/// Export metadata for one `KeyMap::Local` table discovered during `drain_local_holder_to_home`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalTableExportSpec {
+    #[serde(default)]
+    pub table_oid: u32,
+    pub table_name: String,
+    pub table_sql: String,
+    pub columns: Vec<(String, u32)>,
+}
+
+/// One committed row exported from `__amphora_pg_unique_keys` for unique-owner migration across
+/// `Split` / `Move` / `Merge` (`AC-T1.14.6`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UniqueKeyRowRecord {
+    pub index_key: String,
+    pub ukey_hex: String,
+    pub owner_pk: String,
+}
+
+/// Authoritative Raft-ordered fence/intent control operation executed on a source or target shard
+/// during online resharding (`AC-T1.14.6`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReshardFenceControlOp {
+    FenceSubSpan {
+        table_id: u32,
+        span: Span,
+        key_map: KeyMap,
+    },
+    UnfenceSubSpan {
+        table_id: u32,
+    },
+    SetIncoming {
+        table_id: u32,
+        span: Option<Span>,
+        key_map: Option<KeyMap>,
+    },
+    InstallRangeFence {
+        table_id: u32,
+        span: Option<Span>,
+        epoch: TableRangeEpoch,
+        key_map: Option<KeyMap>,
+    },
+    ClearRangeFence {
+        table_id: u32,
+    },
+    QueryAppliedAndIntents,
+}
+
+/// Parameters for [`RemotePgHub::reshard_prepare_target_on_group`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReshardPrepareTargetArgs {
+    pub table_oid: u32,
+    pub table_name: String,
+    pub table_sql: String,
+    pub index_sqls: Vec<String>,
+    pub schema_version: u64,
+    pub lease_horizon_hlc: u64,
+    pub prior_lease_horizon_hlc: u64,
+    pub ensure_unique_table: bool,
+}
+
+/// Parameters for [`RemotePgHub::reshard_export_chunk_on_group`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReshardExportChunkArgs {
+    pub table_name: String,
+    pub columns: Vec<(String, u32)>,
+    pub key_map: KeyMap,
+    pub span: Span,
+    pub after_rowid: Option<i64>,
+    pub max_bytes: usize,
+}
+
+/// Parameters for [`RemotePgHub::reshard_import_chunk_on_group`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReshardImportChunkArgs {
+    pub table_id: u32,
+    pub table_name: String,
+    pub columns: Vec<String>,
+    pub pk_columns: Vec<String>,
+    pub allowed_span: Option<Span>,
+    pub rows: Vec<ExportRow>,
+    pub delete_pks: Vec<Vec<ExportCell>>,
+    pub local_drain_source: Option<GroupId>,
+}
+
+/// Parameters for [`RemotePgHub::reshard_sweep_chunk_on_group`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReshardSweepChunkArgs {
+    pub table_id: u32,
+    pub table_name: String,
+    pub columns: Vec<(String, u32)>,
+    pub key_map: KeyMap,
+    pub garbage_span: Span,
+    pub after_rowid: Option<i64>,
+    pub max_rows: usize,
+}
+
+/// Outcome returned by [`RemotePgHub::reshard_export_chunk_on_group`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReshardExportedChunk {
+    pub rows: Vec<ExportRow>,
+    pub last_scanned_rowid: Option<i64>,
+    pub exhausted: bool,
+    pub applied_index: u64,
+}
+
+/// Outcome returned by [`RemotePgHub::reshard_sweep_chunk_on_group`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReshardSweptChunk {
+    pub deleted: u64,
+    pub last_scanned_rowid: Option<i64>,
+    pub exhausted: bool,
+}
+
 /// Operation kind carried inside [`RemotePgRequest`] (`no-implicit-states`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RemoteReqKind {
@@ -295,6 +493,33 @@ pub enum RemoteReqKind {
     /// Executes an engine-level DDL statement (`CREATE TABLE`, `CREATE INDEX`, etc.) on the
     /// database's authoritative `home` group leader (`W49-5b`).
     ExecHomeDdl { sql: String },
+    /// Inspects a table's DDL, schema, and bounded key-position weights on a source shard
+    /// (`AC-T1.14.6`).
+    ReshardInspectTable {
+        table_name: String,
+        span: Span,
+        key_map_hint: Option<KeyMap>,
+    },
+    /// Clones a table's exact DDL (preserving `pg_class.oid`), secondary indexes, F1 schema fence,
+    /// and `__amphora_pg_unique_keys` table onto a target shard (`AC-T1.14.6`).
+    ReshardPrepareTarget(ReshardPrepareTargetArgs),
+    /// Exports one bounded chunk of rows belonging to `(table_name, span)` at a linearizable
+    /// `read_index_pg` snapshot (`AC-T1.14.6`).
+    ReshardExportChunk(ReshardExportChunkArgs),
+    /// Idempotently upserts exported rows (and deletes removed PKs) onto a target shard or drains
+    /// `KeyMap::Local` rows into `home` (`AC-T1.14.6`).
+    ReshardImportChunk(ReshardImportChunkArgs),
+    /// Executes an authoritative Raft-ordered range fence or active-intent inspection op on a
+    /// source or target shard (`AC-T1.14.6`).
+    ReshardFenceControl { op: ReshardFenceControlOp },
+    /// Sweeps one bounded chunk of migrated-away (`Holding::garbage`) rows strictly inside
+    /// `(table_id, garbage_span)` (`AC-T1.14.6`).
+    ReshardSweepChunk(ReshardSweepChunkArgs),
+    /// Lists all user `KeyMap::Local` tables residing on a non-home group for `drain_local_holder_to_home`.
+    ReshardListLocalTables,
+    /// Lists committed `__amphora_pg_unique_keys` rows matching `table_prefix` for unique-owner
+    /// migration across reshard cutover (`AC-T1.14.6`).
+    ReshardListUniqueKeys { table_prefix: String },
 }
 
 /// Correlated request sent from a client-facing gateway node to a target range group's leader.
@@ -487,6 +712,30 @@ pub enum RemotePgReply {
     AnchorStatus { status: Option<PgAnchorStatus> },
     /// Linearizable participant intent status returned by `QueryIntentState`.
     IntentState { state: PgIntentParticipantState },
+    /// Table schema & key-weight snapshot returned by `ReshardInspectTable` (`AC-T1.14.6`).
+    ReshardTableInfo(Box<ReshardTableInfo>),
+    /// Bounded exported row chunk returned by `ReshardExportChunk` (`AC-T1.14.6`).
+    ReshardExportedChunk {
+        rows: Vec<ExportRow>,
+        last_scanned_rowid: Option<i64>,
+        exhausted: bool,
+        applied_index: u64,
+    },
+    /// Applied index and active PG intents returned by `ReshardFenceControl` (`AC-T1.14.6`).
+    ReshardFenceStatus {
+        applied_index: u64,
+        active_intents: Vec<ActivePgIntentSummary>,
+    },
+    /// Bounded garbage sweep outcome returned by `ReshardSweepChunk` (`AC-T1.14.6`).
+    ReshardSweptChunk {
+        deleted: u64,
+        last_scanned_rowid: Option<i64>,
+        exhausted: bool,
+    },
+    /// Discovered `KeyMap::Local` tables returned by `ReshardListLocalTables` (`AC-T1.14.6`).
+    ReshardLocalTables { tables: Vec<LocalTableExportSpec> },
+    /// Exported global unique-key rows returned by `ReshardListUniqueKeys` (`AC-T1.14.6`).
+    ReshardUniqueKeys { rows: Vec<UniqueKeyRowRecord> },
 }
 
 /// Top-level frame carried over `MUX_PG_REMOTE` (`b'X'`).
@@ -1366,6 +1615,7 @@ struct ReadQueryArgs {
     role: String,
     superuser: bool,
     time_zone: String,
+    route_fences: Vec<RouteFence>,
     stmt: RemoteStmt,
     read_ts: Option<u64>,
     expected_schema_version: Option<u64>,
@@ -2677,6 +2927,14 @@ impl RemotePgHub {
                 {
                     return self.barrier_error_to_remote_reply(req.group, err);
                 }
+                if !req.route_fences.is_empty()
+                    && let Some(rep) = runtime.replica.as_ref()
+                    && let Err(msg) = rep
+                        .published_read_point()
+                        .check_read_route_fences(&req.route_fences)
+                {
+                    return RemotePgReply::StaleRange { message: msg };
+                }
                 let max_attempts = self
                     .max_sessions
                     .min(self.peer_hub.peer_ids().len().saturating_add(2))
@@ -2796,6 +3054,7 @@ impl RemotePgHub {
                 role: req.role,
                 superuser: req.superuser,
                 time_zone: req.time_zone,
+                route_fences: req.route_fences,
                 stmt,
                 read_ts: None,
                 expected_schema_version,
@@ -2809,6 +3068,7 @@ impl RemotePgHub {
                 role: req.role,
                 superuser: req.superuser,
                 time_zone: req.time_zone,
+                route_fences: req.route_fences,
                 stmt,
                 read_ts,
                 expected_schema_version,
@@ -3107,6 +3367,38 @@ impl RemotePgHub {
                 }
             }
             RemoteReqKind::ExecHomeDdl { sql } => self.handle_exec_home_ddl_local(req.group, &sql),
+            RemoteReqKind::ReshardInspectTable {
+                table_name,
+                span,
+                key_map_hint,
+            } => self.handle_reshard_inspect_local(
+                req.group,
+                &table_name,
+                span,
+                key_map_hint.as_ref(),
+                until,
+            ),
+            RemoteReqKind::ReshardPrepareTarget(args) => {
+                self.handle_reshard_prepare_target_local(req.group, &args, until)
+            }
+            RemoteReqKind::ReshardExportChunk(args) => {
+                self.handle_reshard_export_chunk_local(req.group, &args, until)
+            }
+            RemoteReqKind::ReshardImportChunk(args) => {
+                self.handle_reshard_import_chunk_local(req.group, &args, until)
+            }
+            RemoteReqKind::ReshardFenceControl { op } => {
+                self.handle_reshard_fence_control_local(req.group, &op, until)
+            }
+            RemoteReqKind::ReshardSweepChunk(args) => {
+                self.handle_reshard_sweep_chunk_local(req.group, &args, until)
+            }
+            RemoteReqKind::ReshardListLocalTables => {
+                self.handle_reshard_list_local_tables_local(req.group, until)
+            }
+            RemoteReqKind::ReshardListUniqueKeys { table_prefix } => {
+                self.handle_reshard_list_unique_keys_local(req.group, &table_prefix, until)
+            }
             RemoteReqKind::SchemaFenced { .. } => RemotePgReply::PgError(WirePgError::from_pg(
                 &PgError::error(SqlState::INTERNAL_ERROR, "nested SchemaFenced request"),
             )),
@@ -3132,6 +3424,7 @@ impl RemotePgHub {
             role,
             superuser,
             time_zone,
+            route_fences,
             stmt,
             read_ts,
             expected_schema_version,
@@ -3164,11 +3457,19 @@ impl RemotePgHub {
             role: &role,
             superuser,
             time_zone: &time_zone,
-            route_fences: Vec::new(),
+            route_fences: route_fences.clone(),
             read_ts,
             until,
         }) {
             Ok(mut txn) => {
+                if !route_fences.is_empty()
+                    && let Some(rep) = runtime.replica.as_ref()
+                    && let Err(msg) = rep
+                        .published_read_point()
+                        .check_read_route_fences(&route_fences)
+                {
+                    return RemotePgReply::StaleRange { message: msg };
+                }
                 if let Err(stale) = self.check_shard_schema_fence(
                     &database,
                     group,
@@ -3794,6 +4095,80 @@ impl RemotePgHub {
             }
             RemoteReqKind::ExecHomeDdl { sql } => {
                 let reply = self.handle_exec_home_ddl_local(group, sql);
+                if matches!(reply, RemotePgReply::NotLeader { .. }) {
+                    Err(reply)
+                } else {
+                    Ok(reply)
+                }
+            }
+            RemoteReqKind::ReshardInspectTable {
+                table_name,
+                span,
+                key_map_hint,
+            } => {
+                let reply = self.handle_reshard_inspect_local(
+                    group,
+                    table_name,
+                    *span,
+                    key_map_hint.as_ref(),
+                    until,
+                );
+                if matches!(reply, RemotePgReply::NotLeader { .. }) {
+                    Err(reply)
+                } else {
+                    Ok(reply)
+                }
+            }
+            RemoteReqKind::ReshardPrepareTarget(args) => {
+                let reply = self.handle_reshard_prepare_target_local(group, args, until);
+                if matches!(reply, RemotePgReply::NotLeader { .. }) {
+                    Err(reply)
+                } else {
+                    Ok(reply)
+                }
+            }
+            RemoteReqKind::ReshardExportChunk(args) => {
+                let reply = self.handle_reshard_export_chunk_local(group, args, until);
+                if matches!(reply, RemotePgReply::NotLeader { .. }) {
+                    Err(reply)
+                } else {
+                    Ok(reply)
+                }
+            }
+            RemoteReqKind::ReshardImportChunk(args) => {
+                let reply = self.handle_reshard_import_chunk_local(group, args, until);
+                if matches!(reply, RemotePgReply::NotLeader { .. }) {
+                    Err(reply)
+                } else {
+                    Ok(reply)
+                }
+            }
+            RemoteReqKind::ReshardFenceControl { op } => {
+                let reply = self.handle_reshard_fence_control_local(group, op, until);
+                if matches!(reply, RemotePgReply::NotLeader { .. }) {
+                    Err(reply)
+                } else {
+                    Ok(reply)
+                }
+            }
+            RemoteReqKind::ReshardSweepChunk(args) => {
+                let reply = self.handle_reshard_sweep_chunk_local(group, args, until);
+                if matches!(reply, RemotePgReply::NotLeader { .. }) {
+                    Err(reply)
+                } else {
+                    Ok(reply)
+                }
+            }
+            RemoteReqKind::ReshardListLocalTables => {
+                let reply = self.handle_reshard_list_local_tables_local(group, until);
+                if matches!(reply, RemotePgReply::NotLeader { .. }) {
+                    Err(reply)
+                } else {
+                    Ok(reply)
+                }
+            }
+            RemoteReqKind::ReshardListUniqueKeys { table_prefix } => {
+                let reply = self.handle_reshard_list_unique_keys_local(group, table_prefix, until);
                 if matches!(reply, RemotePgReply::NotLeader { .. }) {
                     Err(reply)
                 } else {
@@ -4495,6 +4870,511 @@ impl RemotePgHub {
             other => Err(PgError::error(
                 SqlState::INTERNAL_ERROR,
                 format!("unexpected ExecHomeDdl reply: {other:?}"),
+            )),
+        }
+    }
+
+    fn open_internal_executor(&self, runtime: &PgRuntime) -> Result<Executor, PgError> {
+        let mut exec = runtime
+            .db
+            .session(
+                SessionRole {
+                    name: "postgres",
+                    superuser: true,
+                },
+                "UTC",
+                0,
+            )?
+            .charged_to(Arc::clone(&self.budget));
+        if let Some(commits) = runtime.commits.clone() {
+            exec = exec.with_committer(commits);
+        }
+        Ok(exec)
+    }
+
+    fn map_internal_err(&self, group: GroupId, err: PgError) -> RemotePgReply {
+        if is_not_leader_pg_error(&err) {
+            RemotePgReply::NotLeader {
+                leader: self.current_leader_hint(group),
+            }
+        } else if is_stale_range_pg_error(&err) {
+            RemotePgReply::StaleRange {
+                message: err.message,
+            }
+        } else {
+            RemotePgReply::PgError(WirePgError::from_pg(&err))
+        }
+    }
+
+    fn handle_reshard_inspect_local(
+        self: &Arc<Self>,
+        group: GroupId,
+        table_name: &str,
+        span: Span,
+        key_map_hint: Option<&KeyMap>,
+        until: Instant,
+    ) -> RemotePgReply {
+        let runtime = match self.resolve_local_leader_runtime(group, true) {
+            Ok(rt) => rt,
+            Err(reply) => return reply,
+        };
+        let mut exec = match self.open_internal_executor(&runtime) {
+            Ok(e) => e,
+            Err(err) => return self.map_internal_err(group, err),
+        };
+        match exec.reshard_inspect_table(table_name, span, key_map_hint, until) {
+            Ok(info) => RemotePgReply::ReshardTableInfo(Box::new(info)),
+            Err(err) => self.map_internal_err(group, err),
+        }
+    }
+
+    fn handle_reshard_prepare_target_local(
+        self: &Arc<Self>,
+        group: GroupId,
+        args: &ReshardPrepareTargetArgs,
+        until: Instant,
+    ) -> RemotePgReply {
+        let runtime = match self.resolve_local_leader_runtime(group, true) {
+            Ok(rt) => rt,
+            Err(reply) => return reply,
+        };
+        let mut exec = match self.open_internal_executor(&runtime) {
+            Ok(e) => e,
+            Err(err) => return self.map_internal_err(group, err),
+        };
+        let t0 = Instant::now();
+        match exec.reshard_prepare_target(args, until) {
+            Ok(()) => RemotePgReply::Ok {
+                leader_work_ns: duration_ns(t0.elapsed()),
+                queue_wait_ns: 0,
+            },
+            Err(err) => self.map_internal_err(group, err),
+        }
+    }
+
+    fn handle_reshard_export_chunk_local(
+        self: &Arc<Self>,
+        group: GroupId,
+        args: &ReshardExportChunkArgs,
+        until: Instant,
+    ) -> RemotePgReply {
+        let runtime = match self.resolve_local_leader_runtime(group, true) {
+            Ok(rt) => rt,
+            Err(reply) => return reply,
+        };
+        let mut exec = match self.open_internal_executor(&runtime) {
+            Ok(e) => e,
+            Err(err) => return self.map_internal_err(group, err),
+        };
+        match exec.reshard_export_chunk(args, until) {
+            Ok(chunk) => RemotePgReply::ReshardExportedChunk {
+                rows: chunk.rows,
+                last_scanned_rowid: chunk.last_scanned_rowid,
+                exhausted: chunk.exhausted,
+                applied_index: chunk.applied_index,
+            },
+            Err(err) => self.map_internal_err(group, err),
+        }
+    }
+
+    fn handle_reshard_import_chunk_local(
+        self: &Arc<Self>,
+        group: GroupId,
+        args: &ReshardImportChunkArgs,
+        until: Instant,
+    ) -> RemotePgReply {
+        let runtime = match self.resolve_local_leader_runtime(group, true) {
+            Ok(rt) => rt,
+            Err(reply) => return reply,
+        };
+        let mut exec = match self.open_internal_executor(&runtime) {
+            Ok(e) => e,
+            Err(err) => return self.map_internal_err(group, err),
+        };
+        let t0 = Instant::now();
+        match exec.reshard_import_chunk(args, until) {
+            Ok(()) => RemotePgReply::Ok {
+                leader_work_ns: duration_ns(t0.elapsed()),
+                queue_wait_ns: 0,
+            },
+            Err(err) => self.map_internal_err(group, err),
+        }
+    }
+
+    fn handle_reshard_fence_control_local(
+        self: &Arc<Self>,
+        group: GroupId,
+        op: &ReshardFenceControlOp,
+        until: Instant,
+    ) -> RemotePgReply {
+        let runtime = match self.resolve_local_leader_runtime(group, true) {
+            Ok(rt) => rt,
+            Err(reply) => return reply,
+        };
+        let Some(replica) = runtime.replica.as_ref() else {
+            return RemotePgReply::ReshardFenceStatus {
+                applied_index: 0,
+                active_intents: Vec::new(),
+            };
+        };
+        let res = match op {
+            ReshardFenceControlOp::FenceSubSpan {
+                table_id,
+                span,
+                key_map,
+            } => crate::postgres::host::install_range_fence_sync(
+                replica,
+                vec![RangeFenceOp::SetSubSpanFence {
+                    table_id: *table_id,
+                    fenced_span: Some(*span),
+                    key_map: Some(key_map.clone()),
+                }],
+                until,
+            ),
+            ReshardFenceControlOp::UnfenceSubSpan { table_id } => {
+                crate::postgres::host::install_range_fence_sync(
+                    replica,
+                    vec![RangeFenceOp::SetSubSpanFence {
+                        table_id: *table_id,
+                        fenced_span: None,
+                        key_map: None,
+                    }],
+                    until,
+                )
+            }
+            ReshardFenceControlOp::SetIncoming {
+                table_id,
+                span,
+                key_map,
+            } => crate::postgres::host::install_range_fence_sync(
+                replica,
+                vec![RangeFenceOp::SetIncomingSpan {
+                    table_id: *table_id,
+                    incoming_span: *span,
+                    key_map: key_map.clone(),
+                }],
+                until,
+            ),
+            ReshardFenceControlOp::InstallRangeFence {
+                table_id,
+                span,
+                epoch,
+                key_map,
+            } => crate::postgres::host::install_range_fence_sync(
+                replica,
+                vec![RangeFenceOp::SetRangeFence {
+                    table_id: *table_id,
+                    span: *span,
+                    epoch: *epoch,
+                    key_map: key_map.clone(),
+                }],
+                until,
+            ),
+            ReshardFenceControlOp::ClearRangeFence { table_id } => {
+                crate::postgres::host::install_range_fence_sync(
+                    replica,
+                    vec![RangeFenceOp::ClearRangeFence {
+                        table_id: *table_id,
+                    }],
+                    until,
+                )
+            }
+            ReshardFenceControlOp::QueryAppliedAndIntents => replica.read_index_pg(until),
+        };
+        match res {
+            Ok(rp) => RemotePgReply::ReshardFenceStatus {
+                applied_index: rp.applied_index,
+                active_intents: replica.published_read_point().pg_active_intents(),
+            },
+            Err(amphora_api::Refusal::NotLeader { leader }) => RemotePgReply::NotLeader {
+                leader: leader.or_else(|| self.current_leader_hint(group)),
+            },
+            Err(err) => RemotePgReply::PgError(WirePgError::from_pg(&PgError::error(
+                SqlState::new("40001"),
+                err.to_string(),
+            ))),
+        }
+    }
+
+    fn handle_reshard_sweep_chunk_local(
+        self: &Arc<Self>,
+        group: GroupId,
+        args: &ReshardSweepChunkArgs,
+        until: Instant,
+    ) -> RemotePgReply {
+        let runtime = match self.resolve_local_leader_runtime(group, true) {
+            Ok(rt) => rt,
+            Err(reply) => return reply,
+        };
+        let mut exec = match self.open_internal_executor(&runtime) {
+            Ok(e) => e,
+            Err(err) => return self.map_internal_err(group, err),
+        };
+        match exec.reshard_sweep_chunk(args, until) {
+            Ok(swept) => RemotePgReply::ReshardSweptChunk {
+                deleted: swept.deleted,
+                last_scanned_rowid: swept.last_scanned_rowid,
+                exhausted: swept.exhausted,
+            },
+            Err(err) => self.map_internal_err(group, err),
+        }
+    }
+
+    fn handle_reshard_list_local_tables_local(
+        self: &Arc<Self>,
+        group: GroupId,
+        until: Instant,
+    ) -> RemotePgReply {
+        let runtime = match self.resolve_local_leader_runtime(group, true) {
+            Ok(rt) => rt,
+            Err(reply) => return reply,
+        };
+        let mut exec = match self.open_internal_executor(&runtime) {
+            Ok(e) => e,
+            Err(err) => return self.map_internal_err(group, err),
+        };
+        match exec.reshard_list_local_tables(until) {
+            Ok(tables) => RemotePgReply::ReshardLocalTables { tables },
+            Err(err) => self.map_internal_err(group, err),
+        }
+    }
+
+    fn handle_reshard_list_unique_keys_local(
+        self: &Arc<Self>,
+        group: GroupId,
+        table_prefix: &str,
+        until: Instant,
+    ) -> RemotePgReply {
+        let runtime = match self.resolve_local_leader_runtime(group, true) {
+            Ok(rt) => rt,
+            Err(reply) => return reply,
+        };
+        let mut exec = match self.open_internal_executor(&runtime) {
+            Ok(e) => e,
+            Err(err) => return self.map_internal_err(group, err),
+        };
+        match exec.reshard_list_unique_keys(table_prefix, until) {
+            Ok(rows) => RemotePgReply::ReshardUniqueKeys { rows },
+            Err(err) => self.map_internal_err(group, err),
+        }
+    }
+
+    /// Inspects `table_name` on `group`'s Raft leader (schema, DDL, indexes, key weights).
+    pub fn reshard_inspect_table_on_group(
+        self: &Arc<Self>,
+        database: &str,
+        group: GroupId,
+        table_name: &str,
+        span: Span,
+        key_map_hint: Option<KeyMap>,
+        until: Instant,
+    ) -> Result<ReshardTableInfo, PgError> {
+        match self.send_control_to_group(
+            database,
+            group,
+            RemoteReqKind::ReshardInspectTable {
+                table_name: table_name.to_owned(),
+                span,
+                key_map_hint,
+            },
+            until,
+        )? {
+            RemotePgReply::ReshardTableInfo(info) => Ok(*info),
+            RemotePgReply::PgError(err) => Err(err.into_pg()),
+            other => Err(PgError::error(
+                SqlState::INTERNAL_ERROR,
+                format!("unexpected ReshardInspectTable reply: {other:?}"),
+            )),
+        }
+    }
+
+    /// Clones a table's DDL, secondary indexes, F1 schema fence, and unique-key table onto `group`.
+    pub fn reshard_prepare_target_on_group(
+        self: &Arc<Self>,
+        database: &str,
+        group: GroupId,
+        args: ReshardPrepareTargetArgs,
+        until: Instant,
+    ) -> Result<(), PgError> {
+        match self.send_control_to_group(
+            database,
+            group,
+            RemoteReqKind::ReshardPrepareTarget(args),
+            until,
+        )? {
+            RemotePgReply::Ok { .. } => Ok(()),
+            RemotePgReply::PgError(err) => Err(err.into_pg()),
+            other => Err(PgError::error(
+                SqlState::INTERNAL_ERROR,
+                format!("unexpected ReshardPrepareTarget reply: {other:?}"),
+            )),
+        }
+    }
+
+    /// Exports one bounded chunk of rows belonging to `(table_name, span)` from `group`'s leader.
+    pub fn reshard_export_chunk_on_group(
+        self: &Arc<Self>,
+        database: &str,
+        group: GroupId,
+        args: ReshardExportChunkArgs,
+        until: Instant,
+    ) -> Result<ReshardExportedChunk, PgError> {
+        match self.send_control_to_group(
+            database,
+            group,
+            RemoteReqKind::ReshardExportChunk(args),
+            until,
+        )? {
+            RemotePgReply::ReshardExportedChunk {
+                rows,
+                last_scanned_rowid,
+                exhausted,
+                applied_index,
+            } => Ok(ReshardExportedChunk {
+                rows,
+                last_scanned_rowid,
+                exhausted,
+                applied_index,
+            }),
+            RemotePgReply::PgError(err) => Err(err.into_pg()),
+            other => Err(PgError::error(
+                SqlState::INTERNAL_ERROR,
+                format!("unexpected ReshardExportChunk reply: {other:?}"),
+            )),
+        }
+    }
+
+    /// Idempotently imports one bounded chunk of rows (and PK deletions) onto `group`'s leader.
+    pub fn reshard_import_chunk_on_group(
+        self: &Arc<Self>,
+        database: &str,
+        group: GroupId,
+        args: ReshardImportChunkArgs,
+        until: Instant,
+    ) -> Result<(), PgError> {
+        match self.send_control_to_group(
+            database,
+            group,
+            RemoteReqKind::ReshardImportChunk(args),
+            until,
+        )? {
+            RemotePgReply::Ok { .. } => Ok(()),
+            RemotePgReply::StaleRange { message } => {
+                Err(PgError::error(SqlState::new("40001"), message)
+                    .with_detail(crate::replication::STALE_RANGE_WHAT))
+            }
+            RemotePgReply::PgError(err) => Err(err.into_pg()),
+            other => Err(PgError::error(
+                SqlState::INTERNAL_ERROR,
+                format!("unexpected ReshardImportChunk reply: {other:?}"),
+            )),
+        }
+    }
+
+    /// Executes a Raft-ordered range fence or active-intent inspection op on `group`'s leader.
+    pub fn reshard_fence_control_on_group(
+        self: &Arc<Self>,
+        database: &str,
+        group: GroupId,
+        op: ReshardFenceControlOp,
+        until: Instant,
+    ) -> Result<(u64, Vec<ActivePgIntentSummary>), PgError> {
+        match self.send_control_to_group(
+            database,
+            group,
+            RemoteReqKind::ReshardFenceControl { op },
+            until,
+        )? {
+            RemotePgReply::ReshardFenceStatus {
+                applied_index,
+                active_intents,
+            } => Ok((applied_index, active_intents)),
+            RemotePgReply::PgError(err) => Err(err.into_pg()),
+            other => Err(PgError::error(
+                SqlState::INTERNAL_ERROR,
+                format!("unexpected ReshardFenceControl reply: {other:?}"),
+            )),
+        }
+    }
+
+    /// Sweeps one bounded chunk of migrated-away (`Holding::garbage`) rows off `group`'s leader.
+    pub fn reshard_sweep_chunk_on_group(
+        self: &Arc<Self>,
+        database: &str,
+        group: GroupId,
+        args: ReshardSweepChunkArgs,
+        until: Instant,
+    ) -> Result<ReshardSweptChunk, PgError> {
+        match self.send_control_to_group(
+            database,
+            group,
+            RemoteReqKind::ReshardSweepChunk(args),
+            until,
+        )? {
+            RemotePgReply::ReshardSweptChunk {
+                deleted,
+                last_scanned_rowid,
+                exhausted,
+            } => Ok(ReshardSweptChunk {
+                deleted,
+                last_scanned_rowid,
+                exhausted,
+            }),
+            RemotePgReply::StaleRange { message } => {
+                Err(PgError::error(SqlState::new("40001"), message)
+                    .with_detail(crate::replication::STALE_RANGE_WHAT))
+            }
+            RemotePgReply::PgError(err) => Err(err.into_pg()),
+            other => Err(PgError::error(
+                SqlState::INTERNAL_ERROR,
+                format!("unexpected ReshardSweepChunk reply: {other:?}"),
+            )),
+        }
+    }
+
+    /// Lists all `KeyMap::Local` user tables present on `group`'s leader.
+    pub fn reshard_list_local_tables_on_group(
+        self: &Arc<Self>,
+        database: &str,
+        group: GroupId,
+        until: Instant,
+    ) -> Result<Vec<LocalTableExportSpec>, PgError> {
+        match self.send_control_to_group(
+            database,
+            group,
+            RemoteReqKind::ReshardListLocalTables,
+            until,
+        )? {
+            RemotePgReply::ReshardLocalTables { tables } => Ok(tables),
+            RemotePgReply::PgError(err) => Err(err.into_pg()),
+            other => Err(PgError::error(
+                SqlState::INTERNAL_ERROR,
+                format!("unexpected ReshardListLocalTables reply: {other:?}"),
+            )),
+        }
+    }
+
+    /// Lists committed `__amphora_pg_unique_keys` entries matching `table_prefix` on `group`'s leader.
+    pub fn reshard_list_unique_keys_on_group(
+        self: &Arc<Self>,
+        database: &str,
+        group: GroupId,
+        table_prefix: &str,
+        until: Instant,
+    ) -> Result<Vec<UniqueKeyRowRecord>, PgError> {
+        match self.send_control_to_group(
+            database,
+            group,
+            RemoteReqKind::ReshardListUniqueKeys {
+                table_prefix: table_prefix.to_owned(),
+            },
+            until,
+        )? {
+            RemotePgReply::ReshardUniqueKeys { rows } => Ok(rows),
+            RemotePgReply::PgError(err) => Err(err.into_pg()),
+            other => Err(PgError::error(
+                SqlState::INTERNAL_ERROR,
+                format!("unexpected ReshardListUniqueKeys reply: {other:?}"),
             )),
         }
     }

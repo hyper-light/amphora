@@ -21,29 +21,34 @@ use anyhow::{Context as _, anyhow};
 
 use crate::memory::Budget;
 use crate::postgres::catalog::{
-    AbortSchemaJobArgs, AdvanceSchemaJobArgs, CONTROL_GROUP_ID, CatalogError, CommitSchemaStepArgs,
-    DatabaseRow, DatabaseState, DropMemberReport, DropStart, FIRST_USER_GROUP_ID,
-    FinishSchemaJobArgs, GlobalUniqueIndexSpec, GrantSchemaLeaseArgs, OnlineDdlSpec, PgCatalog,
-    RangeBackfillProgress, RecordBackfillCursorArgs, choose_initial_lead,
+    AbortSchemaJobArgs, AdvanceSchemaJobArgs, BeginSqlReshardArgs, CONTROL_GROUP_ID, CatalogError,
+    CommitSchemaStepArgs, DatabaseRow, DatabaseState, DropMemberReport, DropStart,
+    FIRST_USER_GROUP_ID, FinishSchemaJobArgs, GlobalUniqueIndexSpec, GrantSchemaLeaseArgs, KeyMap,
+    OnlineDdlSpec, PgCatalog, RangeBackfillProgress, RecordBackfillCursorArgs, ReshardJobPhase,
+    SqlReshardJob, SqlReshardProgressUpdate, choose_initial_lead,
 };
-use crate::postgres::databases::{PgDatabase, PgDatabases};
+use crate::postgres::databases::{PgDatabase, PgDatabases, ReshardHookAction, ReshardPhaseEvent};
 use crate::postgres::execute::Database as PgExecDatabase;
 use crate::postgres::ranges::{
     KeyValue, encode_unique_key, hex_encode_lower, key_value_from_pg_text, unique_index_id,
     unique_index_key, unique_key_owner_group_from_groups, unique_key_slot,
 };
 use crate::postgres::remote::{
-    ApplySchemaPhaseArgs, BackfillBatchAction, BackfillBatchArgs, RemotePgHub, UniqueKeyOp,
+    ApplySchemaPhaseArgs, BackfillBatchAction, BackfillBatchArgs, ExportCell, RemotePgHub,
+    ReshardExportChunkArgs, ReshardFenceControlOp, ReshardImportChunkArgs,
+    ReshardPrepareTargetArgs, ReshardSweepChunkArgs, ReshardTableInfo, UniqueKeyOp,
 };
 use crate::postgres::runtime::{PgRuntime, ReplicatedPgGroupOpen};
 use crate::postgres::wire::{PgError, SqlState};
 use crate::replication::bounded_clock::{BoundedClock, TimeInterval};
 use crate::replication::readsets::LogicalReadSet;
 use crate::replication::{
-    AppliedReadPoint, Prepared as ReplicatedPrepared, RangeFenceOp, ReplicaHandle,
-    SNAPSHOT_CHUNK_TARGET_BYTES, advance_hlc_ns,
+    ActivePgIntentSummary, AppliedReadPoint, PgIntentConflict, Prepared as ReplicatedPrepared,
+    RangeFenceOp, ReplicaHandle, SNAPSHOT_CHUNK_TARGET_BYTES, advance_hlc_ns,
 };
-use crate::reshard::{GroupId, NodeId};
+use crate::reshard::directory::{Change, Proposal};
+use crate::reshard::plan::cut;
+use crate::reshard::{GroupId, NodeId, OpId, Pos, Span};
 use crate::schema_f1::{
     BackfillContext, BackfillCursor, BackfillPaceBudget, BackfillResume, BackfillTarget,
     ForegroundPressure, InstallOutcome, JobGoal, LeaseClock, LeaseGrant, RevertReason, ScanEnd,
@@ -179,6 +184,8 @@ pub enum Held {
         leadership: GroupLeadership,
         committed: bool,
         reported_clear_op: Option<u64>,
+        /// `true` while any xgroup/PG intent remains unresolved on this replica (B8 Invariant #3).
+        has_active_intents: bool,
     },
     /// Group ended/fenced on this node; isolated to this database (`57P03`).
     Failed {
@@ -284,14 +291,28 @@ pub fn reconcile(want: &PgCatalog, have: &BTreeMap<GroupId, Held>) -> Vec<HostAc
     }
 
     // Pass 1: any non-control group present locally on disk/WAL or open that is absent from `want`
-    // was dropped or retired (including while this member was stopped); close and remove all local
-    // traces first so its shared WAL slot and descriptors are reclaimed before any `Open`.
+    // (and not reserved in `want.reserved_groups`) was dropped or retired (including while this
+    // member was stopped); close and remove all local traces first so its shared WAL slot and
+    // descriptors are reclaimed before any `Open`.
+    //
+    // B8 Invariant #3 (`AC-T1.14.6`): NEVER close or remove a physical group while any xgroup/PG
+    // intent remains unresolved on this replica.
     for (&group, held) in have {
-        if group == CONTROL_GROUP_ID || wanted.contains_key(&group) {
+        if group == CONTROL_GROUP_ID
+            || wanted.contains_key(&group)
+            || want.reserved_groups.contains_key(&group)
+        {
             continue;
         }
         match held {
-            Held::Open { .. } => {
+            Held::Open {
+                has_active_intents: true,
+                ..
+            } => {}
+            Held::Open {
+                has_active_intents: false,
+                ..
+            } => {
                 actions.push(HostAction::Close(group));
                 actions.push(HostAction::Remove(group));
             }
@@ -932,6 +953,1541 @@ pub(crate) fn ensure_local_holder_durable(
     })
     .map_err(|e| e.to_pg_error())?;
     Ok(())
+}
+
+/// Parameters for [`run_trigger_range_split`].
+pub(crate) struct TriggerRangeSplitArgs<'a> {
+    pub database: &'a str,
+    pub table_name: &'a str,
+    pub source_group: GroupId,
+    pub explicit_cut: Option<Pos>,
+    pub explicit_target_group: Option<GroupId>,
+    pub target_lead: Option<NodeId>,
+    pub until: Instant,
+}
+
+/// Returns `true` when `err` indicates transient Raft group open/election/failover retryability
+/// during online SQL resharding (`AC-T1.14.6`).
+fn is_retryable_reshard_transport_error(err: &PgError) -> bool {
+    matches!(err.code.code(), "25006" | "08006" | "57P03")
+        || err.message.contains("not open")
+        || err.message.contains("no reachable leader")
+        || err.message.contains("not leader")
+}
+
+/// Event-driven wait for `group` to become open and have an elected Raft leader reachable over
+/// `hub` (`event-driven`, `no-picked-constants`).
+fn wait_group_ready_on_cluster(
+    databases: &Arc<PgDatabases>,
+    hub: &Arc<RemotePgHub>,
+    database: &str,
+    group: GroupId,
+    until: Instant,
+) -> Result<(), PgError> {
+    databases.wake_host();
+    loop {
+        if Instant::now() >= until {
+            return Err(PgError::error(
+                SqlState::new("57014"),
+                format!("timed out waiting for range group {} leader", group.0),
+            ));
+        }
+        if let Some(rt) = databases.group_runtime(group)
+            && let Some(rep) = rt.replica.as_ref()
+            && let Ok(st) = rep.status()
+            && st.leader == 0
+        {
+            let _ = rep.wait_leader(0, until);
+        }
+        match hub.reshard_fence_control_on_group(
+            database,
+            group,
+            ReshardFenceControlOp::QueryAppliedAndIntents,
+            until,
+        ) {
+            Ok(_) => return Ok(()),
+            Err(err) if is_retryable_reshard_transport_error(&err) => {
+                wait_reshard_retry_event(databases, group, until);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Event-driven wait between retryable reshard RPCs on Raft leadership or catalog notification
+/// (bounded by Raft's live election timeout and `until`; zero busy spinning).
+fn wait_reshard_retry_event(databases: &Arc<PgDatabases>, group: GroupId, until: Instant) {
+    databases.wake_host();
+    if let Some(rt) = databases.group_runtime(group)
+        && let Some(rep) = rt.replica.as_ref()
+    {
+        let past = rep
+            .status()
+            .map_or(0, |st| if st.leader == 0 { 0 } else { st.term });
+        let step_cap = Instant::now()
+            .checked_add(rep.election_timeout())
+            .map_or(until, |t| t.min(until));
+        let _ = rep.wait_leader(past, step_cap);
+        return;
+    }
+    let step_cap = databases
+        .control()
+        .home()
+        .replica
+        .as_ref()
+        .map(ReplicaHandle::election_timeout)
+        .and_then(|d| Instant::now().checked_add(d))
+        .map_or(until, |t| t.min(until));
+    let _ =
+        databases.wait_catalog_until(step_cap, |_| databases.group_runtime(group).map(|_| Ok(())));
+}
+
+/// Runs one reshard control RPC against `group`, retrying across transient leader failovers and
+/// group-open races until `until`.
+fn call_control_with_leader_wait<T, F>(
+    databases: &Arc<PgDatabases>,
+    group: GroupId,
+    until: Instant,
+    mut f: F,
+) -> Result<T, PgError>
+where
+    F: FnMut() -> Result<T, PgError>,
+{
+    loop {
+        if Instant::now() >= until {
+            return Err(PgError::error(
+                SqlState::new("57014"),
+                format!("timed out running reshard control RPC on group {}", group.0),
+            ));
+        }
+        match f() {
+            Ok(v) => return Ok(v),
+            Err(err) if is_retryable_reshard_transport_error(&err) => {
+                wait_reshard_retry_event(databases, group, until);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Resolves live cluster voters and control leader for least-loaded leader placement
+/// (`choose_initial_lead`).
+fn live_voters_for_placement(databases: &PgDatabases) -> (Vec<NodeId>, NodeId) {
+    let default_lead = databases.default_lead();
+    let Some(control_replica) = &databases.control().home().replica else {
+        return (vec![default_lead], default_lead);
+    };
+    let control_leader = control_replica
+        .status()
+        .ok()
+        .filter(|st| st.leader != 0)
+        .map_or(default_lead, |st| NodeId(st.leader));
+    let live: Vec<NodeId> = control_replica
+        .live_voters()
+        .map(|v| v.into_iter().map(NodeId).collect())
+        .filter(|v: &Vec<NodeId>| !v.is_empty())
+        .unwrap_or_else(|| vec![control_leader]);
+    (live, control_leader)
+}
+
+fn pk_column_indices(info: &ReshardTableInfo) -> Vec<usize> {
+    let mut out = Vec::with_capacity(info.pk_columns.len());
+    for pk in &info.pk_columns {
+        if let Some(pos) = info
+            .columns
+            .iter()
+            .position(|(name, _)| name.eq_ignore_ascii_case(pk))
+        {
+            out.push(pos);
+        }
+    }
+    out
+}
+
+fn extract_pk_cells(cells: &[ExportCell], pk_indices: &[usize]) -> Option<Vec<ExportCell>> {
+    let mut pk = Vec::with_capacity(pk_indices.len());
+    for &idx in pk_indices {
+        pk.push(cells.get(idx)?.clone());
+    }
+    Some(pk)
+}
+
+/// Computes the exact post-`Flip` owned spans for `(job.to, job.from)` by applying `Change::Flip`
+/// to a clone of `tbl.directory` (`no-implicit-states`).
+fn preview_post_flip_spans(
+    row: &DatabaseRow,
+    job: &SqlReshardJob,
+) -> Result<(Option<Span>, Option<Span>, Vec<GroupId>), PgError> {
+    let Some(tbl) = row.ranges.tables.get(&job.table_oid) else {
+        return Err(PgError::error(
+            SqlState::INTERNAL_ERROR,
+            format!(
+                "table {} missing from RangeMap during reshard",
+                job.table_oid
+            ),
+        ));
+    };
+    let mut dir_after = tbl.directory.clone();
+    if dir_after.op(job.op_id).is_some()
+        && let Some(op) = dir_after.op(job.op_id)
+        && !matches!(
+            op.phase,
+            crate::reshard::directory::Phase::Flipped | crate::reshard::directory::Phase::Aborting
+        )
+    {
+        if matches!(op.phase, crate::reshard::directory::Phase::Copying) {
+            dir_after.apply(&Change::Cutover(job.op_id)).map_err(|e| {
+                PgError::error(SqlState::INTERNAL_ERROR, format!("preview cutover: {e}"))
+            })?;
+        }
+        dir_after
+            .apply(&Change::Flip(job.op_id))
+            .map_err(|e| PgError::error(SqlState::INTERNAL_ERROR, format!("preview flip: {e}")))?;
+    }
+    let dst_span = dir_after.span_of(job.to);
+    let src_span = dir_after.span_of(job.from);
+    let mut active_groups: Vec<GroupId> = dir_after.spans().iter().map(|&(_, g)| g).collect();
+    active_groups.sort_unstable();
+    active_groups.dedup();
+    Ok((dst_span, src_span, active_groups))
+}
+
+/// Resolves every active xgroup/PG intent on `group` via its Parallel Commits anchor until zero
+/// active intents remain (`AC-T1.14.6`).
+fn resolve_all_active_intents(
+    databases: &Arc<PgDatabases>,
+    hub: &Arc<RemotePgHub>,
+    database: &str,
+    group: GroupId,
+    initial_intents: Vec<ActivePgIntentSummary>,
+    until: Instant,
+) -> Result<u64, PgError> {
+    let mut pending = initial_intents;
+    loop {
+        if Instant::now() >= until {
+            return Err(PgError::error(
+                SqlState::new("57014"),
+                format!("timed out draining active PG intents on group {}", group.0),
+            ));
+        }
+        for intent in pending {
+            let conflict = PgIntentConflict {
+                holder_txn: intent.txn,
+                anchor_group: intent.anchor_group,
+                holder_priority: intent.priority,
+                tree: intent.written_trees.first().copied().unwrap_or(0),
+                key: Vec::new(),
+            };
+            let _ = hub.resolve_pg_intent_via_anchor(database, group, &conflict, until);
+        }
+        let (applied, remaining) = call_control_with_leader_wait(databases, group, until, || {
+            hub.reshard_fence_control_on_group(
+                database,
+                group,
+                ReshardFenceControlOp::QueryAppliedAndIntents,
+                until,
+            )
+        })?;
+        if remaining.is_empty() {
+            return Ok(applied);
+        }
+        pending = remaining;
+        wait_reshard_retry_event(databases, group, until);
+    }
+}
+
+/// Synchronizes ALL live rows in `job.span` from `job.from` to `job.to` in bounded
+/// `SNAPSHOT_CHUNK_TARGET_BYTES` chunks AND deletes any PK present on `job.to` in `job.span` that
+/// no longer exists on `job.from` (exact catch-up & final tail sync; `AC-T1.14.6`).
+fn sync_span_exact(
+    databases: &Arc<PgDatabases>,
+    hub: &Arc<RemotePgHub>,
+    database: &str,
+    job: &SqlReshardJob,
+    info: &ReshardTableInfo,
+    until: Instant,
+) -> Result<(u64, u64), PgError> {
+    let col_names: Vec<String> = info.columns.iter().map(|(n, _)| n.clone()).collect();
+    let pk_indices = pk_column_indices(info);
+    let mut src_live_pks: BTreeSet<Vec<ExportCell>> = BTreeSet::new();
+    let mut after_rowid = None;
+    let mut latest_seq = job.last_synced_seq;
+    let mut total_touched = 0u64;
+
+    loop {
+        if Instant::now() >= until {
+            return Err(PgError::error(
+                SqlState::new("57014"),
+                "timed out exporting reshard catch-up chunk",
+            ));
+        }
+        let chunk = call_control_with_leader_wait(databases, job.from, until, || {
+            hub.reshard_export_chunk_on_group(
+                database,
+                job.from,
+                ReshardExportChunkArgs {
+                    table_name: info.table_name.clone(),
+                    columns: info.columns.clone(),
+                    key_map: info.key_map.clone(),
+                    span: job.span,
+                    after_rowid,
+                    max_bytes: SNAPSHOT_CHUNK_TARGET_BYTES,
+                },
+                until,
+            )
+        })?;
+        latest_seq = latest_seq.max(chunk.applied_index);
+        for row in &chunk.rows {
+            if let Some(pk) = extract_pk_cells(&row.cells, &pk_indices) {
+                src_live_pks.insert(pk);
+            }
+        }
+        if !chunk.rows.is_empty() {
+            let count = u64::try_from(chunk.rows.len()).unwrap_or(u64::MAX);
+            call_control_with_leader_wait(databases, job.to, until, || {
+                hub.reshard_import_chunk_on_group(
+                    database,
+                    job.to,
+                    ReshardImportChunkArgs {
+                        table_id: job.table_oid,
+                        table_name: info.table_name.clone(),
+                        columns: col_names.clone(),
+                        pk_columns: info.pk_columns.clone(),
+                        allowed_span: Some(job.span),
+                        rows: chunk.rows.clone(),
+                        delete_pks: Vec::new(),
+                        local_drain_source: None,
+                    },
+                    until,
+                )
+            })?;
+            total_touched = total_touched.saturating_add(count);
+        }
+        after_rowid = chunk.last_scanned_rowid;
+        if chunk.exhausted {
+            break;
+        }
+    }
+
+    if !pk_indices.is_empty() {
+        let mut dst_after = None;
+        loop {
+            if Instant::now() >= until {
+                return Err(PgError::error(
+                    SqlState::new("57014"),
+                    "timed out reconciling deleted rows on reshard target",
+                ));
+            }
+            let dst_chunk = call_control_with_leader_wait(databases, job.to, until, || {
+                hub.reshard_export_chunk_on_group(
+                    database,
+                    job.to,
+                    ReshardExportChunkArgs {
+                        table_name: info.table_name.clone(),
+                        columns: info.columns.clone(),
+                        key_map: info.key_map.clone(),
+                        span: job.span,
+                        after_rowid: dst_after,
+                        max_bytes: SNAPSHOT_CHUNK_TARGET_BYTES,
+                    },
+                    until,
+                )
+            })?;
+            let mut to_delete = Vec::new();
+            for row in &dst_chunk.rows {
+                if let Some(pk) = extract_pk_cells(&row.cells, &pk_indices)
+                    && !src_live_pks.contains(&pk)
+                {
+                    to_delete.push(pk);
+                }
+            }
+            if !to_delete.is_empty() {
+                let count = u64::try_from(to_delete.len()).unwrap_or(u64::MAX);
+                call_control_with_leader_wait(databases, job.to, until, || {
+                    hub.reshard_import_chunk_on_group(
+                        database,
+                        job.to,
+                        ReshardImportChunkArgs {
+                            table_id: job.table_oid,
+                            table_name: info.table_name.clone(),
+                            columns: col_names.clone(),
+                            pk_columns: info.pk_columns.clone(),
+                            allowed_span: Some(job.span),
+                            rows: Vec::new(),
+                            delete_pks: to_delete.clone(),
+                            local_drain_source: None,
+                        },
+                        until,
+                    )
+                })?;
+                total_touched = total_touched.saturating_add(count);
+            }
+            dst_after = dst_chunk.last_scanned_rowid;
+            if dst_chunk.exhausted {
+                break;
+            }
+        }
+    }
+
+    Ok((latest_seq, total_touched))
+}
+
+fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
+    let bytes = hex.as_bytes();
+    if bytes.len() % 2 != 0 {
+        return None;
+    }
+    let nibble = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b.saturating_sub(b'0')),
+            b'a'..=b'f' => Some(b.saturating_sub(b'a').saturating_add(10)),
+            b'A'..=b'F' => Some(b.saturating_sub(b'A').saturating_add(10)),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = nibble(*pair.first()?)?;
+        let lo = nibble(*pair.get(1)?)?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+fn unique_record_owner_group(
+    groups: &[GroupId],
+    index_key: &str,
+    ukey_hex: &str,
+) -> Option<GroupId> {
+    let (table_name, idx_name) = index_key.split_once(':')?;
+    let norm_bytes = decode_hex_bytes(ukey_hex)?;
+    let idx_id = unique_index_id(table_name, idx_name);
+    unique_key_owner_group_from_groups(groups, idx_id, &norm_bytes)
+}
+
+/// Copies affected global `__amphora_pg_unique_keys` entries onto their post-flip owner groups
+/// before `Flip` commits so concurrent post-flip inserts never miss existing unique keys
+/// (`AC-T1.14.6`).
+fn migrate_unique_keys_pre_flip(
+    databases: &Arc<PgDatabases>,
+    hub: &Arc<RemotePgHub>,
+    database: &str,
+    row: &DatabaseRow,
+    job: &SqlReshardJob,
+    post_flip_groups: &[GroupId],
+    until: Instant,
+) -> Result<(), PgError> {
+    if row.ranges.schema_f1.unique_indexes.is_empty() || post_flip_groups.is_empty() {
+        return Ok(());
+    }
+    let Some(tbl) = row.ranges.tables.get(&job.table_oid) else {
+        return Ok(());
+    };
+    let mut old_groups: Vec<GroupId> = tbl.directory.spans().iter().map(|&(_, g)| g).collect();
+    old_groups.sort_unstable();
+    old_groups.dedup();
+    if old_groups == post_flip_groups {
+        return Ok(());
+    }
+    let prefix = format!("{}:", job.table_name);
+    let mut by_target: BTreeMap<GroupId, Vec<UniqueKeyOp>> = BTreeMap::new();
+    for &old_g in &old_groups {
+        let rows = call_control_with_leader_wait(databases, old_g, until, || {
+            hub.reshard_list_unique_keys_on_group(database, old_g, &prefix, until)
+        })?;
+        for rec in rows {
+            let Some(new_owner) =
+                unique_record_owner_group(post_flip_groups, &rec.index_key, &rec.ukey_hex)
+            else {
+                continue;
+            };
+            if new_owner == old_g {
+                continue;
+            }
+            let slot = unique_key_slot(&rec.index_key, &rec.ukey_hex);
+            by_target
+                .entry(new_owner)
+                .or_default()
+                .push(UniqueKeyOp::Claim {
+                    index_key: rec.index_key,
+                    constraint_name: "reshard_unique_migration".to_owned(),
+                    ukey_hex: rec.ukey_hex,
+                    key_slot: slot,
+                    owner_pk: rec.owner_pk,
+                });
+        }
+    }
+    for (target_group, ops) in by_target {
+        if ops.is_empty() {
+            continue;
+        }
+        let mut batch = Vec::with_capacity(ops.len().saturating_add(1));
+        batch.push(UniqueKeyOp::EnsureTable);
+        batch.extend(ops);
+        call_control_with_leader_wait(databases, target_group, until, || {
+            for op in &batch {
+                let _ =
+                    hub.unique_key_control_on_group(database, target_group, op.clone(), until)?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// Removes obsolete `__amphora_pg_unique_keys` entries from old owners after `Flip` commits.
+fn cleanup_stale_unique_keys_post_flip(
+    databases: &Arc<PgDatabases>,
+    hub: &Arc<RemotePgHub>,
+    database: &str,
+    row: &DatabaseRow,
+    job: &SqlReshardJob,
+    until: Instant,
+) -> Result<(), PgError> {
+    if row.ranges.schema_f1.unique_indexes.is_empty() {
+        return Ok(());
+    }
+    let Some(tbl) = row.ranges.tables.get(&job.table_oid) else {
+        return Ok(());
+    };
+    let mut active_groups: Vec<GroupId> = tbl.directory.spans().iter().map(|&(_, g)| g).collect();
+    active_groups.sort_unstable();
+    active_groups.dedup();
+    if active_groups.is_empty() {
+        return Ok(());
+    }
+    let mut scan_groups = active_groups.clone();
+    if !scan_groups.contains(&job.from) {
+        scan_groups.push(job.from);
+    }
+    let prefix = format!("{}:", job.table_name);
+    for g in scan_groups {
+        let rows = call_control_with_leader_wait(databases, g, until, || {
+            hub.reshard_list_unique_keys_on_group(database, g, &prefix, until)
+        })?;
+        let mut releases = Vec::new();
+        for rec in rows {
+            let owner = unique_record_owner_group(&active_groups, &rec.index_key, &rec.ukey_hex);
+            if owner != Some(g) {
+                releases.push(UniqueKeyOp::Release {
+                    index_key: rec.index_key,
+                    ukey_hex: rec.ukey_hex,
+                });
+            }
+        }
+        if !releases.is_empty() {
+            call_control_with_leader_wait(databases, g, until, || {
+                for op in &releases {
+                    let _ = hub.unique_key_control_on_group(database, g, op.clone(), until)?;
+                }
+                Ok(())
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Starts and drives an online SQL range `Split` (`Prepare -> Copy -> CatchUp -> Fence -> Final
+/// Tail -> Flip -> Garbage Sweep -> Retire`; `AC-T1.14.6`).
+pub(crate) fn run_trigger_range_split(
+    databases: &Arc<PgDatabases>,
+    args: TriggerRangeSplitArgs<'_>,
+) -> Result<SqlReshardJob, PgError> {
+    let TriggerRangeSplitArgs {
+        database,
+        table_name,
+        source_group,
+        explicit_cut,
+        explicit_target_group,
+        target_lead,
+        until,
+    } = args;
+    let hub = databases.remote_hub().cloned().ok_or_else(|| {
+        PgError::error(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "online range split requires a replicated remote PG hub",
+        )
+    })?;
+    let cat = databases.catalog();
+    let row = cat.databases.get(database).ok_or_else(|| {
+        CatalogError::DoesNotExist {
+            name: database.to_owned(),
+        }
+        .to_pg_error()
+    })?;
+    let existing_span_and_km = row.ranges.tables.values().find_map(|tbl| {
+        tbl.directory
+            .span_of(source_group)
+            .map(|sp| (sp, tbl.key.clone()))
+    });
+    let inspect_span = existing_span_and_km.as_ref().map_or(Span::ALL, |(s, _)| *s);
+    let info = call_control_with_leader_wait(databases, source_group, until, || {
+        hub.reshard_inspect_table_on_group(
+            database,
+            source_group,
+            table_name,
+            inspect_span,
+            None,
+            until,
+        )
+    })?;
+    if matches!(info.key_map, KeyMap::Local) {
+        return Err(PgError::error(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            format!("table \"{table_name}\" has no primary key (KeyMap::Local) and cannot split"),
+        ));
+    }
+    let source_span = row
+        .ranges
+        .tables
+        .get(&info.table_oid)
+        .and_then(|t| t.directory.span_of(source_group))
+        .unwrap_or(Span::ALL);
+    let cut_pos = if let Some(pos) = explicit_cut {
+        pos
+    } else {
+        let live_cut = databases
+            .open_database_by_name(database)
+            .and_then(|db| db.range_weight_cut(info.table_oid, source_group));
+        if let Some(c) = live_cut
+            && source_span.contains(c.0.at)
+            && c.0.at > source_span.lo()
+            && c.0.at < source_span.hi()
+        {
+            c.0.at
+        } else {
+            let filtered: Vec<(Pos, u64)> = info
+                .key_weights
+                .iter()
+                .copied()
+                .filter(|&(pos, _)| source_span.contains(pos))
+                .collect();
+            let c = cut(&filtered).ok_or_else(|| {
+                PgError::error(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    format!(
+                        "table \"{table_name}\" has insufficient key spread on group {} to derive a split point",
+                        source_group.0
+                    ),
+                )
+            })?;
+            c.at
+        }
+    };
+
+    let (live_voters, control_leader) = live_voters_for_placement(databases);
+    let max_groups = databases.shared_log_capacity();
+    let (_, job) = mutate_persisted_catalog(databases, until, |cur| {
+        let chosen_lead =
+            target_lead.unwrap_or_else(|| choose_initial_lead(cur, &live_voters, control_leader));
+        let (next, job) = cur.begin_sql_reshard(BeginSqlReshardArgs {
+            database: database.to_owned(),
+            table_oid: info.table_oid,
+            table_name: info.table_name.clone(),
+            key_map: info.key_map.clone(),
+            proposal: Proposal::Split {
+                group: source_group,
+                at: cut_pos,
+            },
+            explicit_target_group,
+            target_lead: Some(chosen_lead),
+            max_groups,
+        })?;
+        Ok(CatalogStep::Write(next, job))
+    })
+    .map_err(|e| e.to_pg_error())?;
+
+    drive_sql_reshard_job(
+        databases,
+        database,
+        job.table_oid,
+        job.op_id,
+        Some(info),
+        until,
+    )
+}
+
+/// Starts and drives an online SQL range `Move` off `from_group` onto a fresh or explicit target
+/// group (`AC-T1.14.6`).
+pub(crate) fn run_trigger_range_move(
+    databases: &Arc<PgDatabases>,
+    database: &str,
+    table_name: &str,
+    from_group: GroupId,
+    target_lead: Option<NodeId>,
+    target_group: Option<GroupId>,
+    until: Instant,
+) -> Result<SqlReshardJob, PgError> {
+    let hub = databases.remote_hub().cloned().ok_or_else(|| {
+        PgError::error(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "online range move requires a replicated remote PG hub",
+        )
+    })?;
+    let cat = databases.catalog();
+    let row = cat.databases.get(database).ok_or_else(|| {
+        CatalogError::DoesNotExist {
+            name: database.to_owned(),
+        }
+        .to_pg_error()
+    })?;
+    let inspect_span = row
+        .ranges
+        .tables
+        .values()
+        .find_map(|tbl| tbl.directory.span_of(from_group))
+        .unwrap_or(Span::ALL);
+    let info = call_control_with_leader_wait(databases, from_group, until, || {
+        hub.reshard_inspect_table_on_group(
+            database,
+            from_group,
+            table_name,
+            inspect_span,
+            None,
+            until,
+        )
+    })?;
+    if matches!(info.key_map, KeyMap::Local) {
+        return Err(PgError::error(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            format!("table \"{table_name}\" has KeyMap::Local; use drain_local_holder_to_home"),
+        ));
+    }
+
+    let (live_voters, control_leader) = live_voters_for_placement(databases);
+    let max_groups = databases.shared_log_capacity();
+    let (_, job) = mutate_persisted_catalog(databases, until, |cur| {
+        let chosen_lead =
+            target_lead.unwrap_or_else(|| choose_initial_lead(cur, &live_voters, control_leader));
+        let (next, job) = cur.begin_sql_reshard(BeginSqlReshardArgs {
+            database: database.to_owned(),
+            table_oid: info.table_oid,
+            table_name: info.table_name.clone(),
+            key_map: info.key_map.clone(),
+            proposal: Proposal::Move {
+                group: from_group,
+                to: chosen_lead,
+            },
+            explicit_target_group: target_group,
+            target_lead: Some(chosen_lead),
+            max_groups,
+        })?;
+        Ok(CatalogStep::Write(next, job))
+    })
+    .map_err(|e| e.to_pg_error())?;
+
+    drive_sql_reshard_job(
+        databases,
+        database,
+        job.table_oid,
+        job.op_id,
+        Some(info),
+        until,
+    )
+}
+
+/// Starts and drives an online SQL range `Merge` of `table_name`'s span on `from_group` into
+/// adjacent survivor `into_group` (`AC-T1.14.6`).
+pub(crate) fn run_trigger_range_merge(
+    databases: &Arc<PgDatabases>,
+    database: &str,
+    table_name: &str,
+    from_group: GroupId,
+    into_group: GroupId,
+    until: Instant,
+) -> Result<SqlReshardJob, PgError> {
+    let hub = databases.remote_hub().cloned().ok_or_else(|| {
+        PgError::error(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "online range merge requires a replicated remote PG hub",
+        )
+    })?;
+    let cat = databases.catalog();
+    let row = cat.databases.get(database).ok_or_else(|| {
+        CatalogError::DoesNotExist {
+            name: database.to_owned(),
+        }
+        .to_pg_error()
+    })?;
+    let inspect_span = row
+        .ranges
+        .tables
+        .values()
+        .find_map(|tbl| tbl.directory.span_of(from_group))
+        .unwrap_or(Span::ALL);
+    let info = call_control_with_leader_wait(databases, from_group, until, || {
+        hub.reshard_inspect_table_on_group(
+            database,
+            from_group,
+            table_name,
+            inspect_span,
+            None,
+            until,
+        )
+    })?;
+    let max_groups = databases.shared_log_capacity();
+    let (_, job) = mutate_persisted_catalog(databases, until, |cur| {
+        let (next, job) = cur.begin_sql_reshard(BeginSqlReshardArgs {
+            database: database.to_owned(),
+            table_oid: info.table_oid,
+            table_name: info.table_name.clone(),
+            key_map: info.key_map.clone(),
+            proposal: Proposal::Merge {
+                from: from_group,
+                into: into_group,
+            },
+            explicit_target_group: None,
+            target_lead: None,
+            max_groups,
+        })?;
+        Ok(CatalogStep::Write(next, job))
+    })
+    .map_err(|e| e.to_pg_error())?;
+
+    drive_sql_reshard_job(
+        databases,
+        database,
+        job.table_oid,
+        job.op_id,
+        Some(info),
+        until,
+    )
+}
+
+/// Crash-resumable, idempotent online SQL reshard state machine (`Preparing -> Copying ->
+/// CatchingUp -> Fenced -> Flipped -> Done` plus `Aborting`; `AC-T1.14.6`).
+pub(crate) fn drive_sql_reshard_job(
+    databases: &Arc<PgDatabases>,
+    database: &str,
+    table_oid: u32,
+    op_id: OpId,
+    mut cached_info: Option<ReshardTableInfo>,
+    until: Instant,
+) -> Result<SqlReshardJob, PgError> {
+    let hub = databases.remote_hub().cloned().ok_or_else(|| {
+        PgError::error(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "online SQL reshard driver requires a replicated remote PG hub",
+        )
+    })?;
+    let Some(_driver_guard) = databases.try_claim_reshard_driver(database, table_oid, op_id) else {
+        let cat = databases.catalog();
+        if let Some(job) = cat
+            .databases
+            .get(database)
+            .and_then(|r| r.ranges.active_reshard_jobs.get(&table_oid))
+            .cloned()
+        {
+            return Ok(job);
+        }
+        return Err(PgError::error(
+            SqlState::INTERNAL_ERROR,
+            "reshard driver already active and job not visible",
+        ));
+    };
+
+    let mut last_job: Option<SqlReshardJob> = None;
+    let mut copy_chunk_idx = 0u64;
+    let mut catchup_round = 0u64;
+    let mut prev_lag: Option<u64> = None;
+
+    loop {
+        if Instant::now() >= until {
+            return Err(PgError::error(
+                SqlState::new("57014"),
+                format!("timed out driving SQL reshard op {}", op_id.0),
+            ));
+        }
+        let cat = databases.catalog();
+        let Some(row) = cat.databases.get(database).cloned() else {
+            return Err(CatalogError::DoesNotExist {
+                name: database.to_owned(),
+            }
+            .to_pg_error());
+        };
+        let Some(job) = row.ranges.active_reshard_jobs.get(&table_oid).cloned() else {
+            if let Some(prev) = last_job {
+                return Ok(prev);
+            }
+            return Err(PgError::error(
+                SqlState::INTERNAL_ERROR,
+                format!("SQL reshard job {} already finished", op_id.0),
+            ));
+        };
+        if job.op_id != op_id {
+            return Ok(last_job.unwrap_or(job));
+        }
+        last_job = Some(job.clone());
+
+        let info = if let Some(ref existing) = cached_info {
+            existing.clone()
+        } else {
+            let key_map_hint = row.ranges.tables.get(&table_oid).map(|t| t.key.clone());
+            let fetched = call_control_with_leader_wait(databases, job.from, until, || {
+                hub.reshard_inspect_table_on_group(
+                    database,
+                    job.from,
+                    &job.table_name,
+                    job.span,
+                    key_map_hint.clone(),
+                    until,
+                )
+            })?;
+            cached_info = Some(fetched.clone());
+            fetched
+        };
+
+        match job.phase {
+            ReshardJobPhase::Preparing => {
+                wait_group_ready_on_cluster(databases, &hub, database, job.to, until)?;
+                let f1 = &row.ranges.schema_f1;
+                let prepare_args = ReshardPrepareTargetArgs {
+                    table_oid: info.table_oid,
+                    table_name: info.table_name.clone(),
+                    table_sql: info.table_sql.clone(),
+                    index_sqls: info.index_sqls.clone(),
+                    schema_version: row.ranges.schema_version,
+                    lease_horizon_hlc: f1.lease_horizon_hlc,
+                    prior_lease_horizon_hlc: f1.prior_lease_horizon_hlc,
+                    ensure_unique_table: !f1.unique_indexes.is_empty(),
+                };
+                call_control_with_leader_wait(databases, job.to, until, || {
+                    hub.reshard_prepare_target_on_group(
+                        database,
+                        job.to,
+                        prepare_args.clone(),
+                        until,
+                    )
+                })?;
+                // Ensure every `KeyMap::Local` (keyless) table in this database (such as
+                // `pgbench_history`) also has its empty schema cloned onto `job.to` so
+                // multi-group local scans and group-pinned local inserts never hit `42P01`.
+                let local_tables =
+                    call_control_with_leader_wait(databases, row.home, until, || {
+                        hub.reshard_list_local_tables_on_group(database, row.home, until)
+                    })?;
+                for local_tbl in local_tables {
+                    if local_tbl.table_oid == 0 {
+                        continue;
+                    }
+                    let local_args = ReshardPrepareTargetArgs {
+                        table_oid: local_tbl.table_oid,
+                        table_name: local_tbl.table_name,
+                        table_sql: local_tbl.table_sql,
+                        index_sqls: Vec::new(),
+                        schema_version: row.ranges.schema_version,
+                        lease_horizon_hlc: f1.lease_horizon_hlc,
+                        prior_lease_horizon_hlc: f1.prior_lease_horizon_hlc,
+                        ensure_unique_table: false,
+                    };
+                    call_control_with_leader_wait(databases, job.to, until, || {
+                        hub.reshard_prepare_target_on_group(
+                            database,
+                            job.to,
+                            local_args.clone(),
+                            until,
+                        )
+                    })?;
+                }
+                call_control_with_leader_wait(databases, job.to, until, || {
+                    hub.reshard_fence_control_on_group(
+                        database,
+                        job.to,
+                        ReshardFenceControlOp::SetIncoming {
+                            table_id: job.table_oid,
+                            span: Some(job.span),
+                            key_map: Some(info.key_map.clone()),
+                        },
+                        until,
+                    )
+                })?;
+
+                match databases.invoke_reshard_phase_hook(ReshardPhaseEvent::Preparing {
+                    database: database.to_owned(),
+                    table_oid,
+                    op_id,
+                    kind: job.kind,
+                    from: job.from,
+                    to: job.to,
+                }) {
+                    ReshardHookAction::Continue => {}
+                    ReshardHookAction::StopDriver => return Ok(job),
+                    ReshardHookAction::Fail(reason) => {
+                        let _ = mutate_persisted_catalog(databases, until, |cur| {
+                            let (next, j) =
+                                cur.abort_sql_reshard(database, table_oid, op_id, reason.clone())?;
+                            Ok(CatalogStep::Write(next, j))
+                        })
+                        .map_err(|e| e.to_pg_error())?;
+                        continue;
+                    }
+                }
+
+                let (_, updated_job) = mutate_persisted_catalog(databases, until, |cur| {
+                    let (next, j) = cur.update_sql_reshard_progress(
+                        database,
+                        table_oid,
+                        op_id,
+                        SqlReshardProgressUpdate {
+                            phase: Some(ReshardJobPhase::Copying),
+                            target_schema_version: Some(row.ranges.schema_version),
+                            ..SqlReshardProgressUpdate::default()
+                        },
+                    )?;
+                    Ok(CatalogStep::Write(next, j))
+                })
+                .map_err(|e| e.to_pg_error())?;
+                last_job = Some(updated_job);
+            }
+            ReshardJobPhase::Copying => {
+                let col_names: Vec<String> = info.columns.iter().map(|(n, _)| n.clone()).collect();
+                let chunk = call_control_with_leader_wait(databases, job.from, until, || {
+                    hub.reshard_export_chunk_on_group(
+                        database,
+                        job.from,
+                        ReshardExportChunkArgs {
+                            table_name: info.table_name.clone(),
+                            columns: info.columns.clone(),
+                            key_map: info.key_map.clone(),
+                            span: job.span,
+                            after_rowid: job.copy_last_rowid,
+                            max_bytes: SNAPSHOT_CHUNK_TARGET_BYTES,
+                        },
+                        until,
+                    )
+                })?;
+                let rows_copied = u64::try_from(chunk.rows.len()).unwrap_or(u64::MAX);
+                if !chunk.rows.is_empty() {
+                    call_control_with_leader_wait(databases, job.to, until, || {
+                        hub.reshard_import_chunk_on_group(
+                            database,
+                            job.to,
+                            ReshardImportChunkArgs {
+                                table_id: job.table_oid,
+                                table_name: info.table_name.clone(),
+                                columns: col_names.clone(),
+                                pk_columns: info.pk_columns.clone(),
+                                allowed_span: Some(job.span),
+                                rows: chunk.rows.clone(),
+                                delete_pks: Vec::new(),
+                                local_drain_source: None,
+                            },
+                            until,
+                        )
+                    })?;
+                }
+                let next_phase = if chunk.exhausted {
+                    Some(ReshardJobPhase::CatchingUp)
+                } else {
+                    None
+                };
+                let (_, updated_job) = mutate_persisted_catalog(databases, until, |cur| {
+                    let (next, j) = cur.update_sql_reshard_progress(
+                        database,
+                        table_oid,
+                        op_id,
+                        SqlReshardProgressUpdate {
+                            phase: next_phase,
+                            copy_seq: if job.copy_seq.is_none() {
+                                Some(chunk.applied_index)
+                            } else {
+                                None
+                            },
+                            copy_last_rowid: Some(chunk.last_scanned_rowid),
+                            last_synced_seq: Some(chunk.applied_index),
+                            ..SqlReshardProgressUpdate::default()
+                        },
+                    )?;
+                    Ok(CatalogStep::Write(next, j))
+                })
+                .map_err(|e| e.to_pg_error())?;
+                last_job = Some(updated_job.clone());
+                copy_chunk_idx = copy_chunk_idx.saturating_add(1);
+
+                match databases.invoke_reshard_phase_hook(ReshardPhaseEvent::CopyChunk {
+                    database: database.to_owned(),
+                    table_oid,
+                    op_id,
+                    kind: job.kind,
+                    chunk_index: copy_chunk_idx,
+                    rows_copied,
+                }) {
+                    ReshardHookAction::Continue => {}
+                    ReshardHookAction::StopDriver => return Ok(updated_job),
+                    ReshardHookAction::Fail(reason) => {
+                        let _ = mutate_persisted_catalog(databases, until, |cur| {
+                            let (next, j) =
+                                cur.abort_sql_reshard(database, table_oid, op_id, reason.clone())?;
+                            Ok(CatalogStep::Write(next, j))
+                        })
+                        .map_err(|e| e.to_pg_error())?;
+                    }
+                }
+            }
+            ReshardJobPhase::CatchingUp => {
+                let (before_seq, _) =
+                    call_control_with_leader_wait(databases, job.from, until, || {
+                        hub.reshard_fence_control_on_group(
+                            database,
+                            job.from,
+                            ReshardFenceControlOp::QueryAppliedAndIntents,
+                            until,
+                        )
+                    })?;
+                let (after_seq, _) =
+                    sync_span_exact(databases, &hub, database, &job, &info, until)?;
+                let lag = after_seq.saturating_sub(before_seq);
+                catchup_round = catchup_round.saturating_add(1);
+                let (_, updated_job) = mutate_persisted_catalog(databases, until, |cur| {
+                    let (next, j) = cur.update_sql_reshard_progress(
+                        database,
+                        table_oid,
+                        op_id,
+                        SqlReshardProgressUpdate {
+                            last_synced_seq: Some(after_seq),
+                            ..SqlReshardProgressUpdate::default()
+                        },
+                    )?;
+                    Ok(CatalogStep::Write(next, j))
+                })
+                .map_err(|e| e.to_pg_error())?;
+                last_job = Some(updated_job.clone());
+
+                match databases.invoke_reshard_phase_hook(ReshardPhaseEvent::CatchUp {
+                    database: database.to_owned(),
+                    table_oid,
+                    op_id,
+                    kind: job.kind,
+                    round: catchup_round,
+                }) {
+                    ReshardHookAction::Continue => {}
+                    ReshardHookAction::StopDriver => return Ok(updated_job),
+                    ReshardHookAction::Fail(reason) => {
+                        let _ = mutate_persisted_catalog(databases, until, |cur| {
+                            let (next, j) =
+                                cur.abort_sql_reshard(database, table_oid, op_id, reason.clone())?;
+                            Ok(CatalogStep::Write(next, j))
+                        })
+                        .map_err(|e| e.to_pg_error())?;
+                        continue;
+                    }
+                }
+
+                let converged = lag == 0 || prev_lag.is_some_and(|p| lag >= p);
+                prev_lag = Some(lag);
+                if converged {
+                    let (fence_seq, _) =
+                        call_control_with_leader_wait(databases, job.from, until, || {
+                            hub.reshard_fence_control_on_group(
+                                database,
+                                job.from,
+                                ReshardFenceControlOp::FenceSubSpan {
+                                    table_id: job.table_oid,
+                                    span: job.span,
+                                    key_map: info.key_map.clone(),
+                                },
+                                until,
+                            )
+                        })?;
+                    let (_, fenced_job) = mutate_persisted_catalog(databases, until, |cur| {
+                        let (next, j) =
+                            cur.enter_sql_reshard_cutover(database, table_oid, op_id, fence_seq)?;
+                        Ok(CatalogStep::Write(next, j))
+                    })
+                    .map_err(|e| e.to_pg_error())?;
+                    last_job = Some(fenced_job);
+                }
+            }
+            ReshardJobPhase::Fenced => {
+                let (fence_seq, active_intents) =
+                    call_control_with_leader_wait(databases, job.from, until, || {
+                        hub.reshard_fence_control_on_group(
+                            database,
+                            job.from,
+                            ReshardFenceControlOp::FenceSubSpan {
+                                table_id: job.table_oid,
+                                span: job.span,
+                                key_map: info.key_map.clone(),
+                            },
+                            until,
+                        )
+                    })?;
+                let drained_seq = if active_intents.is_empty() {
+                    fence_seq
+                } else {
+                    resolve_all_active_intents(
+                        databases,
+                        &hub,
+                        database,
+                        job.from,
+                        active_intents,
+                        until,
+                    )?
+                };
+                let (tail_seq, _) = sync_span_exact(databases, &hub, database, &job, &info, until)?;
+                let (dst_new_span, src_new_span, post_flip_groups) =
+                    preview_post_flip_spans(&row, &job)?;
+                if !job.unique_keys_migrated {
+                    migrate_unique_keys_pre_flip(
+                        databases,
+                        &hub,
+                        database,
+                        &row,
+                        &job,
+                        &post_flip_groups,
+                        until,
+                    )?;
+                    let _ = mutate_persisted_catalog(databases, until, |cur| {
+                        let (next, j) = cur.update_sql_reshard_progress(
+                            database,
+                            table_oid,
+                            op_id,
+                            SqlReshardProgressUpdate {
+                                last_synced_seq: Some(tail_seq.max(drained_seq)),
+                                unique_keys_migrated: Some(true),
+                                ..SqlReshardProgressUpdate::default()
+                            },
+                        )?;
+                        Ok(CatalogStep::Write(next, j))
+                    })
+                    .map_err(|e| e.to_pg_error())?;
+                }
+
+                match databases.invoke_reshard_phase_hook(ReshardPhaseEvent::PostFencePreFlip {
+                    database: database.to_owned(),
+                    table_oid,
+                    op_id,
+                    kind: job.kind,
+                    fence_seq: drained_seq,
+                }) {
+                    ReshardHookAction::Continue => {}
+                    ReshardHookAction::StopDriver => return Ok(job),
+                    ReshardHookAction::Fail(reason) => {
+                        let _ = mutate_persisted_catalog(databases, until, |cur| {
+                            let (next, j) =
+                                cur.abort_sql_reshard(database, table_oid, op_id, reason.clone())?;
+                            Ok(CatalogStep::Write(next, j))
+                        })
+                        .map_err(|e| e.to_pg_error())?;
+                        continue;
+                    }
+                }
+
+                call_control_with_leader_wait(databases, job.to, until, || {
+                    hub.reshard_fence_control_on_group(
+                        database,
+                        job.to,
+                        ReshardFenceControlOp::InstallRangeFence {
+                            table_id: job.table_oid,
+                            span: dst_new_span,
+                            epoch: job.post_flip_epoch,
+                            key_map: Some(info.key_map.clone()),
+                        },
+                        until,
+                    )
+                })?;
+                call_control_with_leader_wait(databases, job.from, until, || {
+                    hub.reshard_fence_control_on_group(
+                        database,
+                        job.from,
+                        ReshardFenceControlOp::InstallRangeFence {
+                            table_id: job.table_oid,
+                            span: src_new_span,
+                            epoch: job.post_flip_epoch,
+                            key_map: Some(info.key_map.clone()),
+                        },
+                        until,
+                    )
+                })?;
+                let (_, flipped_job) = mutate_persisted_catalog(databases, until, |cur| {
+                    let (next, j) = cur.flip_sql_reshard(database, table_oid, op_id)?;
+                    Ok(CatalogStep::Write(next, j))
+                })
+                .map_err(|e| e.to_pg_error())?;
+                last_job = Some(flipped_job);
+                databases.wake_host();
+            }
+            ReshardJobPhase::Flipped => {
+                match databases.invoke_reshard_phase_hook(ReshardPhaseEvent::PostFlipPreRetire {
+                    database: database.to_owned(),
+                    table_oid,
+                    op_id,
+                    kind: job.kind,
+                    from: job.from,
+                    to: job.to,
+                }) {
+                    ReshardHookAction::Continue | ReshardHookAction::Fail(_) => {}
+                    ReshardHookAction::StopDriver => return Ok(job),
+                }
+
+                let (dst_span, src_span, _) = preview_post_flip_spans(&row, &job)?;
+                call_control_with_leader_wait(databases, job.to, until, || {
+                    hub.reshard_fence_control_on_group(
+                        database,
+                        job.to,
+                        ReshardFenceControlOp::InstallRangeFence {
+                            table_id: job.table_oid,
+                            span: dst_span,
+                            epoch: job.post_flip_epoch,
+                            key_map: Some(info.key_map.clone()),
+                        },
+                        until,
+                    )
+                })?;
+                call_control_with_leader_wait(databases, job.from, until, || {
+                    hub.reshard_fence_control_on_group(
+                        database,
+                        job.from,
+                        ReshardFenceControlOp::InstallRangeFence {
+                            table_id: job.table_oid,
+                            span: src_span,
+                            epoch: job.post_flip_epoch,
+                            key_map: Some(info.key_map.clone()),
+                        },
+                        until,
+                    )
+                })?;
+
+                let max_rows = (SNAPSHOT_CHUNK_TARGET_BYTES / 64).max(64);
+                let mut sweep_after = job.sweep_last_rowid;
+                loop {
+                    if Instant::now() >= until {
+                        return Err(PgError::error(
+                            SqlState::new("57014"),
+                            "timed out sweeping post-flip garbage rows",
+                        ));
+                    }
+                    let swept = call_control_with_leader_wait(databases, job.from, until, || {
+                        hub.reshard_sweep_chunk_on_group(
+                            database,
+                            job.from,
+                            ReshardSweepChunkArgs {
+                                table_id: job.table_oid,
+                                table_name: info.table_name.clone(),
+                                columns: info.columns.clone(),
+                                key_map: info.key_map.clone(),
+                                garbage_span: job.span,
+                                after_rowid: sweep_after,
+                                max_rows,
+                            },
+                            until,
+                        )
+                    })?;
+                    sweep_after = swept.last_scanned_rowid;
+                    if !swept.exhausted {
+                        let _ = mutate_persisted_catalog(databases, until, |cur| {
+                            let (next, j) = cur.update_sql_reshard_progress(
+                                database,
+                                table_oid,
+                                op_id,
+                                SqlReshardProgressUpdate {
+                                    sweep_last_rowid: Some(sweep_after),
+                                    ..SqlReshardProgressUpdate::default()
+                                },
+                            )?;
+                            Ok(CatalogStep::Write(next, j))
+                        });
+                    } else {
+                        break;
+                    }
+                }
+
+                cleanup_stale_unique_keys_post_flip(databases, &hub, database, &row, &job, until)?;
+
+                if let Some(tbl) = row.ranges.tables.get(&table_oid)
+                    && tbl.directory.spans().len() == 1
+                    && tbl.directory.span_of(row.home) == Some(Span::ALL)
+                {
+                    call_control_with_leader_wait(databases, row.home, until, || {
+                        hub.reshard_fence_control_on_group(
+                            database,
+                            row.home,
+                            ReshardFenceControlOp::ClearRangeFence {
+                                table_id: job.table_oid,
+                            },
+                            until,
+                        )
+                    })?;
+                }
+
+                let _ = mutate_persisted_catalog(databases, until, |cur| {
+                    let next = cur.finish_sql_reshard(database, table_oid, op_id, true)?;
+                    Ok(CatalogStep::Write(next, ()))
+                })
+                .map_err(|e| e.to_pg_error())?;
+                if let Some(db) = databases.open_database_by_name(database) {
+                    db.clear_range_weights(table_oid, job.from);
+                }
+                databases.wake_host();
+                return Ok(job);
+            }
+            ReshardJobPhase::Aborting => {
+                let _ = call_control_with_leader_wait(databases, job.from, until, || {
+                    hub.reshard_fence_control_on_group(
+                        database,
+                        job.from,
+                        ReshardFenceControlOp::UnfenceSubSpan {
+                            table_id: job.table_oid,
+                        },
+                        until,
+                    )
+                });
+                let _ = call_control_with_leader_wait(databases, job.to, until, || {
+                    hub.reshard_fence_control_on_group(
+                        database,
+                        job.to,
+                        ReshardFenceControlOp::SetIncoming {
+                            table_id: job.table_oid,
+                            span: None,
+                            key_map: None,
+                        },
+                        until,
+                    )
+                });
+                if job.target_was_existing {
+                    let max_rows = (SNAPSHOT_CHUNK_TARGET_BYTES / 64).max(64);
+                    let mut sweep_after = job.sweep_last_rowid;
+                    loop {
+                        if Instant::now() >= until {
+                            break;
+                        }
+                        match call_control_with_leader_wait(databases, job.to, until, || {
+                            hub.reshard_sweep_chunk_on_group(
+                                database,
+                                job.to,
+                                ReshardSweepChunkArgs {
+                                    table_id: job.table_oid,
+                                    table_name: info.table_name.clone(),
+                                    columns: info.columns.clone(),
+                                    key_map: info.key_map.clone(),
+                                    garbage_span: job.span,
+                                    after_rowid: sweep_after,
+                                    max_rows,
+                                },
+                                until,
+                            )
+                        }) {
+                            Ok(swept) => {
+                                sweep_after = swept.last_scanned_rowid;
+                                if swept.exhausted {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+                let _ = mutate_persisted_catalog(databases, until, |cur| {
+                    let next = cur.finish_sql_reshard(database, table_oid, op_id, true)?;
+                    Ok(CatalogStep::Write(next, ()))
+                })
+                .map_err(|e| e.to_pg_error())?;
+                databases.wake_host();
+                return Ok(job);
+            }
+        }
+    }
+}
+
+/// Atomically and idempotently drains all committed `KeyMap::Local` rows (such as
+/// `pgbench_history`) from non-home `source_group` into `database`'s `home` group, removes
+/// `source_group` from `DatabaseRow::local_holders` in Group 1, and triggers physical retirement
+/// once all 4 B8 invariants hold (`AC-T1.14.6`, `safe-to-rerun`).
+pub(crate) fn run_drain_local_holder_to_home(
+    databases: &Arc<PgDatabases>,
+    database: &str,
+    source_group: GroupId,
+    until: Instant,
+) -> Result<u64, PgError> {
+    let hub = databases.remote_hub().cloned().ok_or_else(|| {
+        PgError::error(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "local-holder drain requires a replicated remote PG hub",
+        )
+    })?;
+    let cat = databases.catalog();
+    let row = cat.databases.get(database).ok_or_else(|| {
+        CatalogError::DoesNotExist {
+            name: database.to_owned(),
+        }
+        .to_pg_error()
+    })?;
+    if source_group == row.home {
+        return Err(CatalogError::InvalidRange {
+            reason: "cannot drain a database's home group into itself".to_owned(),
+        }
+        .to_pg_error());
+    }
+    if !row.local_holders.contains(&source_group) {
+        return Ok(0);
+    }
+    let home = row.home;
+    let local_tables = call_control_with_leader_wait(databases, source_group, until, || {
+        hub.reshard_list_local_tables_on_group(database, source_group, until)
+    })?;
+    let mut total_drained = 0u64;
+    for tbl in local_tables {
+        let col_names: Vec<String> = tbl.columns.iter().map(|(n, _)| n.clone()).collect();
+        let mut after_rowid = None;
+        loop {
+            if Instant::now() >= until {
+                return Err(PgError::error(
+                    SqlState::new("57014"),
+                    "timed out draining KeyMap::Local table to home group",
+                ));
+            }
+            let chunk = call_control_with_leader_wait(databases, source_group, until, || {
+                hub.reshard_export_chunk_on_group(
+                    database,
+                    source_group,
+                    ReshardExportChunkArgs {
+                        table_name: tbl.table_name.clone(),
+                        columns: tbl.columns.clone(),
+                        key_map: KeyMap::Local,
+                        span: Span::ALL,
+                        after_rowid,
+                        max_bytes: SNAPSHOT_CHUNK_TARGET_BYTES,
+                    },
+                    until,
+                )
+            })?;
+            if !chunk.rows.is_empty() {
+                let count = u64::try_from(chunk.rows.len()).unwrap_or(u64::MAX);
+                call_control_with_leader_wait(databases, home, until, || {
+                    hub.reshard_import_chunk_on_group(
+                        database,
+                        home,
+                        ReshardImportChunkArgs {
+                            table_id: 0,
+                            table_name: tbl.table_name.clone(),
+                            columns: col_names.clone(),
+                            pk_columns: Vec::new(),
+                            allowed_span: None,
+                            rows: chunk.rows.clone(),
+                            delete_pks: Vec::new(),
+                            local_drain_source: Some(source_group),
+                        },
+                        until,
+                    )
+                })?;
+                total_drained = total_drained.saturating_add(count);
+            }
+            after_rowid = chunk.last_scanned_rowid;
+            if chunk.exhausted {
+                break;
+            }
+        }
+    }
+
+    let _ = mutate_persisted_catalog(databases, until, |cur| {
+        match cur.remove_local_holder(database, source_group) {
+            Some(next) => Ok(CatalogStep::Write(next, ())),
+            None => Ok(CatalogStep::NoOp(())),
+        }
+    })
+    .map_err(|e| e.to_pg_error())?;
+    databases.wake_host();
+    Ok(total_drained)
 }
 
 /// Durably replicates one or more `SetRangeFence` barrier ops inside `replica`'s Raft log
@@ -3112,6 +4668,9 @@ struct HostRunner {
     next_instance_id: u64,
     last_catalog_epoch: u64,
     last_loaded_control_changes: Option<u64>,
+    /// Last control-catalog epoch at which each `(database, table_oid)` active reshard job was
+    /// dispatched for crash recovery on this Group 1 leader.
+    reshard_recovery_dispatched: BTreeMap<(String, u32), u64>,
 }
 
 /// Builds the per-database `MuxGroupSink::on_ended` callback for non-control groups (`GroupId(2+)`,
@@ -3168,6 +4727,7 @@ impl HostRunner {
             next_instance_id: 0,
             last_catalog_epoch: 0,
             last_loaded_control_changes: None,
+            reshard_recovery_dispatched: BTreeMap::new(),
         }
     }
 
@@ -3443,6 +5003,150 @@ impl HostRunner {
         }
     }
 
+    /// On the Group 1 leader, spawns off-loop crash-recovery drivers for any durably persisted
+    /// [`SqlReshardJob`]s in `want` (`AC-T1.14.6`). Runs asynchronously on `db_ops` so
+    /// `HostRunner::reconcile_once` NEVER blocks opening newly allocated target groups.
+    fn maybe_drive_active_reshards_on_leader(&mut self, want: &PgCatalog) {
+        let Some(control_replica) = &self.databases.control().home().replica else {
+            return;
+        };
+        let Ok(st) = control_replica.status() else {
+            return;
+        };
+        if st.fenced.is_some() || st.leader != self.databases.node_id().0 {
+            self.reshard_recovery_dispatched.clear();
+            return;
+        }
+        if self.databases.remote_hub().is_none() {
+            return;
+        }
+        let active = want.active_sql_reshard_jobs();
+        if active.is_empty() {
+            self.reshard_recovery_dispatched.clear();
+            return;
+        }
+        let active_keys: BTreeSet<(String, u32)> = active
+            .iter()
+            .map(|(db, oid, _)| (db.clone(), *oid))
+            .collect();
+        self.reshard_recovery_dispatched
+            .retain(|k, _| active_keys.contains(k));
+
+        for (db_name, table_oid, job) in active {
+            let key = (db_name.clone(), table_oid);
+            if self.reshard_recovery_dispatched.get(&key) == Some(&want.epoch) {
+                continue;
+            }
+            self.reshard_recovery_dispatched.insert(key, want.epoch);
+            let databases = Arc::clone(&self.databases);
+            let deadline = self.deadline;
+            let op_id = job.op_id;
+            let _ = self.databases.spawn_online_ddl(move || {
+                let until = Instant::now()
+                    .checked_add(deadline)
+                    .unwrap_or_else(Instant::now);
+                let _ = drive_sql_reshard_job(&databases, &db_name, table_oid, op_id, None, until);
+                Ok(DatabaseOpDone::OnlineDdl {
+                    tag: "RESHARD",
+                    notice: None,
+                })
+            });
+        }
+    }
+
+    /// On the Group 1 leader, evaluates derived automatic split thresholds (`auto_split_range_bytes`
+    /// and `auto_split_admission_headroom`; zero picked constants) for tracked split tables and
+    /// spawns an off-loop online `Split` when eligible (`AC-T1.14.6`).
+    fn maybe_auto_split_on_leader(&self, want: &PgCatalog) {
+        let Some(rep) = &self.replicated else {
+            return;
+        };
+        let Some(control_replica) = &self.databases.control().home().replica else {
+            return;
+        };
+        let Ok(st) = control_replica.status() else {
+            return;
+        };
+        if st.fenced.is_some() || st.leader != self.databases.node_id().0 {
+            return;
+        }
+        if self.databases.remote_hub().is_none() {
+            return;
+        }
+        let distinct_groups = want.distinct_physical_groups().len();
+        let max_groups = self.databases.shared_log_capacity();
+        let voter_count = rep.voters.len().max(1);
+        for (db_name, row) in &want.databases {
+            if row.state != DatabaseState::Ready
+                || row.home == CONTROL_GROUP_ID
+                || !row.ranges.active_reshard_jobs.is_empty()
+            {
+                continue;
+            }
+            let Some(db) = self.databases.open_database_by_name(db_name) else {
+                continue;
+            };
+            let Some((table_oid, source_group, cut_at)) =
+                db.next_auto_split_candidate(distinct_groups, voter_count, max_groups)
+            else {
+                continue;
+            };
+            let databases = Arc::clone(&self.databases);
+            let db_owned = db_name.clone();
+            let deadline = self.deadline;
+            let _ = self.databases.spawn_online_ddl(move || {
+                let until = Instant::now()
+                    .checked_add(deadline)
+                    .unwrap_or_else(Instant::now);
+                let Some(open_db) = databases.open_database_by_name(&db_owned) else {
+                    return Ok(DatabaseOpDone::OnlineDdl {
+                        tag: "RESHARD",
+                        notice: None,
+                    });
+                };
+                let Ok(conn) = open_db.home().db.connect() else {
+                    return Ok(DatabaseOpDone::OnlineDdl {
+                        tag: "RESHARD",
+                        notice: None,
+                    });
+                };
+                let Ok(rows) = query_rows(
+                    &conn,
+                    "SELECT relname FROM pg_class WHERE oid = ?1 LIMIT 1",
+                    &[Value::from_i64(i64::from(table_oid))],
+                ) else {
+                    return Ok(DatabaseOpDone::OnlineDdl {
+                        tag: "RESHARD",
+                        notice: None,
+                    });
+                };
+                let Some(Value::Text(name)) = rows.first().and_then(|r| r.first()) else {
+                    return Ok(DatabaseOpDone::OnlineDdl {
+                        tag: "RESHARD",
+                        notice: None,
+                    });
+                };
+                let _ = run_trigger_range_split(
+                    &databases,
+                    TriggerRangeSplitArgs {
+                        database: &db_owned,
+                        table_name: name.as_str(),
+                        source_group,
+                        explicit_cut: Some(cut_at.at),
+                        explicit_target_group: None,
+                        target_lead: None,
+                        until,
+                    },
+                );
+                Ok(DatabaseOpDone::OnlineDdl {
+                    tag: "RESHARD",
+                    notice: None,
+                })
+            });
+            break;
+        }
+    }
+
     fn snapshot_have(&mut self, want: &PgCatalog) -> (BTreeMap<GroupId, Held>, Option<Instant>) {
         let node_id = self.databases.node_id().0;
         let now = Instant::now();
@@ -3546,12 +5250,17 @@ impl HostRunner {
                     // `Dropping` before this fence, so reading `sessions()` here observes any
                     // racing login that did not see `Dropping`.
                     std::sync::atomic::fence(Ordering::SeqCst);
+                    let has_active_intents = open
+                        .runtime
+                        .replica()
+                        .is_some_and(|r| r.published_read_point().has_active_pg_intents());
                     Held::Open {
                         database: open.database.clone(),
                         sessions: open.runtime.sessions(),
                         leadership,
                         committed,
                         reported_clear_op: open.reported_clear_op,
+                        has_active_intents,
                     }
                 }
                 LocalGroup::Failed(f) => Held::Failed {
@@ -3591,6 +5300,8 @@ impl HostRunner {
             let want = self.databases.catalog();
             self.maybe_rebalance_leaders_on_leader(&want);
             let want = self.databases.catalog();
+            self.maybe_drive_active_reshards_on_leader(&want);
+            self.maybe_auto_split_on_leader(&want);
             let (have, wake_at) = self.snapshot_have(&want);
             next_wake = wake_at;
             let actions = reconcile(&want, &have);
@@ -4145,6 +5856,7 @@ mod tests {
                 leadership: GroupLeadership::Follower,
                 committed: true,
                 reported_clear_op: None,
+                has_active_intents: false,
             },
         );
         assert_eq!(reconcile(&cat, &have), Vec::new());
@@ -4164,6 +5876,7 @@ mod tests {
                 leadership: leader_on_1(),
                 committed: false,
                 reported_clear_op: None,
+                has_active_intents: false,
             },
         );
         assert_eq!(reconcile(&cat, &have), Vec::new());
@@ -4177,6 +5890,7 @@ mod tests {
                 leadership: leader_on_1(),
                 committed: true,
                 reported_clear_op: None,
+                has_active_intents: false,
             },
         );
         assert_eq!(
@@ -4241,6 +5955,7 @@ mod tests {
                 leadership: leader_on_1(),
                 committed: true,
                 reported_clear_op: None,
+                has_active_intents: false,
             },
         );
         assert_eq!(
@@ -4262,6 +5977,7 @@ mod tests {
                 leadership: leader_on_1(),
                 committed: true,
                 reported_clear_op: None,
+                has_active_intents: false,
             },
         );
         assert_eq!(
@@ -4280,6 +5996,7 @@ mod tests {
                 leadership: leader_on_1(),
                 committed: true,
                 reported_clear_op: Some(2),
+                has_active_intents: false,
             },
         );
         assert_eq!(reconcile(&cat, &have), Vec::new());
@@ -4325,6 +6042,7 @@ mod tests {
                 leadership: GroupLeadership::Follower,
                 committed: true,
                 reported_clear_op: None,
+                has_active_intents: false,
             },
         );
         assert_eq!(
@@ -4841,6 +6559,7 @@ mod tests {
                 leadership: GroupLeadership::Follower,
                 committed: true,
                 reported_clear_op: None,
+                has_active_intents: false,
             },
         );
         assert_eq!(reconcile(&cat, &have), Vec::new());
@@ -4859,6 +6578,7 @@ mod tests {
                 },
                 committed: true,
                 reported_clear_op: None,
+                has_active_intents: false,
             },
         );
         assert_eq!(reconcile(&cat, &have), Vec::new());
@@ -4877,6 +6597,7 @@ mod tests {
                 },
                 committed: true,
                 reported_clear_op: None,
+                has_active_intents: false,
             },
         );
         assert_eq!(
@@ -4904,6 +6625,7 @@ mod tests {
                 },
                 committed: true,
                 reported_clear_op: None,
+                has_active_intents: false,
             },
         );
         assert_eq!(reconcile(&cat, &have), Vec::new());
@@ -4925,6 +6647,7 @@ mod tests {
                 },
                 committed: true,
                 reported_clear_op: None,
+                has_active_intents: false,
             },
         );
         assert_eq!(
@@ -4955,6 +6678,7 @@ mod tests {
                 },
                 committed: true,
                 reported_clear_op: None,
+                has_active_intents: false,
             },
         );
         assert_eq!(
@@ -4979,6 +6703,7 @@ mod tests {
                 },
                 committed: true,
                 reported_clear_op: None,
+                has_active_intents: false,
             },
         );
         assert_eq!(reconcile(&cat, &have), Vec::new());
@@ -5002,6 +6727,7 @@ mod tests {
                 },
                 committed: true,
                 reported_clear_op: None,
+                has_active_intents: false,
             },
         );
         assert_eq!(
@@ -5024,6 +6750,7 @@ mod tests {
                 },
                 committed: true,
                 reported_clear_op: None,
+                has_active_intents: false,
             },
         );
         assert_eq!(
@@ -5069,6 +6796,7 @@ mod tests {
                 leadership: GroupLeadership::Follower,
                 committed: true,
                 reported_clear_op: None,
+                has_active_intents: false,
             },
         );
 
@@ -5309,6 +7037,7 @@ mod tests {
                 },
                 committed: true,
                 reported_clear_op: None,
+                has_active_intents: false,
             },
         );
         assert_eq!(reconcile(&cat, &have), Vec::new());
@@ -5342,6 +7071,7 @@ mod tests {
                 },
                 committed: true,
                 reported_clear_op: None,
+                has_active_intents: false,
             },
         );
         assert_eq!(
@@ -5383,5 +7113,45 @@ mod tests {
             &voters,
         );
         assert_eq!(gate_rejoined, TransferGate::Ready);
+    }
+
+    #[test]
+    fn reconcile_holds_group_with_active_intents_until_resolved() {
+        let cat = PgCatalog::initial(NodeId(1));
+        let mut have = BTreeMap::new();
+        have.insert(
+            GroupId(9),
+            Held::Open {
+                database: "app".to_owned(),
+                sessions: 0,
+                leadership: GroupLeadership::Follower,
+                committed: true,
+                reported_clear_op: None,
+                has_active_intents: true,
+            },
+        );
+        assert!(
+            reconcile(&cat, &have).is_empty(),
+            "reconcile must refuse Close/Remove while has_active_intents is true"
+        );
+        have.insert(
+            GroupId(9),
+            Held::Open {
+                database: "app".to_owned(),
+                sessions: 0,
+                leadership: GroupLeadership::Follower,
+                committed: true,
+                reported_clear_op: None,
+                has_active_intents: false,
+            },
+        );
+        assert_eq!(
+            reconcile(&cat, &have),
+            vec![
+                HostAction::Close(GroupId(9)),
+                HostAction::Remove(GroupId(9))
+            ],
+            "reconcile must close & remove retired group once active intents drain to zero"
+        );
     }
 }

@@ -644,6 +644,8 @@ pub(crate) struct PublishedReadPoint {
     applied_schema_version: AtomicU64,
     schema_lease_horizon_hlc: AtomicU64,
     schema_prior_lease_horizon_hlc: AtomicU64,
+    has_range_fences: AtomicBool,
+    range_fences: std::sync::RwLock<BTreeMap<u32, (Option<Span>, TableRangeEpoch)>>,
     pg_intents: PgIntentView,
 }
 
@@ -661,8 +663,67 @@ impl PublishedReadPoint {
             applied_schema_version: AtomicU64::new(0),
             schema_lease_horizon_hlc: AtomicU64::new(0),
             schema_prior_lease_horizon_hlc: AtomicU64::new(0),
+            has_range_fences: AtomicBool::new(false),
+            range_fences: std::sync::RwLock::new(BTreeMap::new()),
             pg_intents: PgIntentView::default(),
         }
+    }
+
+    /// Publishes this group's applied per-table range ownership spans & epochs for wait-free
+    /// stale-reader rejection after `Flip` (`AC-T1.14.6`).
+    pub(crate) fn sync_range_fences(&self, applied: &BTreeMap<u32, AppliedRangeFence>) {
+        if applied.is_empty() {
+            if self.has_range_fences.swap(false, Ordering::AcqRel) {
+                let mut guard = self
+                    .range_fences
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.clear();
+            }
+            return;
+        }
+        let mut guard = self
+            .range_fences
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.clear();
+        for (&table_id, fence) in applied {
+            guard.insert(table_id, (fence.span, fence.epoch));
+        }
+        self.has_range_fences.store(true, Ordering::Release);
+    }
+
+    /// Checks a read request's cached `route_fences` against this group's durably applied range
+    /// ownership (`0` locks, `0` heap allocs when `!has_range_fences`; `AC-T1.14.6`).
+    pub(crate) fn check_read_route_fences(&self, fences: &[RouteFence]) -> Result<(), String> {
+        if fences.is_empty() || !self.has_range_fences.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let guard = self
+            .range_fences
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for fence in fences {
+            match guard.get(&fence.table_id) {
+                Some(&(span, epoch)) => {
+                    if epoch != fence.epoch || span != Some(fence.span) {
+                        return Err(format!(
+                            "table {} read route fence ({:?}, {:?}) disagrees with applied ({span:?}, {epoch:?})",
+                            fence.table_id, fence.span, fence.epoch
+                        ));
+                    }
+                }
+                None => {
+                    if fence.epoch != TableRangeEpoch::default() {
+                        return Err(format!(
+                            "table {} read expects fence ({:?}, {:?}) but group holds no fence",
+                            fence.table_id, fence.span, fence.epoch
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Wait-free durably applied F1 schema version on this Raft group (`0` on unsplit / no-F1-DDL
@@ -1616,7 +1677,13 @@ const CREATE_RANGE_FENCES_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS __amphor
     span_hi TEXT NOT NULL, \
     version TEXT NOT NULL, \
     conf_version TEXT NOT NULL, \
-    key_map BLOB\
+    key_map BLOB, \
+    has_fenced INTEGER NOT NULL DEFAULT 0, \
+    fenced_lo TEXT NOT NULL DEFAULT '0', \
+    fenced_hi TEXT NOT NULL DEFAULT '0', \
+    has_incoming INTEGER NOT NULL DEFAULT 0, \
+    incoming_lo TEXT NOT NULL DEFAULT '0', \
+    incoming_hi TEXT NOT NULL DEFAULT '0'\
 )";
 
 /// Per-table range route fence carried on replicated PostgreSQL write proposals (`AC-T1.14.3`).
@@ -1629,7 +1696,7 @@ pub struct RouteFence {
 
 /// Durable replicated barrier op applied inside a target data group's Raft log on every
 /// ownership, first-split, subsequent-split, move, merge, or same-span `conf_version`/placement
-/// transition (`AC-T1.14.3`).
+/// transition (`AC-T1.14.3`, `AC-T1.14.6`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RangeFenceOp {
     SetRangeFence {
@@ -1646,6 +1713,27 @@ pub enum RangeFenceOp {
         lease_horizon_hlc: u64,
         prior_lease_horizon_hlc: u64,
     },
+    /// Durably fences or unfences a migrating sub-span on `G_src` during `Cutover` without
+    /// disrupting writes to the non-migrating half or sibling tables (`AC-T1.14.6`).
+    SetSubSpanFence {
+        table_id: u32,
+        fenced_span: Option<Span>,
+        #[serde(default)]
+        key_map: Option<KeyMap>,
+    },
+    /// Durably records `Holding::receive` / `discard` incoming span on `G_dst` (`AC-T1.14.6`).
+    SetIncomingSpan {
+        table_id: u32,
+        incoming_span: Option<Span>,
+        #[serde(default)]
+        key_map: Option<KeyMap>,
+    },
+    /// Removes `table_id`'s applied range fence when a table merges completely back to unsplit
+    /// home (`AC-T1.14.6`).
+    ClearRangeFence { table_id: u32 },
+    /// Authorizes internal reshard copy-import into `incoming_span` or post-flip garbage sweep
+    /// strictly inside `allowed_span` (`Holding::garbage` invariant; `AC-T1.14.6`).
+    ReshardMaintenance { table_id: u32, allowed_span: Span },
 }
 
 /// Durably applied F1 schema fence state inside [`Machine`].
@@ -1663,6 +1751,8 @@ pub struct AppliedRangeFence {
     pub span: Option<Span>,
     pub epoch: TableRangeEpoch,
     pub key_map: Option<KeyMap>,
+    pub fenced_span: Option<Span>,
+    pub incoming_span: Option<Span>,
 }
 
 #[derive(Clone, Debug)]
@@ -3662,7 +3752,9 @@ fn load_applied_fences(db: &Db) -> Result<BTreeMap<u32, AppliedRangeFence>, anyh
     }
     let mut fences = BTreeMap::new();
     db.query(
-        "SELECT table_id, has_span, span_lo, span_hi, version, conf_version, key_map FROM __amphora_range_fences",
+        "SELECT table_id, has_span, span_lo, span_hi, version, conf_version, key_map, \
+         has_fenced, fenced_lo, fenced_hi, has_incoming, incoming_lo, incoming_hi \
+         FROM __amphora_range_fences",
         [],
         |row| {
             let table_id = u32::try_from(row.get::<i64>(0)?)
@@ -3692,6 +3784,28 @@ fn load_applied_fences(db: &Db) -> Result<BTreeMap<u32, AppliedRangeFence>, anyh
                 ),
                 _ => None,
             };
+            let has_fenced = row.get::<i64>(7).unwrap_or(0) != 0;
+            let fenced_span = if has_fenced {
+                let lo = parse_u64(8, "fenced_lo")?;
+                let hi = parse_u64(9, "fenced_hi")?;
+                Some(
+                    Span::new(lo, hi)
+                        .ok_or_else(|| anyhow::anyhow!("invalid fenced span [{lo}, {hi}]"))?,
+                )
+            } else {
+                None
+            };
+            let has_incoming = row.get::<i64>(10).unwrap_or(0) != 0;
+            let incoming_span = if has_incoming {
+                let lo = parse_u64(11, "incoming_lo")?;
+                let hi = parse_u64(12, "incoming_hi")?;
+                Some(
+                    Span::new(lo, hi)
+                        .ok_or_else(|| anyhow::anyhow!("invalid incoming span [{lo}, {hi}]"))?,
+                )
+            } else {
+                None
+            };
             fences.insert(
                 table_id,
                 AppliedRangeFence {
@@ -3702,6 +3816,8 @@ fn load_applied_fences(db: &Db) -> Result<BTreeMap<u32, AppliedRangeFence>, anyh
                         conf_version,
                     },
                     key_map,
+                    fenced_span,
+                    incoming_span,
                 },
             );
             Ok(true)
@@ -3771,15 +3887,23 @@ fn persist_range_fence_ops(db: &Db, ops: &[RangeFenceOp]) -> anyhow::Result<()> 
                     None => Value::Null,
                 };
                 db.query(
-                    "INSERT INTO __amphora_range_fences (table_id, has_span, span_lo, span_hi, version, conf_version, key_map) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+                    "INSERT INTO __amphora_range_fences \
+                     (table_id, has_span, span_lo, span_hi, version, conf_version, key_map, \
+                      has_fenced, fenced_lo, fenced_hi, has_incoming, incoming_lo, incoming_hi) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, '0', '0', 0, '0', '0') \
                      ON CONFLICT(table_id) DO UPDATE SET \
                         has_span = excluded.has_span, \
                         span_lo = excluded.span_lo, \
                         span_hi = excluded.span_hi, \
                         version = excluded.version, \
                         conf_version = excluded.conf_version, \
-                        key_map = COALESCE(excluded.key_map, __amphora_range_fences.key_map)",
+                        key_map = COALESCE(excluded.key_map, __amphora_range_fences.key_map), \
+                        has_fenced = 0, \
+                        fenced_lo = '0', \
+                        fenced_hi = '0', \
+                        has_incoming = 0, \
+                        incoming_lo = '0', \
+                        incoming_hi = '0'",
                     [
                         Value::from_i64(i64::from(*table_id)),
                         Value::from_i64(has_span),
@@ -3792,6 +3916,99 @@ fn persist_range_fence_ops(db: &Db, ops: &[RangeFenceOp]) -> anyhow::Result<()> 
                     |_| Ok(false),
                 )?;
             }
+            RangeFenceOp::SetSubSpanFence {
+                table_id,
+                fenced_span,
+                key_map,
+            } => {
+                if !range_table_ready {
+                    db.exec(CREATE_RANGE_FENCES_TABLE_SQL)?;
+                    range_table_ready = true;
+                }
+                let (has_fenced, fenced_lo, fenced_hi) = match fenced_span {
+                    Some(s) => (1i64, s.lo().to_string(), s.hi().to_string()),
+                    None => (0i64, "0".to_owned(), "0".to_owned()),
+                };
+                let key_map_val = match key_map {
+                    Some(km) => Value::from_blob(
+                        postcard::to_allocvec(km)
+                            .map_err(|e| anyhow::anyhow!("encoding range fence key_map: {e}"))?,
+                    ),
+                    None => Value::Null,
+                };
+                db.query(
+                    "INSERT INTO __amphora_range_fences \
+                     (table_id, has_span, span_lo, span_hi, version, conf_version, key_map, \
+                      has_fenced, fenced_lo, fenced_hi, has_incoming, incoming_lo, incoming_hi) \
+                     VALUES (?1, 1, '0', ?2, '0', '0', ?3, ?4, ?5, ?6, 0, '0', '0') \
+                     ON CONFLICT(table_id) DO UPDATE SET \
+                        key_map = COALESCE(excluded.key_map, __amphora_range_fences.key_map), \
+                        has_fenced = excluded.has_fenced, \
+                        fenced_lo = excluded.fenced_lo, \
+                        fenced_hi = excluded.fenced_hi",
+                    [
+                        Value::from_i64(i64::from(*table_id)),
+                        Value::from_text(u64::MAX.to_string()),
+                        key_map_val,
+                        Value::from_i64(has_fenced),
+                        Value::from_text(fenced_lo),
+                        Value::from_text(fenced_hi),
+                    ],
+                    |_| Ok(false),
+                )?;
+            }
+            RangeFenceOp::SetIncomingSpan {
+                table_id,
+                incoming_span,
+                key_map,
+            } => {
+                if !range_table_ready {
+                    db.exec(CREATE_RANGE_FENCES_TABLE_SQL)?;
+                    range_table_ready = true;
+                }
+                let (has_incoming, incoming_lo, incoming_hi) = match incoming_span {
+                    Some(s) => (1i64, s.lo().to_string(), s.hi().to_string()),
+                    None => (0i64, "0".to_owned(), "0".to_owned()),
+                };
+                let key_map_val = match key_map {
+                    Some(km) => Value::from_blob(
+                        postcard::to_allocvec(km)
+                            .map_err(|e| anyhow::anyhow!("encoding range fence key_map: {e}"))?,
+                    ),
+                    None => Value::Null,
+                };
+                db.query(
+                    "INSERT INTO __amphora_range_fences \
+                     (table_id, has_span, span_lo, span_hi, version, conf_version, key_map, \
+                      has_fenced, fenced_lo, fenced_hi, has_incoming, incoming_lo, incoming_hi) \
+                     VALUES (?1, 0, '0', '0', '0', '0', ?2, 0, '0', '0', ?3, ?4, ?5) \
+                     ON CONFLICT(table_id) DO UPDATE SET \
+                        key_map = COALESCE(excluded.key_map, __amphora_range_fences.key_map), \
+                        has_incoming = excluded.has_incoming, \
+                        incoming_lo = excluded.incoming_lo, \
+                        incoming_hi = excluded.incoming_hi",
+                    [
+                        Value::from_i64(i64::from(*table_id)),
+                        key_map_val,
+                        Value::from_i64(has_incoming),
+                        Value::from_text(incoming_lo),
+                        Value::from_text(incoming_hi),
+                    ],
+                    |_| Ok(false),
+                )?;
+            }
+            RangeFenceOp::ClearRangeFence { table_id } => {
+                if !range_table_ready {
+                    db.exec(CREATE_RANGE_FENCES_TABLE_SQL)?;
+                    range_table_ready = true;
+                }
+                db.query(
+                    "DELETE FROM __amphora_range_fences WHERE table_id = ?1",
+                    [Value::from_i64(i64::from(*table_id))],
+                    |_| Ok(false),
+                )?;
+            }
+            RangeFenceOp::ReshardMaintenance { .. } => {}
             RangeFenceOp::SetSchemaFence {
                 schema_version,
                 lease_horizon_hlc,
@@ -4628,6 +4845,7 @@ impl Machine {
             Vec::new()
         };
         let applied_fences = load_applied_fences(&db).map_err(unavailable)?;
+        published.sync_range_fences(&applied_fences);
         let applied_schema_fence = load_applied_schema_fence(&db).map_err(unavailable)?;
         published.set_schema_fence(
             applied_schema_fence.schema_version,
@@ -5274,6 +5492,7 @@ impl Machine {
         self.last_installed_meta = Some(restored);
         self.take_configuration(configuration);
         self.applied_fences = load_applied_fences(&self.db).map_err(failed)?;
+        self.published.sync_range_fences(&self.applied_fences);
         self.applied_schema_fence = load_applied_schema_fence(&self.db).map_err(failed)?;
         self.published.set_schema_fence(
             self.applied_schema_fence.schema_version,
@@ -5792,12 +6011,80 @@ impl Machine {
                             info.table_id
                         ))
                     })?;
+                if applied.fenced_span.is_some_and(|fs| fs.contains(pos)) {
+                    return Err(stale_range_refusal(format!(
+                        "table {} key position {pos} lies in cutover-fenced span {:?}",
+                        info.table_id, applied.fenced_span
+                    )));
+                }
                 if !owned_span.contains(pos) {
                     return Err(stale_range_refusal(format!(
                         "table {} key position {pos} lies outside applied owned span {:?}",
                         info.table_id, owned_span
                     )));
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates an internal `ReshardMaintenance` import or post-flip garbage sweep proposal
+    /// (`Holding::garbage` invariant: sweeps NEVER delete a currently owned key; imports ONLY
+    /// touch keys inside `allowed_span` / `incoming_span`; `AC-T1.14.6`).
+    fn validate_reshard_maintenance_ops(
+        &self,
+        table_id: u32,
+        allowed_span: Span,
+        ops: &[Op],
+    ) -> Result<(), Refusal> {
+        let Some(applied) = self.applied_fences.get(&table_id) else {
+            return Ok(());
+        };
+        let Some(key_map) = applied.key_map.as_ref() else {
+            return Ok(());
+        };
+        if matches!(key_map, KeyMap::Local) {
+            return Ok(());
+        }
+        for op in ops {
+            let (tree, key_bytes, put_value, is_remove) = match op {
+                Op::Put { tree, key, value } => {
+                    (*tree, key.as_slice(), Some(value.as_slice()), false)
+                }
+                Op::Remove { tree, key } => (*tree, key.as_slice(), None, true),
+                _ => continue,
+            };
+            let Some(info) = self.fenced_trees.get(&tree) else {
+                continue;
+            };
+            if info.table_id != table_id || !info.is_primary_table {
+                continue;
+            }
+            let pos = self
+                .extract_op_key_pos(info, key_map, tree, key_bytes, put_value)
+                .ok_or_else(|| {
+                    stale_range_refusal(format!(
+                        "could not verify reshard maintenance key position on table {table_id}"
+                    ))
+                })?;
+            if !allowed_span.contains(pos) {
+                return Err(stale_range_refusal(format!(
+                    "reshard maintenance key position {pos} lies outside allowed span {allowed_span:?}"
+                )));
+            }
+            if is_remove {
+                // `Holding::garbage`: a sweep NEVER deletes a key this group owns!
+                if applied.span.is_some_and(|owned| owned.contains(pos)) {
+                    return Err(stale_range_refusal(format!(
+                        "reshard sweep refused: table {table_id} key position {pos} is still owned"
+                    )));
+                }
+            } else if applied.span.is_some_and(|owned| owned.contains(pos))
+                && !applied.incoming_span.is_some_and(|inc| inc.contains(pos))
+            {
+                return Err(stale_range_refusal(format!(
+                    "reshard import refused: table {table_id} key position {pos} conflicts with owned span"
+                )));
             }
         }
         Ok(())
@@ -7235,7 +7522,29 @@ impl Machine {
                 } else {
                     Ok(())
                 };
-                result = match schema_check {
+                let maintenance_check = match schema_check {
+                    Err(stale) => Err(stale),
+                    Ok(()) => {
+                        let mut check_res = Ok(());
+                        for fop in &prepared.set_range_fences {
+                            if let RangeFenceOp::ReshardMaintenance {
+                                table_id,
+                                allowed_span,
+                            } = *fop
+                                && let Err(err) = self.validate_reshard_maintenance_ops(
+                                    table_id,
+                                    allowed_span,
+                                    &prepared.ops,
+                                )
+                            {
+                                check_res = Err(err);
+                                break;
+                            }
+                        }
+                        check_res
+                    }
+                };
+                result = match maintenance_check {
                     Err(stale) => Err(stale),
                     Ok(()) => on_base(prepared.base_index, prepared.base_term, self.point),
                 };
@@ -7397,6 +7706,7 @@ impl Machine {
             }
             if !applied_fence_updates.is_empty() {
                 let mut schema_fence_changed = false;
+                let mut range_fences_changed = false;
                 for op in applied_fence_updates {
                     match op {
                         RangeFenceOp::SetRangeFence {
@@ -7417,9 +7727,59 @@ impl Machine {
                                     span,
                                     epoch,
                                     key_map: merged_km,
+                                    fenced_span: None,
+                                    incoming_span: None,
                                 },
                             );
+                            range_fences_changed = true;
                         }
+                        RangeFenceOp::SetSubSpanFence {
+                            table_id,
+                            fenced_span,
+                            key_map,
+                        } => {
+                            let entry = self.applied_fences.entry(table_id).or_insert_with(|| {
+                                AppliedRangeFence {
+                                    table_id,
+                                    span: Some(Span::ALL),
+                                    epoch: TableRangeEpoch::default(),
+                                    key_map: None,
+                                    fenced_span: None,
+                                    incoming_span: None,
+                                }
+                            });
+                            if let Some(km) = key_map {
+                                entry.key_map = Some(km);
+                            }
+                            entry.fenced_span = fenced_span;
+                            range_fences_changed = true;
+                        }
+                        RangeFenceOp::SetIncomingSpan {
+                            table_id,
+                            incoming_span,
+                            key_map,
+                        } => {
+                            let entry = self.applied_fences.entry(table_id).or_insert_with(|| {
+                                AppliedRangeFence {
+                                    table_id,
+                                    span: None,
+                                    epoch: TableRangeEpoch::default(),
+                                    key_map: None,
+                                    fenced_span: None,
+                                    incoming_span: None,
+                                }
+                            });
+                            if let Some(km) = key_map {
+                                entry.key_map = Some(km);
+                            }
+                            entry.incoming_span = incoming_span;
+                            range_fences_changed = true;
+                        }
+                        RangeFenceOp::ClearRangeFence { table_id } => {
+                            self.applied_fences.remove(&table_id);
+                            range_fences_changed = true;
+                        }
+                        RangeFenceOp::ReshardMaintenance { .. } => {}
                         RangeFenceOp::SetSchemaFence {
                             schema_version,
                             lease_horizon_hlc,
@@ -7437,6 +7797,12 @@ impl Machine {
                             );
                             schema_fence_changed = true;
                         }
+                    }
+                }
+                if range_fences_changed {
+                    self.published.sync_range_fences(&self.applied_fences);
+                    if self.applied_fences.is_empty() {
+                        self.fenced_trees.clear();
                     }
                 }
                 if schema_fence_changed && self.dialect == MachineDialect::Postgres {

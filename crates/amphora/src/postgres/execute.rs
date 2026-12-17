@@ -86,10 +86,12 @@ use super::ranges::{
     unique_index_id, unique_index_key, unique_key_owner_group, unique_key_slot,
 };
 use super::remote::{
-    AsyncResolveJob, FailedMultiGroupAbortArgs, LocalGroupOpenAtArgs, LocalGroupTxn,
-    MultiGroupAbortOutcome, RemoteIsolation, RemotePgHub, RemotePgReply, RemotePgRequest,
-    RemoteReqKind, RemoteRpcWaiter, RemoteStmt, RemoteTxnId, SequenceControlOp,
-    SequenceControlOutcome, UniqueKeyOp, check_local_read_snapshot_ts,
+    AsyncResolveJob, ExportCell, ExportRow, FailedMultiGroupAbortArgs, LocalGroupOpenAtArgs,
+    LocalGroupTxn, LocalTableExportSpec, MultiGroupAbortOutcome, RemoteIsolation, RemotePgHub,
+    RemotePgReply, RemotePgRequest, RemoteReqKind, RemoteRpcWaiter, RemoteStmt, RemoteTxnId,
+    ReshardExportChunkArgs, ReshardExportedChunk, ReshardImportChunkArgs, ReshardPrepareTargetArgs,
+    ReshardSweepChunkArgs, ReshardSweptChunk, ReshardTableInfo, SequenceControlOp,
+    SequenceControlOutcome, UniqueKeyOp, UniqueKeyRowRecord, check_local_read_snapshot_ts,
     check_local_read_snapshot_ts_post, decode_pg_intent_conflict_pg_error,
     decode_wire_select_result, drive_executor_flow, encode_wire_row_description,
     encode_wire_select_result, extract_wire_error, is_stale_schema_pg_error, stale_schema_pg_error,
@@ -108,7 +110,7 @@ use crate::replication::{
     STALE_RANGE_WHAT, STALE_SCHEMA_WHAT, Written, advance_hlc_ns, decode_pg_intent_conflict,
     is_stale_range_refusal,
 };
-use crate::reshard::{GroupId, NodeId as ReshardNodeId};
+use crate::reshard::{GroupId, NodeId as ReshardNodeId, Pos, Span};
 use crate::schema_f1::JobGoal;
 use hyper_durable::Point;
 
@@ -2149,7 +2151,6 @@ impl Catalog {
     }
 
     /// Typed primary-key columns `(attnum, type_oid)` in exact primary-key order (`AC-T1.14.2`).
-    #[cfg(test)]
     pub(crate) fn primary_key_columns(&self, relation: u32) -> Vec<(u16, u32)> {
         let attnums = self.read_primary_key(relation);
         if attnums.is_empty() {
@@ -3060,17 +3061,24 @@ struct MultiGroupAbortContext<'a> {
 struct PendingRoutedStmt {
     sql: String,
     schema_retries: u32,
+    range_retries: u32,
 }
 
-/// Explicit outcome of one routed statement dispatch step so `stale_schema` retries loop
-/// iteratively at [`Executor::run_routed_simple_queue`] with zero direct or mutual recursion
-/// (`CLAUDE.md §11`, `no-implicit-states`).
+/// Explicit outcome of one routed statement dispatch step so `stale_schema` and `stale_range`
+/// retries loop iteratively at [`Executor::run_routed_simple_queue`] with zero direct or mutual
+/// recursion (`CLAUDE.md §11`, `no-implicit-states`, `AC-T1.14.6`).
 enum RoutedStepOutcome {
     Done(Flow),
     RetrySchema {
         sql: String,
         target_ver: u64,
         next_retries: u32,
+    },
+    RetryRange {
+        sql: String,
+        observed_epoch: u64,
+        schema_retries: u32,
+        next_range_retries: u32,
     },
 }
 
@@ -3196,6 +3204,8 @@ struct RemoteRpcCtx {
     origin: RemoteRpcOrigin,
     retry_sql: Option<String>,
     schema_retries: u32,
+    range_retries: u32,
+    observed_range_epoch: u64,
 }
 
 struct GatherPendingShard {
@@ -3222,6 +3232,8 @@ struct RemoteGatherCtx {
     shards: Vec<GatherShardSlot>,
     retry_sql: Option<String>,
     schema_retries: u32,
+    range_retries: u32,
+    observed_range_epoch: u64,
 }
 
 enum AfterCommit {
@@ -3975,6 +3987,30 @@ impl Executor {
             })
             .is_ok();
         self.sync_live_schema_barrier();
+        ok
+    }
+
+    /// Waits event-driven on [`PgDatabases::wait_catalog_until`] for this database's authoritative
+    /// `range_epoch` to advance past `observed_epoch` (bounded by `self.effective_deadline()`)
+    /// before retrying an autocommit statement refused with `StaleRange` (`AC-T1.14.6`).
+    fn wait_for_range_refresh(&mut self, observed_epoch: u64) -> bool {
+        let Some(databases) = self.databases.clone() else {
+            return false;
+        };
+        let db_name = self.session_database_name().to_owned();
+        let until = self.effective_deadline();
+        if self.current_range_epoch() > observed_epoch {
+            return true;
+        }
+        let ok = databases
+            .wait_catalog_until(until, |_cat| {
+                databases
+                    .open_database_by_name(&db_name)
+                    .filter(|db| db.range_epoch() > observed_epoch)
+                    .map(|_| Ok(()))
+            })
+            .is_ok();
+        self.sync_replicated_catalog();
         ok
     }
 
@@ -5273,6 +5309,18 @@ impl Executor {
             spec.overlay.as_deref(),
             &resolved.read_set,
         );
+        let approx_write_bytes: u64 = resolved.ops.iter().fold(0u64, |acc, op| {
+            let sz = match op {
+                RedoOp::Put { key, value, .. } => {
+                    u64::try_from(key.len().saturating_add(value.len())).unwrap_or(u64::MAX)
+                }
+                RedoOp::Remove { key, .. } | RedoOp::EscrowAdd { key, .. } => {
+                    u64::try_from(key.len()).unwrap_or(u64::MAX)
+                }
+                _ => 0,
+            };
+            acc.saturating_add(sz)
+        });
         let read_set = self.checked_reads(&spec, &resolved, &speculative_schema);
         let held = spec.held.take();
         let res = ReplicatedPrepared::from_resolved_pg(
@@ -5288,6 +5336,13 @@ impl Executor {
         let expected_schema_version = self.expected_schema_version;
         match res {
             Ok(prepared) => {
+                if approx_write_bytes > 0
+                    && self.current_range_epoch() == 0
+                    && let Some(databases) = self.databases.as_ref()
+                    && let Some(db) = databases.open_database_by_name(self.session_database_name())
+                {
+                    db.record_unsplit_write_bytes(approx_write_bytes);
+                }
                 let prepared = if route_fences.is_empty() {
                     prepared
                 } else {
@@ -5983,6 +6038,1085 @@ impl Executor {
                 }
             }
         }
+    }
+
+    /// Inspects one user table on a source shard leader for online resharding (`Split`, `Move`,
+    /// `Merge`), capturing its exact `pg_class.oid`, `sqlite_schema` DDL, non-autoindex DDL,
+    /// column types, PK column names, [`KeyMap`], and bounded key-weight samples in `span`
+    /// (`AC-T1.14.6`).
+    pub(crate) fn reshard_inspect_table(
+        &mut self,
+        table_name: &str,
+        span: Span,
+        key_map_hint: Option<&KeyMap>,
+        until: Instant,
+    ) -> Result<ReshardTableInfo, PgError> {
+        let applied_index = if let Some(rep) = self.replica.clone() {
+            let rp = rep
+                .handle
+                .read_index_pg(until)
+                .map_err(refusal_to_pg_error)?;
+            self.replicated_rp = Some(rp);
+            self.sync_replicated_catalog();
+            rp.applied_index
+        } else {
+            0
+        };
+        let res = self.reshard_inspect_table_inner(table_name, span, key_map_hint, applied_index);
+        self.replicated_rp = None;
+        res
+    }
+
+    fn reshard_inspect_table_inner(
+        &self,
+        table_name: &str,
+        span: Span,
+        key_map_hint: Option<&KeyMap>,
+        applied_index: u64,
+    ) -> Result<ReshardTableInfo, PgError> {
+        let Some(public_ns) = self.catalog.namespace("public") else {
+            return Err(PgError::error(
+                SqlState::new("42P01"),
+                format!("relation \"{table_name}\" does not exist"),
+            ));
+        };
+        let Some(table_oid) = self.catalog.relation(public_ns, table_name) else {
+            return Err(PgError::error(
+                SqlState::new("42P01"),
+                format!("relation \"{table_name}\" does not exist"),
+            ));
+        };
+        let table_sql_rows = self
+            .catalog
+            .rows(
+                "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?1 LIMIT 1",
+                &[Value::build_text(table_name.to_owned())],
+            )
+            .ok_or_else(|| internal("failed querying sqlite_schema for table DDL"))?;
+        let Some(Value::Text(sql_text)) = table_sql_rows.first().and_then(|r| r.first()) else {
+            return Err(PgError::error(
+                SqlState::new("42P01"),
+                format!("table DDL for \"{table_name}\" not found in sqlite_schema"),
+            ));
+        };
+        let table_sql = sql_text.as_str().to_owned();
+
+        let idx_rows = self
+            .catalog
+            .rows(
+                "SELECT sql FROM sqlite_schema WHERE type = 'index' AND tbl_name = ?1 AND sql IS NOT NULL ORDER BY name ASC",
+                &[Value::build_text(table_name.to_owned())],
+            )
+            .unwrap_or_default();
+        let mut index_sqls = Vec::with_capacity(idx_rows.len());
+        for row in idx_rows {
+            if let Some(Value::Text(s)) = row.first() {
+                index_sqls.push(s.as_str().to_owned());
+            }
+        }
+
+        let catalog_cols = self.catalog.columns(table_oid);
+        let columns: Vec<(String, u32)> = catalog_cols
+            .iter()
+            .map(|c| (c.name.clone(), c.type_oid))
+            .collect();
+        let pk_desc = self.catalog.primary_key_columns(table_oid);
+        let mut pk_columns = Vec::with_capacity(pk_desc.len());
+        for &(attnum, _) in &pk_desc {
+            let Some(idx) = usize::from(attnum).checked_sub(1) else {
+                continue;
+            };
+            if let Some(col) = catalog_cols.get(idx) {
+                pk_columns.push(col.name.clone());
+            }
+        }
+        let key_map = match key_map_hint {
+            Some(km) => km.clone(),
+            None => KeyMap::derive_for_pk(&pk_desc).map_err(|e| {
+                PgError::error(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    format!("cannot derive KeyMap for \"{table_name}\": {e}"),
+                )
+            })?,
+        };
+
+        let rowid_alias = choose_rowid_alias(&columns);
+        let mut select_list = Vec::with_capacity(columns.len().saturating_add(1));
+        select_list.push(rowid_alias.to_owned());
+        for (col_name, _) in &columns {
+            select_list.push(quote_sql_ident(col_name));
+        }
+        let q_tbl = quote_sql_ident(table_name);
+        let page_bytes = amphora_engine::storage::versioned::page::PAGE_SIZE;
+        let reservoir_cap = crate::reshard::plan::weight_reservoir_bound(page_bytes);
+        let batch_limit = i64::try_from(reservoir_cap.max(64)).unwrap_or(256);
+
+        let mut weights = crate::reshard::plan::Weights::default();
+        let mut row_count: u64 = 0;
+        let mut approx_bytes: u64 = 0;
+        let mut after_rowid: Option<i64> = None;
+        loop {
+            let (sql, binds) = if let Some(prev) = after_rowid {
+                (
+                    format!(
+                        "SELECT {} FROM {q_tbl} WHERE {rowid_alias} > ?1 ORDER BY {rowid_alias} ASC LIMIT ?2",
+                        select_list.join(", ")
+                    ),
+                    vec![Value::from_i64(prev), Value::from_i64(batch_limit)],
+                )
+            } else {
+                (
+                    format!(
+                        "SELECT {} FROM {q_tbl} ORDER BY {rowid_alias} ASC LIMIT ?1",
+                        select_list.join(", ")
+                    ),
+                    vec![Value::from_i64(batch_limit)],
+                )
+            };
+            let rows = self
+                .catalog
+                .rows(&sql, &binds)
+                .ok_or_else(|| internal("failed scanning table rows for reshard inspection"))?;
+            let fetched = rows.len();
+            for row in rows {
+                let Some(Value::Numeric(amphora_engine::Numeric::Integer(rid))) = row.first()
+                else {
+                    continue;
+                };
+                after_rowid = Some(*rid);
+                let vals = row.get(1..).unwrap_or_default();
+                let mut row_bytes = 16u64;
+                for v in vals {
+                    row_bytes = row_bytes.saturating_add(
+                        u64::try_from(ExportCell::from_engine(v).approx_bytes()).unwrap_or(0),
+                    );
+                }
+                if matches!(key_map, KeyMap::Local) {
+                    row_count = row_count.saturating_add(1);
+                    approx_bytes = approx_bytes.saturating_add(row_bytes);
+                } else if let Some(pos) = engine_row_key_pos(&key_map, &columns, vals)
+                    && span.contains(pos)
+                {
+                    row_count = row_count.saturating_add(1);
+                    approx_bytes = approx_bytes.saturating_add(row_bytes);
+                    weights.add(pos, row_bytes.max(1), reservoir_cap);
+                }
+            }
+            if i64::try_from(fetched).unwrap_or(i64::MAX) < batch_limit {
+                break;
+            }
+        }
+        let key_weights = compress_weight_samples(weights.points(), reservoir_cap);
+        Ok(ReshardTableInfo {
+            table_oid,
+            table_name: table_name.to_owned(),
+            table_sql,
+            index_sqls,
+            columns,
+            pk_columns,
+            key_map,
+            key_weights,
+            row_count,
+            approx_bytes,
+            applied_index,
+        })
+    }
+
+    /// Clones a table's exact `sqlite_schema` DDL (preserving `pg_class.oid` and `pk=pg` layout),
+    /// secondary indexes, optional `__amphora_pg_unique_keys` table, and F1 schema fence onto a
+    /// target shard leader idempotently (`AC-T1.14.6`, `safe-to-rerun`).
+    pub(crate) fn reshard_prepare_target(
+        &mut self,
+        args: &ReshardPrepareTargetArgs,
+        until: Instant,
+    ) -> Result<(), PgError> {
+        let bare_create = strip_pg_table_sql_prefix(&args.table_sql);
+        let Some(rep) = self.replica.clone() else {
+            let exists = self
+                .catalog
+                .namespace("public")
+                .and_then(|ns| self.catalog.relation(ns, &args.table_name))
+                .is_some();
+            if !exists {
+                let conn = self.conn()?;
+                conn.execute(bare_create).map_err(engine)?;
+            }
+            for idx_sql in &args.index_sqls {
+                let idempotent = ensure_create_index_if_not_exists(idx_sql);
+                let conn = self.conn()?;
+                conn.execute(&idempotent).map_err(engine)?;
+            }
+            if args.ensure_unique_table {
+                let _ = self.ensure_internal_unique_keys_table_on_conn()?;
+            }
+            return Ok(());
+        };
+
+        loop {
+            if Instant::now() >= until {
+                return Err(PgError::error(
+                    SqlState::new("57014"),
+                    "timed out preparing reshard target shard",
+                ));
+            }
+            let rp = rep
+                .handle
+                .read_index_pg(until)
+                .map_err(refusal_to_pg_error)?;
+            self.replicated_rp = Some(rp);
+            self.sync_replicated_catalog();
+
+            let existing_oid = self
+                .catalog
+                .namespace("public")
+                .and_then(|ns| self.catalog.relation(ns, &args.table_name));
+            if let Some(oid) = existing_oid
+                && oid != args.table_oid
+            {
+                self.replicated_rp = None;
+                return Err(internal(&format!(
+                    "target shard already holds table \"{}\" with OID {oid} != source OID {}",
+                    args.table_name, args.table_oid
+                )));
+            }
+
+            let schema_fence_needed =
+                args.schema_version > 0 && rep.published.schema_version() < args.schema_version;
+
+            if let Err(err) = self.ensure_replicated_speculative() {
+                self.replicated_rp = None;
+                return Err(err);
+            }
+
+            let step_res: Result<Option<(i64, String, String, i64)>, PgError> = (|| {
+                let mut created_schema_row = None;
+                if existing_oid.is_none() {
+                    let conn = self.conn()?;
+                    conn.execute(bare_create).map_err(engine)?;
+                    let mut stmt = self.prepare(
+                        "SELECT rowid, name, tbl_name, rootpage FROM sqlite_schema \
+                         WHERE type = 'table' AND name = ?1 LIMIT 1",
+                    )?;
+                    stmt.bind_at(
+                        NonZero::<usize>::MIN,
+                        Value::build_text(args.table_name.clone()),
+                    )
+                    .map_err(engine)?;
+                    let rows = stmt.run_collect_rows().map_err(engine)?;
+                    let Some(row) = rows.first() else {
+                        return Err(internal(
+                            "newly created target table missing from sqlite_schema",
+                        ));
+                    };
+                    let (
+                        Some(Value::Numeric(amphora_engine::Numeric::Integer(rowid))),
+                        Some(Value::Text(name)),
+                        Some(Value::Text(tbl_name)),
+                        Some(Value::Numeric(amphora_engine::Numeric::Integer(rootpage))),
+                    ) = (row.first(), row.get(1), row.get(2), row.get(3))
+                    else {
+                        return Err(internal(
+                            "unexpected sqlite_schema row shape on target shard",
+                        ));
+                    };
+                    created_schema_row = Some((
+                        *rowid,
+                        name.as_str().to_owned(),
+                        tbl_name.as_str().to_owned(),
+                        *rootpage,
+                    ));
+                }
+                for idx_sql in &args.index_sqls {
+                    let idempotent = ensure_create_index_if_not_exists(idx_sql);
+                    let conn = self.conn()?;
+                    conn.execute(&idempotent).map_err(engine)?;
+                }
+                if args.ensure_unique_table
+                    && !self.internal_table_exists("__amphora_pg_unique_keys")?
+                {
+                    let _ = self.ensure_internal_unique_keys_table_on_conn()?;
+                }
+                Ok(created_schema_row)
+            })();
+
+            let created_schema_row = match step_res {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = self.abort_replicated_speculative();
+                    self.replicated_rp = None;
+                    return Err(err);
+                }
+            };
+
+            let Some(mut spec) = self.replicated_spec.take() else {
+                self.replicated_rp = None;
+                return Ok(());
+            };
+            let conn = match self.conn() {
+                Ok(c) => Arc::clone(c),
+                Err(err) => {
+                    self.drop_replicated_spec(spec);
+                    self.replicated_rp = None;
+                    return Err(err);
+                }
+            };
+            let speculative_schema = conn.current_schema();
+            let mut resolved = match conn.finish_speculative() {
+                Ok(r) => r,
+                Err(err) => {
+                    self.drop_replicated_spec(spec);
+                    let _ = conn.abort_speculative();
+                    self.replicated_rp = None;
+                    return Err(engine(err));
+                }
+            };
+            if let Err(e) = crate::db::Db::append_missing_made_tree_orders(
+                &speculative_schema,
+                &mut resolved.ops,
+            ) {
+                self.drop_replicated_spec(spec);
+                self.replicated_rp = None;
+                return Err(internal(&format!(
+                    "failed encoding tree order for reshard target DDL: {e}"
+                )));
+            }
+            if let Some((schema_rowid, stored_name, stored_tbl_name, rootpage)) = created_schema_row
+            {
+                let schema_vals = [
+                    Value::build_text("table".to_owned()),
+                    Value::build_text(stored_name),
+                    Value::build_text(stored_tbl_name),
+                    Value::from_i64(rootpage),
+                    Value::build_text(args.table_sql.clone()),
+                ];
+                let schema_rec = ImmutableRecord::from_values(&schema_vals, schema_vals.len())
+                    .map_err(engine)?;
+                let target_key = rowid_key(schema_rowid).to_vec();
+                let mut replaced = false;
+                for op in &mut resolved.ops {
+                    if let RedoOp::Put { tree, key, value } = op
+                        && *tree == 1
+                        && *key == target_key
+                    {
+                        *value = schema_rec.get_payload().to_vec();
+                        replaced = true;
+                    }
+                }
+                if !replaced {
+                    resolved.ops.push(RedoOp::Put {
+                        tree: 1,
+                        key: target_key,
+                        value: schema_rec.get_payload().to_vec(),
+                    });
+                }
+            }
+            let committed_oid = self
+                .storage
+                .as_ref()
+                .map_or(0, |s| s.header_metadata().pg_next_oid);
+            let dialect_oid = conn.dialect().current_next_oid();
+            let needed_floor = args.table_oid.saturating_add(1);
+            let spent_oid = if existing_oid.is_none()
+                || dialect_oid > committed_oid
+                || needed_floor > committed_oid
+            {
+                dialect_oid.max(needed_floor).max(committed_oid)
+            } else {
+                0
+            };
+
+            let read_set = self.checked_reads(&spec, &resolved, &speculative_schema);
+            let held = spec.held.take();
+            let is_empty = resolved.ops.is_empty() && !schema_fence_needed;
+            let base = spec.base;
+            let orig_schema_cookie = spec.orig_schema_cookie;
+            let read_index = spec.read_index;
+            let written = spec.written;
+            drop(spec.active_overlay);
+            drop(spec.overlay);
+            self.refund(held);
+            self.replicated_rp = None;
+
+            if is_empty {
+                self.sync_replicated_catalog();
+                return Ok(());
+            }
+
+            let mut prepared = ReplicatedPrepared::from_resolved_pg(
+                base,
+                orig_schema_cookie,
+                written,
+                (read_index, resolved, read_set),
+            )
+            .map_err(refusal_to_pg_error)?;
+            if schema_fence_needed {
+                prepared = prepared.with_set_range_fences(vec![RangeFenceOp::SetSchemaFence {
+                    schema_version: args.schema_version,
+                    lease_horizon_hlc: args.lease_horizon_hlc,
+                    prior_lease_horizon_hlc: args.prior_lease_horizon_hlc,
+                }]);
+            }
+            match rep
+                .handle
+                .propose_pg_prepared_sync(prepared, spent_oid, until)
+            {
+                Ok(_) => {
+                    self.sync_replicated_catalog();
+                    return Ok(());
+                }
+                Err(
+                    amphora_api::Refusal::Serialization { .. }
+                    | amphora_api::Refusal::Conflict { .. },
+                ) => {}
+                Err(other) => return Err(refusal_to_pg_error(other)),
+            }
+        }
+    }
+
+    /// Exports one bounded, `rowid`-resumable chunk of rows matching `(args.key_map, args.span)`
+    /// from a source shard leader (`SNAPSHOT_CHUNK_TARGET_BYTES` pacing, `AC-T1.14.6`).
+    pub(crate) fn reshard_export_chunk(
+        &mut self,
+        args: &ReshardExportChunkArgs,
+        until: Instant,
+    ) -> Result<ReshardExportedChunk, PgError> {
+        let applied_index = if let Some(rep) = self.replica.clone() {
+            let rp = rep
+                .handle
+                .read_index_pg(until)
+                .map_err(refusal_to_pg_error)?;
+            self.replicated_rp = Some(rp);
+            self.sync_replicated_catalog();
+            rp.applied_index
+        } else {
+            0
+        };
+        let res = self.reshard_export_chunk_inner(args, applied_index);
+        self.replicated_rp = None;
+        res
+    }
+
+    fn reshard_export_chunk_inner(
+        &self,
+        args: &ReshardExportChunkArgs,
+        applied_index: u64,
+    ) -> Result<ReshardExportedChunk, PgError> {
+        let rowid_alias = choose_rowid_alias(&args.columns);
+        let mut select_list = Vec::with_capacity(args.columns.len().saturating_add(1));
+        select_list.push(rowid_alias.to_owned());
+        for (col_name, _) in &args.columns {
+            select_list.push(quote_sql_ident(col_name));
+        }
+        let q_tbl = quote_sql_ident(&args.table_name);
+        let target_bytes = args.max_bytes.max(1);
+        let page_bytes = amphora_engine::storage::versioned::page::PAGE_SIZE;
+        let batch_rows = (target_bytes / 64).clamp(64, page_bytes);
+        let batch_limit = i64::try_from(batch_rows).unwrap_or(256);
+
+        let mut out_rows = Vec::new();
+        let mut out_bytes = 0usize;
+        let mut scanned_total = 0usize;
+        let max_scan_rows = target_bytes.max(batch_rows);
+        let mut last_scanned_rowid = args.after_rowid;
+        let mut exhausted = false;
+
+        loop {
+            let (sql, binds) = if let Some(prev) = last_scanned_rowid {
+                (
+                    format!(
+                        "SELECT {} FROM {q_tbl} WHERE {rowid_alias} > ?1 ORDER BY {rowid_alias} ASC LIMIT ?2",
+                        select_list.join(", ")
+                    ),
+                    vec![Value::from_i64(prev), Value::from_i64(batch_limit)],
+                )
+            } else {
+                (
+                    format!(
+                        "SELECT {} FROM {q_tbl} ORDER BY {rowid_alias} ASC LIMIT ?1",
+                        select_list.join(", ")
+                    ),
+                    vec![Value::from_i64(batch_limit)],
+                )
+            };
+            let rows = self
+                .catalog
+                .rows(&sql, &binds)
+                .ok_or_else(|| internal("failed scanning rows for reshard export"))?;
+            let fetched = rows.len();
+            if fetched == 0 {
+                exhausted = true;
+                break;
+            }
+            for row in rows {
+                let Some(Value::Numeric(amphora_engine::Numeric::Integer(rid))) = row.first()
+                else {
+                    continue;
+                };
+                last_scanned_rowid = Some(*rid);
+                scanned_total = scanned_total.saturating_add(1);
+                let vals = row.get(1..).unwrap_or_default();
+                let include = if matches!(args.key_map, KeyMap::Local) {
+                    true
+                } else {
+                    engine_row_key_pos(&args.key_map, &args.columns, vals)
+                        .is_some_and(|pos| args.span.contains(pos))
+                };
+                if include {
+                    let cells: Vec<ExportCell> = vals.iter().map(ExportCell::from_engine).collect();
+                    let exported = ExportRow { rowid: *rid, cells };
+                    out_bytes = out_bytes.saturating_add(exported.approx_bytes());
+                    out_rows.push(exported);
+                    if out_bytes >= target_bytes {
+                        return Ok(ReshardExportedChunk {
+                            rows: out_rows,
+                            last_scanned_rowid,
+                            exhausted: false,
+                            applied_index,
+                        });
+                    }
+                }
+            }
+            if i64::try_from(fetched).unwrap_or(i64::MAX) < batch_limit {
+                exhausted = true;
+                break;
+            }
+            if scanned_total >= max_scan_rows {
+                break;
+            }
+        }
+        Ok(ReshardExportedChunk {
+            rows: out_rows,
+            last_scanned_rowid,
+            exhausted,
+            applied_index,
+        })
+    }
+
+    /// Idempotently imports one chunk of exported rows and/or deletes removed PKs on a target
+    /// shard leader (using `ON CONFLICT DO UPDATE` for keyed tables and atomic
+    /// `__amphora_local_drain` rowid watermarks for `KeyMap::Local` tables; `AC-T1.14.6`).
+    pub(crate) fn reshard_import_chunk(
+        &mut self,
+        args: &ReshardImportChunkArgs,
+        until: Instant,
+    ) -> Result<(), PgError> {
+        if args.rows.is_empty() && args.delete_pks.is_empty() {
+            return Ok(());
+        }
+        let Some(rep) = self.replica.clone() else {
+            return self.reshard_import_chunk_in_open_txn(args);
+        };
+        loop {
+            if Instant::now() >= until {
+                return Err(PgError::error(
+                    SqlState::new("57014"),
+                    "timed out importing reshard chunk",
+                ));
+            }
+            let rp = rep
+                .handle
+                .read_index_pg(until)
+                .map_err(refusal_to_pg_error)?;
+            self.replicated_rp = Some(rp);
+            self.sync_replicated_catalog();
+            let applied_schema = rep.published.schema_version();
+            self.set_expected_schema_version(if applied_schema > 0 {
+                Some(applied_schema)
+            } else {
+                None
+            });
+            if let Err(err) = self.ensure_replicated_speculative() {
+                self.replicated_rp = None;
+                return Err(err);
+            }
+            match self.reshard_import_chunk_in_open_txn(args) {
+                Ok(()) => match self.finish_replicated_speculative() {
+                    SpeculativeFinish::ReadOnly => {
+                        self.replicated_rp = None;
+                        return Ok(());
+                    }
+                    SpeculativeFinish::Prepared {
+                        prepared,
+                        spent_oid,
+                    } => {
+                        self.replicated_rp = None;
+                        let prepared = if let Some(allowed_span) = args.allowed_span {
+                            prepared.with_set_range_fences(vec![RangeFenceOp::ReshardMaintenance {
+                                table_id: args.table_id,
+                                allowed_span,
+                            }])
+                        } else {
+                            *prepared
+                        };
+                        match rep
+                            .handle
+                            .propose_pg_prepared_sync(prepared, spent_oid, until)
+                        {
+                            Ok(_) => {
+                                self.sync_replicated_catalog();
+                                return Ok(());
+                            }
+                            Err(
+                                amphora_api::Refusal::Serialization { .. }
+                                | amphora_api::Refusal::Conflict { .. },
+                            ) => {}
+                            Err(other) => return Err(refusal_to_pg_error(other)),
+                        }
+                    }
+                    SpeculativeFinish::Failed { error, .. } => {
+                        self.replicated_rp = None;
+                        return Err(error);
+                    }
+                },
+                Err(err) => {
+                    let _ = self.abort_replicated_speculative();
+                    self.replicated_rp = None;
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    fn reshard_import_chunk_in_open_txn(
+        &mut self,
+        args: &ReshardImportChunkArgs,
+    ) -> Result<(), PgError> {
+        let q_tbl = quote_sql_ident(&args.table_name);
+        let q_cols: Vec<String> = args.columns.iter().map(|c| quote_sql_ident(c)).collect();
+        let placeholders: Vec<String> = (1..=args.columns.len()).map(|i| format!("?{i}")).collect();
+
+        if args.pk_columns.is_empty() {
+            // `KeyMap::Local` keyless table: enforce idempotent replay via atomic watermark in
+            // `__amphora_local_drain` inside the SAME Raft transaction (`safe-to-rerun`).
+            let mut prev_watermark: Option<i64> = None;
+            if let Some(source_group) = args.local_drain_source {
+                if !self.internal_table_exists("__amphora_local_drain")? {
+                    let conn = self.conn()?;
+                    conn.execute(
+                        "CREATE TABLE IF NOT EXISTS \"__amphora_local_drain\" (\
+                         source_group BIGINT NOT NULL, \
+                         table_name TEXT NOT NULL, \
+                         last_rowid BIGINT NOT NULL, \
+                         PRIMARY KEY (source_group, table_name))",
+                    )
+                    .map_err(engine)?;
+                    if let Some(spec) = self.replicated_spec.as_mut() {
+                        spec.changed_catalog = true;
+                    }
+                }
+                let src_i64 = i64::try_from(source_group.0)
+                    .map_err(|_| internal("local drain source group id exceeds i64"))?;
+                let mut probe = self.prepare(
+                    "SELECT last_rowid FROM \"__amphora_local_drain\" \
+                     WHERE source_group = ?1 AND table_name = ?2 LIMIT 1",
+                )?;
+                probe
+                    .bind_at(NonZero::<usize>::MIN, Value::from_i64(src_i64))
+                    .map_err(engine)?;
+                probe
+                    .bind_at(
+                        NonZero::new(2).unwrap_or(NonZero::<usize>::MIN),
+                        Value::build_text(args.table_name.clone()),
+                    )
+                    .map_err(engine)?;
+                let rows = probe.run_collect_rows().map_err(engine)?;
+                if let Some(Value::Numeric(amphora_engine::Numeric::Integer(wm))) =
+                    rows.first().and_then(|r| r.first())
+                {
+                    prev_watermark = Some(*wm);
+                }
+            }
+            let insert_sql = format!(
+                "INSERT INTO {q_tbl} ({}) VALUES ({})",
+                q_cols.join(", "),
+                placeholders.join(", ")
+            );
+            let mut max_rowid = prev_watermark;
+            for row in &args.rows {
+                if let Some(wm) = prev_watermark
+                    && row.rowid <= wm
+                {
+                    continue;
+                }
+                let mut stmt = self.prepare(&insert_sql)?;
+                for (idx, cell) in row.cells.iter().enumerate() {
+                    let pos = idx
+                        .checked_add(1)
+                        .and_then(NonZero::new)
+                        .ok_or_else(|| internal("import bind index overflow"))?;
+                    stmt.bind_at(pos, cell.to_engine()).map_err(engine)?;
+                }
+                let _ = stmt.run_collect_rows().map_err(engine)?;
+                max_rowid = Some(max_rowid.map_or(row.rowid, |cur| cur.max(row.rowid)));
+            }
+            if let (Some(source_group), Some(new_wm)) = (args.local_drain_source, max_rowid)
+                && Some(new_wm) != prev_watermark
+            {
+                let src_i64 = i64::try_from(source_group.0)
+                    .map_err(|_| internal("local drain source group id exceeds i64"))?;
+                let mut upsert = self.prepare(
+                    "INSERT INTO \"__amphora_local_drain\" (source_group, table_name, last_rowid) \
+                     VALUES (?1, ?2, ?3) \
+                     ON CONFLICT(source_group, table_name) DO UPDATE SET last_rowid = excluded.last_rowid",
+                )?;
+                upsert
+                    .bind_at(NonZero::<usize>::MIN, Value::from_i64(src_i64))
+                    .map_err(engine)?;
+                upsert
+                    .bind_at(
+                        NonZero::new(2).unwrap_or(NonZero::<usize>::MIN),
+                        Value::build_text(args.table_name.clone()),
+                    )
+                    .map_err(engine)?;
+                upsert
+                    .bind_at(
+                        NonZero::new(3).unwrap_or(NonZero::<usize>::MIN),
+                        Value::from_i64(new_wm),
+                    )
+                    .map_err(engine)?;
+                let _ = upsert.run_collect_rows().map_err(engine)?;
+            }
+            return Ok(());
+        }
+
+        // Keyed table: idempotent PK upsert + explicit deletes for source-deleted rows.
+        if !args.rows.is_empty() {
+            let q_pks: Vec<String> = args.pk_columns.iter().map(|c| quote_sql_ident(c)).collect();
+            let non_pk_updates: Vec<String> = args
+                .columns
+                .iter()
+                .filter(|c| !args.pk_columns.iter().any(|pk| pk.eq_ignore_ascii_case(c)))
+                .map(|c| {
+                    let q = quote_sql_ident(c);
+                    format!("{q} = excluded.{q}")
+                })
+                .collect();
+            let upsert_sql = if non_pk_updates.is_empty() {
+                format!(
+                    "INSERT INTO {q_tbl} ({}) VALUES ({}) ON CONFLICT({}) DO NOTHING",
+                    q_cols.join(", "),
+                    placeholders.join(", "),
+                    q_pks.join(", ")
+                )
+            } else {
+                format!(
+                    "INSERT INTO {q_tbl} ({}) VALUES ({}) ON CONFLICT({}) DO UPDATE SET {}",
+                    q_cols.join(", "),
+                    placeholders.join(", "),
+                    q_pks.join(", "),
+                    non_pk_updates.join(", ")
+                )
+            };
+            for row in &args.rows {
+                let mut stmt = self.prepare(&upsert_sql)?;
+                for (idx, cell) in row.cells.iter().enumerate() {
+                    let pos = idx
+                        .checked_add(1)
+                        .and_then(NonZero::new)
+                        .ok_or_else(|| internal("upsert bind index overflow"))?;
+                    stmt.bind_at(pos, cell.to_engine()).map_err(engine)?;
+                }
+                let _ = stmt.run_collect_rows().map_err(engine)?;
+            }
+        }
+        if !args.delete_pks.is_empty() {
+            let mut preds = Vec::with_capacity(args.pk_columns.len());
+            for (idx, pk) in args.pk_columns.iter().enumerate() {
+                preds.push(format!(
+                    "{} = ?{}",
+                    quote_sql_ident(pk),
+                    idx.saturating_add(1)
+                ));
+            }
+            let del_sql = format!("DELETE FROM {q_tbl} WHERE {}", preds.join(" AND "));
+            for pk_vals in &args.delete_pks {
+                let mut stmt = self.prepare(&del_sql)?;
+                for (idx, cell) in pk_vals.iter().enumerate() {
+                    let pos = idx
+                        .checked_add(1)
+                        .and_then(NonZero::new)
+                        .ok_or_else(|| internal("delete bind index overflow"))?;
+                    stmt.bind_at(pos, cell.to_engine()).map_err(engine)?;
+                }
+                let _ = stmt.run_collect_rows().map_err(engine)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Sweeps one bounded chunk of post-flip garbage rows belonging strictly to `args.garbage_span`
+    /// on `G_src` (or aborted incoming rows on `G_dst`), verified against `Holding::garbage` by
+    /// `RangeFenceOp::ReshardMaintenance` at Raft apply (`AC-T1.14.6`).
+    pub(crate) fn reshard_sweep_chunk(
+        &mut self,
+        args: &ReshardSweepChunkArgs,
+        until: Instant,
+    ) -> Result<ReshardSweptChunk, PgError> {
+        let Some(rep) = self.replica.clone() else {
+            return self.reshard_sweep_chunk_in_open_txn(args);
+        };
+        loop {
+            if Instant::now() >= until {
+                return Err(PgError::error(
+                    SqlState::new("57014"),
+                    "timed out sweeping reshard garbage chunk",
+                ));
+            }
+            let rp = rep
+                .handle
+                .read_index_pg(until)
+                .map_err(refusal_to_pg_error)?;
+            self.replicated_rp = Some(rp);
+            self.sync_replicated_catalog();
+            let applied_schema = rep.published.schema_version();
+            self.set_expected_schema_version(if applied_schema > 0 {
+                Some(applied_schema)
+            } else {
+                None
+            });
+            if let Err(err) = self.ensure_replicated_speculative() {
+                self.replicated_rp = None;
+                return Err(err);
+            }
+            match self.reshard_sweep_chunk_in_open_txn(args) {
+                Ok(swept) => match self.finish_replicated_speculative() {
+                    SpeculativeFinish::ReadOnly => {
+                        self.replicated_rp = None;
+                        return Ok(swept);
+                    }
+                    SpeculativeFinish::Prepared {
+                        prepared,
+                        spent_oid,
+                    } => {
+                        self.replicated_rp = None;
+                        let prepared = prepared.with_set_range_fences(vec![
+                            RangeFenceOp::ReshardMaintenance {
+                                table_id: args.table_id,
+                                allowed_span: args.garbage_span,
+                            },
+                        ]);
+                        match rep
+                            .handle
+                            .propose_pg_prepared_sync(prepared, spent_oid, until)
+                        {
+                            Ok(_) => {
+                                self.sync_replicated_catalog();
+                                return Ok(swept);
+                            }
+                            Err(
+                                amphora_api::Refusal::Serialization { .. }
+                                | amphora_api::Refusal::Conflict { .. },
+                            ) => {}
+                            Err(other) => return Err(refusal_to_pg_error(other)),
+                        }
+                    }
+                    SpeculativeFinish::Failed { error, .. } => {
+                        self.replicated_rp = None;
+                        return Err(error);
+                    }
+                },
+                Err(err) => {
+                    let _ = self.abort_replicated_speculative();
+                    self.replicated_rp = None;
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    fn reshard_sweep_chunk_in_open_txn(
+        &mut self,
+        args: &ReshardSweepChunkArgs,
+    ) -> Result<ReshardSweptChunk, PgError> {
+        let rowid_alias = choose_rowid_alias(&args.columns);
+        let mut select_list = Vec::with_capacity(args.columns.len().saturating_add(1));
+        select_list.push(rowid_alias.to_owned());
+        for (col_name, _) in &args.columns {
+            select_list.push(quote_sql_ident(col_name));
+        }
+        let q_tbl = quote_sql_ident(&args.table_name);
+        let max_rows = args.max_rows.max(1);
+        let limit = i64::try_from(max_rows).unwrap_or(i64::MAX);
+        let (sql, binds) = if let Some(prev) = args.after_rowid {
+            (
+                format!(
+                    "SELECT {} FROM {q_tbl} WHERE {rowid_alias} > ?1 ORDER BY {rowid_alias} ASC LIMIT ?2",
+                    select_list.join(", ")
+                ),
+                vec![Value::from_i64(prev), Value::from_i64(limit)],
+            )
+        } else {
+            (
+                format!(
+                    "SELECT {} FROM {q_tbl} ORDER BY {rowid_alias} ASC LIMIT ?1",
+                    select_list.join(", ")
+                ),
+                vec![Value::from_i64(limit)],
+            )
+        };
+        let mut scan = self.prepare(&sql)?;
+        for (idx, val) in binds.into_iter().enumerate() {
+            let pos = idx
+                .checked_add(1)
+                .and_then(NonZero::new)
+                .ok_or_else(|| internal("sweep scan bind overflow"))?;
+            scan.bind_at(pos, val).map_err(engine)?;
+        }
+        let rows = scan.run_collect_rows().map_err(engine)?;
+        let fetched = rows.len();
+        let mut last_scanned_rowid = args.after_rowid;
+        let mut to_delete = Vec::new();
+        for row in rows {
+            let Some(Value::Numeric(amphora_engine::Numeric::Integer(rid))) = row.first() else {
+                continue;
+            };
+            last_scanned_rowid = Some(*rid);
+            let vals = row.get(1..).unwrap_or_default();
+            if engine_row_key_pos(&args.key_map, &args.columns, vals)
+                .is_some_and(|pos| args.garbage_span.contains(pos))
+            {
+                to_delete.push(*rid);
+            }
+        }
+        let del_sql = format!("DELETE FROM {q_tbl} WHERE {rowid_alias} = ?1");
+        let mut deleted = 0u64;
+        for rid in to_delete {
+            let mut del = self.prepare(&del_sql)?;
+            del.bind_at(NonZero::<usize>::MIN, Value::from_i64(rid))
+                .map_err(engine)?;
+            let _ = del.run_collect_rows().map_err(engine)?;
+            deleted = deleted.saturating_add(1);
+        }
+        let exhausted = i64::try_from(fetched).unwrap_or(i64::MAX) < limit;
+        Ok(ReshardSweptChunk {
+            deleted,
+            last_scanned_rowid,
+            exhausted,
+        })
+    }
+
+    /// Discovers all user `KeyMap::Local` (keyless) tables present on this shard for
+    /// `drain_local_holder_to_home` (`AC-T1.14.6`).
+    pub(crate) fn reshard_list_local_tables(
+        &mut self,
+        until: Instant,
+    ) -> Result<Vec<LocalTableExportSpec>, PgError> {
+        if let Some(rep) = self.replica.clone() {
+            let rp = rep
+                .handle
+                .read_index_pg(until)
+                .map_err(refusal_to_pg_error)?;
+            self.replicated_rp = Some(rp);
+            self.sync_replicated_catalog();
+        }
+        let res = self.reshard_list_local_tables_inner();
+        self.replicated_rp = None;
+        res
+    }
+
+    fn reshard_list_local_tables_inner(&self) -> Result<Vec<LocalTableExportSpec>, PgError> {
+        let Some(public_ns) = self.catalog.namespace("public") else {
+            return Ok(Vec::new());
+        };
+        let rows = self
+            .catalog
+            .rows(
+                "SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND sql IS NOT NULL ORDER BY name ASC",
+                &[],
+            )
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        for row in rows {
+            let (Some(Value::Text(name)), Some(Value::Text(sql))) = (row.first(), row.get(1))
+            else {
+                continue;
+            };
+            let table_name = name.as_str();
+            if table_name.starts_with("__amphora_")
+                || table_name.starts_with("sqlite_")
+                || table_name.starts_with("__pg_")
+            {
+                continue;
+            }
+            let Some(oid) = self.catalog.relation(public_ns, table_name) else {
+                continue;
+            };
+            if !self.catalog.primary_key_columns(oid).is_empty() {
+                continue;
+            }
+            let columns: Vec<(String, u32)> = self
+                .catalog
+                .columns(oid)
+                .into_iter()
+                .map(|c| (c.name, c.type_oid))
+                .collect();
+            out.push(LocalTableExportSpec {
+                table_oid: oid,
+                table_name: table_name.to_owned(),
+                table_sql: sql.as_str().to_owned(),
+                columns,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Lists all committed `__amphora_pg_unique_keys` entries matching `table_prefix` (`"<oid>:"`)
+    /// on this shard so global unique-index owners are migrated atomically across `Split`/`Move`/`Merge`
+    /// (`AC-T1.14.6`).
+    pub(crate) fn reshard_list_unique_keys(
+        &mut self,
+        table_prefix: &str,
+        until: Instant,
+    ) -> Result<Vec<UniqueKeyRowRecord>, PgError> {
+        if let Some(rep) = self.replica.clone() {
+            let rp = rep
+                .handle
+                .read_index_pg(until)
+                .map_err(refusal_to_pg_error)?;
+            self.replicated_rp = Some(rp);
+            self.sync_replicated_catalog();
+        }
+        let res = self.reshard_list_unique_keys_inner(table_prefix);
+        self.replicated_rp = None;
+        res
+    }
+
+    fn reshard_list_unique_keys_inner(
+        &mut self,
+        table_prefix: &str,
+    ) -> Result<Vec<UniqueKeyRowRecord>, PgError> {
+        if !self.internal_table_exists("__amphora_pg_unique_keys")? {
+            return Ok(Vec::new());
+        }
+        let upper = format!("{table_prefix}\u{10FFFF}");
+        let mut stmt = self.prepare(
+            "SELECT index_key, ukey, owner_pk FROM \"__amphora_pg_unique_keys\" \
+             WHERE index_key >= ?1 AND index_key < ?2 ORDER BY index_key ASC, ukey ASC",
+        )?;
+        stmt.bind_at(
+            NonZero::<usize>::MIN,
+            Value::build_text(table_prefix.to_owned()),
+        )
+        .map_err(engine)?;
+        stmt.bind_at(
+            NonZero::new(2).unwrap_or(NonZero::<usize>::MIN),
+            Value::build_text(upper),
+        )
+        .map_err(engine)?;
+        let rows = stmt.run_collect_rows().map_err(engine)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            if let (Some(Value::Text(ik)), Some(Value::Text(uk)), Some(Value::Text(pk))) =
+                (row.first(), row.get(1), row.get(2))
+            {
+                out.push(UniqueKeyRowRecord {
+                    index_key: ik.as_str().to_owned(),
+                    ukey_hex: uk.as_str().to_owned(),
+                    owner_pk: pk.as_str().to_owned(),
+                });
+            }
+        }
+        Ok(out)
     }
 
     /// Scans one bounded, `rowid`-resumable batch on a shard leader for online `CREATE [UNIQUE]
@@ -10919,6 +12053,36 @@ impl Executor {
         refusal: amphora_api::Refusal,
         out: &mut Vec<u8>,
     ) -> Result<Flow, PgError> {
+        if is_stale_range_refusal(&refusal)
+            && self.block != Block::Explicit
+            && self.group_txn.is_none()
+            && self.databases.is_some()
+            && let AfterCommit::QueryEnd {
+                query,
+                deferred: _,
+                held: _,
+            } = &then
+            && query.began.is_some()
+            && Instant::now() < self.effective_deadline()
+        {
+            let sql = query.sql.clone();
+            let held = match then {
+                AfterCommit::QueryEnd { held, .. } => held,
+                _ => HeldBytes::default(),
+            };
+            self.replicated_deferred_out.clear(self.lease.as_ref());
+            self.refund(held);
+            self.end();
+            self.route_fences.clear();
+            let observed = self.current_range_epoch();
+            let _ = self.wait_for_range_refresh(observed);
+            self.routed_remaining.push_front(PendingRoutedStmt {
+                sql,
+                schema_retries: 0,
+                range_retries: 1,
+            });
+            return self.run_routed_simple_queue(out);
+        }
         if let Some(conflict) = decode_pg_intent_conflict(&refusal)
             && let Some(hub) = self
                 .databases
@@ -13208,6 +14372,7 @@ struct SingleGroupCall<'a> {
     origin: RemoteRpcOrigin,
     retry_sql: Option<String>,
     schema_retries: u32,
+    range_retries: u32,
 }
 
 struct RemoteRpcLaunch {
@@ -13219,6 +14384,8 @@ struct RemoteRpcLaunch {
     origin: RemoteRpcOrigin,
     retry_sql: Option<String>,
     schema_retries: u32,
+    range_retries: u32,
+    observed_range_epoch: u64,
 }
 
 struct MultiGroupSelectCall<'a> {
@@ -13237,6 +14404,7 @@ struct MultiGroupSelectCall<'a> {
     origin: RemoteRpcOrigin,
     retry_sql: Option<String>,
     schema_retries: u32,
+    range_retries: u32,
 }
 
 /// Parsed online F1 DDL command (`AC-T1.14.5`) validated by PostgreSQL 19's Bison grammar first.
@@ -13923,6 +15091,7 @@ impl Executor {
                     self.routed_remaining.push_back(PendingRoutedStmt {
                         sql: part,
                         schema_retries: 0,
+                        range_retries: 0,
                     });
                 }
                 return self.run_routed_simple_queue(out);
@@ -13947,6 +15116,7 @@ impl Executor {
                     self.routed_remaining.push_back(PendingRoutedStmt {
                         sql: slice.to_owned(),
                         schema_retries: 0,
+                        range_retries: 0,
                     });
                 }
             }
@@ -13964,6 +15134,7 @@ impl Executor {
                 match self.run_one_routed_simple_stmt_step(
                     &next_stmt.sql,
                     next_stmt.schema_retries,
+                    next_stmt.range_retries,
                     out,
                 )? {
                     RoutedStepOutcome::Done(flow) => break flow,
@@ -13976,6 +15147,20 @@ impl Executor {
                         next_stmt = PendingRoutedStmt {
                             sql,
                             schema_retries: next_retries,
+                            range_retries: next_stmt.range_retries,
+                        };
+                    }
+                    RoutedStepOutcome::RetryRange {
+                        sql,
+                        observed_epoch,
+                        schema_retries,
+                        next_range_retries,
+                    } => {
+                        let _ = self.wait_for_range_refresh(observed_epoch);
+                        next_stmt = PendingRoutedStmt {
+                            sql,
+                            schema_retries,
+                            range_retries: next_range_retries,
                         };
                     }
                 }
@@ -14347,6 +15532,7 @@ impl Executor {
         &mut self,
         stmt_sql: &str,
         schema_retries: u32,
+        range_retries: u32,
         out: &mut Vec<u8>,
     ) -> Result<RoutedStepOutcome, PgError> {
         self.sync_live_schema_barrier();
@@ -14534,6 +15720,7 @@ impl Executor {
                     origin: RemoteRpcOrigin::Simple,
                     retry_sql: Some(stmt_sql.to_owned()),
                     schema_retries,
+                    range_retries,
                 },
                 out,
             );
@@ -14610,6 +15797,17 @@ impl Executor {
                 Ok(RoutedStepOutcome::Done(Flow::Done))
             }
             RouteDecision::Home(group) | RouteDecision::SingleGroup { group, .. } => {
+                if matches!(
+                    query.command,
+                    Command::Insert | Command::Update | Command::Delete
+                ) && let Some(table_oid) = range_plan.table_oid()
+                    && let Some(databases) = self.databases.as_ref()
+                    && let Some(db) = databases.open_database_by_name(self.session_database_name())
+                    && let Some(pos) = sample_plan_write_pos(&range_plan, &self.time_zone)
+                {
+                    let weight_bytes = u64::try_from(stmt_sql.len().max(1)).unwrap_or(1);
+                    db.record_range_write(table_oid, group, pos, weight_bytes);
+                }
                 let fences = route_fences_for_plan(&live, &range_plan, group);
                 let local_write = is_local_table_write(&range_plan, &live);
                 self.dispatch_single_group_stmt(
@@ -14625,6 +15823,7 @@ impl Executor {
                         origin: RemoteRpcOrigin::Simple,
                         retry_sql: Some(stmt_sql.to_owned()),
                         schema_retries,
+                        range_retries,
                     },
                     out,
                 )
@@ -14660,6 +15859,7 @@ impl Executor {
                         origin: RemoteRpcOrigin::Simple,
                         retry_sql: Some(stmt_sql.to_owned()),
                         schema_retries,
+                        range_retries,
                     },
                     out,
                 )
@@ -14866,6 +16066,8 @@ impl Executor {
                                 origin: commit_origin,
                                 retry_sql: None,
                                 schema_retries: 0,
+                                range_retries: 0,
+                                observed_range_epoch: self.current_range_epoch(),
                             },
                             out,
                         )
@@ -15014,6 +16216,8 @@ impl Executor {
                                 origin: rb_origin,
                                 retry_sql: None,
                                 schema_retries: 0,
+                                range_retries: 0,
+                                observed_range_epoch: self.current_range_epoch(),
                             },
                             out,
                         )
@@ -15182,6 +16386,7 @@ impl Executor {
             origin,
             retry_sql,
             schema_retries,
+            range_retries,
         } = call;
         let is_extended = !matches!(origin, RemoteRpcOrigin::Simple);
         let refused_flow = if is_extended {
@@ -15211,6 +16416,7 @@ impl Executor {
                         origin,
                         retry_sql,
                         schema_retries,
+                        range_retries,
                     },
                     out,
                 )
@@ -15365,6 +16571,8 @@ impl Executor {
                             origin,
                             retry_sql: None,
                             schema_retries: 0,
+                            range_retries: 0,
+                            observed_range_epoch: live.epoch,
                         },
                         out,
                     )
@@ -15593,6 +16801,20 @@ impl Executor {
                                     next_retries: schema_retries.saturating_add(1),
                                 });
                             }
+                            if is_stale_range_pg_error(&err)
+                                && !is_extended
+                                && self.block == Block::None
+                                && self.group_txn.is_none()
+                                && Instant::now() < until
+                                && let Some(sql) = retry_sql
+                            {
+                                return Ok(RoutedStepOutcome::RetryRange {
+                                    sql,
+                                    observed_epoch: live.epoch,
+                                    schema_retries,
+                                    next_range_retries: range_retries.saturating_add(1),
+                                });
+                            }
                             if let Some(conflict) = decode_pg_intent_conflict_pg_error(&err)
                                 && let Some(hub) = &hub_opt
                                 && attempt < max_attempts
@@ -15638,6 +16860,20 @@ impl Executor {
                                 sql,
                                 target_ver,
                                 next_retries: schema_retries.saturating_add(1),
+                            });
+                        }
+                        if is_stale_range_pg_error(&err)
+                            && !is_extended
+                            && self.block == Block::None
+                            && self.group_txn.is_none()
+                            && Instant::now() < until
+                            && let Some(sql) = retry_sql
+                        {
+                            return Ok(RoutedStepOutcome::RetryRange {
+                                sql,
+                                observed_epoch: live.epoch,
+                                schema_retries,
+                                next_range_retries: range_retries.saturating_add(1),
                             });
                         }
                         if let Some(conflict) = decode_pg_intent_conflict_pg_error(&err)
@@ -15723,6 +16959,8 @@ impl Executor {
                         origin,
                         retry_sql,
                         schema_retries,
+                        range_retries,
+                        observed_range_epoch: live.epoch,
                     },
                     out,
                 )
@@ -17024,6 +18262,8 @@ impl Executor {
             origin,
             retry_sql,
             schema_retries,
+            range_retries,
+            observed_range_epoch,
         } = launch;
         let is_extended = !matches!(origin, RemoteRpcOrigin::Simple);
         let refused_flow = if is_extended {
@@ -17047,6 +18287,8 @@ impl Executor {
                         origin,
                         retry_sql,
                         schema_retries,
+                        range_retries,
+                        observed_range_epoch,
                     })),
                 }));
                 Ok(Flow::Committing)
@@ -17103,6 +18345,8 @@ impl Executor {
                     origin: ctx.origin,
                     retry_sql: ctx.retry_sql,
                     schema_retries: ctx.schema_retries,
+                    range_retries: ctx.range_retries,
+                    observed_range_epoch: ctx.observed_range_epoch,
                 },
                 out,
             );
@@ -17151,6 +18395,7 @@ impl Executor {
                         origin: ctx.origin,
                         retry_sql: ctx.retry_sql,
                         schema_retries: ctx.schema_retries,
+                        range_retries: ctx.range_retries,
                     },
                     out,
                 )? {
@@ -17169,6 +18414,21 @@ impl Executor {
                         self.routed_remaining.push_front(PendingRoutedStmt {
                             sql,
                             schema_retries: next_retries,
+                            range_retries: ctx.range_retries,
+                        });
+                        return self.run_routed_simple_queue(out);
+                    }
+                    RoutedStepOutcome::RetryRange {
+                        sql,
+                        observed_epoch,
+                        schema_retries,
+                        next_range_retries,
+                    } => {
+                        let _ = self.wait_for_range_refresh(observed_epoch);
+                        self.routed_remaining.push_front(PendingRoutedStmt {
+                            sql,
+                            schema_retries,
+                            range_retries: next_range_retries,
                         });
                         return self.run_routed_simple_queue(out);
                     }
@@ -17195,6 +18455,8 @@ impl Executor {
                         origin: ctx.origin,
                         retry_sql: ctx.retry_sql,
                         schema_retries: ctx.schema_retries,
+                        range_retries: ctx.range_retries,
+                        observed_range_epoch: ctx.observed_range_epoch,
                     },
                     out,
                 );
@@ -17208,6 +18470,22 @@ impl Executor {
                 let has_err = wire_err.is_some();
                 match ctx.op {
                     RemoteRpcOp::Autocommit => {
+                        if let Some(ref werr) = wire_err
+                            && is_stale_range_pg_error(werr)
+                            && !is_extended
+                            && self.block == Block::None
+                            && self.group_txn.is_none()
+                            && Instant::now() < self.effective_deadline()
+                            && let Some(sql) = ctx.retry_sql
+                        {
+                            let _ = self.wait_for_range_refresh(ctx.observed_range_epoch);
+                            self.routed_remaining.push_front(PendingRoutedStmt {
+                                sql,
+                                schema_retries: ctx.schema_retries,
+                                range_retries: ctx.range_retries.saturating_add(1),
+                            });
+                            return self.run_routed_simple_queue(out);
+                        }
                         out.extend_from_slice(&bytes);
                         if has_err {
                             self.routed_remaining.clear();
@@ -17294,6 +18572,21 @@ impl Executor {
                 Ok(Flow::Done)
             }
             Ok(RemotePgReply::StaleRange { message }) => {
+                if matches!(ctx.op, RemoteRpcOp::Autocommit)
+                    && !is_extended
+                    && self.block == Block::None
+                    && self.group_txn.is_none()
+                    && Instant::now() < self.effective_deadline()
+                    && let Some(sql) = ctx.retry_sql
+                {
+                    let _ = self.wait_for_range_refresh(ctx.observed_range_epoch);
+                    self.routed_remaining.push_front(PendingRoutedStmt {
+                        sql,
+                        schema_retries: ctx.schema_retries,
+                        range_retries: ctx.range_retries.saturating_add(1),
+                    });
+                    return self.run_routed_simple_queue(out);
+                }
                 let err =
                     PgError::error(SqlState::new("40001"), message).with_detail(STALE_RANGE_WHAT);
                 match ctx.op {
@@ -17328,6 +18621,7 @@ impl Executor {
                     self.routed_remaining.push_front(PendingRoutedStmt {
                         sql,
                         schema_retries: ctx.schema_retries.saturating_add(1),
+                        range_retries: ctx.range_retries,
                     });
                     return self.run_routed_simple_queue(out);
                 }
@@ -17384,7 +18678,13 @@ impl Executor {
                 | RemotePgReply::UniqueProbeResult { .. }
                 | RemotePgReply::SequenceBlock { .. }
                 | RemotePgReply::SequenceControlResult { .. }
-                | RemotePgReply::TableDefaults { .. },
+                | RemotePgReply::TableDefaults { .. }
+                | RemotePgReply::ReshardTableInfo(_)
+                | RemotePgReply::ReshardExportedChunk { .. }
+                | RemotePgReply::ReshardFenceStatus { .. }
+                | RemotePgReply::ReshardSweptChunk { .. }
+                | RemotePgReply::ReshardLocalTables { .. }
+                | RemotePgReply::ReshardUniqueKeys { .. },
             ) => {
                 let err = internal("unexpected PG intent control reply on single-group RPC");
                 if matches!(ctx.op, RemoteRpcOp::Commit | RemoteRpcOp::Rollback) {
@@ -17437,6 +18737,7 @@ impl Executor {
             origin,
             retry_sql,
             schema_retries,
+            range_retries,
         } = call;
         let is_extended = !matches!(origin, RemoteRpcOrigin::Simple);
         let refused_flow = if is_extended {
@@ -17718,6 +19019,8 @@ impl Executor {
                     shards,
                     retry_sql,
                     schema_retries,
+                    range_retries,
+                    observed_range_epoch: live.epoch,
                 };
                 if any_pending {
                     self.committing = Some(Box::new(Committing {
@@ -18163,6 +19466,21 @@ impl Executor {
                 self.routed_remaining.push_front(PendingRoutedStmt {
                     sql,
                     schema_retries: next_retries,
+                    range_retries: 0,
+                });
+                self.run_routed_simple_queue(out)
+            }
+            RoutedStepOutcome::RetryRange {
+                sql,
+                observed_epoch,
+                schema_retries,
+                next_range_retries,
+            } => {
+                let _ = self.wait_for_range_refresh(observed_epoch);
+                self.routed_remaining.push_front(PendingRoutedStmt {
+                    sql,
+                    schema_retries,
+                    range_retries: next_range_retries,
                 });
                 self.run_routed_simple_queue(out)
             }
@@ -18362,7 +19680,13 @@ impl Executor {
                             | RemotePgReply::UniqueProbeResult { .. }
                             | RemotePgReply::SequenceBlock { .. }
                             | RemotePgReply::SequenceControlResult { .. }
-                            | RemotePgReply::TableDefaults { .. },
+                            | RemotePgReply::TableDefaults { .. }
+                            | RemotePgReply::ReshardTableInfo(_)
+                            | RemotePgReply::ReshardExportedChunk { .. }
+                            | RemotePgReply::ReshardFenceStatus { .. }
+                            | RemotePgReply::ReshardSweptChunk { .. }
+                            | RemotePgReply::ReshardLocalTables { .. }
+                            | RemotePgReply::ReshardUniqueKeys { .. },
                         ) => {
                             next_shards.push(GatherShardSlot::Done(Err(internal(
                                 "unexpected PG intent control reply on scatter-gather read",
@@ -18387,6 +19711,7 @@ impl Executor {
         let mut shard_wires = Vec::with_capacity(ctx.shards.len());
         let mut first_err: Option<PgError> = None;
         let mut any_stale_schema = false;
+        let mut any_stale_range = false;
         for slot in ctx.shards {
             let GatherShardSlot::Done(res) = slot else {
                 continue;
@@ -18396,6 +19721,9 @@ impl Executor {
                     if let Some(err) = extract_wire_error(&bytes) {
                         if is_stale_schema_pg_error(&err) {
                             any_stale_schema = true;
+                        }
+                        if is_stale_range_pg_error(&err) {
+                            any_stale_range = true;
                         }
                         if first_err.is_none() {
                             first_err = Some(err);
@@ -18408,19 +19736,36 @@ impl Executor {
                     if is_stale_schema_pg_error(&err) {
                         any_stale_schema = true;
                     }
+                    if is_stale_range_pg_error(&err) {
+                        any_stale_range = true;
+                    }
                     if first_err.is_none() {
                         first_err = Some(err);
                     }
                 }
             }
         }
-        // Fail-closed: if ANY shard refused with `stale_schema`, discard ALL partial shard rows
-        // (never mixing rows from two schema versions). In autocommit, signal iterative retry at
-        // the top-level queue loop; in explicit txns, surface `40001`.
+        // Fail-closed: if ANY shard refused with `stale_schema` or `stale_range`, discard ALL
+        // partial shard rows (never mixing rows from two schema or range versions). In autocommit,
+        // signal iterative retry at the top-level queue loop; in explicit txns, surface `40001`.
         if let Some(err) = first_err {
             drop(shard_wires);
             let max_schema_retries =
                 u32::try_from(ctx.plan.groups.len().saturating_add(4)).unwrap_or(8);
+            if any_stale_range
+                && !is_extended
+                && self.block == Block::None
+                && self.group_txn.is_none()
+                && Instant::now() < until
+                && let Some(sql) = ctx.retry_sql
+            {
+                return Ok(RoutedStepOutcome::RetryRange {
+                    sql,
+                    observed_epoch: ctx.observed_range_epoch,
+                    schema_retries: ctx.schema_retries,
+                    next_range_retries: ctx.range_retries.saturating_add(1),
+                });
+            }
             if any_stale_schema
                 && !is_extended
                 && self.block == Block::None
@@ -18920,11 +20265,14 @@ impl Executor {
                     origin: RemoteRpcOrigin::ExtendedExecute,
                     retry_sql: None,
                     schema_retries: 0,
+                    range_retries: 0,
                 },
                 out,
             )? {
                 RoutedStepOutcome::Done(flow) => Ok(flow),
-                RoutedStepOutcome::RetrySchema { .. } => Ok(Flow::Refused),
+                RoutedStepOutcome::RetrySchema { .. } | RoutedStepOutcome::RetryRange { .. } => {
+                    Ok(Flow::Refused)
+                }
             };
         }
 
@@ -19037,11 +20385,13 @@ impl Executor {
                             origin: RemoteRpcOrigin::ExtendedExecute,
                             retry_sql: None,
                             schema_retries: 0,
+                            range_retries: 0,
                         },
                         out,
                     )? {
                         RoutedStepOutcome::Done(flow) => Ok(flow),
-                        RoutedStepOutcome::RetrySchema { .. } => Ok(Flow::Refused),
+                        RoutedStepOutcome::RetrySchema { .. }
+                        | RoutedStepOutcome::RetryRange { .. } => Ok(Flow::Refused),
                     };
                 }
                 let fences = route_fences_for_plan(&live, &range_plan, group);
@@ -19057,11 +20407,13 @@ impl Executor {
                         origin: RemoteRpcOrigin::ExtendedExecute,
                         retry_sql: None,
                         schema_retries: 0,
+                        range_retries: 0,
                     },
                     out,
                 )? {
                     RoutedStepOutcome::Done(flow) => Ok(flow),
-                    RoutedStepOutcome::RetrySchema { .. } => Ok(Flow::Refused),
+                    RoutedStepOutcome::RetrySchema { .. }
+                    | RoutedStepOutcome::RetryRange { .. } => Ok(Flow::Refused),
                 }
             }
             RouteDecision::MultiGroup { groups }
@@ -19095,11 +20447,13 @@ impl Executor {
                         origin: RemoteRpcOrigin::ExtendedExecute,
                         retry_sql: None,
                         schema_retries: 0,
+                        range_retries: 0,
                     },
                     out,
                 )? {
                     RoutedStepOutcome::Done(flow) => Ok(flow),
-                    RoutedStepOutcome::RetrySchema { .. } => Ok(Flow::Refused),
+                    RoutedStepOutcome::RetrySchema { .. }
+                    | RoutedStepOutcome::RetryRange { .. } => Ok(Flow::Refused),
                 }
             }
         }
@@ -19705,6 +21059,168 @@ fn is_dml_candidate(sql: &str) -> bool {
 
 fn quote_sql_ident(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+fn is_stale_range_pg_error(err: &PgError) -> bool {
+    err.code.code() == "40001" && err.detail.as_deref() == Some(STALE_RANGE_WHAT)
+}
+
+fn choose_rowid_alias(columns: &[(String, u32)]) -> &'static str {
+    if !columns.iter().any(|(c, _)| c.eq_ignore_ascii_case("rowid")) {
+        "rowid"
+    } else if !columns
+        .iter()
+        .any(|(c, _)| c.eq_ignore_ascii_case("_rowid_"))
+    {
+        "_rowid_"
+    } else {
+        "oid"
+    }
+}
+
+fn engine_row_key_pos(key_map: &KeyMap, columns: &[(String, u32)], vals: &[Value]) -> Option<Pos> {
+    match key_map {
+        KeyMap::Local => None,
+        KeyMap::Ordered { column, .. } => {
+            let idx = usize::from(*column).checked_sub(1)?;
+            let (_, oid) = columns.get(idx)?;
+            let val = vals.get(idx)?;
+            let kv = KeyValue::from_engine(*oid, val)?;
+            encode_key_pos(key_map, &[kv]).ok()
+        }
+        KeyMap::Hashed { columns: pk_cols } => {
+            let mut kvs = Vec::with_capacity(pk_cols.len());
+            for col in pk_cols {
+                let idx = usize::from(col.attnum).checked_sub(1)?;
+                let val = vals.get(idx)?;
+                let kv = KeyValue::from_engine(col.type_oid, val)?;
+                kvs.push(kv);
+            }
+            encode_key_pos(key_map, &kvs).ok()
+        }
+    }
+}
+
+fn compress_weight_samples(mut points: Vec<(Pos, u64)>, cap: usize) -> Vec<(Pos, u64)> {
+    let bound = cap.max(2);
+    if points.len() <= bound {
+        return points;
+    }
+    points.sort_unstable_by_key(|&(pos, _)| pos);
+    let mut out = Vec::with_capacity(bound);
+    let n = points.len();
+    for bucket in 0..bound {
+        let start = bucket.saturating_mul(n) / bound;
+        let end = bucket.saturating_add(1).saturating_mul(n) / bound;
+        if start >= end {
+            continue;
+        }
+        let mut total = 0u64;
+        let mut mid_pos = 0u64;
+        if let Some(slice) = points.get(start..end) {
+            for &(_, w) in slice {
+                total = total.saturating_add(w);
+            }
+            if let Some(&(p, _)) = slice.get(slice.len() / 2) {
+                mid_pos = p;
+            }
+        }
+        if total > 0 {
+            out.push((mid_pos, total));
+        }
+    }
+    out
+}
+
+fn strip_pg_table_sql_prefix(sql: &str) -> &str {
+    let mut rest = sql.trim_start();
+    while let Some(after_open) = rest.strip_prefix("/*") {
+        let Some(end) = after_open.find("*/") else {
+            break;
+        };
+        let Some(next) = after_open.get(end.saturating_add(2)..) else {
+            break;
+        };
+        rest = next.trim_start();
+    }
+    rest
+}
+
+fn ensure_create_index_if_not_exists(sql: &str) -> String {
+    let trimmed = sql.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("if not exists") {
+        return trimmed.to_owned();
+    }
+    if let Some(pos) = lower.find("index ") {
+        let split = pos.saturating_add("index ".len());
+        if let (Some(head), Some(tail)) = (trimmed.get(..split), trimmed.get(split..)) {
+            return format!("{head}IF NOT EXISTS {tail}");
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn sample_plan_write_pos(plan: &RangePlan, _tz: &TimeZone) -> Option<Pos> {
+    let RangePlan::SingleTable(table) = plan else {
+        return None;
+    };
+    match &table.kind {
+        super::ranges::TablePlanKind::KeyedInsert { rows } => {
+            let first = rows.first()?;
+            let mut vals = Vec::with_capacity(first.len());
+            for expr in first {
+                match expr {
+                    super::ranges::KeyExpr::Const(Some(kv)) => vals.push(kv.clone()),
+                    _ => return None,
+                }
+            }
+            encode_key_pos(&table.key_map, &vals).ok()
+        }
+        super::ranges::TablePlanKind::KeyedPredicate {
+            branches: Some(branches),
+        } => {
+            let first = branches.first()?;
+            match &table.key_map {
+                KeyMap::Local => None,
+                KeyMap::Ordered { column, .. } => {
+                    for pred in first {
+                        if let super::ranges::ColPredicate::Cmp {
+                            attnum,
+                            op: super::ranges::CmpOp::Eq,
+                            rhs: super::ranges::KeyExpr::Const(Some(kv)),
+                        } = pred
+                            && attnum == column
+                        {
+                            return encode_key_pos(&table.key_map, std::slice::from_ref(kv)).ok();
+                        }
+                    }
+                    None
+                }
+                KeyMap::Hashed { columns } => {
+                    let mut vals = Vec::with_capacity(columns.len());
+                    for col in columns {
+                        let mut found = None;
+                        for pred in first {
+                            if let super::ranges::ColPredicate::Cmp {
+                                attnum,
+                                op: super::ranges::CmpOp::Eq,
+                                rhs: super::ranges::KeyExpr::Const(Some(kv)),
+                            } = pred
+                                && *attnum == col.attnum
+                            {
+                                found = Some(kv.clone());
+                                break;
+                            }
+                        }
+                        vals.push(found?);
+                    }
+                    encode_key_pos(&table.key_map, &vals).ok()
+                }
+            }
+        }
+        _ => None,
+    }
 }
 
 fn parse_string_token(tok: &amphora_pg_parser::lex::Token) -> Option<String> {
@@ -22669,6 +24185,7 @@ impl Executor {
                 origin: RemoteRpcOrigin::Simple,
                 retry_sql: None,
                 schema_retries: 0,
+                range_retries: 0,
             },
             &mut scratch,
         )?;

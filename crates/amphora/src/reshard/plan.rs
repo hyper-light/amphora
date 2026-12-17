@@ -115,6 +115,43 @@ impl Weights {
         let points: Vec<(Pos, u64)> = self.at.iter().map(|(p, w)| (*p, *w)).collect();
         cut(&points)
     }
+
+    /// Snapshot of all `(position, weight)` entries in sorted position order.
+    #[must_use]
+    pub fn points(&self) -> Vec<(Pos, u64)> {
+        self.at.iter().map(|(p, w)| (*p, *w)).collect()
+    }
+}
+
+/// Bounded [`Weights`] reservoir capacity derived strictly from one storage/VM page (`page_bytes`)
+/// divided by `size_of::<(Pos, u64)>()` (at least `2` so a split cut can fall; `no-picked-constants`).
+#[must_use]
+pub fn weight_reservoir_bound(page_bytes: usize) -> usize {
+    let entry_bytes = std::mem::size_of::<(Pos, u64)>().max(1);
+    page_bytes.checked_div(entry_bytes).unwrap_or(2).max(2)
+}
+
+/// Derived automatic SQL range-split byte threshold (`no-picked-constants`, `AC-T1.14.6`):
+/// one snapshot transfer chunk (`chunk_bytes`, i.e. `SNAPSHOT_CHUNK_TARGET_BYTES`) per cluster
+/// voter so splitting spreads at least one full snapshot chunk across the cluster's voters.
+#[must_use]
+pub fn auto_split_range_bytes(chunk_bytes: usize, voter_count: usize) -> u64 {
+    let chunk = u64::try_from(chunk_bytes.max(1)).unwrap_or(u64::MAX);
+    let voters = u64::try_from(voter_count.max(1)).unwrap_or(u64::MAX);
+    chunk.saturating_mul(voters)
+}
+
+/// Returns `true` when `SharedPgLog` has enough physical group admission headroom to perform an
+/// automatic split without exhausting WAL slots or starving `CREATE DATABASE` (`AC-T1.14.6`,
+/// `no-picked-constants`: reserves `voter_count.max(1)` free slots).
+#[must_use]
+pub fn auto_split_admission_headroom(
+    distinct_groups: usize,
+    max_groups: usize,
+    voter_count: usize,
+) -> bool {
+    let reserve = voter_count.max(1);
+    distinct_groups.saturating_add(reserve) < max_groups
 }
 
 /// What was measured of one group over the shell's last window: its bytes, its load (any measure
