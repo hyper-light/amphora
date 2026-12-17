@@ -1267,6 +1267,13 @@ struct Control {
     live_voters: Mutex<Option<Vec<u64>>>,
     /// Monotonic count of leader-transfer attempts settled by the owner (`R48 §4.6`).
     transfer_completed: AtomicU64,
+    /// Learned Raft election timeout (`election_tick * pace.period()`) in nanoseconds, updated
+    /// on open and `Actor::repace` so `GroupHost` derives hand-over retry pacing without picked
+    /// constants (`no-picked-constants`).
+    election_timeout_ns: AtomicU64,
+    /// Mirrors `raft.has_pending_conf() || raft.configuration().is_joint()` so `GroupHost` waits
+    /// for conf-readiness instead of firing doomed hand-overs right after `become_leader()`.
+    has_pending_conf: std::sync::atomic::AtomicBool,
     /// Latest [`crate::replication::Machine::changes`] published by the owner so `GroupHost` wakes
     /// and reloads `__amphora_pg_databases` only on catalog/schema/snapshot transitions instead of
     /// every plain user-table commit (`W48A-5`).
@@ -4350,6 +4357,20 @@ impl ReplicaHandle {
         self.shared.transfer_completed.load(Ordering::Acquire)
     }
 
+    /// Learned Raft election timeout (`election_tick * pace.period()`) used to derive bounded
+    /// transfer retry budgets and backoff spacing (`no-picked-constants`).
+    #[must_use]
+    pub(crate) fn election_timeout(&self) -> Duration {
+        Duration::from_nanos(self.shared.election_timeout_ns.load(Ordering::Acquire))
+    }
+
+    /// Whether the replica currently has an unapplied pending configuration or joint state that
+    /// blocks leader hand-over (`may_change`).
+    #[must_use]
+    pub(crate) fn has_pending_conf(&self) -> bool {
+        self.shared.has_pending_conf.load(Ordering::Acquire)
+    }
+
     /// Monotonic count of catalog/schema/snapshot changes applied by this replica's state machine
     /// (unchanged on plain user-table commits, `W48A-5`).
     #[must_use]
@@ -6094,6 +6115,13 @@ fn open_on<F: BlockFile + 'static>(
         on_change: Mutex::new(None),
         live_voters: Mutex::new(None),
         transfer_completed: AtomicU64::new(0),
+        election_timeout_ns: AtomicU64::new(
+            u64::try_from(quiet_period(election, TICK).as_nanos()).unwrap_or(u64::MAX),
+        ),
+        has_pending_conf: std::sync::atomic::AtomicBool::new(
+            replica.core().raft.has_pending_conf()
+                || replica.core().raft.configuration().is_joint(),
+        ),
         catalog_changes: AtomicU64::new(replica.machine().changes()),
     });
     // The members its core was opened for: the voters a leader measures (lane constants-20).
@@ -6572,6 +6600,13 @@ impl<F: BlockFile + 'static> Actor<F> {
             (led, fenced_reason)
         };
         let live_changed = self.control.publish_live_voters(self.compute_live_voters());
+        let pending_conf = self.replica.core().raft.has_pending_conf()
+            || self.replica.core().raft.configuration().is_joint();
+        let prev_pending_conf = self
+            .control
+            .has_pending_conf
+            .swap(pending_conf, Ordering::AcqRel);
+        let conf_cleared = prev_pending_conf && !pending_conf && self.replica.is_leader();
         // The member's senders, direct sink, and host listener wake on the step that fences, as on
         // the owner's end (CP-T1.13).
         if let Some(reason) = fenced_reason {
@@ -6579,7 +6614,7 @@ impl<F: BlockFile + 'static> Actor<F> {
             self.control.fenced_to_senders();
             self.control.notify_sink_ended(&reason);
             self.control.notify_change();
-        } else if led || live_changed {
+        } else if led || live_changed || conf_cleared {
             self.control.notify_change();
         }
         Ok(())
@@ -6982,6 +7017,10 @@ impl<F: BlockFile + 'static> Actor<F> {
             .pace
             .derive(&voters, id, election, heartbeat, votes, now);
         let quiet = quiet_period(election, pace.period);
+        self.control.election_timeout_ns.store(
+            u64::try_from(quiet.as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Release,
+        );
         self.slots.bound(slot_bounds(election, pace.period)?);
         self.replica.set_quiet(quiet);
         // A leader asks the learned election timeout of its voters' leases, at most the start
@@ -9422,20 +9461,25 @@ impl<F: BlockFile + 'static> Actor<F> {
                 until,
                 response,
             } => {
-                let reply = |resp: Option<Response<ReplicaStatus>>, res| {
+                let refused = |resp: Option<Response<ReplicaStatus>>, res| {
                     if let Some(resp) = resp {
                         answer(resp, res);
+                    } else {
+                        self.control
+                            .transfer_completed
+                            .fetch_add(1, Ordering::AcqRel);
+                        self.control.notify_change();
                     }
                 };
                 if self.at >= until {
-                    reply(response, Err(Refusal::Timeout));
+                    refused(response, Err(Refusal::Timeout));
                 } else if let Err(refusal) = self.may_change() {
-                    reply(response, Err(refusal));
+                    refused(response, Err(refusal));
                 } else if to == self.replica.id() {
-                    reply(response, Ok(status(&self.replica)));
+                    refused(response, Ok(status(&self.replica)));
                 } else if !self.replica.core().raft.configuration().votes(to) {
                     // The core gives up, saying nothing, a hand-off to a member that can't lead.
-                    reply(
+                    refused(
                         response,
                         Err(api::invalid("lead transfer", "only a voter takes the lead")),
                     );
@@ -9443,6 +9487,12 @@ impl<F: BlockFile + 'static> Actor<F> {
                     && (self.detected.contains(&to) || self.disconnected_peers.contains(&to))
                 {
                     // Background rebalance target disconnected or became suspected before hand-over.
+                    refused(
+                        None,
+                        Err(unavailable(
+                            "background transfer target is disconnected or suspected",
+                        )),
+                    );
                 } else {
                     match self.replica.transfer(to) {
                         Ok(()) => {
@@ -9454,7 +9504,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                                 _reservation: reservation,
                             })
                         }
-                        Err(error) => reply(response, Err(raft_error(error))),
+                        Err(error) => refused(response, Err(raft_error(error))),
                     }
                 }
             }
@@ -10740,20 +10790,16 @@ impl<F: BlockFile + 'static> Actor<F> {
     fn prune_detected(&mut self) {
         let conf = self.replica.configuration();
         let self_id = self.replica.id();
-        self.detected.retain(|member| {
+        let in_conf = |member: &u64| {
             *member != self_id
                 && (conf.voters.contains(member)
                     || conf.learners.contains(member)
                     || conf.voters_outgoing.contains(member)
                     || conf.learners_next.contains(member))
-        });
-        self.voter_last_heard.retain(|member, _| {
-            *member != self_id
-                && (conf.voters.contains(member)
-                    || conf.learners.contains(member)
-                    || conf.voters_outgoing.contains(member)
-                    || conf.learners_next.contains(member))
-        });
+        };
+        self.detected.retain(in_conf);
+        self.voter_last_heard.retain(|member, _| in_conf(member));
+        self.disconnected_peers.retain(in_conf);
     }
     /// Observes `(now_ns, term, leader)` in `FlappingDetector` and publishes the snapshot to
     /// `Control::flapping`. Telemetry-only; never delays or blocks elections.
@@ -37025,5 +37071,136 @@ mod tests {
         let groups_after = shared.groups().unwrap();
         assert!(groups_after.contains(&crate::reshard::GroupId(1)));
         assert!(!groups_after.contains(&crate::reshard::GroupId(2)));
+    }
+
+    /// REV-MAIN-L155-L157 P1 #2 + P3 #3: refused background `Input::Transfer { response: None }`
+    /// (e.g. `disconnected_peers`, `at >= until`, or `has_pending_conf()`) advances
+    /// `transfer_completed` and wakes `on_change`, clearing `has_pending_conf()` also rings
+    /// `on_change`, and `Actor::prune_detected` prunes departed peers from `disconnected_peers`.
+    #[test]
+    fn w48a_5b_refused_background_transfer_wakes_host_and_converges() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut driven = Driven::new();
+        let clients: Vec<Client> = [1, 2, 3]
+            .into_iter()
+            .map(|n| {
+                driven.member(
+                    dir.path(),
+                    n,
+                    vec![1, 2, 3],
+                    vec![],
+                    None,
+                    Durability::Persisted,
+                )
+            })
+            .collect();
+        let mut pump = Pump::new(&clients);
+        let leader = driven.elect(&mut pump, &clients, 0, 1);
+        let target_idx = (leader + 1) % 3;
+        let target_id = u64::try_from(target_idx + 1).unwrap();
+        let handle = clients[leader].handle.clone();
+
+        let wakes = Arc::new(AtomicU64::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        handle.set_on_change(Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::AcqRel);
+        }));
+
+        // 1) Refusal via `disconnected_peers` on background `Input::Transfer { response: None }`.
+        driven
+            .owner_mut(leader)
+            .disconnected_peers
+            .insert(target_id);
+        let before_gen = handle.transfer_completed();
+        let before_wakes = wakes.load(Ordering::Acquire);
+        let until = driven.until();
+        let place = Room::place(&handle.shared.room, ENVELOPE_BYTES, true).unwrap();
+        handle
+            .send(
+                Input::Transfer {
+                    to: target_id,
+                    until,
+                    response: None,
+                },
+                place,
+            )
+            .unwrap();
+        driven.step();
+        assert_eq!(
+            handle.transfer_completed(),
+            before_gen + 1,
+            "refused background transfer (disconnected_peers) must advance transfer_completed"
+        );
+        assert!(
+            wakes.load(Ordering::Acquire) > before_wakes,
+            "refused background transfer (disconnected_peers) must ring on_change"
+        );
+        driven
+            .owner_mut(leader)
+            .disconnected_peers
+            .remove(&target_id);
+
+        // 2) Refusal via expired deadline (`self.at >= until`).
+        let before_gen = handle.transfer_completed();
+        let before_wakes = wakes.load(Ordering::Acquire);
+        let expired = driven.owner(leader).at;
+        let place = Room::place(&handle.shared.room, ENVELOPE_BYTES, true).unwrap();
+        handle
+            .send(
+                Input::Transfer {
+                    to: target_id,
+                    until: expired,
+                    response: None,
+                },
+                place,
+            )
+            .unwrap();
+        driven.step();
+        assert_eq!(
+            handle.transfer_completed(),
+            before_gen + 1,
+            "expired background transfer must advance transfer_completed"
+        );
+        assert!(
+            wakes.load(Ordering::Acquire) > before_wakes,
+            "expired background transfer must ring on_change"
+        );
+
+        // 3) P3 #3: `Actor::prune_detected` prunes departed peers from `disconnected_peers`.
+        let departed_id = 99u64;
+        driven
+            .owner_mut(leader)
+            .disconnected_peers
+            .insert(departed_id);
+        driven.owner_mut(leader).prune_detected();
+        assert!(
+            !driven
+                .owner(leader)
+                .disconnected_peers
+                .contains(&departed_id),
+            "departed peer {departed_id} must be pruned from Actor::disconnected_peers"
+        );
+
+        // 4) After clearing transient refusal, a real background transfer to `target_id` converges.
+        assert!(
+            handle
+                .try_transfer_leader(target_id, driven.until())
+                .unwrap()
+        );
+        for _ in 0..ROUNDS {
+            if driven.owner(leader).replica.leader() == target_id {
+                break;
+            }
+            driven.round(&mut pump);
+            for m in 0..3 {
+                driven.advance_tick(m);
+            }
+        }
+        assert_eq!(
+            driven.owner(leader).replica.leader(),
+            target_id,
+            "background transfer must converge cleanly once transient refusal clears"
+        );
+        pump.finish();
     }
 }

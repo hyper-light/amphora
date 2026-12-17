@@ -1241,7 +1241,7 @@ pub(crate) struct PgSessionPolicy {
 
 /// Lock-free post-auth slot populated once a session binds to a non-control database (`GroupId(2+)`)
 /// so `serve_pg_session` wakes idle sockets immediately on `PgDatabase::evict()`.
-pub(crate) type EvictionSlot = Arc<OnceLock<Weak<PgDatabase>>>;
+pub(crate) type EvictionSlot = Arc<OnceLock<(Weak<PgDatabase>, u64)>>;
 
 /// Shared backend resources used to open a PostgreSQL 19 [`Executor`] for an authenticated session.
 pub(crate) struct PgExecutorContext<'a> {
@@ -1249,7 +1249,7 @@ pub(crate) struct PgExecutorContext<'a> {
     pub(crate) roles: &'a StoredRoles,
     pub(crate) time_zone: &'a str,
     pub(crate) budget: Arc<Budget>,
-    pub(crate) evict_slot: Option<&'a OnceLock<Weak<PgDatabase>>>,
+    pub(crate) evict_slot: Option<&'a OnceLock<(Weak<PgDatabase>, u64)>>,
 }
 
 /// Single shared constructor wiring a PostgreSQL 19 [`Executor`] onto the session's bound
@@ -1268,7 +1268,7 @@ pub(crate) fn open_pg_executor(
     if target.row().home != CONTROL_GROUP_ID
         && let Some(slot) = ctx.evict_slot
     {
-        let _ = slot.set(Arc::downgrade(target.database()));
+        let _ = slot.set((Arc::downgrade(target.database()), target.bound_gen()));
     }
     let role = SessionRole {
         name: &startup.user,
@@ -1672,7 +1672,7 @@ where
         return AwaitRead::Io(fut.await);
     }
     let mut fut = std::pin::pin!(fut);
-    let mut evict_fut = evict_db.map(EvictionFuture::new);
+    let mut evict_fut = evict_db.map(|(db, bound_gen)| EvictionFuture::new(db, bound_gen));
     std::future::poll_fn(|cx| {
         if let Some(ev) = evict_fut.as_mut()
             && std::pin::Pin::new(ev).poll(cx).is_ready()
@@ -1696,11 +1696,11 @@ async fn race_wait_or_evict<F, T>(fut: F, evict_slot: Option<&EvictionSlot>) -> 
 where
     F: Future<Output = T>,
 {
-    let Some(evict_db) = evict_slot.and_then(|slot| slot.get().cloned()) else {
+    let Some((evict_db, bound_gen)) = evict_slot.and_then(|slot| slot.get().cloned()) else {
         return Some(fut.await);
     };
     let mut fut = std::pin::pin!(fut);
-    let mut evict_fut = EvictionFuture::new(evict_db);
+    let mut evict_fut = EvictionFuture::new(evict_db, bound_gen);
     std::future::poll_fn(|cx| {
         if std::pin::Pin::new(&mut evict_fut).poll(cx).is_ready() {
             return Poll::Ready(None);
@@ -1711,6 +1711,15 @@ where
         Poll::Pending
     })
     .await
+}
+
+#[inline]
+fn slot_is_evicted(evict_slot: Option<&EvictionSlot>) -> bool {
+    let Some((weak, bound_gen)) = evict_slot.and_then(|slot| slot.get()) else {
+        return false;
+    };
+    weak.upgrade()
+        .is_none_or(|db| db.is_evicted_for_gen(*bound_gen))
 }
 
 async fn terminate_evicted(conn: &mut PgTransport, out: &mut Vec<u8>) -> Ended {
@@ -2127,13 +2136,28 @@ async fn drive_pg_session(
                         session,
                     );
                 }
-                request.run_await(commit_done(session)).await;
+                if request
+                    .run_await(race_wait_or_evict(commit_done(session), evict_slot))
+                    .await
+                    .is_none()
+                {
+                    if let Some(conn) = transport.as_mut() {
+                        return Err(terminate_evicted(conn, &mut out).await);
+                    }
+                    return Err(Ended::Logged(PgError::fatal(
+                        super::catalog::ADMIN_SHUTDOWN,
+                        "terminating connection due to administrator command",
+                    )));
+                }
                 drive = Drive::FinishCommit;
             }
             Next::Need(total) => {
                 let Some(conn) = transport.as_mut() else {
                     return Err(Ended::Tls("missing transport".to_owned()));
                 };
+                if slot_is_evicted(evict_slot) {
+                    return Err(terminate_evicted(conn, &mut out).await);
+                }
                 // A read shorter than the room it had took all the client had sent: once that is
                 // answered on a plaintext/Unix/SHM transport, skip a redundant `EAGAIN` `try_read`
                 // and go straight to sending or racing durability against OS readability. TLS keeps

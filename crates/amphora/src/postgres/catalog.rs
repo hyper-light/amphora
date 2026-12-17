@@ -1128,12 +1128,14 @@ fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
     false
 }
 
-/// Returns whether `sql` may reference `current_database()`, `pg_database`, or `psql \l` helpers.
+/// Returns whether `sql` may reference `current_database()`, `pg_database`, or `psql \l` helpers
+/// (including PostgreSQL `U&"..."` Unicode-escaped identifiers).
 #[must_use]
 pub fn may_need_catalog_rewrite(sql: &str) -> bool {
     contains_ascii_ci(sql, b"database")
         || contains_ascii_ci(sql, b"pg_get_userbyid")
         || contains_ascii_ci(sql, b"pg_encoding_to_char")
+        || contains_ascii_ci(sql, b"u&")
 }
 
 /// Matches a 1-part (`name`) or 2-part (`pg_catalog.name`) function name in `FuncCall::funcname`.
@@ -3144,5 +3146,54 @@ mod tests {
                 "helper rewrite must evaluate argument strictly once: {hrendered}"
             );
         }
+    }
+
+    #[test]
+    fn w48a_5b_unicode_escaped_catalog_identifier_is_rewritten() {
+        let mut catalog = PgCatalog::initial(NodeId(1));
+        let (next, _) = catalog
+            .begin_create("unicode_app", "postgres", NodeId(1), None)
+            .unwrap();
+        catalog = next.finish_create("unicode_app", 1).unwrap();
+
+        let pgdb_sql = r#"SELECT datname FROM U&"pg_d\0061tabase""#;
+        assert!(
+            may_need_catalog_rewrite(pgdb_sql),
+            "U& Unicode-escaped pg_database identifier must pass pre-filter"
+        );
+        let (mut tree, stmts) = amphora_pg_parser::gram::parse(pgdb_sql.as_bytes()).unwrap();
+        rewrite_catalog_queries(pgdb_sql, &mut tree, stmts[0], "postgres", &catalog, || {
+            false
+        })
+        .unwrap();
+        let rendered = tree.to_text(&stmts).unwrap();
+        assert!(
+            rendered.contains(PG_DATABASE_CTE),
+            "U&\"pg_d\\0061tabase\" must rewrite to {PG_DATABASE_CTE}: {rendered}"
+        );
+
+        let curdb_sql = r#"SELECT u&"current_d\0061tabase"()"#;
+        assert!(
+            may_need_catalog_rewrite(curdb_sql),
+            "lowercase u& Unicode-escaped current_database() must pass pre-filter"
+        );
+        let (mut ctree, cstmts) = amphora_pg_parser::gram::parse(curdb_sql.as_bytes()).unwrap();
+        rewrite_catalog_queries(
+            curdb_sql,
+            &mut ctree,
+            cstmts[0],
+            "unicode_app",
+            &catalog,
+            || false,
+        )
+        .unwrap();
+        let crendered = ctree.to_text(&cstmts).unwrap();
+        assert!(
+            crendered.contains("unicode_app"),
+            "u&\"current_d\\0061tabase\"() must rewrite to session DB literal: {crendered}"
+        );
+
+        // Normal OLTP SQL without catalog names or Unicode escapes stays zero-overhead false.
+        assert!(!may_need_catalog_rewrite("SELECT v FROM kv WHERE k = $1"));
     }
 }

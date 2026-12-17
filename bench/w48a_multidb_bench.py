@@ -659,8 +659,6 @@ def extract_node_metric_delta(before: dict[str, float], after: dict[str, float],
 
     pg_db_flushes = delta('amphora_replica_flush_seconds_count{db="postgres"}')
     other_db_flushes = delta('amphora_replica_flush_seconds_count{db="other"}')
-    shared_wal_flushes = delta('amphora_daemon_pg_shared_log_flushes_total')
-    shared_wal_frames = delta('amphora_daemon_pg_shared_log_frames_total')
     pg_commits = (
         delta('amphora_replica_commits_total{db="postgres",quorum="held"}')
         + delta('amphora_replica_commits_total{db="postgres",quorum="classic"}')
@@ -690,10 +688,6 @@ def extract_node_metric_delta(before: dict[str, float], after: dict[str, float],
         "apply_yields_pg": apply_yields,
         "rss_mib": round(rss_bytes / (1024 * 1024), 2),
     }
-    if "amphora_daemon_pg_shared_log_flushes_total" in after:
-        out["shared_wal_flushes"] = shared_wal_flushes
-        out["shared_wal_flushes_per_s"] = round(shared_wal_flushes / max(wall_s, 1e-6), 2)
-        out["shared_wal_frames"] = shared_wal_frames
     return out
 
 
@@ -946,13 +940,13 @@ def run_scale(args: argparse.Namespace) -> None:
                         out.write(json.dumps(row) + "\n")
                         out.flush()
 
-                        flushes_str = [nm.get("shared_wal_flushes_per_s", nm["pg_db_flushes_per_s"]) for nm in node_metrics]
+                        pg_flushes_str = [nm["pg_db_flushes_per_s"] for nm in node_metrics]
                         cpus_str = [nr.get("cpu_cores", 0.0) for nr in node_rusage]
                         disk_str = [nr.get("disk_written_mib_s", 0.0) for nr in node_rusage]
                         print(
                             f"  k={k} {cell:20s} r={r_idx} c={c_per_db}x{k}: sum_tps={sum_tps!s:>10s} "
                             f"p50={row['p50_median_ms']}ms p99={row['p99_median_ms']}ms "
-                            f"fail={total_failed} flush/s={flushes_str} cpu={cpus_str} diskMB/s={disk_str} "
+                            f"fail={total_failed} pg_flush/s={pg_flushes_str} cpu={cpus_str} diskMB/s={disk_str} "
                             f"load={load_before}->{load_after}"
                             + (f" parity={parity['all_ok']}" if parity else ""),
                             flush=True,

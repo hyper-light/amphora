@@ -72,6 +72,69 @@ pub struct GroupSpec {
     pub row: Arc<DatabaseRow>,
 }
 
+/// Explicit hand-over gating state for a group leader (`R48 §4.6`, `no-implicit-states`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferGate {
+    /// Eligible to dispatch `TransferLeader` for the desired target right now.
+    Ready,
+    /// A transfer attempt for `(term, target)` is currently in flight, waiting out derived
+    /// backoff, or waiting for `has_pending_conf()` to apply.
+    Suppressed { term: u64, target: NodeId },
+    /// Derived retry budget for `(term, target)` is exhausted until term, catalog target, or
+    /// `target`'s `live_voters` membership changes; `Creating` converges via `Seen::Created`.
+    Exhausted { term: u64, target: NodeId },
+}
+
+/// Derived finite leader-transfer attempt budget for one `(group, term, target)` tuple
+/// (`no-picked-constants`, `CLAUDE.md §2`): binary exponential backoff rooted in Raft's live
+/// `election_timeout` (`election_tick * pace.period()`, Ongaro §3.10) bounded so worst-case
+/// hand-over attempts plus backoff fit within half the configured operation `deadline`, leaving
+/// the remaining half for quorum convergence (`Creating -> Ready` fallback or client writes).
+#[must_use]
+pub fn transfer_retry_budget(election_timeout: Duration, deadline: Duration) -> u32 {
+    let unit = election_timeout.as_nanos();
+    let budget = deadline.as_nanos().checked_div(2).unwrap_or(0);
+    if unit == 0 || budget <= unit {
+        return 1;
+    }
+    let mut attempts: u32 = 1;
+    let mut backoff_units: u128 = 1;
+    let mut total_units: u128 = 1;
+    while attempts < u32::MAX {
+        let Some(step) = backoff_units.checked_add(1) else {
+            break;
+        };
+        let Some(next_total) = total_units.checked_add(step) else {
+            break;
+        };
+        let Some(next_ns) = next_total.checked_mul(unit) else {
+            break;
+        };
+        if next_ns > budget {
+            break;
+        }
+        attempts = attempts.saturating_add(1);
+        total_units = next_total;
+        backoff_units = backoff_units.saturating_mul(2);
+    }
+    attempts
+}
+
+/// Derived write-serving backoff gap after `failed_attempts` (`>= 1`) settled without leadership
+/// moving: `election_timeout * 2^(failed_attempts - 1)`, capped at `deadline / 2`
+/// (`no-picked-constants`, `fail-safely`).
+#[must_use]
+pub fn transfer_backoff(
+    election_timeout: Duration,
+    deadline: Duration,
+    failed_attempts: u32,
+) -> Duration {
+    let shift = failed_attempts.saturating_sub(1).min(31);
+    let mult = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+    let cap = deadline.checked_div(2).unwrap_or(Duration::ZERO);
+    election_timeout.saturating_mul(mult).min(cap)
+}
+
 /// Explicit leadership observation for an open non-control PostgreSQL database group (`R48 §4.6`,
 /// `no-implicit-states`): transfer actions exist only while this node leads the group.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,8 +145,8 @@ pub enum GroupLeadership {
         term: u64,
         /// Live voters of this group as observed by its Raft leader (`ReplicaHandle::live_voters`).
         live_voters: Vec<NodeId>,
-        /// Last `(term, target)` for which a leader hand-over was already dispatched in this term.
-        transfer_attempted: Option<(u64, NodeId)>,
+        /// Explicit transfer-retry gate for `(term, target)`.
+        transfer: TransferGate,
     },
 }
 
@@ -255,20 +318,30 @@ pub fn reconcile(want: &PgCatalog, have: &BTreeMap<GroupId, Held>) -> Vec<HostAc
                             node,
                             term,
                             live_voters,
-                            transfer_attempted,
+                            transfer,
                         },
                     committed: true,
                     ..
                 }) => {
                     let target = row.lead;
-                    if target == *node {
+                    if target == *node
+                        || !live_voters.contains(&target)
+                        || *transfer
+                            == (TransferGate::Exhausted {
+                                term: *term,
+                                target,
+                            })
+                    {
                         actions.push(HostAction::Report(Seen::Created {
                             database: row.name.clone(),
                             group,
                             op,
                         }));
-                    } else if live_voters.contains(&target)
-                        && *transfer_attempted != Some((*term, target))
+                    } else if *transfer
+                        != (TransferGate::Suppressed {
+                            term: *term,
+                            target,
+                        })
                     {
                         actions.push(HostAction::TransferLeader { group, target });
                     }
@@ -299,14 +372,23 @@ pub fn reconcile(want: &PgCatalog, have: &BTreeMap<GroupId, Held>) -> Vec<HostAc
                             node,
                             term,
                             live_voters,
-                            transfer_attempted,
+                            transfer,
                         },
                     ..
                 }) => {
                     let target = row.lead;
                     if target != *node
                         && live_voters.contains(&target)
-                        && *transfer_attempted != Some((*term, target))
+                        && *transfer
+                            != (TransferGate::Suppressed {
+                                term: *term,
+                                target,
+                            })
+                        && *transfer
+                            != (TransferGate::Exhausted {
+                                term: *term,
+                                target,
+                            })
                     {
                         actions.push(HostAction::TransferLeader { group, target });
                     }
@@ -823,6 +905,9 @@ pub(crate) fn run_create_database(
         Ok(done) => return Ok(done),
         Err(err) => err,
     };
+    if wait_err.code == crate::postgres::catalog::ADMIN_SHUTDOWN {
+        return Err(wait_err);
+    }
 
     // Roll back any still-`Creating` row for this exact `op` so failed opens (storage fault,
     // EMFILE, capacity) never leave an undeletable zombie `Creating` row behind (`safe-to-rerun`).
@@ -945,13 +1030,30 @@ impl HostWake {
         self.ring();
     }
 
-    fn wait_next(&self, seen: u64) -> Option<u64> {
+    fn wait_next_until(&self, seen: u64, deadline: Option<Instant>) -> Option<u64> {
         let mut seq = self.seq.lock().unwrap_or_else(PoisonError::into_inner);
         while *seq == seen {
             if self.stopped.load(Ordering::Acquire) {
                 return None;
             }
-            seq = self.cv.wait(seq).unwrap_or_else(PoisonError::into_inner);
+            match deadline {
+                None => {
+                    seq = self.cv.wait(seq).unwrap_or_else(PoisonError::into_inner);
+                }
+                Some(until) => {
+                    let Some(remaining) = until.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let (next_seq, _) = self
+                        .cv
+                        .wait_timeout(seq, remaining)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    seq = next_seq;
+                }
+            }
         }
         if self.stopped.load(Ordering::Acquire) {
             return None;
@@ -985,15 +1087,147 @@ pub(crate) struct ReplicatedHostConfig {
     pub peer_hub: Arc<MuxPeerHub>,
 }
 
+/// Explicit per-group leader-transfer retry state (`R48 §4.6`, `no-implicit-states`, `fail-safely`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransferTracker {
+    Idle,
+    InFlight {
+        term: u64,
+        target: NodeId,
+        observed_gen: u64,
+        attempts: u32,
+    },
+    BackingOff {
+        term: u64,
+        target: NodeId,
+        failed_attempts: u32,
+        retry_at: Instant,
+    },
+    Exhausted {
+        term: u64,
+        target: NodeId,
+    },
+}
+
+struct TransferAdvance {
+    node: NodeId,
+    term: u64,
+    target: NodeId,
+    completed: u64,
+    has_pending_conf: bool,
+    election_timeout: Duration,
+    deadline: Duration,
+    now: Instant,
+}
+
+impl TransferTracker {
+    fn advance(
+        &mut self,
+        ctx: TransferAdvance,
+        live_voters: &[NodeId],
+    ) -> (TransferGate, Option<Instant>, bool) {
+        if ctx.target == ctx.node || !live_voters.contains(&ctx.target) {
+            *self = Self::Idle;
+            return (TransferGate::Ready, None, false);
+        }
+        let stale_context = match *self {
+            Self::Idle => false,
+            Self::InFlight { term, target, .. }
+            | Self::BackingOff { term, target, .. }
+            | Self::Exhausted { term, target } => term != ctx.term || target != ctx.target,
+        };
+        if stale_context {
+            *self = Self::Idle;
+        }
+        let mut newly_exhausted = false;
+        if let Self::InFlight {
+            term,
+            target,
+            observed_gen,
+            attempts,
+        } = *self
+            && ctx.completed != observed_gen
+        {
+            let budget = transfer_retry_budget(ctx.election_timeout, ctx.deadline);
+            if attempts >= budget {
+                *self = Self::Exhausted { term, target };
+                newly_exhausted = true;
+            } else {
+                let backoff = transfer_backoff(ctx.election_timeout, ctx.deadline, attempts);
+                let retry_at = ctx.now.checked_add(backoff).unwrap_or(ctx.now);
+                *self = Self::BackingOff {
+                    term,
+                    target,
+                    failed_attempts: attempts,
+                    retry_at,
+                };
+            }
+        }
+        let (gate, wake_at) = match *self {
+            Self::Idle => {
+                if ctx.has_pending_conf {
+                    (
+                        TransferGate::Suppressed {
+                            term: ctx.term,
+                            target: ctx.target,
+                        },
+                        None,
+                    )
+                } else {
+                    (TransferGate::Ready, None)
+                }
+            }
+            Self::InFlight { term, target, .. } => {
+                (TransferGate::Suppressed { term, target }, None)
+            }
+            Self::BackingOff {
+                term,
+                target,
+                retry_at,
+                ..
+            } => {
+                if ctx.now < retry_at {
+                    (TransferGate::Suppressed { term, target }, Some(retry_at))
+                } else if ctx.has_pending_conf {
+                    (TransferGate::Suppressed { term, target }, None)
+                } else {
+                    (TransferGate::Ready, None)
+                }
+            }
+            Self::Exhausted { term, target } => (TransferGate::Exhausted { term, target }, None),
+        };
+        (gate, wake_at, newly_exhausted)
+    }
+
+    fn record_dispatched(&mut self, term: u64, target: NodeId, observed_gen: u64) -> u32 {
+        let prev = match *self {
+            Self::BackingOff {
+                term: t,
+                target: tgt,
+                failed_attempts,
+                ..
+            } if t == term && tgt == target => failed_attempts,
+            _ => 0,
+        };
+        let attempts = prev.saturating_add(1);
+        *self = Self::InFlight {
+            term,
+            target,
+            observed_gen,
+            attempts,
+        };
+        attempts
+    }
+}
+
 struct OpenGroupEntry {
     instance_id: u64,
     database: String,
     db: Arc<PgDatabase>,
     join: Option<std::thread::JoinHandle<()>>,
     reported_clear_op: Option<u64>,
-    /// Last dispatched `(term, target, observed_transfer_completed)` to guard against spam while
-    /// a targeted transfer is in flight (`R48 §4.6`).
-    transfer_attempted: Option<(u64, NodeId, u64)>,
+    /// Explicit bounded retry & backoff state for leader hand-over (`R48 §4.6`).
+    transfer: TransferTracker,
 }
 
 struct FailedGroupEntry {
@@ -1211,6 +1445,7 @@ impl GroupHost {
 
     /// Stops the `GroupHost` thread cleanly, clears control-group wake callbacks, and joins.
     pub(crate) fn stop_and_join(&mut self) {
+        self.databases.stop_db_ops();
         if let Some(control_replica) = &self.databases.control().home().replica {
             control_replica.clear_on_change();
         }
@@ -1231,6 +1466,7 @@ impl GroupHost {
             }
             HostThreadState::Stopped => {}
         }
+        self.databases.join_db_ops();
     }
 
     #[cfg(test)]
@@ -1370,8 +1606,8 @@ impl HostRunner {
             if self.wake.stopped.load(Ordering::Acquire) {
                 break;
             }
-            self.reconcile_once();
-            match self.wake.wait_next(seen) {
+            let next_wake = self.reconcile_once();
+            match self.wake.wait_next_until(seen, next_wake) {
                 Some(next) => seen = next,
                 None => break,
             }
@@ -1609,10 +1845,17 @@ impl HostRunner {
         }
     }
 
-    fn snapshot_have(&self) -> BTreeMap<GroupId, Held> {
+    fn snapshot_have(&mut self, want: &PgCatalog) -> (BTreeMap<GroupId, Held>, Option<Instant>) {
         let node_id = self.databases.node_id().0;
+        let now = Instant::now();
+        let deadline = self.deadline;
+        let mut desired_leads: BTreeMap<GroupId, NodeId> = BTreeMap::new();
+        for row in want.databases.values() {
+            desired_leads.insert(row.home, row.lead);
+        }
         let mut have = BTreeMap::new();
-        for (&group, entry) in &self.local {
+        let mut next_wake: Option<Instant> = None;
+        for (&group, entry) in &mut self.local {
             let held = match entry {
                 LocalGroup::Open(open) => {
                     let (leadership, committed) = match &open.db.home().replica {
@@ -1625,33 +1868,64 @@ impl HostRunner {
                                     .into_iter()
                                     .map(NodeId)
                                     .collect();
-                                let transfer_attempted =
-                                    open.transfer_attempted.and_then(|(t, target, gen_id)| {
-                                        if t == st.term && gen_id == completed {
-                                            Some((t, target))
-                                        } else {
-                                            None
-                                        }
+                                let target = desired_leads
+                                    .get(&group)
+                                    .copied()
+                                    .unwrap_or(NodeId(node_id));
+                                let (transfer, wake_at, newly_exhausted) = open.transfer.advance(
+                                    TransferAdvance {
+                                        node: NodeId(node_id),
+                                        term: st.term,
+                                        target,
+                                        completed,
+                                        has_pending_conf: replica.has_pending_conf(),
+                                        election_timeout: replica.election_timeout(),
+                                        deadline,
+                                        now,
+                                    },
+                                    &live_voters,
+                                );
+                                if let Some(at) = wake_at {
+                                    next_wake = Some(match next_wake {
+                                        Some(prev) => prev.min(at),
+                                        None => at,
                                     });
+                                }
+                                if newly_exhausted {
+                                    tracing::warn!(
+                                        target: TARGET,
+                                        event = "group.transfer_exhausted",
+                                        group = group.0,
+                                        term = st.term,
+                                        target = target.0,
+                                        "leader hand-over retry budget exhausted for (term, target); pausing retries to avoid starving writes"
+                                    );
+                                }
                                 (
                                     GroupLeadership::Leader {
                                         node: NodeId(node_id),
                                         term: st.term,
                                         live_voters,
-                                        transfer_attempted,
+                                        transfer,
                                     },
                                     st.applied >= 1,
                                 )
                             }
-                            Ok(st) => (GroupLeadership::Follower, st.applied >= 1),
-                            Err(_) => (GroupLeadership::Follower, false),
+                            Ok(st) => {
+                                open.transfer = TransferTracker::Idle;
+                                (GroupLeadership::Follower, st.applied >= 1)
+                            }
+                            Err(_) => {
+                                open.transfer = TransferTracker::Idle;
+                                (GroupLeadership::Follower, false)
+                            }
                         },
                         None => (
                             GroupLeadership::Leader {
                                 node: NodeId(node_id),
                                 term: 1,
                                 live_voters: vec![NodeId(node_id)],
-                                transfer_attempted: None,
+                                transfer: TransferGate::Ready,
                             },
                             true,
                         ),
@@ -1682,17 +1956,18 @@ impl HostRunner {
             };
             have.insert(group, held);
         }
-        have
+        (have, next_wake)
     }
 
-    fn reconcile_once(&mut self) {
+    fn reconcile_once(&mut self) -> Option<Instant> {
         // Bound iterative follow-up passes per wakeup by the catalog size so chained local
         // transitions (e.g. standalone Open -> Created -> Ready) settle in one wakeup without an
         // arbitrary loop constant.
         let max_passes = self.databases.catalog().databases.len().saturating_add(3);
+        let mut next_wake = None;
         for _ in 0..max_passes {
             if self.wake.stopped.load(Ordering::Acquire) {
-                return;
+                return None;
             }
             self.drain_fenced_events();
             let want = self.reload_control_catalog();
@@ -1704,7 +1979,8 @@ impl HostRunner {
             let want = self.databases.catalog();
             self.maybe_rebalance_leaders_on_leader(&want);
             let want = self.databases.catalog();
-            let have = self.snapshot_have();
+            let (have, wake_at) = self.snapshot_have(&want);
+            next_wake = wake_at;
             let actions = reconcile(&want, &have);
             if actions.is_empty() {
                 // Prune completed tracking entries for groups absent from `want`.
@@ -1717,7 +1993,7 @@ impl HostRunner {
                             LocalGroup::Cleared { .. } | LocalGroup::Dropped { .. }
                         )
                 });
-                return;
+                return next_wake;
             }
             let mut progressed = false;
             for action in actions {
@@ -1726,9 +2002,10 @@ impl HostRunner {
                 }
             }
             if !progressed {
-                return;
+                return next_wake;
             }
         }
+        next_wake
     }
 
     fn execute_action(&mut self, action: HostAction) -> bool {
@@ -1763,13 +2040,14 @@ impl HostRunner {
             .unwrap_or_else(Instant::now);
         match replica.try_transfer_leader(target.0, until) {
             Ok(true) => {
-                open.transfer_attempted = Some((st.term, target, completed));
+                let attempt = open.transfer.record_dispatched(st.term, target, completed);
                 tracing::info!(
                     target: TARGET,
                     event = "group.transfer_leader",
                     group = group.0,
                     term = st.term,
                     target = target.0,
+                    attempt,
                     "dispatched targeted leader hand-over for PostgreSQL database group"
                 );
                 true
@@ -1906,7 +2184,7 @@ impl HostRunner {
                 db: pg_db,
                 join,
                 reported_clear_op: None,
-                transfer_attempted: None,
+                transfer: TransferTracker::Idle,
             }),
         );
         tracing::info!(
@@ -2247,7 +2525,7 @@ mod tests {
             node: NodeId(1),
             term: 1,
             live_voters: vec![NodeId(1), NodeId(2), NodeId(3)],
-            transfer_attempted: None,
+            transfer: TransferGate::Ready,
         };
 
         have.insert(
@@ -2948,7 +3226,7 @@ mod tests {
                     node: NodeId(1),
                     term: 3,
                     live_voters: vec![NodeId(1), NodeId(3)],
-                    transfer_attempted: None,
+                    transfer: TransferGate::Ready,
                 },
                 committed: true,
                 reported_clear_op: None,
@@ -2966,7 +3244,7 @@ mod tests {
                     node: NodeId(1),
                     term: 3,
                     live_voters: vec![NodeId(1), NodeId(2), NodeId(3)],
-                    transfer_attempted: None,
+                    transfer: TransferGate::Ready,
                 },
                 committed: true,
                 reported_clear_op: None,
@@ -2990,7 +3268,10 @@ mod tests {
                     node: NodeId(1),
                     term: 3,
                     live_voters: vec![NodeId(1), NodeId(2), NodeId(3)],
-                    transfer_attempted: Some((3, NodeId(2))),
+                    transfer: TransferGate::Suppressed {
+                        term: 3,
+                        target: NodeId(2),
+                    },
                 },
                 committed: true,
                 reported_clear_op: None,
@@ -3008,7 +3289,10 @@ mod tests {
                     node: NodeId(1),
                     term: 4,
                     live_voters: vec![NodeId(1), NodeId(2), NodeId(3)],
-                    transfer_attempted: Some((3, NodeId(2))),
+                    transfer: TransferGate::Suppressed {
+                        term: 3,
+                        target: NodeId(2),
+                    },
                 },
                 committed: true,
                 reported_clear_op: None,
@@ -3035,7 +3319,10 @@ mod tests {
                     node: NodeId(1),
                     term: 3,
                     live_voters: vec![NodeId(1), NodeId(2), NodeId(3)],
-                    transfer_attempted: Some((3, NodeId(2))),
+                    transfer: TransferGate::Suppressed {
+                        term: 3,
+                        target: NodeId(2),
+                    },
                 },
                 committed: true,
                 reported_clear_op: None,
@@ -3059,7 +3346,7 @@ mod tests {
                     node: NodeId(3),
                     term: 5,
                     live_voters: vec![NodeId(1), NodeId(2), NodeId(3)],
-                    transfer_attempted: None,
+                    transfer: TransferGate::Ready,
                 },
                 committed: true,
                 reported_clear_op: None,
@@ -3082,7 +3369,7 @@ mod tests {
                     node: NodeId(1),
                     term: 1,
                     live_voters: vec![NodeId(1), NodeId(2), NodeId(3)],
-                    transfer_attempted: None,
+                    transfer: TransferGate::Ready,
                 },
                 committed: true,
                 reported_clear_op: None,
@@ -3104,7 +3391,7 @@ mod tests {
                     node: NodeId(2),
                     term: 2,
                     live_voters: vec![NodeId(1), NodeId(2), NodeId(3)],
-                    transfer_attempted: None,
+                    transfer: TransferGate::Ready,
                 },
                 committed: true,
                 reported_clear_op: None,
@@ -3221,5 +3508,251 @@ mod tests {
         );
 
         host.stop_and_join();
+    }
+
+    /// REV-MAIN-L155-L157 P1 #1 + P2 #5: leader-transfer retries use Raft-derived attempt budgets
+    /// and exponential backoff, pause completely once exhausted so writes are never starved, reset
+    /// on term/target/liveness transitions, and `Creating` converges via `Seen::Created` when
+    /// preferred `row.lead` is absent from Group 2+ `live_voters` or retries are exhausted.
+    #[test]
+    fn w48a_5b_transfer_retries_are_bounded_with_backoff_and_do_not_starve_writes() {
+        let election = Duration::from_millis(200);
+        let deadline = Duration::from_secs(5);
+        // Derived from (election=200ms, deadline/2=2500ms): n=4 -> (4 + 8 - 1)*200ms = 2200ms <= 2500ms;
+        // n=5 -> 4000ms > 2500ms.
+        let budget = transfer_retry_budget(election, deadline);
+        assert_eq!(budget, 4);
+        assert_eq!(
+            transfer_retry_budget(election, Duration::from_millis(300)),
+            1
+        );
+        assert_eq!(
+            transfer_backoff(election, deadline, 1),
+            Duration::from_millis(200)
+        );
+        assert_eq!(
+            transfer_backoff(election, deadline, 2),
+            Duration::from_millis(400)
+        );
+        assert_eq!(
+            transfer_backoff(election, deadline, 3),
+            Duration::from_millis(800)
+        );
+
+        let mut tracker = TransferTracker::Idle;
+        let voters = [NodeId(1), NodeId(2), NodeId(3)];
+        let t0 = Instant::now();
+
+        // While `has_pending_conf` is true, no transfer is dispatched and no budget is consumed.
+        let (gate, wake, exhausted) = tracker.advance(
+            TransferAdvance {
+                node: NodeId(1),
+                term: 3,
+                target: NodeId(2),
+                completed: 0,
+                has_pending_conf: true,
+                election_timeout: election,
+                deadline,
+                now: t0,
+            },
+            &voters,
+        );
+        assert_eq!(
+            gate,
+            TransferGate::Suppressed {
+                term: 3,
+                target: NodeId(2),
+            }
+        );
+        assert!(wake.is_none());
+        assert!(!exhausted);
+        assert_eq!(tracker, TransferTracker::Idle);
+
+        // Drive all `budget` failed attempts with strict backoff spacing until Exhausted.
+        let mut now = t0;
+        let mut completed = 0u64;
+        for expected_attempt in 1..=budget {
+            let (gate, wake, exhausted) = tracker.advance(
+                TransferAdvance {
+                    node: NodeId(1),
+                    term: 3,
+                    target: NodeId(2),
+                    completed,
+                    has_pending_conf: false,
+                    election_timeout: election,
+                    deadline,
+                    now,
+                },
+                &voters,
+            );
+            assert_eq!(gate, TransferGate::Ready, "attempt {expected_attempt}");
+            assert!(wake.is_none());
+            assert!(!exhausted);
+            assert_eq!(
+                tracker.record_dispatched(3, NodeId(2), completed),
+                expected_attempt
+            );
+
+            // While in-flight (`completed` unchanged), suppressed with zero polling timer.
+            let (gate, wake, _) = tracker.advance(
+                TransferAdvance {
+                    node: NodeId(1),
+                    term: 3,
+                    target: NodeId(2),
+                    completed,
+                    has_pending_conf: false,
+                    election_timeout: election,
+                    deadline,
+                    now,
+                },
+                &voters,
+            );
+            assert_eq!(
+                gate,
+                TransferGate::Suppressed {
+                    term: 3,
+                    target: NodeId(2),
+                }
+            );
+            assert!(wake.is_none());
+
+            // Simulate Raft transfer timeout settlement (`completed` advances).
+            completed += 1;
+            let (gate, wake, exhausted) = tracker.advance(
+                TransferAdvance {
+                    node: NodeId(1),
+                    term: 3,
+                    target: NodeId(2),
+                    completed,
+                    has_pending_conf: false,
+                    election_timeout: election,
+                    deadline,
+                    now,
+                },
+                &voters,
+            );
+            if expected_attempt < budget {
+                assert_eq!(
+                    gate,
+                    TransferGate::Suppressed {
+                        term: 3,
+                        target: NodeId(2),
+                    }
+                );
+                let expected_wake = now + transfer_backoff(election, deadline, expected_attempt);
+                assert_eq!(wake, Some(expected_wake));
+                assert!(!exhausted);
+                now = expected_wake;
+            } else {
+                assert_eq!(
+                    gate,
+                    TransferGate::Exhausted {
+                        term: 3,
+                        target: NodeId(2),
+                    }
+                );
+                assert!(wake.is_none());
+                assert!(exhausted);
+            }
+        }
+
+        // Once Exhausted in (term=3, target=2), `Ready` emits zero TransferLeader (no write starvation),
+        // while `Creating` falls back to `Seen::Created`!
+        let mut cat = PgCatalog::initial(NodeId(1));
+        let mut db_row = (*row(16384, "app", DatabaseState::Ready, 2)).clone();
+        db_row.lead = NodeId(2);
+        cat.databases
+            .insert("app".to_owned(), Arc::new(db_row.clone()));
+        let mut have = BTreeMap::new();
+        have.insert(
+            GroupId(2),
+            Held::Open {
+                database: "app".to_owned(),
+                sessions: 0,
+                leadership: GroupLeadership::Leader {
+                    node: NodeId(1),
+                    term: 3,
+                    live_voters: voters.to_vec(),
+                    transfer: TransferGate::Exhausted {
+                        term: 3,
+                        target: NodeId(2),
+                    },
+                },
+                committed: true,
+                reported_clear_op: None,
+            },
+        );
+        assert_eq!(reconcile(&cat, &have), Vec::new());
+
+        let mut creating_row = db_row;
+        creating_row.state = DatabaseState::Creating { op: 9 };
+        cat.databases
+            .insert("app".to_owned(), Arc::new(creating_row));
+        assert_eq!(
+            reconcile(&cat, &have),
+            vec![HostAction::Report(Seen::Created {
+                database: "app".to_owned(),
+                group: GroupId(2),
+                op: 9,
+            })],
+            "exhausted Creating transfer must fall back to Seen::Created"
+        );
+
+        // P2 #5: Creating with preferred `row.lead` absent from Group 2+ `live_voters` emits
+        // `Seen::Created` immediately so healthy 2/3 quorum never deadlocks.
+        have.insert(
+            GroupId(2),
+            Held::Open {
+                database: "app".to_owned(),
+                sessions: 0,
+                leadership: GroupLeadership::Leader {
+                    node: NodeId(1),
+                    term: 1,
+                    live_voters: vec![NodeId(1), NodeId(3)],
+                    transfer: TransferGate::Ready,
+                },
+                committed: true,
+                reported_clear_op: None,
+            },
+        );
+        assert_eq!(
+            reconcile(&cat, &have),
+            vec![HostAction::Report(Seen::Created {
+                database: "app".to_owned(),
+                group: GroupId(2),
+                op: 9,
+            })],
+            "Creating with absent preferred lead in Group 2+ must emit Seen::Created"
+        );
+
+        // Target leaving `live_voters` resets Exhausted -> Idle so a subsequent rejoin retries cleanly.
+        let (gate_absent, _, _) = tracker.advance(
+            TransferAdvance {
+                node: NodeId(1),
+                term: 3,
+                target: NodeId(2),
+                completed,
+                has_pending_conf: false,
+                election_timeout: election,
+                deadline,
+                now,
+            },
+            &[NodeId(1), NodeId(3)],
+        );
+        assert_eq!(gate_absent, TransferGate::Ready);
+        let (gate_rejoined, _, _) = tracker.advance(
+            TransferAdvance {
+                node: NodeId(1),
+                term: 3,
+                target: NodeId(2),
+                completed,
+                has_pending_conf: false,
+                election_timeout: election,
+                deadline,
+                now,
+            },
+            &voters,
+        );
+        assert_eq!(gate_rejoined, TransferGate::Ready);
     }
 }

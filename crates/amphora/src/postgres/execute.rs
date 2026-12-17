@@ -812,7 +812,7 @@ fn parse_createdb_options(
                     ));
                 }
             },
-            "icu_locale" | "icu_rules" => match arg_node {
+            "icu_locale" | "icu_rules" | "builtin_locale" => match arg_node {
                 None => {}
                 Some(Node::String(_)) => {
                     return Err(PgError::error(
@@ -824,6 +824,27 @@ fn parse_createdb_options(
                     return Err(PgError::error(
                         SqlState::INVALID_PARAMETER_VALUE,
                         format!("{key} requires a string value or DEFAULT"),
+                    ));
+                }
+            },
+            "oid" => match arg_node {
+                None => {}
+                Some(Node::Integer(n)) if *n > 0 => {
+                    return Err(PgError::error(
+                        SqlState::FEATURE_NOT_SUPPORTED,
+                        "explicit database OID is not supported; omit OID or use DEFAULT",
+                    ));
+                }
+                Some(Node::Float(s)) if s.parse::<u32>().is_ok_and(|v| v > 0) => {
+                    return Err(PgError::error(
+                        SqlState::FEATURE_NOT_SUPPORTED,
+                        "explicit database OID is not supported; omit OID or use DEFAULT",
+                    ));
+                }
+                Some(_) => {
+                    return Err(PgError::error(
+                        SqlState::INVALID_PARAMETER_VALUE,
+                        "OID requires a positive integer or DEFAULT",
                     ));
                 }
             },
@@ -3289,6 +3310,7 @@ pub(super) struct Undone {
     pub(super) command: Command,
     pub(super) source: ChangeSource,
     pub(super) home: Option<PreparedId>,
+    pub(super) catalog_epoch: Option<u64>,
 }
 
 /// Why a statement didn't complete: a refusal, a row another session's open transaction changed,
@@ -3454,7 +3476,7 @@ impl Executor {
     fn is_database_evicted(&self) -> bool {
         self.database_target
             .as_ref()
-            .is_some_and(|target| target.database().is_evicted())
+            .is_some_and(DatabaseTarget::is_evicted)
     }
 
     /// Live [`PgCatalog`] snapshot for `pg_catalog.pg_database` queries.
@@ -5156,7 +5178,7 @@ impl Executor {
                         self.run_txn_control(TxnOp::Begin).map_err(engine)?;
                     }
                 }
-                let running = self.begin_change(command, lowered, None)?;
+                let running = self.begin_change(command, lowered, None, None)?;
                 self.change(running, out)?;
             }
         }
@@ -5377,8 +5399,9 @@ impl Executor {
         command: Command,
         lowered: LoweredStmt,
         home: Option<PreparedId>,
+        catalog_epoch: Option<u64>,
     ) -> Result<Box<Running>, PgError> {
-        self.begin_change_source(command, ChangeSource::Lowered(lowered), home)
+        self.begin_change_source(command, ChangeSource::Lowered(lowered), home, catalog_epoch)
     }
 
     /// A pre-bound `WireTemplate` DML statement, ready to run through [`Self::change`].
@@ -5388,11 +5411,13 @@ impl Executor {
         source: StmtSource,
         values: Vec<Value>,
         home: PreparedId,
+        catalog_epoch: Option<u64>,
     ) -> Result<Box<Running>, PgError> {
         self.begin_change_source(
             command,
             ChangeSource::Template { source, values },
             Some(home),
+            catalog_epoch,
         )
     }
 
@@ -5421,7 +5446,12 @@ impl Executor {
         plan: Arc<FusedInsertPlan>,
         values: Vec<Value>,
     ) -> Result<Box<Running>, PgError> {
-        self.begin_change_source(Command::Insert, ChangeSource::Fused { plan, values }, None)
+        self.begin_change_source(
+            Command::Insert,
+            ChangeSource::Fused { plan, values },
+            None,
+            None,
+        )
     }
 
     fn begin_change_source(
@@ -5429,6 +5459,7 @@ impl Executor {
         command: Command,
         source: ChangeSource,
         home: Option<PreparedId>,
+        catalog_epoch: Option<u64>,
     ) -> Result<Box<Running>, PgError> {
         let conn = self.conn()?;
         let in_block = self.in_active_txn();
@@ -5437,14 +5468,14 @@ impl Executor {
         }
         let prepared = match (&source, home) {
             (ChangeSource::Lowered(lowered), Some(home)) => self
-                .compiled(home, lowered)
+                .compiled(home, lowered, catalog_epoch)
                 .map(|(statement, keep)| (statement, Some(keep))),
             (ChangeSource::Lowered(lowered), None) => self
                 .prepared(lowered)
                 .map(|statement| (Box::new(statement), None))
                 .map_err(engine),
             (ChangeSource::Template { source, values }, Some(home)) => self
-                .compiled_template_values(home, source, values)
+                .compiled_template_values(home, source, values, catalog_epoch)
                 .map(|(statement, keep)| (statement, Some(keep))),
             (ChangeSource::Template { source, values }, None) => self
                 .prepared_values(source, values)
@@ -5572,9 +5603,10 @@ impl Executor {
                         command,
                         source,
                         home,
+                        catalog_epoch,
                     } = undone;
                     conn.renew_snapshot().map_err(engine)?;
-                    running = self.begin_change_source(command, source, home)?;
+                    running = self.begin_change_source(command, source, home, catalog_epoch)?;
                 }
                 error => return Err(engine(error).into()),
             }
@@ -5595,10 +5627,18 @@ impl Executor {
         if in_block {
             self.conn()?.close_statement(true).map_err(engine)?;
         }
+        let (home, catalog_epoch) = match keep {
+            Some(keep) => {
+                let epoch = keep.catalog_epoch();
+                (Some(keep.into_home()), epoch)
+            }
+            None => (None, None),
+        };
         Ok(Undone {
             command,
             source,
-            home: keep.map(Keep::into_home),
+            home,
+            catalog_epoch,
         })
     }
 
@@ -9462,6 +9502,16 @@ impl Statements for Executor {
         unit: Paired<'_>,
         out: &mut Vec<u8>,
     ) -> Result<Option<Flow>, PgError> {
+        if self.is_database_evicted() {
+            wire::error_response(
+                out,
+                &PgError::fatal(
+                    ADMIN_SHUTDOWN,
+                    "terminating connection due to administrator command",
+                ),
+            )?;
+            return Ok(Some(Flow::Fatal));
+        }
         if self.conn.is_none() || self.fused.is_some() || self.block == Block::Failed {
             return Ok(None);
         }
@@ -13018,5 +13068,50 @@ ORDER BY 1";
         );
         assert_eq!(parse_wire_rows(&ro_out).unwrap_err(), "25006");
         exec.read_only = false;
+    }
+
+    #[test]
+    fn w48a_5b_createdb_builtin_locale_and_oid_return_0a000() {
+        let catalog = PgCatalog::initial(crate::reshard::NodeId(1));
+        for (sql, want_state) in [
+            (
+                "CREATE DATABASE d1 WITH BUILTIN_LOCALE = 'C.UTF-8'",
+                "0A000",
+            ),
+            ("CREATE DATABASE d2 WITH OID = 20000", "0A000"),
+            ("CREATE DATABASE d3 WITH OID = 3000000000", "0A000"),
+            ("CREATE DATABASE d4 WITH OID = 0", "22023"),
+            ("CREATE DATABASE d5 WITH OID = -1", "22023"),
+            ("CREATE DATABASE d6 WITH OID = 'abc'", "22023"),
+            ("CREATE DATABASE d7 WITH BUILTIN_LOCALE = 42", "22023"),
+            ("CREATE DATABASE d8 WITH TOTALLY_UNKNOWN = 'x'", "42601"),
+        ] {
+            let (tree, stmts) = amphora_pg_parser::gram::parse(sql.as_bytes()).unwrap();
+            let Node::RawStmt { stmt: Some(s), .. } = tree.get(stmts[0]).unwrap() else {
+                panic!("expected RawStmt for {sql}");
+            };
+            let Node::CreatedbStmt { options, .. } = tree.get(*s).unwrap() else {
+                panic!("expected CreatedbStmt for {sql}");
+            };
+            let err = parse_createdb_options(&tree, options, "postgres", &catalog).expect_err(sql);
+            assert_eq!(err.code.code(), want_state, "{sql}");
+        }
+        for ok_sql in [
+            "CREATE DATABASE d_ok1 WITH BUILTIN_LOCALE = DEFAULT",
+            "CREATE DATABASE d_ok2 WITH OID = DEFAULT",
+        ] {
+            let (tree, stmts) = amphora_pg_parser::gram::parse(ok_sql.as_bytes()).unwrap();
+            let Node::RawStmt { stmt: Some(s), .. } = tree.get(stmts[0]).unwrap() else {
+                panic!("expected RawStmt for {ok_sql}");
+            };
+            let Node::CreatedbStmt { options, .. } = tree.get(*s).unwrap() else {
+                panic!("expected CreatedbStmt for {ok_sql}");
+            };
+            assert_eq!(
+                parse_createdb_options(&tree, options, "postgres", &catalog).unwrap(),
+                "postgres",
+                "{ok_sql}"
+            );
+        }
     }
 }

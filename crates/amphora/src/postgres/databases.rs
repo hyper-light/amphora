@@ -16,7 +16,10 @@ use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use crate::database::replicated::{SharedPgLog, SharedPgLogStats};
-use crate::postgres::catalog::{CANNOT_CONNECT_NOW, DatabaseRow, DatabaseState, PgCatalog};
+use crate::postgres::catalog::{
+    ADMIN_SHUTDOWN, CANNOT_CONNECT_NOW, CONFIGURATION_LIMIT_EXCEEDED, DatabaseRow, DatabaseState,
+    PgCatalog,
+};
 use crate::postgres::host::{DatabaseOpDone, run_create_database, run_drop_database};
 use crate::postgres::runtime::{PgRuntime, ReplicatedPgOpen};
 use crate::postgres::wire::{PgError, SqlState};
@@ -29,16 +32,22 @@ struct EvictWaiters {
     wakers: BTreeMap<u64, Waker>,
 }
 
-/// Event-driven future resolving as soon as its target [`PgDatabase`] is evicted (`DROP DATABASE
-/// ... WITH (FORCE)` or isolated group failure) so idle sessions close immediately without polling.
+/// Event-driven future resolving as soon as its target [`PgDatabase`] is evicted or its bound
+/// session generation is terminated (`DROP DATABASE ... WITH (FORCE)` or isolated group failure)
+/// so idle or parked sessions close immediately without polling.
 pub(crate) struct EvictionFuture {
     db: Weak<PgDatabase>,
+    bound_gen: u64,
     slot: Option<u64>,
 }
 
 impl EvictionFuture {
-    pub(crate) fn new(db: Weak<PgDatabase>) -> Self {
-        Self { db, slot: None }
+    pub(crate) fn new(db: Weak<PgDatabase>, bound_gen: u64) -> Self {
+        Self {
+            db,
+            bound_gen,
+            slot: None,
+        }
     }
 }
 
@@ -49,14 +58,14 @@ impl Future for EvictionFuture {
         let Some(db) = self.db.upgrade() else {
             return Poll::Ready(());
         };
-        if db.is_evicted() {
+        if db.is_evicted_for_gen(self.bound_gen) {
             return Poll::Ready(());
         }
         let mut guard = db
             .evict_waiters
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if db.is_evicted() {
+        if db.is_evicted_for_gen(self.bound_gen) {
             return Poll::Ready(());
         }
         let id = match self.slot {
@@ -96,6 +105,11 @@ pub struct PgDatabase {
     /// Set when `DROP DATABASE ... WITH (FORCE)` or isolated group failure retires this runtime so
     /// already-bound sessions immediately terminate cleanly (`57P01` / `57P03`).
     evicted: AtomicBool,
+    /// Monotonic session-termination epoch (`TerminateOtherDBBackends`, PG 19 `dbcommands.c`):
+    /// incremented immediately when `DROP DATABASE ... WITH (FORCE)` starts so already-bound
+    /// sessions terminate with `57P01` before catalog fsync without permanently poisoning the DB
+    /// if the subsequent Raft commit is aborted.
+    terminate_gen: AtomicU64,
     /// Event-driven wakers for idle client sessions waiting on this database (`0` heap bytes when
     /// empty, never populated for the built-in `postgres` control database).
     evict_waiters: Mutex<EvictWaiters>,
@@ -110,14 +124,12 @@ impl PgDatabase {
             home,
             sessions: AtomicUsize::new(0),
             evicted: AtomicBool::new(false),
+            terminate_gen: AtomicU64::new(0),
             evict_waiters: Mutex::new(EvictWaiters::default()),
         })
     }
 
-    /// Marks this database handle evicted and wakes every parked session immediately so
-    /// `DROP DATABASE ... WITH (FORCE)` releases threads, storage, and descriptors promptly.
-    pub fn evict(&self) {
-        self.evicted.store(true, Ordering::Release);
+    fn wake_evict_waiters(&self) {
         let wakers = {
             let mut guard = self
                 .evict_waiters
@@ -130,10 +142,32 @@ impl PgDatabase {
         }
     }
 
+    /// Marks this database handle permanently evicted and wakes every parked session immediately
+    /// so `DROP DATABASE ... WITH (FORCE)` releases threads, storage, and descriptors promptly.
+    pub fn evict(&self) {
+        self.evicted.store(true, Ordering::Release);
+        self.wake_evict_waiters();
+    }
+
+    /// Terminates all currently bound sessions with `57P01` (`TerminateOtherDBBackends`) without
+    /// marking the database permanently unavailable for future logins if the drop later aborts.
+    pub fn terminate_sessions(&self) {
+        self.terminate_gen.fetch_add(1, Ordering::AcqRel);
+        self.wake_evict_waiters();
+    }
+
     /// Returns `true` once this database was force-dropped or evicted due to an isolated failure.
     #[must_use]
     pub fn is_evicted(&self) -> bool {
         self.evicted.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` if this database is permanently evicted OR `terminate_sessions` fired after
+    /// `bound_gen`.
+    #[must_use]
+    pub fn is_evicted_for_gen(&self, bound_gen: u64) -> bool {
+        self.evicted.load(Ordering::Acquire)
+            || self.terminate_gen.load(Ordering::Acquire) != bound_gen
     }
 
     /// The catalog row describing this database.
@@ -157,6 +191,7 @@ impl PgDatabase {
     /// Binds one client session to this database, returning an RAII [`DatabaseTarget`] guard.
     #[must_use]
     pub fn bind(self: &Arc<Self>) -> DatabaseTarget {
+        let bound_gen = self.terminate_gen.load(Ordering::Acquire);
         let _ = self
             .sessions
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
@@ -164,6 +199,7 @@ impl PgDatabase {
             });
         DatabaseTarget {
             db: Arc::clone(self),
+            bound_gen,
         }
     }
 }
@@ -174,6 +210,7 @@ impl PgDatabase {
 /// unwinds never leak live session counts.
 pub struct DatabaseTarget {
     db: Arc<PgDatabase>,
+    bound_gen: u64,
 }
 
 impl DatabaseTarget {
@@ -181,6 +218,18 @@ impl DatabaseTarget {
     #[must_use]
     pub fn database(&self) -> &Arc<PgDatabase> {
         &self.db
+    }
+
+    /// Termination epoch captured when this session bound (`TerminateOtherDBBackends`).
+    #[must_use]
+    pub fn bound_gen(&self) -> u64 {
+        self.bound_gen
+    }
+
+    /// Returns `true` once this session's database was evicted or its sessions were force-terminated.
+    #[must_use]
+    pub fn is_evicted(&self) -> bool {
+        self.db.is_evicted_for_gen(self.bound_gen)
     }
 
     /// Canonical database name returned by `current_database()`.
@@ -218,29 +267,114 @@ struct DatabaseOpSlot {
     waker: Option<Waker>,
 }
 
-/// Non-blocking async waiter for an off-shard `CREATE DATABASE` or `DROP DATABASE` operation
-/// (`event-driven`: wakes the session's `Waker` on completion without blocking any `hyper-rt` shard).
-pub(crate) struct DatabaseOpWaiter {
-    slot: Arc<Mutex<DatabaseOpSlot>>,
+struct DatabaseOpPoolState {
+    workers: BTreeMap<u64, std::thread::JoinHandle<()>>,
+    finished: Vec<u64>,
+    next_id: u64,
+    stopped: bool,
 }
 
-impl DatabaseOpWaiter {
+struct WorkerDoneGuard {
+    id: u64,
+    state: Arc<Mutex<DatabaseOpPoolState>>,
+}
+
+impl Drop for WorkerDoneGuard {
+    fn drop(&mut self) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.finished.push(self.id);
+    }
+}
+
+/// Bounded, lazily spawned, cleanly joined worker tracker for off-shard `CREATE DATABASE` /
+/// `DROP DATABASE` operations (`CLAUDE.md §2`, `fail-safely`, `no-picked-constants`).
+///
+/// Spawns zero idle threads at startup, caps concurrent operations at `max_workers` (derived from
+/// `SharedPgLog::max_groups` / `single_block_group_capacity(PAGE_SIZE)`), refuses excess
+/// concurrency with typed `53400` (`configuration_limit_exceeded`), reaps finished handles on
+/// subsequent spawns, and joins all remaining workers cleanly on shutdown or drop.
+struct DatabaseOpPool {
+    max_workers: usize,
+    stopped: AtomicBool,
+    state: Arc<Mutex<DatabaseOpPoolState>>,
+}
+
+impl DatabaseOpPool {
+    fn new(max_workers: usize) -> Self {
+        Self {
+            max_workers: max_workers.max(1),
+            stopped: AtomicBool::new(false),
+            state: Arc::new(Mutex::new(DatabaseOpPoolState {
+                workers: BTreeMap::new(),
+                finished: Vec::new(),
+                next_id: 0,
+                stopped: false,
+            })),
+        }
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    fn reap_finished(&self) {
+        let handles: Vec<std::thread::JoinHandle<()>> = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let done_ids = std::mem::take(&mut guard.finished);
+            let mut handles = Vec::with_capacity(done_ids.len());
+            for id in done_ids {
+                if let Some(handle) = guard.workers.remove(&id) {
+                    handles.push(handle);
+                }
+            }
+            handles
+        };
+        for handle in handles {
+            let _ = handle.join();
+        }
+    }
+
     fn spawn(
+        &self,
         work: impl FnOnce() -> Result<DatabaseOpDone, PgError> + Send + 'static,
-    ) -> Result<Self, PgError> {
+    ) -> Result<DatabaseOpWaiter, PgError> {
+        self.reap_finished();
         let slot = Arc::new(Mutex::new(DatabaseOpSlot {
             result: None,
             waker: None,
         }));
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.stopped || self.stopped.load(Ordering::Acquire) {
+            return Err(PgError::error(
+                ADMIN_SHUTDOWN,
+                "database host is shutting down",
+            ));
+        }
+        if guard.workers.len() >= self.max_workers {
+            return Err(PgError::error(
+                CONFIGURATION_LIMIT_EXCEEDED,
+                format!(
+                    "too many concurrent database catalog operations in progress (limit {})",
+                    self.max_workers
+                ),
+            ));
+        }
+        guard.next_id = guard.next_id.wrapping_add(1);
+        let id = guard.next_id;
         let worker_slot = Arc::clone(&slot);
-        std::thread::Builder::new()
+        let pool_state = Arc::clone(&self.state);
+        let handle = std::thread::Builder::new()
             .name("amphora.pg-db-op".into())
             .spawn(move || {
+                let _done = WorkerDoneGuard {
+                    id,
+                    state: pool_state,
+                };
                 let res = work();
                 let waker = {
-                    let mut guard = worker_slot.lock().unwrap_or_else(PoisonError::into_inner);
-                    guard.result = Some(res);
-                    guard.waker.take()
+                    let mut slot_guard = worker_slot.lock().unwrap_or_else(PoisonError::into_inner);
+                    slot_guard.result = Some(res);
+                    slot_guard.waker.take()
                 };
                 if let Some(waker) = waker {
                     waker.wake();
@@ -252,9 +386,36 @@ impl DatabaseOpWaiter {
                     format!("spawning database operation worker: {err}"),
                 )
             })?;
-        Ok(Self { slot })
+        guard.workers.insert(id, handle);
+        Ok(DatabaseOpWaiter { slot })
     }
 
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.stopped = true;
+    }
+
+    fn join_all(&self) {
+        self.stop();
+        let handles: Vec<std::thread::JoinHandle<()>> = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.finished.clear();
+            std::mem::take(&mut guard.workers).into_values().collect()
+        };
+        for handle in handles {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Non-blocking async waiter for an off-shard `CREATE DATABASE` or `DROP DATABASE` operation
+/// (`event-driven`: wakes the session's `Waker` on completion without blocking any `hyper-rt` shard).
+pub(crate) struct DatabaseOpWaiter {
+    slot: Arc<Mutex<DatabaseOpSlot>>,
+}
+
+impl DatabaseOpWaiter {
     pub(crate) fn poll(&self, cx: &mut Context<'_>) -> Poll<Result<DatabaseOpDone, PgError>> {
         let mut guard = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(res) = guard.result.take() {
@@ -291,9 +452,18 @@ pub struct PgDatabases {
     /// Latest local open failure reason per non-control group so failed `CREATE DATABASE`
     /// surfaces the concrete cause and rolls back without leaking a zombie `Creating` row.
     open_failures: Mutex<BTreeMap<GroupId, String>>,
+    /// Bounded, cleanly joined worker pool for concurrent `CREATE DATABASE` / `DROP DATABASE`
+    /// operations (derived from `max_groups`, never spawning unbounded detached OS threads).
+    db_ops: DatabaseOpPool,
     /// Shared multi-group `postgres-raft.log` in replicated mode (`None` in standalone mode).
     /// Declared last so `control` and `open` release their group handles before the log closes.
     shared_log: Option<SharedPgLog>,
+}
+
+impl Drop for PgDatabases {
+    fn drop(&mut self) {
+        self.shutdown_db_ops();
+    }
 }
 
 impl PgDatabases {
@@ -343,6 +513,16 @@ impl PgDatabases {
         let control = PgDatabase::new(Arc::clone(&control_row), runtime);
         let mut open = BTreeMap::new();
         open.insert(control_row.home, Arc::clone(&control));
+        let max_db_ops = shared_log
+            .as_ref()
+            .map(SharedPgLog::max_groups)
+            .unwrap_or_else(|| {
+                crate::database::replicated::single_block_group_capacity(
+                    amphora_engine::storage::versioned::page::PAGE_SIZE,
+                )
+                .unwrap_or(1)
+            })
+            .max(1);
         Arc::new(Self {
             control,
             catalog: RwLock::new(catalog),
@@ -355,6 +535,7 @@ impl PgDatabases {
             host_wake: RwLock::new(None),
             isolated_failures_drained: AtomicU64::new(0),
             open_failures: Mutex::new(BTreeMap::new()),
+            db_ops: DatabaseOpPool::new(max_db_ops),
             shared_log,
         })
     }
@@ -463,6 +644,12 @@ impl PgDatabases {
         let (lock, cv) = &self.catalog_changed;
         let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
+            if self.db_ops.is_stopped() {
+                return Err(PgError::error(
+                    ADMIN_SHUTDOWN,
+                    "database host is shutting down",
+                ));
+            }
             let snap = self.catalog();
             if let Some(done) = check(&snap) {
                 return done;
@@ -500,7 +687,7 @@ impl PgDatabases {
             let mut guard = self.catalog.write().unwrap_or_else(PoisonError::into_inner);
             if catalog.epoch > guard.epoch || (catalog.epoch == guard.epoch && *catalog != **guard)
             {
-                *guard = catalog;
+                *guard = Arc::clone(&catalog);
                 true
             } else {
                 false
@@ -509,6 +696,27 @@ impl PgDatabases {
         if updated {
             // Establish Dekker store-load ordering against `bind_login`'s increment-then-recheck.
             std::sync::atomic::fence(Ordering::SeqCst);
+            // Evict bound sessions immediately once a database enters `Dropping { force: true }`
+            // so pipelined queries terminate on the very next turn before GroupHost closes files.
+            let to_evict: Vec<Arc<PgDatabase>> = {
+                let open = self.open.read().unwrap_or_else(PoisonError::into_inner);
+                catalog
+                    .databases
+                    .values()
+                    .filter_map(|row| {
+                        if matches!(row.state, DatabaseState::Dropping { force: true, .. })
+                            && row.home != self.control.row.home
+                        {
+                            open.get(&row.home).cloned()
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            };
+            for db in to_evict {
+                db.evict();
+            }
             self.notify_catalog_waiters();
         }
     }
@@ -648,6 +856,23 @@ impl PgDatabases {
             .collect()
     }
 
+    /// Marks catalog operation workers stopping and wakes any parked `wait_catalog_until` waits.
+    pub(crate) fn stop_db_ops(&self) {
+        self.db_ops.stop();
+        self.notify_catalog_waiters();
+    }
+
+    /// Joins every tracked `CREATE DATABASE` / `DROP DATABASE` worker thread cleanly.
+    pub(crate) fn join_db_ops(&self) {
+        self.db_ops.join_all();
+    }
+
+    /// Stops and joins every tracked catalog operation worker thread cleanly on teardown.
+    pub(crate) fn shutdown_db_ops(&self) {
+        self.stop_db_ops();
+        self.join_db_ops();
+    }
+
     /// Spawns a non-blocking `CREATE DATABASE` operation running off the `hyper-rt` shard.
     pub(crate) fn start_create_database(
         self: &Arc<Self>,
@@ -664,7 +889,26 @@ impl PgDatabases {
         let until = Instant::now()
             .checked_add(self.deadline)
             .unwrap_or_else(Instant::now);
-        DatabaseOpWaiter::spawn(move || run_create_database(&dbs, &name, &owner, until))
+        self.db_ops
+            .spawn(move || run_create_database(&dbs, &name, &owner, until))
+    }
+
+    /// Immediately terminates active sessions on non-control database `name` (`57P01`,
+    /// PostgreSQL 19 `TerminateOtherDBBackends`) when `DROP DATABASE ... WITH (FORCE)` begins.
+    pub(crate) fn terminate_sessions_for(&self, name: &str, session_db: &str) {
+        if name == self.control.row.name || name == session_db {
+            return;
+        }
+        let catalog = self.catalog();
+        let Some(row) = catalog.databases.get(name) else {
+            return;
+        };
+        if row.home == self.control.row.home {
+            return;
+        }
+        if let Some(db) = self.open_database(row.home) {
+            db.terminate_sessions();
+        }
     }
 
     /// Spawns a non-blocking `DROP DATABASE` operation running off the `hyper-rt` shard.
@@ -681,13 +925,15 @@ impl PgDatabases {
                 "DROP DATABASE requires a running database host",
             ));
         }
+        if force {
+            self.terminate_sessions_for(&name, &session_db);
+        }
         let dbs = Arc::clone(self);
         let until = Instant::now()
             .checked_add(self.deadline)
             .unwrap_or_else(Instant::now);
-        DatabaseOpWaiter::spawn(move || {
-            run_drop_database(&dbs, &name, &session_db, missing_ok, force, until)
-        })
+        self.db_ops
+            .spawn(move || run_drop_database(&dbs, &name, &session_db, missing_ok, force, until))
     }
 
     /// Block-derived multi-group capacity of the shared `postgres-raft.log` in replicated mode
@@ -931,7 +1177,7 @@ mod tests {
         }
         let waker = Waker::from(Arc::new(FlagWake(Arc::clone(&woken))));
         let mut cx = Context::from_waker(&waker);
-        let mut ev_fut = EvictionFuture::new(Arc::downgrade(&app_db));
+        let mut ev_fut = EvictionFuture::new(Arc::downgrade(&app_db), 0);
         assert_eq!(Pin::new(&mut ev_fut).poll(&mut cx), Poll::Pending);
         assert!(!woken.load(Ordering::Acquire));
 
@@ -941,5 +1187,78 @@ mod tests {
             "PgDatabase::evict must wake parked session immediately"
         );
         assert_eq!(Pin::new(&mut ev_fut).poll(&mut cx), Poll::Ready(()));
+    }
+
+    #[test]
+    fn w48a_5b_database_op_pool_bounds_concurrency_with_53400_and_joins_on_shutdown() {
+        let pool = DatabaseOpPool::new(2);
+        let entered = Arc::new(std::sync::Barrier::new(3));
+        let release = Arc::new(std::sync::Barrier::new(3));
+
+        let mut waiters = Vec::new();
+        for _ in 0..2 {
+            let e = Arc::clone(&entered);
+            let r = Arc::clone(&release);
+            waiters.push(
+                pool.spawn(move || {
+                    e.wait();
+                    r.wait();
+                    Ok(DatabaseOpDone::Created)
+                })
+                .unwrap(),
+            );
+        }
+        // Both workers are now active; a 3rd concurrent op must be refused with typed 53400.
+        entered.wait();
+        let err = pool
+            .spawn(|| Ok(DatabaseOpDone::Created))
+            .err()
+            .expect("3rd concurrent op past limit=2 must be refused");
+        assert_eq!(err.code, CONFIGURATION_LIMIT_EXCEEDED);
+
+        // Release the 2 active ops, wait for both to complete, and verify a 3rd op now succeeds
+        // after finished workers are reaped.
+        release.wait();
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        for waiter in &waiters {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Poll::Ready(res) = waiter.poll(&mut cx) {
+                    assert_eq!(res.unwrap(), DatabaseOpDone::Created);
+                    break;
+                }
+                assert!(Instant::now() < deadline, "worker did not finish");
+                std::thread::yield_now();
+            }
+        }
+        // Wait for `WorkerDoneGuard` to register finished IDs before spawning again.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match pool.spawn(|| Ok(DatabaseOpDone::Created)) {
+                Ok(w) => {
+                    loop {
+                        if let Poll::Ready(res) = w.poll(&mut cx) {
+                            assert_eq!(res.unwrap(), DatabaseOpDone::Created);
+                            break;
+                        }
+                        assert!(Instant::now() < deadline);
+                        std::thread::yield_now();
+                    }
+                    break;
+                }
+                Err(e) if e.code == CONFIGURATION_LIMIT_EXCEEDED && Instant::now() < deadline => {
+                    std::thread::yield_now();
+                }
+                Err(e) => panic!("unexpected error after workers completed: {e:?}"),
+            }
+        }
+
+        pool.join_all();
+        let after_stop = pool
+            .spawn(|| Ok(DatabaseOpDone::Created))
+            .err()
+            .expect("spawn after shutdown must be refused");
+        assert_eq!(after_stop.code, ADMIN_SHUTDOWN);
     }
 }

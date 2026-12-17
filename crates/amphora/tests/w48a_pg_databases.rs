@@ -2711,4 +2711,393 @@ mod w48a_pg_databases_tests {
 
         cluster.shutdown_all();
     }
+
+    fn tcp_recv_msg(stream: &mut std::net::TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
+        use std::io::Read as _;
+        let mut hdr = [0u8; 5];
+        stream.read_exact(&mut hdr)?;
+        let len = usize::try_from(u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]])).unwrap();
+        let mut body = vec![0u8; len.saturating_sub(4)];
+        stream.read_exact(&mut body)?;
+        Ok((hdr[0], body))
+    }
+
+    fn tcp_pg_connect_scram(port: u16, db: &str) -> std::net::TcpStream {
+        use std::io::Write as _;
+        let mut stream =
+            std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).expect("tcp connect failed");
+        stream.set_nodelay(true).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream.write_all(&startup_packet(PG_USER, db)).unwrap();
+        let (tag, _) = tcp_recv_msg(&mut stream).unwrap();
+        assert_eq!(tag, b'R');
+        let bare = format!("n={PG_USER},r=w48a5bnonce01234");
+        let cf = format!("n,,{bare}");
+        let mut init = b"SCRAM-SHA-256\0".to_vec();
+        init.extend_from_slice(&i32::try_from(cf.len()).unwrap().to_be_bytes());
+        init.extend_from_slice(cf.as_bytes());
+        stream.write_all(&frontend(b'p', &init)).unwrap();
+        let (tag, data) = tcp_recv_msg(&mut stream).unwrap();
+        assert_eq!(tag, b'R');
+        let sf = std::str::from_utf8(&data[4..]).unwrap();
+        let mut salt_b64 = "";
+        let mut iters = 0u32;
+        let mut server_nonce = "";
+        for part in sf.split(',') {
+            if let Some(v) = part.strip_prefix("s=") {
+                salt_b64 = v;
+            } else if let Some(v) = part.strip_prefix("i=") {
+                iters = v.parse().unwrap();
+            } else if let Some(v) = part.strip_prefix("r=") {
+                server_nonce = v;
+            }
+        }
+        let salt = scram::base64_decode(salt_b64.as_bytes()).unwrap();
+        let salted = pg_salted_password(PG_PASS, &salt, iters);
+        let ck = pg_hmac(&salted, b"Client Key");
+        let stk: [u8; 32] = Sha256::digest(ck).into();
+        let wp = format!("c=biws,r={server_nonce}");
+        let auth_msg = format!("{bare},{sf},{wp}");
+        let sig = pg_hmac(&stk, auth_msg.as_bytes());
+        let mut proof = [0u8; 32];
+        for i in 0..32 {
+            proof[i] = ck[i] ^ sig[i];
+        }
+        let final_msg = format!("{wp},p={}", scram::base64_encode(&proof));
+        stream
+            .write_all(&frontend(b'p', final_msg.as_bytes()))
+            .unwrap();
+        loop {
+            let (t, d) = tcp_recv_msg(&mut stream).unwrap();
+            if t == b'Z' {
+                return stream;
+            }
+            assert_ne!(t, b'E', "auth error: {}", sqlstate(&d));
+        }
+    }
+
+    /// REV-MAIN-L155-L157 P1 #3: `Executor::bind_execute` and `listener.rs` turn loop enforce
+    /// `is_database_evicted()` so pipelined prepared `Bind+Execute+Sync` traffic terminates
+    /// promptly with `57P01` on `DROP DATABASE ... WITH (FORCE)` instead of bypassing eviction.
+    #[test]
+    fn w48a_5b_bind_execute_returns_57p01_immediately_on_force_drop() {
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let psql = find_psql().expect("psql must be installed on host");
+        let dir = tempfile::tempdir().unwrap();
+        let mut spec = ServerSpec::local(dir.path().to_path_buf());
+        spec.pg_listen = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+        spec.native_listen = None;
+        spec.local_owner = None;
+        spec.metrics_listen = None;
+        spec.install_signals = false;
+        spec.cores = Some(2);
+        spec.pg_roles = Some(test_roles());
+        spec.pg_tls_mode = PgTlsMode::Optional;
+        spec.deadline = Duration::from_secs(5);
+        let daemon = Daemon::start(spec).unwrap();
+        let port = daemon.pg_addr().unwrap().port();
+
+        assert!(
+            run_psql(
+                psql,
+                "127.0.0.1",
+                port,
+                "postgres",
+                &["-c", "CREATE DATABASE app;"]
+            )
+            .status
+            .success()
+        );
+        assert!(
+            run_psql(
+                psql,
+                "127.0.0.1",
+                port,
+                "app",
+                &[
+                    "-c",
+                    "CREATE TABLE kv (k integer NOT NULL, v integer); \
+                     ALTER TABLE kv ADD PRIMARY KEY (k); \
+                     INSERT INTO kv VALUES (1, 42);",
+                ],
+            )
+            .status
+            .success()
+        );
+
+        let mut victim = tcp_pg_connect_scram(port, "app");
+        let mut parse_body = b"s1\0SELECT v FROM kv WHERE k = $1\0".to_vec();
+        parse_body.extend_from_slice(&1u16.to_be_bytes());
+        parse_body.extend_from_slice(&23u32.to_be_bytes());
+        victim.write_all(&frontend(b'P', &parse_body)).unwrap();
+        victim.write_all(&frontend(b'S', &[])).unwrap();
+        while tcp_recv_msg(&mut victim).unwrap().0 != b'Z' {}
+
+        let mut bind_body = b"\0s1\0".to_vec();
+        bind_body.extend_from_slice(&0u16.to_be_bytes());
+        bind_body.extend_from_slice(&1u16.to_be_bytes());
+        bind_body.extend_from_slice(&1i32.to_be_bytes());
+        bind_body.push(b'1');
+        bind_body.extend_from_slice(&0u16.to_be_bytes());
+        let mut exec_body = b"\0".to_vec();
+        exec_body.extend_from_slice(&0i32.to_be_bytes());
+        let one_bes = [
+            frontend(b'B', &bind_body),
+            frontend(b'E', &exec_body),
+            frontend(b'S', &[]),
+        ]
+        .concat();
+        let mut burst = Vec::with_capacity(one_bes.len() * 32);
+        for _ in 0..32 {
+            burst.extend_from_slice(&one_bes);
+        }
+
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let drop_started = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let saw_evict = Arc::new(AtomicBool::new(false));
+        let saw_57p01 = Arc::new(AtomicBool::new(false));
+        let post_drop_ok = Arc::new(AtomicUsize::new(0));
+
+        let th = {
+            let drop_started = Arc::clone(&drop_started);
+            let stop = Arc::clone(&stop);
+            let saw_evict = Arc::clone(&saw_evict);
+            let saw_57p01 = Arc::clone(&saw_57p01);
+            let post_drop_ok = Arc::clone(&post_drop_ok);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    if victim.write_all(&burst).is_err() {
+                        saw_evict.store(true, Ordering::Release);
+                        return;
+                    }
+                    for _ in 0..32 {
+                        loop {
+                            match tcp_recv_msg(&mut victim) {
+                                Ok((b'E', d)) => {
+                                    if sqlstate(&d) == "57P01" {
+                                        saw_57p01.store(true, Ordering::Release);
+                                        saw_evict.store(true, Ordering::Release);
+                                        return;
+                                    }
+                                }
+                                Ok((b'Z', _)) => {
+                                    let _ = started_tx.try_send(());
+                                    if drop_started.load(Ordering::Acquire) {
+                                        post_drop_ok.fetch_add(1, Ordering::AcqRel);
+                                    }
+                                    break;
+                                }
+                                Ok(_) => {}
+                                Err(_) => {
+                                    saw_evict.store(true, Ordering::Release);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+        };
+
+        // Wait event-driven until pipelined `bind_execute` traffic is actively flowing.
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("spammer never ran");
+
+        // Send DROP DATABASE over an already-authenticated admin connection so `post_drop_ok`
+        // measures real post-DROP bypass rather than subprocess spawn/SCRAM handshake latency.
+        let mut admin = tcp_pg_connect_scram(port, "postgres");
+        drop_started.store(true, Ordering::Release);
+        admin
+            .write_all(&frontend(b'Q', b"DROP DATABASE app WITH (FORCE);\0"))
+            .unwrap();
+        let mut drop_err = String::new();
+        loop {
+            let (tag, body) = tcp_recv_msg(&mut admin).unwrap();
+            if tag == b'E' {
+                drop_err = sqlstate(&body);
+            } else if tag == b'Z' {
+                break;
+            }
+        }
+        stop.store(true, Ordering::Release);
+        th.join().unwrap();
+
+        assert!(
+            drop_err.is_empty(),
+            "DROP DATABASE app WITH (FORCE) failed with SQLSTATE {drop_err}"
+        );
+        assert!(
+            saw_evict.load(Ordering::Acquire),
+            "pipelined bind_execute victim must be evicted"
+        );
+        assert!(
+            saw_57p01.load(Ordering::Acquire),
+            "pipelined bind_execute victim must observe FATAL 57P01"
+        );
+        let bypassed = post_drop_ok.load(Ordering::Acquire);
+        assert!(
+            bypassed <= 50,
+            "bind_execute answered too many post-drop queries ({bypassed}) past eviction"
+        );
+
+        let _ = daemon.shutdown();
+    }
+
+    /// REV-MAIN-L155-L157 P2 #4: `listener.rs` `Next::WaitCommit` races `EvictionFuture` so a
+    /// session parked inside `CommitState::DatabaseOp` (or Raft commit/read-index) is terminated
+    /// immediately with `57P01` on `DROP DATABASE ... WITH (FORCE)` instead of stalling until its
+    /// full deadline.
+    #[test]
+    fn w48a_5b_wait_commit_evicts_promptly_on_force_drop() {
+        let psql = find_psql().expect("psql must be installed on host");
+        let cluster = ThreeNodeCluster::start();
+        let ctrl = cluster.wait_control_leader();
+        let ctrl_port = cluster.pg_port(ctrl);
+
+        assert!(
+            run_psql(
+                psql,
+                "127.0.0.1",
+                ctrl_port,
+                "postgres",
+                &["-c", "CREATE DATABASE app;"]
+            )
+            .status
+            .success()
+        );
+
+        // Block Group 3 on both non-control-leader nodes so `CREATE DATABASE stall_child` stays
+        // parked in `Next::WaitCommit(DatabaseOp)` for the full 15s deadline unless evicted.
+        for idx in (0..3).filter(|&i| i != ctrl) {
+            let pg_dir = cluster.node_dirs[idx].join("pg");
+            std::fs::create_dir_all(&pg_dir).unwrap();
+            std::fs::write(pg_dir.join("3"), b"block group 3").unwrap();
+        }
+
+        let parked_port = ctrl_port;
+        let parked_th = std::thread::spawn(move || {
+            run_psql(
+                psql,
+                "127.0.0.1",
+                parked_port,
+                "app",
+                &["-c", "CREATE DATABASE stall_child;"],
+            )
+        });
+
+        // Wait event-driven until `stall_child` appears in `Creating` state (session is parked in
+        // `Next::WaitCommit`).
+        let dbs = cluster.daemon(ctrl).pg_databases().unwrap();
+        let wait_deadline = Instant::now() + Duration::from_secs(10);
+        while !dbs.catalog().databases.contains_key("stall_child") {
+            assert!(
+                Instant::now() < wait_deadline,
+                "stall_child Creating row never appeared"
+            );
+            std::thread::park_timeout(Duration::from_millis(20));
+        }
+
+        let t0 = Instant::now();
+        let drop_res = run_psql(
+            psql,
+            "127.0.0.1",
+            ctrl_port,
+            "postgres",
+            &["-c", "DROP DATABASE app WITH (FORCE);"],
+        );
+        let parked_out = parked_th.join().unwrap();
+        let evicted_elapsed = t0.elapsed();
+
+        assert!(
+            drop_res.status.success(),
+            "DROP DATABASE app WITH (FORCE) failed: {}",
+            String::from_utf8_lossy(&drop_res.stderr)
+        );
+        let parked_err = String::from_utf8_lossy(&parked_out.stderr);
+        assert!(
+            !parked_out.status.success()
+                && (parked_err.contains("57P01") || parked_err.contains("administrator command")),
+            "parked WaitCommit session must terminate with 57P01, got stderr={parked_err:?}"
+        );
+        // ThreeNodeCluster uses a 15s deadline; prompt eviction must finish well before deadline.
+        assert!(
+            evicted_elapsed < Duration::from_secs(5),
+            "Next::WaitCommit eviction stalled for {evicted_elapsed:?} instead of evicting promptly"
+        );
+
+        cluster.shutdown_all();
+    }
+
+    /// REV-MAIN-L155-L157 P2 #5: `CREATE DATABASE` converges to `Ready` on a healthy 2/3 quorum
+    /// even when the preferred `row.lead` chosen from Control Group 1 fails ONLY Group `2+` locally.
+    #[test]
+    fn w48a_5b_create_database_converges_when_preferred_lead_fails_group_locally() {
+        let psql = find_psql().expect("psql must be installed on host");
+        let cluster = ThreeNodeCluster::start();
+        let ctrl = cluster.wait_control_leader();
+        let ctrl_port = cluster.pg_port(ctrl);
+
+        // `choose_initial_lead` selects the lowest-ID live follower (0 DBs led). Block ONLY Group 2
+        // on that node while keeping Control Group 1 3/3 healthy.
+        let victim = (0..3).filter(|&i| i != ctrl).min().unwrap();
+        let pg_dir = cluster.node_dirs[victim].join("pg");
+        std::fs::create_dir_all(&pg_dir).unwrap();
+        std::fs::write(pg_dir.join("2"), b"block group 2 open").unwrap();
+
+        let mk = run_psql(
+            psql,
+            "127.0.0.1",
+            ctrl_port,
+            "postgres",
+            &["-c", "CREATE DATABASE isolated_db;"],
+        );
+        assert!(
+            mk.status.success(),
+            "CREATE DATABASE must converge on healthy 2/3 quorum when preferred lead fails Group 2 locally: {}",
+            String::from_utf8_lossy(&mk.stderr)
+        );
+
+        let rw = run_psql(
+            psql,
+            "127.0.0.1",
+            ctrl_port,
+            "isolated_db",
+            &[
+                "-At",
+                "-c",
+                "CREATE TABLE t (id integer NOT NULL, v text); \
+                 ALTER TABLE t ADD PRIMARY KEY (id); \
+                 INSERT INTO t VALUES (1, 'quorum-ok'); \
+                 SELECT v FROM t WHERE id = 1;",
+            ],
+        );
+        assert!(
+            rw.status.success(),
+            "read/write on isolated_db failed: {}",
+            String::from_utf8_lossy(&rw.stderr)
+        );
+        assert!(String::from_utf8_lossy(&rw.stdout).contains("quorum-ok"));
+
+        // Control database on the victim node remains 100% unaffected.
+        let ctrl_ok = run_psql(
+            psql,
+            "127.0.0.1",
+            cluster.pg_port(victim),
+            "postgres",
+            &["-At", "-c", "SELECT current_database();"],
+        );
+        assert!(ctrl_ok.status.success());
+        assert_eq!(String::from_utf8_lossy(&ctrl_ok.stdout).trim(), "postgres");
+
+        cluster.shutdown_all();
+    }
 }

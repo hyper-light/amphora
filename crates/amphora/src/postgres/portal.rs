@@ -1453,6 +1453,10 @@ impl Keep {
         self.home
     }
 
+    pub(super) fn catalog_epoch(&self) -> Option<u64> {
+        self.catalog_epoch
+    }
+
     /// Gives `statement`, compiled from `source`, back to the statement it came from, in place of
     /// any program kept there; a program that can't be made ready again is let go.
     pub(super) fn give_back(
@@ -1704,13 +1708,14 @@ enum Run {
     },
     Show(String),
     /// A statement that changes rows, lowered dynamically, and its prepared statement.
-    Change(Command, LoweredStmt, PreparedId),
+    Change(Command, LoweredStmt, PreparedId, Option<u64>),
     /// A pre-bound `WireTemplatePlan` DML statement ready to execute without lowering.
     ChangeTemplate {
         command: Command,
         source: StmtSource,
         values: Vec<Stored>,
         prepared: PreparedId,
+        catalog_epoch: Option<u64>,
     },
     /// Materialized single-row fused `INSERT` portal (e.g., bound before a `Flush`/`Describe`).
     FusedInsert {
@@ -1734,7 +1739,7 @@ impl Run {
         let mut cur = self;
         loop {
             match cur {
-                Self::Change(_, _, id)
+                Self::Change(_, _, id, _)
                 | Self::ChangeTemplate { prepared: id, .. }
                 | Self::Utility(id) => return Some(*id),
                 Self::Ran(inner) => cur = inner,
@@ -3997,6 +4002,7 @@ impl Executor {
                         prepared,
                         tpl,
                         generation,
+                        analyzed.catalog_epoch,
                     )?;
                     fast_result = Some((SelectProgram::Template(statement, keep), result_formats));
                 }
@@ -4019,6 +4025,7 @@ impl Executor {
                             tpl,
                             &params,
                             generation,
+                            analyzed.catalog_epoch,
                         )?;
                         SelectProgram::Template(statement, keep)
                     } else {
@@ -4029,7 +4036,8 @@ impl Executor {
                             Err(error) if error.runs => SelectProgram::Refused(refusal(error, sql)),
                             Err(error) => return Err(refusal(error, sql)),
                             Ok(lowered) => {
-                                let (statement, keep) = self.compiled(prepared_id, &lowered)?;
+                                let (statement, keep) =
+                                    self.compiled(prepared_id, &lowered, analyzed.catalog_epoch)?;
                                 SelectProgram::Lowered(statement, keep, lowered.source)
                             }
                         }
@@ -4234,7 +4242,12 @@ impl Executor {
                     let tpl = analyzed.template.as_ref().ok_or_else(|| {
                         PgError::error(SqlState::INTERNAL_ERROR, "missing wire template")
                     })?;
-                    exec.compiled_template_from_scratch(prepared_id, prepared, tpl)
+                    exec.compiled_template_from_scratch(
+                        prepared_id,
+                        prepared,
+                        tpl,
+                        analyzed.catalog_epoch,
+                    )
                 })();
                 let (mut statement, keep) = match compiled {
                     Ok(pair) => pair,
@@ -4339,8 +4352,9 @@ impl Executor {
                                             "missing wire template",
                                         )
                                     })?;
-                                    exec.materialize_template_from_scratch(tpl)
-                                        .map(|values| (tpl.source.clone(), values))
+                                    exec.materialize_template_from_scratch(tpl).map(|values| {
+                                        (tpl.source.clone(), values, analyzed.catalog_epoch)
+                                    })
                                 }?;
                                 exec.insert_retry_template_portal(
                                     "",
@@ -4348,6 +4362,7 @@ impl Executor {
                                     materialized.0,
                                     materialized.1,
                                     prepared_id,
+                                    materialized.2,
                                 )?;
                                 return Err(Stop::Wait {
                                     holder,
@@ -4365,11 +4380,12 @@ impl Executor {
                                             "missing wire template",
                                         )
                                     })?;
-                                    exec.materialize_template_from_scratch(tpl)
-                                        .map(|values| (tpl.source.clone(), values))
+                                    exec.materialize_template_from_scratch(tpl).map(|values| {
+                                        (tpl.source.clone(), values, analyzed.catalog_epoch)
+                                    })
                                 };
                                 match materialized {
-                                    Ok(pair) => Some(pair),
+                                    Ok(triple) => Some(triple),
                                     Err(err) => {
                                         exec.refund(portal_charge);
                                         return Err(err.into());
@@ -4381,7 +4397,7 @@ impl Executor {
                                 return Err(engine(other).into());
                             }
                         };
-                        if let Some((source, values)) = retry_info {
+                        if let Some((source, values, catalog_epoch)) = retry_info {
                             if let Err(err) = conn.renew_snapshot() {
                                 exec.refund(portal_charge);
                                 return Err(engine(err).into());
@@ -4391,6 +4407,7 @@ impl Executor {
                                 source.clone(),
                                 values.clone(),
                                 prepared_id,
+                                catalog_epoch,
                             ) {
                                 Ok(running) => running,
                                 Err(err) => {
@@ -4408,6 +4425,7 @@ impl Executor {
                                         source,
                                         values,
                                         prepared_id,
+                                        catalog_epoch,
                                     )?;
                                 }
                                 Err(Stop::Wait {
@@ -4449,8 +4467,8 @@ impl Executor {
 
         // General fallback (non-direct-decode types, NULL on `!null_safe`, or non-templated DML).
         enum GeneralDml {
-            Template(StmtSource, Vec<Stored>),
-            Lowered(LoweredStmt),
+            Template(StmtSource, Vec<Stored>, Option<u64>),
+            Lowered(LoweredStmt, Option<u64>),
             Refused(PgError),
         }
         let general = {
@@ -4467,7 +4485,7 @@ impl Executor {
             {
                 let source = tpl.source.clone();
                 let values = tpl.materialize_from_values(&params, self.began, &self.time_zone)?;
-                GeneralDml::Template(source, values)
+                GeneralDml::Template(source, values, analyzed.catalog_epoch)
             } else {
                 self.lowerings.set(self.lowerings.get().saturating_add(1));
                 let sql_str = prepared.sql.as_ref();
@@ -4475,7 +4493,7 @@ impl Executor {
                 match self.lower_direct(&analyzed.query, &session, &params, false) {
                     Err(error) if error.runs => GeneralDml::Refused(refusal(error, sql_str)),
                     Err(error) => return Err(refusal(error, sql_str).into()),
-                    Ok(lowered) => GeneralDml::Lowered(lowered),
+                    Ok(lowered) => GeneralDml::Lowered(lowered, analyzed.catalog_epoch),
                 }
             }
         };
@@ -4497,7 +4515,7 @@ impl Executor {
                 self.start_command()?;
                 Err(err.into())
             }
-            GeneralDml::Template(source, values) => {
+            GeneralDml::Template(source, values, catalog_epoch) => {
                 out.extend_from_slice(&wire::BIND_COMPLETE);
                 if unit.describe {
                     if let Err(err) = self.start_command() {
@@ -4519,6 +4537,7 @@ impl Executor {
                     source.clone(),
                     values.clone(),
                     prepared_id,
+                    catalog_epoch,
                 ) {
                     Ok(running) => running,
                     Err(err) => {
@@ -4536,6 +4555,7 @@ impl Executor {
                             source,
                             values,
                             prepared_id,
+                            catalog_epoch,
                         )?;
                     }
                     Err(Stop::Wait {
@@ -4564,7 +4584,7 @@ impl Executor {
                 }
                 ran
             }
-            GeneralDml::Lowered(lowered) => {
+            GeneralDml::Lowered(lowered, catalog_epoch) => {
                 out.extend_from_slice(&wire::BIND_COMPLETE);
                 if unit.describe {
                     if let Err(err) = self.start_command() {
@@ -4581,7 +4601,12 @@ impl Executor {
                     self.refund(portal_charge);
                     return Err(err.into());
                 }
-                let running = match self.begin_change(command, lowered.clone(), Some(prepared_id)) {
+                let running = match self.begin_change(
+                    command,
+                    lowered.clone(),
+                    Some(prepared_id),
+                    catalog_epoch,
+                ) {
                     Ok(running) => running,
                     Err(err) => {
                         self.refund(portal_charge);
@@ -4601,7 +4626,7 @@ impl Executor {
                             Portal {
                                 meta: None,
                                 formats: FormatSpec::default(),
-                                run: Run::Change(command, lowered, prepared_id),
+                                run: Run::Change(command, lowered, prepared_id, catalog_epoch),
                                 held,
                             },
                         );
@@ -4655,6 +4680,7 @@ impl Executor {
         source: StmtSource,
         values: Vec<Stored>,
         prepared_id: PreparedId,
+        catalog_epoch: Option<u64>,
     ) -> Result<(), PgError> {
         let bytes = std::mem::size_of::<Portal>()
             .saturating_add(name.len())
@@ -4672,6 +4698,7 @@ impl Executor {
                     source,
                     values,
                     prepared: prepared_id,
+                    catalog_epoch,
                 },
                 held,
             },
@@ -4693,6 +4720,7 @@ impl Executor {
             command,
             source,
             home,
+            catalog_epoch,
         } = undone;
         match source {
             ChangeSource::Template { source, values } => {
@@ -4723,6 +4751,7 @@ impl Executor {
                             source,
                             values,
                             prepared: prepared_id,
+                            catalog_epoch,
                         },
                         held,
                     },
@@ -4751,7 +4780,7 @@ impl Executor {
                     Portal {
                         meta: None,
                         formats: FormatSpec::default(),
-                        run: Run::Change(command, lowered, prepared_id),
+                        run: Run::Change(command, lowered, prepared_id, catalog_epoch),
                         held,
                     },
                 );
@@ -5385,14 +5414,10 @@ impl Executor {
         &self,
         home_id: PreparedId,
         lowered: &LoweredStmt,
+        catalog_epoch: Option<u64>,
     ) -> Result<(Box<Statement>, Keep), PgError> {
         let home = self.prepared_entry(home_id)?;
         let now = self.schema_generation_now()?;
-        let catalog_epoch = if home.catalog_dependent {
-            Some(self.catalog_snapshot().epoch)
-        } else {
-            None
-        };
         let (mut statement, held, generation) =
             match home.take_compiled(&lowered.source, now, catalog_epoch) {
                 Some((statement, held)) => (statement, held, now),
@@ -5425,9 +5450,10 @@ impl Executor {
         &self,
         home: &Prepared,
         source: &StmtSource,
+        catalog_epoch: Option<u64>,
     ) -> Result<PreparedTemplate, PgError> {
         let now = self.schema_generation_now()?;
-        self.take_or_prepare_template_at_gen(home, source, now)
+        self.take_or_prepare_template_at_gen(home, source, now, catalog_epoch)
     }
 
     fn take_or_prepare_template_at_gen(
@@ -5435,12 +5461,8 @@ impl Executor {
         home: &Prepared,
         source: &StmtSource,
         now: u64,
+        catalog_epoch: Option<u64>,
     ) -> Result<PreparedTemplate, PgError> {
-        let catalog_epoch = if home.catalog_dependent {
-            Some(self.catalog_snapshot().epoch)
-        } else {
-            None
-        };
         match home.take_template_compiled(now, catalog_epoch) {
             Some((statement, held)) => Ok(PreparedTemplate {
                 statement,
@@ -5469,13 +5491,14 @@ impl Executor {
         home: &Prepared,
         tpl: &WireTemplatePlan,
         now: u64,
+        catalog_epoch: Option<u64>,
     ) -> Result<(Box<Statement>, Keep), PgError> {
         let PreparedTemplate {
             mut statement,
             held,
             generation,
             catalog_epoch,
-        } = self.take_or_prepare_template_at_gen(home, &tpl.source, now)?;
+        } = self.take_or_prepare_template_at_gen(home, &tpl.source, now, catalog_epoch)?;
         let bound = {
             let scratch = self.stored_scratch.try_borrow().map_err(|_| {
                 PgError::error(
@@ -5508,13 +5531,14 @@ impl Executor {
         tpl: &WireTemplatePlan,
         params: &[Option<Value>],
         now: u64,
+        catalog_epoch: Option<u64>,
     ) -> Result<(Box<Statement>, Keep), PgError> {
         let PreparedTemplate {
             mut statement,
             held,
             generation,
             catalog_epoch,
-        } = self.take_or_prepare_template_at_gen(home, &tpl.source, now)?;
+        } = self.take_or_prepare_template_at_gen(home, &tpl.source, now, catalog_epoch)?;
         if let Err(error) =
             tpl.bind_from_values(&mut statement, params, self.began, &self.time_zone)
         {
@@ -5538,9 +5562,10 @@ impl Executor {
         home_id: PreparedId,
         home: &Prepared,
         tpl: &WireTemplatePlan,
+        catalog_epoch: Option<u64>,
     ) -> Result<(Box<Statement>, Keep), PgError> {
         let now = self.schema_generation_now()?;
-        self.compiled_template_from_scratch_at_gen(home_id, home, tpl, now)
+        self.compiled_template_from_scratch_at_gen(home_id, home, tpl, now, catalog_epoch)
     }
 
     fn compiled_template_from_values(
@@ -5549,9 +5574,10 @@ impl Executor {
         home: &Prepared,
         tpl: &WireTemplatePlan,
         params: &[Option<Value>],
+        catalog_epoch: Option<u64>,
     ) -> Result<(Box<Statement>, Keep), PgError> {
         let now = self.schema_generation_now()?;
-        self.compiled_template_from_values_at_gen(home_id, home, tpl, params, now)
+        self.compiled_template_from_values_at_gen(home_id, home, tpl, params, now, catalog_epoch)
     }
 
     /// Reuses or compiles `home`'s cached [`WireTemplatePlan`] engine program and binds
@@ -5561,6 +5587,7 @@ impl Executor {
         home_id: PreparedId,
         source: &StmtSource,
         values: &[Stored],
+        catalog_epoch: Option<u64>,
     ) -> Result<(Box<Statement>, Keep), PgError> {
         let home = self.prepared_entry(home_id)?;
         let PreparedTemplate {
@@ -5568,7 +5595,7 @@ impl Executor {
             held,
             generation,
             catalog_epoch,
-        } = self.take_or_prepare_template(home, source)?;
+        } = self.take_or_prepare_template(home, source, catalog_epoch)?;
         if let Err(error) = bind_stored_slice(&mut statement, values) {
             drop(statement);
             drop(held);
@@ -5670,6 +5697,7 @@ impl Executor {
                         any,
                         &analyzed.meta,
                         params,
+                        analyzed.catalog_epoch,
                     )?
                 {
                     pre_charged = ScopedLease::from_held(self.lease.as_ref(), rows_charge);
@@ -5684,8 +5712,13 @@ impl Executor {
                     .filter(|t| t.null_safe || params.iter().all(Option::is_some))
                 {
                     if analyzed.query.command == Command::Select {
-                        let (mut statement, keep) =
-                            self.compiled_template_from_values(prepared_id, prepared, tpl, params)?;
+                        let (mut statement, keep) = self.compiled_template_from_values(
+                            prepared_id,
+                            prepared,
+                            tpl,
+                            params,
+                            analyzed.catalog_epoch,
+                        )?;
                         let (rows, refused) = self.collect_select(&mut statement);
                         if refused.is_none() {
                             keep.give_back_template(&self.prepared, statement);
@@ -5715,6 +5748,7 @@ impl Executor {
                             source,
                             values,
                             prepared: prepared_id,
+                            catalog_epoch: analyzed.catalog_epoch,
                         }
                     }
                 } else {
@@ -5722,7 +5756,8 @@ impl Executor {
                     match planned {
                         Planned::Refused(error) => Run::Refused(error),
                         Planned::Select(lowered) => {
-                            let (mut statement, keep) = self.compiled(prepared_id, &lowered)?;
+                            let (mut statement, keep) =
+                                self.compiled(prepared_id, &lowered, analyzed.catalog_epoch)?;
                             let (rows, refused) = self.collect_select(&mut statement);
                             if refused.is_none() {
                                 keep.give_back(&self.prepared, statement, &lowered.source);
@@ -5744,7 +5779,7 @@ impl Executor {
                         Planned::Change(command, lowered) => {
                             held = change_bytes(&lowered);
                             pinned = true;
-                            Run::Change(command, lowered, prepared_id)
+                            Run::Change(command, lowered, prepared_id, analyzed.catalog_epoch)
                         }
                     }
                 }
@@ -5944,12 +5979,18 @@ impl Executor {
             return Ok(self.send_rows(portal, max_rows, out)?);
         }
         match std::mem::replace(&mut portal.run, Run::Done) {
-            Run::Change(command, lowered, prepared_id) => {
+            Run::Change(command, lowered, prepared_id, catalog_epoch) => {
                 let running = match self
                     .ensure_transaction()
                     .and_then(|()| self.take_snapshot())
-                    .and_then(|()| self.begin_change(command, lowered.clone(), Some(prepared_id)))
-                {
+                    .and_then(|()| {
+                        self.begin_change(
+                            command,
+                            lowered.clone(),
+                            Some(prepared_id),
+                            catalog_epoch,
+                        )
+                    }) {
                     Ok(running) => running,
                     Err(err) => {
                         self.unpin_prepared(prepared_id);
@@ -5959,7 +6000,7 @@ impl Executor {
                 let ran = self.change(running, out);
                 if let Err(Stop::Wait { running: None, .. }) = &ran {
                     // Undone: to be run again, whole, once the wait has ended.
-                    portal.run = Run::Change(command, lowered, prepared_id);
+                    portal.run = Run::Change(command, lowered, prepared_id, catalog_epoch);
                 } else if matches!(
                     ran,
                     Err(Stop::Wait {
@@ -5969,7 +6010,12 @@ impl Executor {
                 ) {
                     // Pin ownership transferred to `Stopped.running.keep`.
                 } else if ran.is_ok() && self.may_try_again() {
-                    portal.run = Run::Ran(Box::new(Run::Change(command, lowered, prepared_id)));
+                    portal.run = Run::Ran(Box::new(Run::Change(
+                        command,
+                        lowered,
+                        prepared_id,
+                        catalog_epoch,
+                    )));
                 } else {
                     self.unpin_prepared(prepared_id);
                 }
@@ -5980,6 +6026,7 @@ impl Executor {
                 source,
                 values,
                 prepared: prepared_id,
+                catalog_epoch,
             } => {
                 let running = match self
                     .ensure_transaction()
@@ -5990,6 +6037,7 @@ impl Executor {
                             source.clone(),
                             values.clone(),
                             prepared_id,
+                            catalog_epoch,
                         )
                     }) {
                     Ok(running) => running,
@@ -6005,6 +6053,7 @@ impl Executor {
                         source,
                         values,
                         prepared: prepared_id,
+                        catalog_epoch,
                     };
                 } else if matches!(
                     ran,
@@ -6020,6 +6069,7 @@ impl Executor {
                         source,
                         values,
                         prepared: prepared_id,
+                        catalog_epoch,
                     }));
                 } else {
                     self.unpin_prepared(prepared_id);
@@ -6498,10 +6548,17 @@ impl Executor {
                 generation,
                 catalog_epoch,
             } = match ctx.schema_gen {
-                Some(schema_gen) => {
-                    exec.take_or_prepare_template_at_gen(prepared, &any.point_source, schema_gen)?
-                }
-                None => exec.take_or_prepare_template(prepared, &any.point_source)?,
+                Some(schema_gen) => exec.take_or_prepare_template_at_gen(
+                    prepared,
+                    &any.point_source,
+                    schema_gen,
+                    analyzed.catalog_epoch,
+                )?,
+                None => exec.take_or_prepare_template(
+                    prepared,
+                    &any.point_source,
+                    analyzed.catalog_epoch,
+                )?,
             };
             let keep = Keep {
                 home: prepared_id,
@@ -6666,6 +6723,7 @@ impl Executor {
         any: &AnyPointPlan,
         meta: &Option<Arc<WireResultMeta>>,
         params: &[Option<Value>],
+        catalog_epoch: Option<u64>,
     ) -> Result<Option<AnyCollectedRows>, PgError> {
         let columns = meta.as_deref().map_or(&[][..], WireResultMeta::fields);
         if columns.is_empty() {
@@ -6676,7 +6734,7 @@ impl Executor {
             held,
             generation,
             catalog_epoch,
-        } = self.take_or_prepare_template(prepared, &any.point_source)?;
+        } = self.take_or_prepare_template(prepared, &any.point_source, catalog_epoch)?;
         let keep = Keep {
             home: prepared_id,
             generation,
@@ -6885,7 +6943,7 @@ impl Executor {
                 Err(_) => return Ok(None),
             }
         };
-        let (meta, tpl_source) = {
+        let (meta, tpl_source, analyzed_catalog_epoch) = {
             let prepared = self.prepared_entry(prepared_id)?;
             let analyzed = self.borrow_analyzed(prepared, &transient)?;
             if analyzed.query.locking.is_some() || self.may_run(&analyzed.query).is_err() {
@@ -6912,7 +6970,7 @@ impl Executor {
             {
                 return Ok(None);
             }
-            (meta, tpl.source.clone())
+            (meta, tpl.source.clone(), analyzed.catalog_epoch)
         };
         let columns = meta.fields();
 
@@ -7059,7 +7117,12 @@ impl Executor {
             generation: compiled_gen,
             catalog_epoch,
         }) = exec.prepared_entry(prepared_id).and_then(|prepared| {
-            exec.take_or_prepare_template_at_gen(prepared, &tpl_source, generation)
+            exec.take_or_prepare_template_at_gen(
+                prepared,
+                &tpl_source,
+                generation,
+                analyzed_catalog_epoch,
+            )
         })
         else {
             if let Some(charge) = last_portal_charge.take() {
@@ -7718,6 +7781,7 @@ impl Executor {
                     prepared,
                     tpl,
                     schema_gen,
+                    analyzed.catalog_epoch,
                 )?;
                 fast_result = Some((SelectProgram::Template(statement, keep), result_formats));
             }
@@ -7734,8 +7798,13 @@ impl Executor {
                     .as_ref()
                     .filter(|t| t.null_safe || params.iter().all(Option::is_some))
                 {
-                    let (statement, keep) =
-                        self.compiled_template_from_values(prepared_id, prepared, tpl, &params)?;
+                    let (statement, keep) = self.compiled_template_from_values(
+                        prepared_id,
+                        prepared,
+                        tpl,
+                        &params,
+                        analyzed.catalog_epoch,
+                    )?;
                     SelectProgram::Template(statement, keep)
                 } else {
                     self.lowerings.set(self.lowerings.get().saturating_add(1));
@@ -7745,7 +7814,8 @@ impl Executor {
                         Err(error) if error.runs => SelectProgram::Refused(refusal(error, sql)),
                         Err(error) => return Err(refusal(error, sql)),
                         Ok(lowered) => {
-                            let (statement, keep) = self.compiled(prepared_id, &lowered)?;
+                            let (statement, keep) =
+                                self.compiled(prepared_id, &lowered, analyzed.catalog_epoch)?;
                             SelectProgram::Lowered(statement, keep, lowered.source)
                         }
                     }
@@ -7855,10 +7925,12 @@ impl Executor {
                     holder: u64,
                     source: StmtSource,
                     values: Vec<Stored>,
+                    catalog_epoch: Option<u64>,
                 },
                 EpqRetry {
                     source: StmtSource,
                     values: Vec<Stored>,
+                    catalog_epoch: Option<u64>,
                 },
             }
 
@@ -7887,6 +7959,7 @@ impl Executor {
                         prepared,
                         tpl,
                         schema_gen,
+                        analyzed.catalog_epoch,
                     )?;
                     let conn = self.conn()?;
                     let in_block = !conn.get_auto_commit();
@@ -7939,6 +8012,7 @@ impl Executor {
                                         holder,
                                         source: tpl.source.clone(),
                                         values,
+                                        catalog_epoch: analyzed.catalog_epoch,
                                     }
                                 }
                                 LimboError::RowTaken(None) if self.needs_epq() => {
@@ -7946,6 +8020,7 @@ impl Executor {
                                     FastDmlOutcome::EpqRetry {
                                         source: tpl.source.clone(),
                                         values,
+                                        catalog_epoch: analyzed.catalog_epoch,
                                     }
                                 }
                                 other => return Err(engine(other).into()),
@@ -7974,21 +8049,34 @@ impl Executor {
                     holder,
                     source,
                     values,
+                    catalog_epoch,
                 } => {
-                    self.insert_retry_template_portal("", command, source, values, prepared_id)?;
+                    self.insert_retry_template_portal(
+                        "",
+                        command,
+                        source,
+                        values,
+                        prepared_id,
+                        catalog_epoch,
+                    )?;
                     return Err(Stop::Wait {
                         holder,
                         running: None,
                         undone: None,
                     });
                 }
-                FastDmlOutcome::EpqRetry { source, values } => {
+                FastDmlOutcome::EpqRetry {
+                    source,
+                    values,
+                    catalog_epoch,
+                } => {
                     self.conn()?.renew_snapshot().map_err(engine)?;
                     let running = self.begin_template_change(
                         command,
                         source.clone(),
                         values.clone(),
                         prepared_id,
+                        catalog_epoch,
                     )?;
                     let ran = self.change(running, out);
                     match &ran {
@@ -7999,6 +8087,7 @@ impl Executor {
                                 source,
                                 values,
                                 prepared_id,
+                                catalog_epoch,
                             )?;
                         }
                         Err(Stop::Wait {
@@ -8019,8 +8108,8 @@ impl Executor {
         // General fallback inside `TxnPlan` (non-direct-decode types, NULL on `!null_safe`, or
         // non-templated DML).
         enum GeneralDmlPlan {
-            Template(StmtSource, Vec<Stored>),
-            Lowered(LoweredStmt),
+            Template(StmtSource, Vec<Stored>, Option<u64>),
+            Lowered(LoweredStmt, Option<u64>),
             RefusedAtRun(PgError),
         }
 
@@ -8038,7 +8127,7 @@ impl Executor {
             {
                 let source = tpl.source.clone();
                 let values = tpl.materialize_from_values(&params, self.began, &self.time_zone)?;
-                GeneralDmlPlan::Template(source, values)
+                GeneralDmlPlan::Template(source, values, analyzed.catalog_epoch)
             } else {
                 self.lowerings.set(self.lowerings.get().saturating_add(1));
                 let sql_str = prepared.sql.as_ref();
@@ -8048,13 +8137,13 @@ impl Executor {
                         GeneralDmlPlan::RefusedAtRun(refusal(error, sql_str))
                     }
                     Err(error) => return Err(refusal(error, sql_str).into()),
-                    Ok(lowered) => GeneralDmlPlan::Lowered(lowered),
+                    Ok(lowered) => GeneralDmlPlan::Lowered(lowered, analyzed.catalog_epoch),
                 }
             }
         };
 
         match plan {
-            GeneralDmlPlan::Template(source, values) => {
+            GeneralDmlPlan::Template(source, values, catalog_epoch) => {
                 out.extend_from_slice(&wire::BIND_COMPLETE);
                 if describe {
                     out.extend_from_slice(&wire::NO_DATA);
@@ -8064,6 +8153,7 @@ impl Executor {
                     source.clone(),
                     values.clone(),
                     prepared_id,
+                    catalog_epoch,
                 )?;
                 let ran = self.change(running, out);
                 match &ran {
@@ -8074,6 +8164,7 @@ impl Executor {
                             source,
                             values,
                             prepared_id,
+                            catalog_epoch,
                         )?;
                     }
                     Err(Stop::Wait {
@@ -8095,12 +8186,13 @@ impl Executor {
                 }
                 Err(error.into())
             }
-            GeneralDmlPlan::Lowered(lowered) => {
+            GeneralDmlPlan::Lowered(lowered, catalog_epoch) => {
                 out.extend_from_slice(&wire::BIND_COMPLETE);
                 if describe {
                     out.extend_from_slice(&wire::NO_DATA);
                 }
-                let running = self.begin_change(command, lowered.clone(), Some(prepared_id))?;
+                let running =
+                    self.begin_change(command, lowered.clone(), Some(prepared_id), catalog_epoch)?;
                 let ran = self.change(running, out);
                 match &ran {
                     Err(Stop::Wait { running: None, .. }) => {
@@ -8113,7 +8205,7 @@ impl Executor {
                             Portal {
                                 meta: None,
                                 formats: FormatSpec::default(),
-                                run: Run::Change(command, lowered, prepared_id),
+                                run: Run::Change(command, lowered, prepared_id, catalog_epoch),
                                 held,
                             },
                         );
