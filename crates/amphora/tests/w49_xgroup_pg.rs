@@ -46,7 +46,7 @@ mod w49_xgroup_pg_tests {
 
     use amphora::daemon::{ClusterMode, Daemon, PgLocal, PgTlsMode, ServerSpec};
     use amphora::groups::{ReplicatedGroups, ReplicatedGroupsConfig};
-    use amphora::postgres::catalog::{KeyMap, KeyType, TableRanges};
+    use amphora::postgres::catalog::{DatabaseState, KeyMap, KeyType, TableRanges};
     use amphora::postgres::host::{commit_catalog_update, install_range_fence_sync};
     use amphora::postgres::listener::StoredRoles;
     use amphora::postgres::ranges::signed_to_pos;
@@ -415,6 +415,36 @@ mod w49_xgroup_pg_tests {
             panic!("no live nodes");
         }
 
+        fn wait_db_ready(&self, db_name: &str) {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for database `{db_name}` to reach DatabaseState::Ready on all live nodes"
+                );
+                let mut all_ready = true;
+                for idx in 0..3 {
+                    let Some(d) = &self.daemons[idx] else {
+                        continue;
+                    };
+                    let dbs = d.pg_databases().unwrap();
+                    let catalog = dbs.catalog();
+                    let Some(row) = catalog.databases.get(db_name) else {
+                        all_ready = false;
+                        break;
+                    };
+                    if !matches!(row.state, DatabaseState::Ready) || !dbs.is_group_open(row.home) {
+                        all_ready = false;
+                        break;
+                    }
+                }
+                if all_ready {
+                    return;
+                }
+                std::thread::park_timeout(Duration::from_millis(25));
+            }
+        }
+
         fn wait_group_ready(&self, group: GroupId, expected_leader: Option<NodeId>) -> usize {
             let deadline = Instant::now() + Duration::from_secs(30);
             loop {
@@ -745,6 +775,7 @@ mod w49_xgroup_pg_tests {
         let mut admin = PgTcpClient::connect(cluster.pg_port(ctrl_idx), "postgres").unwrap();
         admin.query("CREATE DATABASE pausedvote");
         drop(admin);
+        cluster.wait_db_ready("pausedvote");
 
         let home_group = cluster
             .daemon(ctrl_idx)
@@ -842,6 +873,7 @@ mod w49_xgroup_pg_tests {
             cluster.start_node(idx);
         }
         let _ = cluster.wait_control_leader();
+        cluster.wait_db_ready("pausedvote");
         let restarted_gw = cluster.wait_group_ready(home, None);
         let _ = cluster.wait_group_ready(split_group, None);
 
@@ -1182,6 +1214,7 @@ mod w49_xgroup_pg_tests {
         let mut admin = PgTcpClient::connect(cluster.pg_port(ctrl_idx), "postgres").unwrap();
         admin.query("CREATE DATABASE tpcb3");
         drop(admin);
+        cluster.wait_db_ready("tpcb3");
 
         let home_group = cluster
             .daemon(ctrl_idx)
@@ -1632,6 +1665,7 @@ mod w49_xgroup_pg_tests {
         let mut admin = PgTcpClient::connect(cluster.pg_port(ctrl_idx), "postgres").unwrap();
         admin.query("CREATE DATABASE deadcoord");
         drop(admin);
+        cluster.wait_db_ready("deadcoord");
 
         let home_group = cluster
             .daemon(ctrl_idx)
@@ -1811,6 +1845,7 @@ mod w49_xgroup_pg_tests {
         let mut admin = PgTcpClient::connect(cluster.pg_port(ctrl_idx), "postgres").unwrap();
         admin.query("CREATE DATABASE iso2");
         drop(admin);
+        cluster.wait_db_ready("iso2");
 
         let home_group = cluster
             .daemon(ctrl_idx)
