@@ -461,7 +461,7 @@ struct Sim {
 }
 
 impl Sim {
-    fn new(seed: u64, groups: u32, protocol: Protocol, faults: u64, in_flight: usize) -> Self {
+    fn new(seed: u64, groups: GroupId, protocol: Protocol, faults: u64, in_flight: usize) -> Self {
         Self {
             rng: Rng(seed),
             groups: (0..groups).map(|_| Memory::default()).collect(),
@@ -668,10 +668,10 @@ impl Sim {
     }
 
     fn begin(&mut self, t: Txn) -> Option<TxnId> {
-        let groups = u32::try_from(self.groups.len()).unwrap();
+        let groups = GroupId::try_from(self.groups.len()).unwrap();
         let coordinator = self.coordinator.as_mut()?;
         let (id, events) = coordinator
-            .begin(t, |key| u32::from(key[0]) % groups)
+            .begin(t, |key| GroupId::from(key[0]) % groups)
             .ok()?;
         self.inputs += 1;
         self.dispatch(events);
@@ -1089,7 +1089,7 @@ struct Ran {
 
 fn run_seed(seed: u64, protocol: Protocol) -> Ran {
     let mut rng = Rng(seed ^ 0x5eed);
-    let groups = 2 + u32::try_from(rng.below(3)).unwrap();
+    let groups = 2 + rng.below(3);
     let keys = 4 + u8::try_from(rng.below(5)).unwrap();
     let clients = 1 + usize::try_from(rng.below(4)).unwrap();
     let faults = rng.below(150);
@@ -1162,7 +1162,7 @@ fn run_seed(seed: u64, protocol: Protocol) -> Ran {
         .iter()
         .filter(|op| sim.resolved.get(&op.id) == Some(&Outcome::Committed))
         .collect();
-    let route = |k: &Vec<u8>| u32::from(k[0]) % groups;
+    let route = |k: &Vec<u8>| GroupId::from(k[0]) % groups;
     Ran {
         committed: committed.len(),
         crossed: committed
@@ -1562,7 +1562,7 @@ fn t_t1_10_1_a_new_incarnation_told_what_was_left_recovers_it_in_its_groups_alon
     let written = [3u8, 5, 9];
     for protocol in [Protocol::TwoPhase, Protocol::Parallel] {
         let mut steps_at = Vec::new();
-        for count in [16u32, 4_096] {
+        for count in [16u64, 4_096] {
             let config = Config {
                 id: 7,
                 protocol,

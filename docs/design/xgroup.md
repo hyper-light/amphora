@@ -346,7 +346,22 @@ against two, `ac_t1_10_2_parallel_commits_answers_after_one_group_commit_two_pha
 `amphora_xgroup_committed_total`, `amphora_xgroup_aborted_total`, `amphora_xgroup_unknown_total`,
 `amphora_xgroup_recovered_total{outcome}`, `amphora_xgroup_retried_total`, from `Coordinator::counts`.
 
+## Decision (W49-3): Unified 64-Bit `xgroup::GroupId = u64` & Physical Identity-Set Membership (2026-12-17, AC-T1.14.4, T-T1.14.4)
+
+**Context.** Dynamic range splits and merges assign sparse monotonic physical `reshard::GroupId(u64)` values (e.g. `{2, 9}` after splits/merges, or values exceeding `u32::MAX` such as `4_294_967_297`). Earlier `xgroup` code narrowed `GroupId` to `u32` and indexed participants in contiguous `0..N` `Vec`s (`Vec<Member>`, `Vec<AtomicU64>`, `group < limits.groups`), causing `u32::try_from` rejection or out-of-bounds panics on sparse/high physical IDs.
+
+**Decision.**
+- **Unified `pub type GroupId = u64` (`crates/amphora/src/xgroup.rs`):** Both `xgroup::adjudicator_2pc` and `xgroup::sql` share `xgroup::GroupId = u64` with zero narrowing conversions. `participants_bytes` / `participants_of` encode 8-byte big-endian `u64` entries; SQLite `INTEGER` columns (`__amphora_xgroup_locks`, `__amphora_xgroup_txns`, `__amphora_xgroup_done`) store lossless bit-preserving `i64` (`u64::to_ne_bytes` / `from_ne_bytes` via `group_to_sql` / `group_from_row`).
+- **Physical identity-set membership (`xgroup/{adjudicator_2pc,sql}.rs`, `groups.rs`, `database/across.rs`):**
+  - `xgroup::sql::Cluster` and `Driver` store members and closed timestamps in `BTreeMap<GroupId, Member>` and `BTreeMap<GroupId, AtomicU64>`, opened by `Cluster::open_with_map(groups, registry, ...)` (preserving `Cluster::open(Vec<Member>, ...)` as a zero-overhead `0..N` convenience wrapper).
+  - `adjudicator_2pc::Cluster` adds optional `members: Option<BTreeSet<GroupId>>` (`Cluster::with_members` / `contains_group` / `add_member`), keeping `Cluster::new(Limits { groups: 1_000_000, ... })` O(1) while validating arbitrary sparse/above-`u32` physical identity sets.
+  - `ReplicatedGroups` adds `group_indices: Arc<BTreeMap<GroupId, usize>>` and `ReplicatedGroups::open_directory`, removing every `usize::try_from(group.0)` array index and every `u32::try_from(group.id.0)` cast in `open_xgroup`.
+
+**Evidence.** Verified by `tests/w49_xgroup_pg.rs::w49_3_sparse_and_above_u32_physical_group_ids_commit_restart_and_resolve` (both sparse `{2, 9}` and above-`u32::MAX` `{4_294_967_297, 4_294_967_305}` physical group IDs committing via `Protocol::Parallel`, restarting from disk, and validating `adjudicator_2pc::Cluster::with_members`), plus `xgroup::*`, `groups::*`, `tests/multi_raft_scale.rs`, and `tests/xgroup_detock_adjudicator.rs`.
+
 ## Falsified by
 
 A seed with an anomaly; a crash point that leaves a lock, a staging record, or a partly applied
-transaction; or, on the LAN, Parallel Commits' p99 not below two-phase commit's.
+transaction; any `u32` truncation or contiguous `0..N` indexing failure on sparse (`{2, 9}`) or
+above-`u32` (`4_294_967_297`) physical group IDs; or, on the LAN, Parallel Commits' p99 not below
+two-phase commit's.

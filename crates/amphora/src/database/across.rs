@@ -16,6 +16,7 @@
 //! carries its commit stamp with it (`__amphora_moved_stamps`, lane split-merge-19, T-T1.9.R23):
 //! its own place in the order across groups, read by stamp rather than by revision.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -189,21 +190,22 @@ fn written_at(db: &Db, ns: &str, at: Rev) -> anyhow::Result<bool> {
 /// Each group's database and the stamps it makes, in the cluster's order. A group on a node is
 /// refused (its endpoint answers only what a node asks, decision "The transport between
 /// machines"), as is a group that stamps no commits.
-fn stamped(groups: &[Member]) -> Result<Vec<(Database, Arc<Hooks>)>, Refusal> {
+fn stamped(
+    groups: &BTreeMap<crate::xgroup::GroupId, Member>,
+) -> Result<BTreeMap<crate::xgroup::GroupId, (Database, Arc<Hooks>)>, Refusal> {
     groups
         .iter()
-        .enumerate()
-        .map(|(i, member)| match member {
+        .map(|(&group_id, member)| match member {
             Member::Local(group) => group
                 .stamps()
-                .map(|hooks| (group.clone(), Arc::clone(hooks)))
+                .map(|hooks| (group_id, (group.clone(), Arc::clone(hooks))))
                 .ok_or_else(|| {
                     Refusal::Unavailable(format!(
-                        "group {i} stamps no commits, so its revisions have no place in the order across groups: open it backed up"
+                        "group {group_id} stamps no commits, so its revisions have no place in the order across groups: open it backed up"
                     ))
                 }),
             Member::Node { .. } => Err(Refusal::Unavailable(format!(
-                "group {i} is on a node: a read across groups reaches only the groups in this process"
+                "group {group_id} is on a node: a read across groups reaches only the groups in this process"
             ))),
         })
         .collect()
@@ -227,9 +229,12 @@ pub enum ReadPoint {
 
 /// The cut, by `point`, with a trace event of how far apart the groups' clocks read: what the
 /// latest point pushes the slow ones by, and how far the earliest point's reads trail.
-fn cut(groups: &[(Database, Arc<Hooks>)], point: ReadPoint) -> Result<u64, Refusal> {
+fn cut(
+    groups: &BTreeMap<crate::xgroup::GroupId, (Database, Arc<Hooks>)>,
+    point: ReadPoint,
+) -> Result<u64, Refusal> {
     let (mut earliest, mut latest) = (None::<u64>, 0u64);
-    for (_, hooks) in groups {
+    for (_, hooks) in groups.values() {
         let stamp = hooks.marks.next_micros().map_err(unavailable)?;
         earliest = Some(earliest.map_or(stamp, |e| e.min(stamp)));
         latest = latest.max(stamp);
@@ -238,7 +243,7 @@ fn cut(groups: &[(Database, Arc<Hooks>)], point: ReadPoint) -> Result<u64, Refus
     tracing::trace!(target: "amphora.records", event = "read_point_cut", point = ?point, groups = groups.len(), spread_us = latest.saturating_sub(earliest), "a read across groups took its cut");
     match point {
         ReadPoint::Latest => {
-            for (_, hooks) in groups {
+            for (_, hooks) in groups.values() {
                 hooks.marks.observe_micros(latest).map_err(unavailable)?;
             }
             Ok(latest)
@@ -615,7 +620,7 @@ fn held_max<T>(heap: usize) -> AnswerMax<Result<Held<T>, Refusal>> {
 /// The namespace's head across groups: the cut, a stamp every group has made all its revisions
 /// at or before by the time this answers.
 pub(super) fn head(
-    groups: &[Member],
+    groups: &BTreeMap<crate::xgroup::GroupId, Member>,
     point: ReadPoint,
     _ns: &str,
     until: Instant,
@@ -623,7 +628,7 @@ pub(super) fn head(
     let groups = stamped(groups)?;
     let cut = cut(&groups, point)?;
     // Each writer's commits that took their stamps before the cut end before this call runs.
-    for (group, _) in &groups {
+    for (group, _) in groups.values() {
         group.call_internal(until, AnswerMax::fixed(), |_| Ok(()))?;
     }
     Ok(cut)
@@ -633,7 +638,7 @@ pub(super) fn head(
 /// (`Snapshot`): each group's page as of its newest revision stamped at or before it, merged by
 /// key. Each row's revision is its stamp (0 for one made before its group stamped its commits).
 pub(super) fn scan(
-    groups: &[Member],
+    groups: &BTreeMap<crate::xgroup::GroupId, Member>,
     point: ReadPoint,
     ns: &str,
     family: &str,
@@ -654,7 +659,7 @@ pub(super) fn scan(
     let mut bound: Option<Vec<u8>> = None;
     // A page of at most `scan.limit` rows, cut to `RESULT_MAX` bytes of keys and values (`fits`).
     let answer = held_max::<Page>(super::page_bytes::<api::Row>(scan.limit));
-    for (group, _) in &groups {
+    for (group, _) in groups.values() {
         let (ns, family, scan) = (ns.to_owned(), family.to_owned(), scan.clone());
         let page = waiting(group, until, answer, move |db| {
             page_at(db, &ns, &family, &scan, at)
@@ -901,7 +906,7 @@ fn newest_in(
 /// `wait`'s answer now across groups (`Records::changed`): the stamp of `family`'s newest change
 /// in any group after stamp `after`, through the cut, or none while there is none.
 pub(super) fn changed(
-    groups: &[Member],
+    groups: &BTreeMap<crate::xgroup::GroupId, Member>,
     point: ReadPoint,
     ns: &str,
     family: &str,
@@ -914,7 +919,7 @@ pub(super) fn changed(
         return Ok(None);
     }
     let mut newest = None;
-    for (group, _) in &groups {
+    for (group, _) in groups.values() {
         let (ns, family) = (ns.to_owned(), family.to_owned());
         let found = waiting(group, until, held_max::<Option<u64>>(0), move |db| {
             held_whole(db, &ns, &family, cut, |db| {
@@ -984,7 +989,7 @@ fn published(registered: &Registered, ns: &str, family: &str) -> Result<Vec<Rev>
 /// so a change published after it wakes the wait, which reads again only once a group published
 /// something new for the family.
 pub(super) fn wait(
-    groups: &[Member],
+    groups: &BTreeMap<crate::xgroup::GroupId, Member>,
     point: ReadPoint,
     ns: &str,
     family: &str,
@@ -994,7 +999,7 @@ pub(super) fn wait(
     let signal = Arc::new(Signal::default());
     let waker = std::task::Waker::from(Arc::clone(&signal));
     let mut registered = Registered(Vec::new());
-    for member in groups {
+    for member in groups.values() {
         // A group on a node is refused by the check, as every read across groups refuses it.
         if let Member::Local(group) = member {
             let publisher = Arc::clone(&group.resolve(until)?.shared.changed);
@@ -1035,7 +1040,7 @@ pub(super) fn wait(
 /// first observes, so none of its later commits is stamped at or before it. The row's revision is
 /// its stamp. One group is read, and no other group's clock is pushed, whatever the read point.
 pub(super) fn get(
-    groups: &[Member],
+    groups: &BTreeMap<crate::xgroup::GroupId, Member>,
     group: crate::xgroup::GroupId,
     ns: &str,
     family: &str,
@@ -1044,7 +1049,7 @@ pub(super) fn get(
     until: Instant,
 ) -> Result<Option<api::Row>, Refusal> {
     let groups = stamped(groups)?;
-    let Some((database, hooks)) = usize::try_from(group).ok().and_then(|g| groups.get(g)) else {
+    let Some((database, hooks)) = groups.get(&group) else {
         return Err(Refusal::Unavailable(format!(
             "the route names group {group}, which the cluster doesn't have"
         )));
@@ -1110,7 +1115,7 @@ fn whole(mut changes: Vec<Change>, limit: usize) -> Result<Vec<Change>, Refusal>
 /// each group's in its commit's order), at most `limit`; the head is the cut. A group that had more
 /// than `limit` bounds the answer at its last stamp returned, so no group's later change is passed.
 pub(super) fn changes(
-    groups: &[Member],
+    groups: &BTreeMap<crate::xgroup::GroupId, Member>,
     point: ReadPoint,
     ns: &str,
     family: &str,
@@ -1130,7 +1135,7 @@ pub(super) fn changes(
     let mut bound = cut;
     // At most `limit` changes, cut to `RESULT_MAX` bytes of keys and values (`whole`).
     let answer = held_max::<(Vec<Change>, bool)>(super::page_bytes::<Change>(limit));
-    for (group, _) in &groups {
+    for (group, _) in groups.values() {
         let (ns, family) = (ns.to_owned(), family.to_owned());
         let (found, more) = waiting(group, until, answer, move |db| {
             held_whole(db, &ns, &family, cut, |db| {
@@ -1466,7 +1471,7 @@ mod tests {
                         written += 1;
                     }
                     let newest = hooks
-                        .iter()
+                        .values()
                         .map(|(_, h)| h.marks.latest_micros().unwrap())
                         .max()
                         .unwrap_or(0);
@@ -1759,7 +1764,7 @@ mod tests {
             let now = Arc::new(AtomicU64::new(1_000 * SECOND_NS + 1));
             // A row key ends in its own key, so "1b" routes to group 1.
             let route: crate::xgroup::Route =
-                Arc::new(|key: &[u8]| u32::from(key.last() == Some(&b'b')));
+                Arc::new(|key: &[u8]| u64::from(key.last() == Some(&b'b')));
             let (dbs, _sinks, first) = groups_on(
                 dir.path(),
                 2,
@@ -1885,7 +1890,7 @@ mod tests {
                 Arc::new(move || read.fetch_add(1, Ordering::SeqCst) - behind)
             },
             // A row key ends in its own key, so "1b" routes to group 1.
-            Arc::new(|key: &[u8]| u32::from(key.last() == Some(&b'b'))),
+            Arc::new(|key: &[u8]| u64::from(key.last() == Some(&b'b'))),
         );
         put(&dbs[0], b"1a".to_vec());
         put(&dbs[1], b"1b".to_vec());
@@ -1997,7 +2002,7 @@ mod tests {
         let (g0, _s0) = open(0);
         let (g1, _s1) = open(1);
         let route: crate::xgroup::Route =
-            Arc::new(|key: &[u8]| u32::from(key.last() == Some(&b'b')));
+            Arc::new(|key: &[u8]| u64::from(key.last() == Some(&b'b')));
         let cluster = Arc::new(
             Cluster::open(
                 vec![g0.clone(), g1.clone()],
@@ -2271,7 +2276,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let now = Arc::new(AtomicU64::new(1_000 * SECOND_NS + 1));
             let route: crate::xgroup::Route =
-                Arc::new(|key: &[u8]| u32::from(key.last() == Some(&b'b')));
+                Arc::new(|key: &[u8]| u64::from(key.last() == Some(&b'b')));
             let (dbs, _sinks, first) = groups_on(
                 dir.path(),
                 2,
@@ -2346,7 +2351,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let now = Arc::new(AtomicU64::new(1_000 * SECOND_NS + 1));
         let route: crate::xgroup::Route =
-            Arc::new(|key: &[u8]| u32::from(key.last() == Some(&b'b')));
+            Arc::new(|key: &[u8]| u64::from(key.last() == Some(&b'b')));
         let (dbs, _sinks, cluster) = groups_on(
             dir.path(),
             2,

@@ -2682,6 +2682,7 @@ struct CachedGroupLeader {
 pub struct GroupRouter {
     directory: Arc<Directory>,
     groups: Arc<[Arc<ReplicatedGroup>]>,
+    group_indices: Arc<BTreeMap<GroupId, usize>>,
     leaders: Arc<[CachedGroupLeader]>,
 }
 
@@ -2703,7 +2704,10 @@ impl GroupRouter {
     #[inline]
     fn resolve_pos(&self, pos: Pos) -> Result<(GroupId, usize, &Arc<ReplicatedGroup>), Refused> {
         let group_id = self.directory.owner(pos).ok_or(Refused::Groups)?;
-        let idx = usize::try_from(group_id.0).map_err(|_| Refused::Away(Away::Elsewhere))?;
+        let idx = *self
+            .group_indices
+            .get(&group_id)
+            .ok_or(Refused::Away(Away::Elsewhere))?;
         let group = self.groups.get(idx).ok_or(Refused::Away(Away::Elsewhere))?;
         group.check_holding(pos)?;
         Ok((group_id, idx, group))
@@ -2954,6 +2958,9 @@ pub struct ReplicatedGroups {
     /// routes the transactions it begins after it by the directory then current.
     directory: Arc<RwLock<Arc<Directory>>>,
     groups: Arc<[Arc<ReplicatedGroup>]>,
+    /// Physical [`GroupId`] -> slot index in `groups`, supporting sparse (`{2, 9}`) and above-`u32`
+    /// (`4_294_967_297`) physical group IDs without dense indexing (`AC-T1.14.4`).
+    group_indices: Arc<BTreeMap<GroupId, usize>>,
     shared_logs: Option<Arc<SharedNodeLogs>>,
 }
 
@@ -3048,16 +3055,33 @@ impl ReplicatedGroups {
             what: "multi-raft directory".to_owned(),
             why: format!("{e}"),
         })?;
+        Self::open_directory(config, directory, shared_logs, until)
+    }
+
+    /// Opens independent replicated Raft groups for every physical [`GroupId`] owned in
+    /// `directory` (including sparse IDs like `{2, 9}` and above-`u32` IDs like `4_294_967_297`),
+    /// starts per-group Raft relays, waits for leaders, and balances leadership across voters
+    /// (`AC-T1.14.4`).
+    pub fn open_directory(
+        mut config: ReplicatedGroupsConfig,
+        directory: Directory,
+        shared_logs: Option<Arc<SharedNodeLogs>>,
+        until: Instant,
+    ) -> Result<Self, Refusal> {
+        directory.check().map_err(|e| Refusal::Invalid {
+            what: "multi-raft directory".to_owned(),
+            why: format!("{e}"),
+        })?;
+        let physical_ids: Vec<GroupId> = directory.groups().map(|(g, _)| g).collect();
+        config.group_count = physical_ids.len();
+        Self::validate(&config)?;
         let delivery_window = until
             .saturating_duration_since(Instant::now())
             .max(Duration::from_secs(1));
 
-        let mut groups = StartedGroups(Vec::with_capacity(config.group_count));
-        for idx in 0..config.group_count {
-            let group_id =
-                GroupId(u64::try_from(idx).map_err(|_| {
-                    amphora_api::invalid("multi-raft group id", "group id overflow")
-                })?);
+        let mut groups = StartedGroups(Vec::with_capacity(physical_ids.len()));
+        let mut group_indices = BTreeMap::new();
+        for (idx, group_id) in physical_ids.into_iter().enumerate() {
             let span = directory.span_of(group_id).ok_or_else(|| {
                 amphora_api::invalid("multi-raft directory", "missing group span")
             })?;
@@ -3069,17 +3093,24 @@ impl ReplicatedGroups {
                 delivery_window,
                 until,
             )?);
+            group_indices.insert(group_id, idx);
         }
 
         let cluster = Self {
             config,
             directory: Arc::new(RwLock::new(Arc::new(directory))),
             groups: groups.into_arc(),
+            group_indices: Arc::new(group_indices),
             shared_logs,
         };
         let _ = cluster.wait_all_leaders(until)?;
         let _ = cluster.rebalance_leaders(until)?;
         Ok(cluster)
+    }
+
+    fn group_by_id(&self, group: GroupId) -> Option<&Arc<ReplicatedGroup>> {
+        let idx = *self.group_indices.get(&group)?;
+        self.groups.get(idx)
     }
 
     /// Shared per-node WAL pool attached via [`Self::open_shared_logs`], if present.
@@ -3170,16 +3201,15 @@ impl ReplicatedGroups {
         GroupRouter {
             directory,
             groups: Arc::clone(&self.groups),
+            group_indices: Arc::clone(&self.group_indices),
             leaders: Arc::from(leaders),
         }
     }
 
     /// Updates `group`'s authoritative [`Holding`] (e.g., when fencing or transferring a span).
     pub fn set_holding(&self, group: GroupId, holding: Holding) -> Result<(), reshard::Refused> {
-        let idx = usize::try_from(group.0).map_err(|_| reshard::Refused::NoGroup(group))?;
         let target = self
-            .groups
-            .get(idx)
+            .group_by_id(group)
             .ok_or(reshard::Refused::NoGroup(group))?;
         target.set_holding(holding);
         Ok(())
@@ -3203,8 +3233,9 @@ impl ReplicatedGroups {
     pub fn route_with(&self, directory: &Directory, key: &[u8]) -> Result<GroupId, Refused> {
         let pos = reshard::position_of(key);
         let group_id = directory.owner(pos).ok_or(Refused::Groups)?;
-        let idx = usize::try_from(group_id.0).map_err(|_| Refused::Away(Away::Elsewhere))?;
-        let group = self.groups.get(idx).ok_or(Refused::Away(Away::Elsewhere))?;
+        let group = self
+            .group_by_id(group_id)
+            .ok_or(Refused::Away(Away::Elsewhere))?;
         group.check_holding(pos)?;
         Ok(group_id)
     }
@@ -3222,11 +3253,8 @@ impl ReplicatedGroups {
 
     /// Current live leader node of `group`.
     pub fn group_leader(&self, group: GroupId, until: Instant) -> Result<NodeId, Refusal> {
-        let idx = usize::try_from(group.0)
-            .map_err(|_| amphora_api::invalid("multi-raft group", "group id out of range"))?;
         let target = self
-            .groups
-            .get(idx)
+            .group_by_id(group)
             .ok_or_else(|| amphora_api::invalid("multi-raft group", "unknown group id"))?;
         target.leader_db(until).map(|(leader, _)| leader)
     }
@@ -3335,10 +3363,7 @@ impl ReplicatedGroups {
                 break;
             }
             for (group_id, from, to) in transfers {
-                let idx = usize::try_from(group_id.0).map_err(|_| {
-                    amphora_api::invalid("multi-raft group", "group id out of range")
-                })?;
-                if let Some(group) = self.groups.get(idx) {
+                if let Some(group) = self.group_by_id(group_id) {
                     let _ = group.transfer_leader(from, to, until)?;
                     total_transfers = total_transfers.saturating_add(1);
                 }
@@ -3349,11 +3374,8 @@ impl ReplicatedGroups {
 
     /// Returns the leader [`Database`] handle for `group`.
     pub fn leader_database(&self, group: GroupId, until: Instant) -> Result<Database, Refusal> {
-        let idx = usize::try_from(group.0)
-            .map_err(|_| amphora_api::invalid("multi-raft group", "group id out of range"))?;
         let target = self
-            .groups
-            .get(idx)
+            .group_by_id(group)
             .ok_or_else(|| amphora_api::invalid("multi-raft group", "unknown group id"))?;
         target.leader_db(until).map(|(_, db)| db)
     }
@@ -3361,8 +3383,7 @@ impl ReplicatedGroups {
     /// Returns node `node`'s [`Database`] handle for `group`, if that node is currently running.
     #[must_use]
     pub fn member_database(&self, group: GroupId, node: NodeId) -> Option<Database> {
-        let idx = usize::try_from(group.0).ok()?;
-        self.groups.get(idx)?.member_db(node)
+        self.group_by_id(group)?.member_db(node)
     }
 
     /// Runs `statements` on every Raft group's leader (useful for cluster-wide DDL schema setup).
@@ -3420,8 +3441,9 @@ impl ReplicatedGroups {
         until: Instant,
     ) -> Result<(GroupId, Vec<SqlResult>), ReplicatedGroupError> {
         let group_id = self.route_with(directory, routing_key)?;
-        let idx = usize::try_from(group_id.0).map_err(|_| Refused::Away(Away::Elsewhere))?;
-        let group = self.groups.get(idx).ok_or(Refused::Away(Away::Elsewhere))?;
+        let group = self
+            .group_by_id(group_id)
+            .ok_or(Refused::Away(Away::Elsewhere))?;
         let results = group.execute_with_retry(&statements, until)?;
         Ok((group_id, results))
     }
@@ -3440,18 +3462,19 @@ impl ReplicatedGroups {
         F: FnOnce(&mut crate::sql::Connection<'_>) -> anyhow::Result<R> + Send + 'static,
     {
         let group_id = self.route_key(routing_key)?;
-        let idx = usize::try_from(group_id.0).map_err(|_| Refused::Away(Away::Elsewhere))?;
-        let group = self.groups.get(idx).ok_or(Refused::Away(Away::Elsewhere))?;
+        let group = self
+            .group_by_id(group_id)
+            .ok_or(Refused::Away(Away::Elsewhere))?;
         let (_, db) = group.leader_db(until)?;
         let value = db.query(until, answer, f)?;
         Ok((group_id, value))
     }
 
-    /// Opens an [`crate::xgroup::sql::Cluster`] coordinator over all `N` real replicated Raft
-    /// groups, with [`XGroupAnswerAt::Resolved`] and [`XGroupOnRefused::Retry`] so multi-group
-    /// atomic transactions commit or abort atomically across real Raft quorums. Each transaction's
-    /// keys are placed by this router's [`Directory`] as it is when the transaction begins: one
-    /// begun after a [`ReplicatedGroups::route`] goes where that directory places it.
+    /// Opens an [`crate::xgroup::sql::Cluster`] coordinator over all real replicated Raft groups
+    /// keyed by their physical 64-bit [`GroupId`]s (`AC-T1.14.4`), with [`XGroupAnswerAt::Resolved`]
+    /// and [`XGroupOnRefused::Retry`] so multi-group atomic transactions commit or abort atomically
+    /// across real Raft quorums — including sparse (`{2, 9}`) and above-`u32` (`4_294_967_297`)
+    /// physical group IDs with zero narrowing.
     pub fn open_xgroup(
         &self,
         coordinator_id: u64,
@@ -3459,28 +3482,29 @@ impl ReplicatedGroups {
         in_flight: usize,
         until: Instant,
     ) -> Result<XGroupCluster, Refusal> {
-        let mut members = Vec::with_capacity(self.groups.len());
+        let mut members = BTreeMap::new();
         for group in self.groups.iter() {
             let (_, db) = group.leader_db(until)?;
             prepare_xgroup(&db, until)?;
-            members.push(XGroupMember::Local(db));
+            members.insert(group.id.0, XGroupMember::Local(db));
         }
+        let registry = members.keys().next().copied().unwrap_or(0);
         let directory = Arc::clone(&self.directory);
         let route: XGroupRoute = Arc::new(move |key: &[u8]| {
             directory
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
                 .owner(reshard::position_of(key))
-                .and_then(|g| u32::try_from(g.0).ok())
-                .unwrap_or(0)
+                .map_or(registry, |g| g.0)
         });
         let options = XGroupOptions {
             on_refused: XGroupOnRefused::Retry,
             fault: None,
             answer_at: XGroupAnswerAt::Resolved,
         };
-        XGroupCluster::open_with(
+        XGroupCluster::open_with_map(
             members,
+            registry,
             route,
             coordinator_id,
             protocol,

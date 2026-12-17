@@ -6774,4 +6774,28 @@ flowchart TD
 - `Holding::admit` accepting a stale `version` on an identical re-acquired span after split + merge (`reshard::holding::tests::w49_2_holding_admit_rejects_stale_version_on_identical_span_after_split_and_merge`).
 - Any extra wire byte or heap allocation on unsplit DB `Prepared` deltas (`replication::envelope_tests::*`, `postgres::ranges::tests::w49_1_unsplit_database_routing_allocates_exact_zero_heap_bytes`).
 
+## Decision (W49-3): Durable Invisible PG Intents, Anchor Records, & Isolation Validation at Raft Apply (2026-12-17, AC-T1.14.4, T-T1.14.4)
+
+### Decision
+
+- **Zero-overhead wire extension (`crates/amphora/src/replication.rs`):**
+  - `Prepared` gains `pg_intent: Option<Box<PgIntentOp>>` carried inside the existing optional trailing `WireRangeExtension` (`RANGE_EXT_TAG = 0x00`), which is encoded ONLY when `!route_fences.is_empty() || !set_range_fences.is_empty() || pg_intent.is_some()`. Unsplit and single-group DBs emit `0` extra wire bytes and perform `0` heap allocations.
+  - `replication/readsets.rs` marks entries with `pg_intent.is_some()` as `locked = true` / `Wrote::Opaque` and `ends_batch() == true` so ordinary OCC writes never blindly rebase across PG intent operations.
+- **Durable internal tables (`__amphora_pg_intents`, `__amphora_pg_intent_anchors`, `__amphora_pg_intent_done`):**
+  - Registered in `internal_trees`, persisted atomically inside `Machine::advance_with` alongside user ops, and reloaded across `Machine::open`, `seed`, and `install_snapshot`.
+  - Done tombstones (`__amphora_pg_intent_done`) are strictly bounded by `SNAPSHOT_CHUNK_TARGET_BYTES / size_of::<(PgIntentTxnId, PgIntentOutcome, u64)>()`, evicting oldest applied entries first (`CLAUDE.md §2`).
+  - `PublishedReadPoint` embeds `PgIntentView` (`active_count: AtomicUsize` + `RwLock<PgIntentViewState>`) so PG readers check `has_active_pg_intents()` in 1 wait-free atomic load (0 cost when idle) and linearizable control RPCs inspect anchors/participants directly after `read_index_pg`.
+- **State machine transitions (`Machine::evaluate_pg_intent_op`):**
+  - `PgIntentOp::Stage`: rejects late arrivals (`pg_intent_done` / `Aborted` anchor -> `PG_INTENT_LATE_WHAT`), validates `route_fences`, checks active PG intent ww/rw/range collisions (`encode_pg_intent_conflict`), checks bounded `recent_committed_writes` history (capped by `COMMAND_BYTES` with fail-closed `recent_committed_floor` -> `PG_INTENT_SERIALIZATION_WHAT`, SQLSTATE `40001`), and persists `StoredPgIntent` into `__amphora_pg_intents` (plus `PgAnchorStatus::Staging` into `__amphora_pg_intent_anchors` when `staging_participants.is_some()`) **without mutating visible user tables**.
+  - `PgIntentOp::Commit`: idempotently re-verifies `route_fences`, materializes stored `ops` into visible user tables, records `recent_committed_writes`, deletes the staged intent row, records `Committed` in `__amphora_pg_intent_done`, and optionally finalizes the anchor.
+  - `PgIntentOp::Abort`, `DecideAnchor`, and `Prevent`: enforce write-once anchor transitions (`Staging -> Committed | Aborted`, `None -> Aborted`), idempotent intent cleanup, and durable `Aborted` prevention tombstones on absent participants.
+  - Ordinary single-group writes pay a single `self.active_pg_intents.is_empty()` branch when idle and refuse with `encode_pg_intent_conflict` if colliding with a live active PG intent.
+
+### Falsified by
+
+- Any staged `PgIntentOp::Stage` mutating visible user tables before `PgIntentOp::Commit`, failing to survive disk restart / snapshot install, or allowing an ordinary write to overwrite a live staged intent (`tests/w49_xgroup_pg.rs::w49_3_paused_vote_writes_are_invisible_to_independent_readers_and_survive_restart`).
+- Any late `Stage` succeeding after `Prevent` / `Abort`, or `DecideAnchor` flipping a committed anchor to aborted (or vice versa).
+- Any non-zero wire byte or heap allocation regression on unsplit/single-group `Prepared` deltas (`replication::envelope_tests::*`, `db::allocs::*`).
+
+
 

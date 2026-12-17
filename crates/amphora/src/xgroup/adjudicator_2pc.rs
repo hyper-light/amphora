@@ -29,8 +29,8 @@ use crate::replication::bounded_clock::{
     BoundedClock, ShmBoundedClock, SimulatedBoundedClock, TimeInterval,
 };
 
-/// A group's number, below [`Limits::groups`].
-pub type GroupId = u64;
+/// A group's physical 64-bit identifier (`super::GroupId`, unified with `reshard::GroupId(u64)`).
+pub type GroupId = super::GroupId;
 
 /// A key's number within its group.
 pub type Key = u64;
@@ -360,6 +360,11 @@ enum Decision {
 #[derive(Debug)]
 pub struct Cluster {
     limits: Limits,
+    /// Optional explicit physical identity set of cluster groups (`AC-T1.14.4`). When `Some`,
+    /// group admission checks `members.contains(&group)` so sparse (`{2, 9}`) and above-`u32`
+    /// (`4_294_967_297`) physical IDs work without dense `group < limits.groups` bounds. When
+    /// `None`, dense `group < limits.groups` keeps large-scale simulations `O(1)` in memory.
+    members: Option<BTreeSet<GroupId>>,
     live_epoch: u64,
     last_commit_ts: u64,
     last_clock_earliest: u64,
@@ -375,6 +380,7 @@ impl Cluster {
     pub fn new(limits: Limits) -> Self {
         Self {
             limits,
+            members: None,
             live_epoch: 0,
             last_commit_ts: 0,
             last_clock_earliest: 0,
@@ -382,6 +388,43 @@ impl Cluster {
             in_flight: BTreeMap::new(),
             probes: Probes::default(),
             counts: Counts::default(),
+        }
+    }
+
+    /// Creates a cluster keyed by an explicit physical identity set of 64-bit [`GroupId`]s
+    /// (`AC-T1.14.4`), supporting sparse and above-`u32` group IDs without dense upper bounds.
+    #[must_use]
+    pub fn with_members(limits: Limits, members: impl IntoIterator<Item = GroupId>) -> Self {
+        let set: BTreeSet<GroupId> = members.into_iter().collect();
+        let mut limits = limits;
+        limits.groups = u64::try_from(set.len()).unwrap_or(u64::MAX);
+        Self {
+            limits,
+            members: Some(set),
+            live_epoch: 0,
+            last_commit_ts: 0,
+            last_clock_earliest: 0,
+            groups: BTreeMap::new(),
+            in_flight: BTreeMap::new(),
+            probes: Probes::default(),
+            counts: Counts::default(),
+        }
+    }
+
+    /// Returns whether `group` belongs to this cluster.
+    #[must_use]
+    pub fn contains_group(&self, group: GroupId) -> bool {
+        match &self.members {
+            Some(members) => members.contains(&group),
+            None => group < self.limits.groups,
+        }
+    }
+
+    /// Registers a physical group ID in an explicit-membership cluster (`AC-T1.14.4`).
+    pub fn add_member(&mut self, group: GroupId) {
+        if let Some(members) = &mut self.members {
+            members.insert(group);
+            self.limits.groups = u64::try_from(members.len()).unwrap_or(u64::MAX);
         }
     }
 
@@ -426,7 +469,7 @@ impl Cluster {
     }
 
     fn touch(&mut self, group: GroupId) -> Result<&mut Adjudicator, AdjudicatorError> {
-        if group >= self.limits.groups {
+        if !self.contains_group(group) {
             return Err(AdjudicatorError::NoSuchGroup {
                 group,
                 groups: self.limits.groups,

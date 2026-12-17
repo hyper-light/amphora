@@ -34,8 +34,7 @@ pub fn route(groups: GroupId) -> Route {
             .and_then(|i| k.get(i..))
             .and_then(|t| <[u8; 8]>::try_from(t).ok())
             .map_or(0, u64::from_be_bytes);
-        let group = tail.checked_rem(u64::from(groups)).unwrap_or(0);
-        GroupId::try_from(group).unwrap_or(0)
+        tail.checked_rem(groups).unwrap_or(0)
     })
 }
 
@@ -239,7 +238,7 @@ pub fn measure(
     let cluster = Cluster::open_members(members, route(groups), id, protocol, load.clients, until)?;
     let start = Instant::now();
     let end = start.checked_add(load.duration).unwrap_or(until).min(until);
-    let width = u64::from(groups);
+    let width = groups;
     let results: Vec<Result<(Latencies, u64, u64), Refusal>> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..load.clients)
             .map(|client| {
@@ -372,7 +371,7 @@ pub fn elle(
             "a seed's shape needs a transaction, a client and a key per group",
         ));
     }
-    let width = u64::from(groups);
+    let width = groups;
     let mut rng = Rng(seed);
     let clients = usize::try_from(rng.below(u64::try_from(shape.clients).unwrap_or(1)))
         .unwrap_or(0)

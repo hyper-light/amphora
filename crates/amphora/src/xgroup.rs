@@ -40,8 +40,8 @@ pub use coordinator::{
 };
 pub use sql::{Cluster, Member, Route};
 
-/// A group's number among the fixed groups a cluster has.
-pub type GroupId = u32;
+/// A group's physical 64-bit identifier, unified with `reshard::GroupId(u64)` (`AC-T1.14.4`).
+pub type GroupId = u64;
 
 /// One page of [`Tablet::open`]: each transaction with its anchor (`None`: this group is the anchor),
 /// and whether there are more.

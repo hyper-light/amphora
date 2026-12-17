@@ -964,13 +964,12 @@ mod w49_multirange_exec_tests {
             );
         }
 
-        // 4. Prove cross-group explicit transaction and multi-group write are cleanly refused (`0A000`).
+        // 4. Prove explicit cross-group transactions execute via Parallel Commits (rolling back
+        // cleanly without altering SUM(abalance)), while unfiltered single-statement FullScan
+        // writes still refuse with `0A000` (`AC-T1.14.4`).
         client.query("BEGIN");
         client.query("UPDATE pgbench_accounts SET abalance = abalance + 1 WHERE aid = 100");
-        let (code, _) = client
-            .query_result("UPDATE pgbench_accounts SET abalance = abalance + 1 WHERE aid = 75000")
-            .unwrap_err();
-        assert_eq!(code, "0A000", "cross-group txn must refuse with 0A000");
+        client.query("UPDATE pgbench_accounts SET abalance = abalance + 1 WHERE aid = 75000");
         client.query("ROLLBACK");
 
         let (code, _) = client

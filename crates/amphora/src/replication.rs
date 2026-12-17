@@ -12,11 +12,11 @@
 //! monotonically through quorum-committed `amphora.pitr.v2\0` entries. Legacy `.v1` and untagged
 //! payloads fail closed before mutating any state.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, PoisonError, RwLock, mpsc};
 
 use amphora_api::{self as api, Refusal};
 use amphora_engine::Value;
@@ -620,6 +620,7 @@ pub(crate) struct PublishedReadPoint {
     has_closed: AtomicBool,
     mvcc_ts: AtomicU64,
     gen_id: AtomicU64,
+    pg_intents: PgIntentView,
 }
 
 impl PublishedReadPoint {
@@ -632,7 +633,39 @@ impl PublishedReadPoint {
             has_closed: AtomicBool::new(has_closed),
             mvcc_ts: AtomicU64::new(point.mvcc_ts),
             gen_id: AtomicU64::new(point.gen_id),
+            pg_intents: PgIntentView::default(),
         }
+    }
+
+    /// Wait-free single atomic check whether this group currently holds any unresolved invisible
+    /// cross-group PG write/read intents (`0` locks and `0` allocations when empty, `AC-T1.14.4`).
+    #[inline]
+    pub(crate) fn has_active_pg_intents(&self) -> bool {
+        self.pg_intents.has_active()
+    }
+
+    pub(crate) fn pg_anchor_status(&self, txn: PgIntentTxnId) -> Option<PgAnchorStatus> {
+        self.pg_intents.anchor_status(txn)
+    }
+
+    pub(crate) fn pg_intent_participant_state(
+        &self,
+        txn: PgIntentTxnId,
+    ) -> PgIntentParticipantState {
+        self.pg_intents.participant_state(txn)
+    }
+
+    pub(crate) fn pg_active_intents(&self) -> Vec<ActivePgIntentSummary> {
+        self.pg_intents.active_intents()
+    }
+
+    pub(crate) fn sync_pg_intents(
+        &self,
+        active: &BTreeMap<PgIntentTxnId, StoredPgIntent>,
+        anchors: &BTreeMap<PgIntentTxnId, PgAnchorStatus>,
+        done: &BTreeMap<PgIntentTxnId, (PgIntentOutcome, u64)>,
+    ) {
+        self.pg_intents.sync(active, anchors, done);
     }
 
     pub(crate) fn publish(&self, point: AppliedReadPoint, has_closed: bool) {
@@ -825,6 +858,48 @@ enum WireOp {
     },
 }
 
+impl TryFrom<&Op> for WireOp {
+    type Error = Refusal;
+
+    fn try_from(op: &Op) -> Result<Self, Self::Error> {
+        Ok(match op {
+            Op::Put { tree, key, value } => Self::Put {
+                tree: *tree,
+                key: key.clone(),
+                value: value.clone(),
+            },
+            Op::Remove { tree, key } => Self::Remove {
+                tree: *tree,
+                key: key.clone(),
+            },
+            Op::Made { tree } => Self::Made { tree: *tree },
+            Op::Dropped { tree } => Self::Dropped { tree: *tree },
+            Op::Ordered { tree, order } => Self::Ordered {
+                tree: *tree,
+                order: order.clone(),
+            },
+            Op::Header(meta) => Self::Header(readsets::header_to_words(*meta)),
+            Op::EscrowAdd {
+                tree,
+                key,
+                col_idx,
+                delta,
+            } => Self::EscrowAdd {
+                tree: *tree,
+                key: key.clone(),
+                col_idx: *col_idx,
+                delta: *delta,
+            },
+            Op::EpochSeal { .. } => {
+                return Err(api::invalid(
+                    "replicated op",
+                    "EpochSeal is local-only and cannot be serialized into a PG intent",
+                ));
+            }
+        })
+    }
+}
+
 /// [`WireOp`] over an operation still in hand: the same bytes, its rows never copied.
 #[derive(Serialize)]
 enum WireOpRef<'a> {
@@ -964,6 +1039,447 @@ pub fn is_stale_range_refusal(refusal: &Refusal) -> bool {
     matches!(refusal, Refusal::Serialization { what, .. } if what == STALE_RANGE_WHAT)
 }
 
+/// Serialization `what` tag when a PG intent stage or ordinary write collides with an active
+/// invisible PG intent (`AC-T1.14.4`). `why` carries structured [`PgIntentConflict`] metadata.
+pub const PG_INTENT_CONFLICT_WHAT: &str = "pg_intent_conflict";
+
+/// Serialization `what` tag when a late `Stage` targets an already-decided transaction.
+pub const PG_INTENT_LATE_WHAT: &str = "pg_intent_late";
+
+/// Serialization `what` tag when `REPEATABLE READ` / `SERIALIZABLE` / OCC validation detects an
+/// intervening committed mutation (`40001`).
+pub const PG_INTENT_SERIALIZATION_WHAT: &str = "pg_intent_serialization";
+
+/// Serialization `what` tag when an anchor or participant decision conflicts with an existing
+/// write-once decision (`safe-to-rerun`).
+pub const PG_INTENT_DECISION_MISMATCH_WHAT: &str = "pg_intent_decision_mismatch";
+
+const PG_INTENTS_TABLE: &str = "__amphora_pg_intents";
+const PG_INTENT_ANCHORS_TABLE: &str = "__amphora_pg_intent_anchors";
+const PG_INTENT_DONE_TABLE: &str = "__amphora_pg_intent_done";
+
+const CREATE_PG_INTENTS_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS __amphora_pg_intents (\
+    id INTEGER PRIMARY KEY, \
+    coord INTEGER NOT NULL, \
+    epoch INTEGER NOT NULL, \
+    seq INTEGER NOT NULL, \
+    payload BLOB NOT NULL\
+)";
+const CREATE_PG_INTENT_ANCHORS_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS __amphora_pg_intent_anchors (\
+    id INTEGER PRIMARY KEY, \
+    coord INTEGER NOT NULL, \
+    epoch INTEGER NOT NULL, \
+    seq INTEGER NOT NULL, \
+    payload BLOB NOT NULL\
+)";
+const CREATE_PG_INTENT_DONE_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS __amphora_pg_intent_done (\
+    id INTEGER PRIMARY KEY, \
+    coord INTEGER NOT NULL, \
+    epoch INTEGER NOT NULL, \
+    seq INTEGER NOT NULL, \
+    outcome INTEGER NOT NULL, \
+    applied_index INTEGER NOT NULL\
+)";
+
+/// Globally unique cross-group PostgreSQL transaction identity (`AC-T1.14.4`).
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub struct PgIntentTxnId {
+    pub coordinator: u64,
+    pub epoch: u64,
+    pub seq: u64,
+}
+
+/// Wound-Wait priority ordering: lower `(begin_hlc, txn)` is older and wins (`ACM TODS 1978`).
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub struct PgIntentPriority {
+    pub begin_hlc: u64,
+    pub txn: PgIntentTxnId,
+}
+
+/// Durable anchor transaction status stored on the anchor group (`no-implicit-states`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PgAnchorStatus {
+    /// Parallel Commits staging record: implicitly committed iff every participant holds its
+    /// staged intent (or resolved `Committed`), aborted if recovery proves any participant absent.
+    Staging {
+        participants: Vec<crate::xgroup::GroupId>,
+        commit_ts: u64,
+    },
+    Committed {
+        commit_ts: u64,
+    },
+    Aborted,
+}
+
+/// Durable participant outcome tombstone so late duplicate `Stage` proposals can never resurrect
+/// an already-decided transaction (`safe-to-rerun`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PgIntentOutcome {
+    Committed,
+    Aborted,
+}
+
+/// Conflict metadata returned when a write or intent collides with an active invisible PG intent,
+/// providing exact Wound-Wait and anchor-recovery coordinates (`AC-T1.14.4`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PgIntentConflict {
+    pub holder_txn: PgIntentTxnId,
+    pub anchor_group: crate::xgroup::GroupId,
+    pub holder_priority: PgIntentPriority,
+    pub tree: u64,
+    pub key: Vec<u8>,
+}
+
+/// Summary of one active staged invisible PG intent published via [`PublishedReadPoint`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivePgIntentSummary {
+    pub txn: PgIntentTxnId,
+    pub anchor_group: crate::xgroup::GroupId,
+    pub priority: PgIntentPriority,
+    pub commit_ts: u64,
+    pub written_trees: Vec<u64>,
+    pub has_writes: bool,
+}
+
+/// Linearizable participant intent status queried during Parallel Commits anchor recovery.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PgIntentParticipantState {
+    Staged {
+        anchor_group: crate::xgroup::GroupId,
+        priority: PgIntentPriority,
+        commit_ts: u64,
+    },
+    Done(PgIntentOutcome),
+    Absent,
+}
+
+/// Raft-replicated cross-group PG intent or anchor state transition (`no-implicit-states`,
+/// `AC-T1.14.4`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PgIntentOp {
+    /// Atomically validates `route_fences`, active PG intent conflicts, and isolation constraints
+    /// against intervening committed writes since `snapshot_index`, then persists `prepared.ops`
+    /// durably into `__amphora_pg_intents` WITHOUT mutating visible user tables.
+    ///
+    /// When `staging_participants` is `Some(participants)`, ALSO persists
+    /// `PgAnchorStatus::Staging { participants, commit_ts }` into `__amphora_pg_intent_anchors`
+    /// in the same atomic Raft consensus round (`Protocol::Parallel`).
+    Stage {
+        txn: PgIntentTxnId,
+        anchor_group: crate::xgroup::GroupId,
+        priority: PgIntentPriority,
+        commit_ts: u64,
+        staging_participants: Option<Vec<crate::xgroup::GroupId>>,
+        validate_reads: bool,
+        snapshot_index: u64,
+    },
+    /// Idempotently re-verifies `route_fences` and applies the stored invisible intent's `ops` to
+    /// visible user tables, removes the pending intent row, records a bounded `Committed` done
+    /// tombstone, and (when `finalize_anchor`) transitions the anchor record to `Committed`.
+    Commit {
+        txn: PgIntentTxnId,
+        commit_ts: u64,
+        finalize_anchor: bool,
+    },
+    /// Idempotently drops any pending invisible intent for `txn` without mutating visible tables,
+    /// records a bounded `Aborted` done tombstone, and (when `finalize_anchor`) transitions the
+    /// anchor record to `Aborted` (refusing if already `Committed`).
+    Abort {
+        txn: PgIntentTxnId,
+        finalize_anchor: bool,
+    },
+    /// Write-once anchor decision transition (`Staging -> Committed`, `Staging -> Aborted`, or
+    /// `None -> Aborted`) used by explicit commit finalization and dead-coordinator recovery.
+    DecideAnchor {
+        txn: PgIntentTxnId,
+        outcome: PgIntentOutcome,
+        commit_ts: u64,
+    },
+    /// Participant-side recovery prevention (`Prevent`): preserves a live staged intent or
+    /// `Committed` done row; otherwise durably writes an `Aborted` done tombstone so late `Stage`
+    /// proposals are permanently refused.
+    Prevent { txn: PgIntentTxnId },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StoredPgIntent {
+    txn: PgIntentTxnId,
+    anchor_group: crate::xgroup::GroupId,
+    priority: PgIntentPriority,
+    commit_ts: u64,
+    validate_reads: bool,
+    ops: Vec<WireOp>,
+    header_delta: Option<WireHeaderDelta>,
+    route_fences: Vec<RouteFence>,
+    read_set: Option<readsets::LogicalReadSet>,
+}
+
+impl StoredPgIntent {
+    fn summary(&self) -> ActivePgIntentSummary {
+        let mut trees = BTreeSet::new();
+        let mut has_writes = false;
+        for op in &self.ops {
+            match op {
+                WireOp::Put { tree, .. }
+                | WireOp::Remove { tree, .. }
+                | WireOp::EscrowAdd { tree, .. } => {
+                    trees.insert(*tree);
+                    has_writes = true;
+                }
+                WireOp::Made { tree } | WireOp::Dropped { tree } | WireOp::Ordered { tree, .. } => {
+                    trees.insert(*tree);
+                    has_writes = true;
+                }
+                WireOp::Header(_) => {}
+            }
+        }
+        ActivePgIntentSummary {
+            txn: self.txn,
+            anchor_group: self.anchor_group,
+            priority: self.priority,
+            commit_ts: self.commit_ts,
+            written_trees: trees.into_iter().collect(),
+            has_writes,
+        }
+    }
+
+    fn written_keys(&self) -> Vec<(u64, &[u8])> {
+        let mut out = Vec::new();
+        for op in &self.ops {
+            match op {
+                WireOp::Put { tree, key, .. }
+                | WireOp::Remove { tree, key }
+                | WireOp::EscrowAdd { tree, key, .. } => {
+                    out.push((*tree, key.as_slice()));
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+#[derive(Default)]
+struct PgIntentViewState {
+    active: BTreeMap<PgIntentTxnId, ActivePgIntentSummary>,
+    anchors: BTreeMap<PgIntentTxnId, PgAnchorStatus>,
+    done: BTreeMap<PgIntentTxnId, PgIntentOutcome>,
+}
+
+#[derive(Default)]
+struct PgIntentView {
+    active_count: AtomicUsize,
+    state: RwLock<PgIntentViewState>,
+}
+
+impl PgIntentView {
+    #[inline]
+    fn has_active(&self) -> bool {
+        self.active_count.load(Ordering::Acquire) > 0
+    }
+
+    fn anchor_status(&self, txn: PgIntentTxnId) -> Option<PgAnchorStatus> {
+        self.state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .anchors
+            .get(&txn)
+            .cloned()
+    }
+
+    fn participant_state(&self, txn: PgIntentTxnId) -> PgIntentParticipantState {
+        let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        if let Some(summary) = guard.active.get(&txn) {
+            return PgIntentParticipantState::Staged {
+                anchor_group: summary.anchor_group,
+                priority: summary.priority,
+                commit_ts: summary.commit_ts,
+            };
+        }
+        if let Some(&outcome) = guard.done.get(&txn) {
+            return PgIntentParticipantState::Done(outcome);
+        }
+        PgIntentParticipantState::Absent
+    }
+
+    fn active_intents(&self) -> Vec<ActivePgIntentSummary> {
+        if !self.has_active() {
+            return Vec::new();
+        }
+        self.state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .active
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    fn sync(
+        &self,
+        active: &BTreeMap<PgIntentTxnId, StoredPgIntent>,
+        anchors: &BTreeMap<PgIntentTxnId, PgAnchorStatus>,
+        done: &BTreeMap<PgIntentTxnId, (PgIntentOutcome, u64)>,
+    ) {
+        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        guard.active.clear();
+        for (&txn, stored) in active {
+            guard.active.insert(txn, stored.summary());
+        }
+        guard.anchors = anchors.clone();
+        guard.done.clear();
+        for (&txn, &(outcome, _)) in done {
+            guard.done.insert(txn, outcome);
+        }
+        self.active_count
+            .store(guard.active.len(), Ordering::Release);
+    }
+}
+
+struct CommittedWriteRecord {
+    index: u64,
+    keys: Vec<(u64, Vec<u8>)>,
+    bytes: usize,
+}
+
+fn hex_encode_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    for &b in bytes {
+        let hi = usize::from(b >> 4);
+        let lo = usize::from(b & 0x0f);
+        out.push(char::from(HEX.get(hi).copied().unwrap_or(b'0')));
+        out.push(char::from(HEX.get(lo).copied().unwrap_or(b'0')));
+    }
+    out
+}
+
+fn hex_decode_bytes(text: &str) -> Option<Vec<u8>> {
+    let raw = text.as_bytes();
+    if !raw.len().is_multiple_of(2) {
+        return None;
+    }
+    let nibble = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b.saturating_sub(b'0')),
+            b'a'..=b'f' => Some(b.saturating_sub(b'a').saturating_add(10)),
+            b'A'..=b'F' => Some(b.saturating_sub(b'A').saturating_add(10)),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(raw.len() / 2);
+    let mut idx = 0usize;
+    while idx < raw.len() {
+        let hi = nibble(*raw.get(idx)?)?;
+        let lo = nibble(*raw.get(idx.checked_add(1)?)?)?;
+        out.push((hi << 4) | lo);
+        idx = idx.checked_add(2)?;
+    }
+    Some(out)
+}
+
+/// Encodes a [`PgIntentConflict`] inside a typed [`Refusal::Serialization`] without widening
+/// `amphora-api` (`AC-T1.14.4`).
+#[must_use]
+pub fn encode_pg_intent_conflict(conflict: &PgIntentConflict) -> Refusal {
+    let key_hex = hex_encode_bytes(&conflict.key);
+    Refusal::Serialization {
+        what: PG_INTENT_CONFLICT_WHAT.to_owned(),
+        why: format!(
+            "{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+            conflict.holder_txn.coordinator,
+            conflict.holder_txn.epoch,
+            conflict.holder_txn.seq,
+            conflict.anchor_group,
+            conflict.holder_priority.begin_hlc,
+            conflict.holder_priority.txn.coordinator,
+            conflict.holder_priority.txn.epoch,
+            conflict.holder_priority.txn.seq,
+            conflict.tree,
+            key_hex,
+        ),
+    }
+}
+
+/// Decodes a [`PgIntentConflict`] from a [`Refusal`] emitted by Raft apply.
+#[must_use]
+pub fn decode_pg_intent_conflict(refusal: &Refusal) -> Option<PgIntentConflict> {
+    let Refusal::Serialization { what, why } = refusal else {
+        return None;
+    };
+    if what != PG_INTENT_CONFLICT_WHAT {
+        return None;
+    }
+    let mut parts = why.split(':');
+    let holder_txn = PgIntentTxnId {
+        coordinator: parts.next()?.parse().ok()?,
+        epoch: parts.next()?.parse().ok()?,
+        seq: parts.next()?.parse().ok()?,
+    };
+    let anchor_group: crate::xgroup::GroupId = parts.next()?.parse().ok()?;
+    let holder_priority = PgIntentPriority {
+        begin_hlc: parts.next()?.parse().ok()?,
+        txn: PgIntentTxnId {
+            coordinator: parts.next()?.parse().ok()?,
+            epoch: parts.next()?.parse().ok()?,
+            seq: parts.next()?.parse().ok()?,
+        },
+    };
+    let tree: u64 = parts.next()?.parse().ok()?;
+    let key = hex_decode_bytes(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(PgIntentConflict {
+        holder_txn,
+        anchor_group,
+        holder_priority,
+        tree,
+        key,
+    })
+}
+
+/// Returns `true` when `refusal` indicates a late PG intent proposal for an already-decided txn.
+#[must_use]
+pub fn is_pg_intent_late_refusal(refusal: &Refusal) -> bool {
+    matches!(refusal, Refusal::Serialization { what, .. } if what == PG_INTENT_LATE_WHAT)
+}
+
+/// Returns `true` when `refusal` is a cross-group isolation (`40001`) serialization failure.
+#[must_use]
+pub fn is_pg_intent_serialization_refusal(refusal: &Refusal) -> bool {
+    matches!(
+        refusal,
+        Refusal::Serialization { what, .. }
+            if what == PG_INTENT_SERIALIZATION_WHAT || what == PG_INTENT_CONFLICT_WHAT
+    )
+}
+
+fn pg_intent_late_refusal(txn: PgIntentTxnId, outcome: PgIntentOutcome) -> Refusal {
+    Refusal::Serialization {
+        what: PG_INTENT_LATE_WHAT.to_owned(),
+        why: format!("transaction {txn:?} already decided ({outcome:?})"),
+    }
+}
+
+fn pg_intent_serialization_refusal(why: String) -> Refusal {
+    Refusal::Serialization {
+        what: PG_INTENT_SERIALIZATION_WHAT.to_owned(),
+        why,
+    }
+}
+
+fn pg_intent_decision_mismatch_refusal(why: String) -> Refusal {
+    Refusal::Serialization {
+        what: PG_INTENT_DECISION_MISMATCH_WHAT.to_owned(),
+        why,
+    }
+}
+
 /// Trailing extension tag byte (`0x00`, disjoint from non-empty `Vec<Step>` varint length >= 1)
 /// marking optional `route_fences` / `set_range_fences` on `amphora.delta.v2\0`.
 const RANGE_EXT_TAG: u8 = 0x00;
@@ -1025,12 +1541,15 @@ struct WireRangeExtension {
     route_fences: Vec<RouteFence>,
     #[serde(default)]
     set_range_fences: Vec<RangeFenceOp>,
+    #[serde(default)]
+    pg_intent: Option<PgIntentOp>,
 }
 
 #[derive(Serialize)]
 struct WireRangeExtensionRef<'a> {
     route_fences: &'a [RouteFence],
     set_range_fences: &'a [RangeFenceOp],
+    pg_intent: Option<&'a PgIntentOp>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1112,6 +1631,9 @@ pub struct Prepared {
     pub(crate) route_fences: Vec<RouteFence>,
     /// Durable `SetRangeFence` barriers applied atomically inside the target group's Raft log.
     pub(crate) set_range_fences: Vec<RangeFenceOp>,
+    /// Optional durable invisible PG intent or anchor state transition (`None` on unsplit and
+    /// single-group DBs: 0 extra wire bytes and 0 heap allocations, `AC-T1.14.4`).
+    pub(crate) pg_intent: Option<Box<PgIntentOp>>,
     /// Frozen budget-charged `VersionedOverlay` chainable under the next write in a `C4` batch.
     overlay: Option<Arc<VersionedOverlay>>,
 }
@@ -1187,6 +1709,7 @@ pub(crate) fn prepare_at<R>(
         later: Vec::new(),
         route_fences: Vec::new(),
         set_range_fences: Vec::new(),
+        pg_intent: None,
         overlay: Some(resolved.overlay),
     };
     Ok((prepared, answer))
@@ -1394,6 +1917,7 @@ impl Prepared {
             later,
             route_fences: Vec::new(),
             set_range_fences: Vec::new(),
+            pg_intent: None,
             overlay: Some(resolved.overlay),
         })
     }
@@ -1404,6 +1928,60 @@ impl Prepared {
     pub(crate) fn with_route_fences(mut self, route_fences: Vec<RouteFence>) -> Self {
         self.route_fences = route_fences;
         self
+    }
+
+    /// Wraps this prepared speculative write as a durable invisible cross-group PG intent
+    /// (`PgIntentOp::Stage`) so Raft apply persists `ops` inside `__amphora_pg_intents` WITHOUT
+    /// mutating visible user tables until `PgIntentOp::Commit` (`AC-T1.14.4`).
+    #[must_use]
+    pub fn with_pg_intent(mut self, op: PgIntentOp) -> Self {
+        self.pg_intent = Some(Box::new(op));
+        self
+    }
+
+    /// Clones this prepared delta with `op` attached (dropping any speculative overlay chain) so a
+    /// participant can retry `PgIntentOp::Stage` cleanly after resolving an `IntentConflict`.
+    #[must_use]
+    pub(crate) fn clone_with_pg_intent(&self, op: PgIntentOp) -> Self {
+        Self {
+            base_index: self.base_index,
+            base_term: self.base_term,
+            baseline: self.baseline.clone(),
+            lock: self.lock,
+            orig_schema_cookie: self.orig_schema_cookie,
+            ops: self.ops.clone(),
+            header_delta: self.header_delta,
+            escrow_specs: self.escrow_specs.clone(),
+            read_set: self.read_set.clone(),
+            later: self.later.clone(),
+            route_fences: self.route_fences.clone(),
+            set_range_fences: self.set_range_fences.clone(),
+            pg_intent: Some(Box::new(op)),
+            overlay: None,
+        }
+    }
+
+    /// Builds a durable replicated cross-group PG intent control proposal (`Commit`, `Abort`,
+    /// `DecideAnchor`, `Prevent`, or read-only `Stage`) ordered inside the target group's Raft
+    /// log (`AC-T1.14.4`).
+    #[must_use]
+    pub fn pg_intent_control(base: Point, op: PgIntentOp) -> Self {
+        Self {
+            base_index: base.index,
+            base_term: base.term,
+            baseline: None,
+            lock: None,
+            orig_schema_cookie: 0,
+            ops: Vec::new(),
+            header_delta: None,
+            escrow_specs: Vec::new(),
+            read_set: None,
+            later: Vec::new(),
+            route_fences: Vec::new(),
+            set_range_fences: Vec::new(),
+            pg_intent: Some(Box::new(op)),
+            overlay: None,
+        }
     }
 
     /// Builds a durable replicated `SetRangeFence` barrier proposal ordered inside the target
@@ -1423,6 +2001,7 @@ impl Prepared {
             later: Vec::new(),
             route_fences: Vec::new(),
             set_range_fences: fences,
+            pg_intent: None,
             overlay: None,
         }
     }
@@ -1446,6 +2025,7 @@ impl Prepared {
             later: Vec::new(),
             route_fences: Vec::new(),
             set_range_fences: Vec::new(),
+            pg_intent: None,
             overlay: None,
         }
     }
@@ -1455,6 +2035,7 @@ impl Prepared {
             && self.header_delta.is_none()
             && self.lock.is_none()
             && self.set_range_fences.is_empty()
+            && self.pg_intent.is_none()
     }
 
     /// Frozen budget-charged `VersionedOverlay` produced by this write's speculative capture,
@@ -1464,9 +2045,9 @@ impl Prepared {
     }
 
     /// Whether a leader's batch ends after this write: DDL / schema cookie changes, range fence
-    /// transitions, or cross-group lock stamps (whose apply-time state changes beyond `self.ops`).
+    /// transitions, cross-group PG intent operations, or cross-group lock stamps.
     pub(crate) fn ends_batch(&self) -> bool {
-        if self.lock.is_some() || !self.set_range_fences.is_empty() {
+        if self.lock.is_some() || !self.set_range_fences.is_empty() || self.pg_intent.is_some() {
             return true;
         }
         if self
@@ -1532,11 +2113,15 @@ impl Prepared {
             if read_set.is_some() && !self.later.is_empty() {
                 bytes = postcard::to_extend(&self.later, bytes).map_err(unavailable)?;
             }
-            if !self.route_fences.is_empty() || !self.set_range_fences.is_empty() {
+            if !self.route_fences.is_empty()
+                || !self.set_range_fences.is_empty()
+                || self.pg_intent.is_some()
+            {
                 bytes.push(RANGE_EXT_TAG);
                 let ext = WireRangeExtensionRef {
                     route_fences: &self.route_fences,
                     set_range_fences: &self.set_range_fences,
+                    pg_intent: self.pg_intent.as_deref(),
                 };
                 bytes = postcard::to_extend(&ext, bytes).map_err(unavailable)?;
             }
@@ -1653,18 +2238,26 @@ impl Prepared {
             trailing = rem;
             later
         };
-        let (route_fences, set_range_fences) = if trailing.is_empty() {
-            (Vec::new(), Vec::new())
+        let (route_fences, set_range_fences, pg_intent) = if trailing.is_empty() {
+            (Vec::new(), Vec::new(), None)
         } else if let Some(ext_bytes) = trailing.strip_prefix(&[RANGE_EXT_TAG]) {
             let (ext, rem): (WireRangeExtension, &[u8]) = postcard::take_from_bytes(ext_bytes)
                 .map_err(|e| api::invalid("replicated command", &e.to_string()))?;
-            if !rem.is_empty() || (ext.route_fences.is_empty() && ext.set_range_fences.is_empty()) {
+            if !rem.is_empty()
+                || (ext.route_fences.is_empty()
+                    && ext.set_range_fences.is_empty()
+                    && ext.pg_intent.is_none())
+            {
                 return Err(api::invalid(
                     "replicated command",
                     "trailing bytes after amphora.delta.v2 range extension",
                 ));
             }
-            (ext.route_fences, ext.set_range_fences)
+            (
+                ext.route_fences,
+                ext.set_range_fences,
+                ext.pg_intent.map(Box::new),
+            )
         } else {
             return Err(api::invalid(
                 "replicated command",
@@ -1690,6 +2283,7 @@ impl Prepared {
             later,
             route_fences,
             set_range_fences,
+            pg_intent,
             overlay: None,
         })
     }
@@ -1909,6 +2503,17 @@ pub struct Machine {
     /// Cached engine `tree_id -> FencedTreeInfo` lookup populated only when `applied_fences` is
     /// non-empty (`AC-T1.14.3`).
     fenced_trees: BTreeMap<u64, FencedTreeInfo>,
+    /// Durable invisible cross-group PG intents (`AC-T1.14.4`; empty on unsplit / single-group DBs).
+    active_pg_intents: BTreeMap<PgIntentTxnId, StoredPgIntent>,
+    /// Durable anchor decisions/staging records on this group (`AC-T1.14.4`).
+    pg_intent_anchors: BTreeMap<PgIntentTxnId, PgAnchorStatus>,
+    /// Bounded resolved participant tombstones (`(outcome, applied_index)`, `safe-to-rerun`).
+    pg_intent_done: BTreeMap<PgIntentTxnId, (PgIntentOutcome, u64)>,
+    /// Bounded ring of recent committed write-sets (capped at `COMMAND_BYTES`) for cross-group
+    /// `READ COMMITTED` lost-update prevention, `REPEATABLE READ`, and `SERIALIZABLE` (`40001`).
+    recent_committed_writes: VecDeque<CommittedWriteRecord>,
+    recent_committed_bytes: usize,
+    recent_committed_floor: u64,
     /// [`Machine::changes`].
     changes: u64,
     /// The times this machine's own connection was asked SQL.
@@ -2508,8 +3113,268 @@ fn load_internal_trees(db: &Db) -> Vec<u64> {
             "__amphora_class",
             "__amphora_member_bound",
             RANGE_FENCES_TABLE,
+            PG_INTENTS_TABLE,
+            PG_INTENT_ANCHORS_TABLE,
+            PG_INTENT_DONE_TABLE,
         ],
     )
+}
+
+fn u64_to_sql_i64(v: u64) -> Value {
+    Value::from_i64(i64::from_le_bytes(v.to_le_bytes()))
+}
+
+fn u64_from_sql_row(row: &amphora_engine::Row, idx: usize) -> anyhow::Result<u64> {
+    Ok(u64::from_le_bytes(row.get::<i64>(idx)?.to_le_bytes()))
+}
+
+fn pg_intent_done_cap() -> usize {
+    let entry_size = std::mem::size_of::<(PgIntentTxnId, PgIntentOutcome, u64)>().max(1);
+    SNAPSHOT_CHUNK_TARGET_BYTES
+        .checked_div(entry_size)
+        .unwrap_or(1)
+        .max(1)
+}
+
+fn table_exists(db: &Db, name: &str) -> anyhow::Result<bool> {
+    let mut exists = false;
+    db.query(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1",
+        [Value::from_text(name.to_owned())],
+        |_| {
+            exists = true;
+            Ok(false)
+        },
+    )?;
+    Ok(exists)
+}
+
+fn load_pg_intent_state(
+    db: &Db,
+) -> anyhow::Result<(
+    BTreeMap<PgIntentTxnId, StoredPgIntent>,
+    BTreeMap<PgIntentTxnId, PgAnchorStatus>,
+    BTreeMap<PgIntentTxnId, (PgIntentOutcome, u64)>,
+)> {
+    let mut active = BTreeMap::new();
+    let mut anchors = BTreeMap::new();
+    let mut done = BTreeMap::new();
+    if table_exists(db, PG_INTENTS_TABLE)? {
+        db.query(
+            "SELECT coord, epoch, seq, payload FROM __amphora_pg_intents",
+            [],
+            |row| {
+                let txn = PgIntentTxnId {
+                    coordinator: u64_from_sql_row(row, 0)?,
+                    epoch: u64_from_sql_row(row, 1)?,
+                    seq: u64_from_sql_row(row, 2)?,
+                };
+                let Value::Blob(bytes) = row.get::<&Value>(3)? else {
+                    anyhow::bail!("corrupt pg_intents payload column");
+                };
+                let stored: StoredPgIntent = postcard::from_bytes(bytes)
+                    .map_err(|e| anyhow::anyhow!("decoding pg_intent: {e}"))?;
+                active.insert(txn, stored);
+                Ok(true)
+            },
+        )?;
+    }
+    if table_exists(db, PG_INTENT_ANCHORS_TABLE)? {
+        db.query(
+            "SELECT coord, epoch, seq, payload FROM __amphora_pg_intent_anchors",
+            [],
+            |row| {
+                let txn = PgIntentTxnId {
+                    coordinator: u64_from_sql_row(row, 0)?,
+                    epoch: u64_from_sql_row(row, 1)?,
+                    seq: u64_from_sql_row(row, 2)?,
+                };
+                let Value::Blob(bytes) = row.get::<&Value>(3)? else {
+                    anyhow::bail!("corrupt pg_intent_anchors payload column");
+                };
+                let status: PgAnchorStatus = postcard::from_bytes(bytes)
+                    .map_err(|e| anyhow::anyhow!("decoding pg_intent_anchor: {e}"))?;
+                anchors.insert(txn, status);
+                Ok(true)
+            },
+        )?;
+    }
+    if table_exists(db, PG_INTENT_DONE_TABLE)? {
+        db.query(
+            "SELECT coord, epoch, seq, outcome, applied_index FROM __amphora_pg_intent_done",
+            [],
+            |row| {
+                let txn = PgIntentTxnId {
+                    coordinator: u64_from_sql_row(row, 0)?,
+                    epoch: u64_from_sql_row(row, 1)?,
+                    seq: u64_from_sql_row(row, 2)?,
+                };
+                let outcome = match row.get::<i64>(3)? {
+                    1 => PgIntentOutcome::Committed,
+                    2 => PgIntentOutcome::Aborted,
+                    other => anyhow::bail!("invalid pg_intent_done outcome {other}"),
+                };
+                let applied_index = u64_from_sql_row(row, 4)?;
+                done.insert(txn, (outcome, applied_index));
+                Ok(true)
+            },
+        )?;
+    }
+    Ok((active, anchors, done))
+}
+
+enum PgIntentPersistPlan {
+    Stage {
+        stored: StoredPgIntent,
+        anchor: Option<PgAnchorStatus>,
+    },
+    Resolve {
+        txn: PgIntentTxnId,
+        outcome: PgIntentOutcome,
+        applied_index: u64,
+        anchor: Option<PgAnchorStatus>,
+        evict_done: Vec<PgIntentTxnId>,
+    },
+    AnchorOnly {
+        txn: PgIntentTxnId,
+        anchor: PgAnchorStatus,
+    },
+    PreventAbort {
+        txn: PgIntentTxnId,
+        applied_index: u64,
+        evict_done: Vec<PgIntentTxnId>,
+    },
+}
+
+fn persist_pg_intent_plan(db: &Db, plan: &PgIntentPersistPlan) -> anyhow::Result<()> {
+    db.exec(CREATE_PG_INTENTS_TABLE_SQL)?;
+    db.exec(CREATE_PG_INTENT_ANCHORS_TABLE_SQL)?;
+    db.exec(CREATE_PG_INTENT_DONE_TABLE_SQL)?;
+    let write_anchor = |txn: PgIntentTxnId, status: &PgAnchorStatus| -> anyhow::Result<()> {
+        let bytes = postcard::to_allocvec(status)
+            .map_err(|e| anyhow::anyhow!("encoding pg_intent_anchor: {e}"))?;
+        db.query(
+            "DELETE FROM __amphora_pg_intent_anchors WHERE coord = ?1 AND epoch = ?2 AND seq = ?3",
+            [
+                u64_to_sql_i64(txn.coordinator),
+                u64_to_sql_i64(txn.epoch),
+                u64_to_sql_i64(txn.seq),
+            ],
+            |_| Ok(false),
+        )?;
+        db.query(
+            "INSERT INTO __amphora_pg_intent_anchors (coord, epoch, seq, payload) \
+             VALUES (?1, ?2, ?3, ?4)",
+            [
+                u64_to_sql_i64(txn.coordinator),
+                u64_to_sql_i64(txn.epoch),
+                u64_to_sql_i64(txn.seq),
+                Value::from_blob(bytes),
+            ],
+            |_| Ok(false),
+        )
+    };
+    let write_done = |txn: PgIntentTxnId,
+                      outcome: PgIntentOutcome,
+                      applied_index: u64,
+                      evict_done: &[PgIntentTxnId]|
+     -> anyhow::Result<()> {
+        let code = match outcome {
+            PgIntentOutcome::Committed => 1i64,
+            PgIntentOutcome::Aborted => 2i64,
+        };
+        db.query(
+            "DELETE FROM __amphora_pg_intent_done WHERE coord = ?1 AND epoch = ?2 AND seq = ?3",
+            [
+                u64_to_sql_i64(txn.coordinator),
+                u64_to_sql_i64(txn.epoch),
+                u64_to_sql_i64(txn.seq),
+            ],
+            |_| Ok(false),
+        )?;
+        db.query(
+            "INSERT INTO __amphora_pg_intent_done (coord, epoch, seq, outcome, applied_index) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            [
+                u64_to_sql_i64(txn.coordinator),
+                u64_to_sql_i64(txn.epoch),
+                u64_to_sql_i64(txn.seq),
+                Value::from_i64(code),
+                u64_to_sql_i64(applied_index),
+            ],
+            |_| Ok(false),
+        )?;
+        for dead in evict_done {
+            db.query(
+                "DELETE FROM __amphora_pg_intent_done WHERE coord = ?1 AND epoch = ?2 AND seq = ?3",
+                [
+                    u64_to_sql_i64(dead.coordinator),
+                    u64_to_sql_i64(dead.epoch),
+                    u64_to_sql_i64(dead.seq),
+                ],
+                |_| Ok(false),
+            )?;
+        }
+        Ok(())
+    };
+    match plan {
+        PgIntentPersistPlan::Stage { stored, anchor } => {
+            let bytes = postcard::to_allocvec(stored)
+                .map_err(|e| anyhow::anyhow!("encoding pg_intent: {e}"))?;
+            db.query(
+                "DELETE FROM __amphora_pg_intents WHERE coord = ?1 AND epoch = ?2 AND seq = ?3",
+                [
+                    u64_to_sql_i64(stored.txn.coordinator),
+                    u64_to_sql_i64(stored.txn.epoch),
+                    u64_to_sql_i64(stored.txn.seq),
+                ],
+                |_| Ok(false),
+            )?;
+            db.query(
+                "INSERT INTO __amphora_pg_intents (coord, epoch, seq, payload) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                [
+                    u64_to_sql_i64(stored.txn.coordinator),
+                    u64_to_sql_i64(stored.txn.epoch),
+                    u64_to_sql_i64(stored.txn.seq),
+                    Value::from_blob(bytes),
+                ],
+                |_| Ok(false),
+            )?;
+            if let Some(status) = anchor {
+                write_anchor(stored.txn, status)?;
+            }
+            Ok(())
+        }
+        PgIntentPersistPlan::Resolve {
+            txn,
+            outcome,
+            applied_index,
+            anchor,
+            evict_done,
+        } => {
+            db.query(
+                "DELETE FROM __amphora_pg_intents WHERE coord = ?1 AND epoch = ?2 AND seq = ?3",
+                [
+                    u64_to_sql_i64(txn.coordinator),
+                    u64_to_sql_i64(txn.epoch),
+                    u64_to_sql_i64(txn.seq),
+                ],
+                |_| Ok(false),
+            )?;
+            write_done(*txn, *outcome, *applied_index, evict_done)?;
+            if let Some(status) = anchor {
+                write_anchor(*txn, status)?;
+            }
+            Ok(())
+        }
+        PgIntentPersistPlan::AnchorOnly { txn, anchor } => write_anchor(*txn, anchor),
+        PgIntentPersistPlan::PreventAbort {
+            txn,
+            applied_index,
+            evict_done,
+        } => write_done(*txn, PgIntentOutcome::Aborted, *applied_index, evict_done),
+    }
 }
 
 fn load_applied_fences(db: &Db) -> Result<BTreeMap<u32, AppliedRangeFence>, anyhow::Error> {
@@ -3428,6 +4293,9 @@ impl Machine {
         };
         let applied_fences = load_applied_fences(&db).map_err(unavailable)?;
         let fenced_trees = build_fenced_trees(&db, dialect, &applied_fences);
+        let (active_pg_intents, pg_intent_anchors, pg_intent_done) =
+            load_pg_intent_state(&db).map_err(unavailable)?;
+        published.sync_pg_intents(&active_pg_intents, &pg_intent_anchors, &pg_intent_done);
         Ok(Self {
             db,
             storage,
@@ -3450,6 +4318,12 @@ impl Machine {
             pg_databases_trees,
             applied_fences,
             fenced_trees,
+            active_pg_intents,
+            pg_intent_anchors,
+            pg_intent_done,
+            recent_committed_writes: VecDeque::new(),
+            recent_committed_bytes: 0,
+            recent_committed_floor: 0,
             changes: 1,
             #[cfg(test)]
             asked: 0,
@@ -4047,6 +4921,19 @@ impl Machine {
         self.last_installed_meta = Some(restored);
         self.take_configuration(configuration);
         self.applied_fences = load_applied_fences(&self.db).map_err(failed)?;
+        let (active_intents, intent_anchors, intent_done) =
+            load_pg_intent_state(&self.db).map_err(failed)?;
+        self.active_pg_intents = active_intents;
+        self.pg_intent_anchors = intent_anchors;
+        self.pg_intent_done = intent_done;
+        self.recent_committed_writes.clear();
+        self.recent_committed_bytes = 0;
+        self.recent_committed_floor = at.index;
+        self.published.sync_pg_intents(
+            &self.active_pg_intents,
+            &self.pg_intent_anchors,
+            &self.pg_intent_done,
+        );
         self.load_roots();
         self.configuration_at = at.index;
         self.baseline.completed();
@@ -4316,6 +5203,7 @@ impl Machine {
                         later: Vec::new(),
                         route_fences: Vec::new(),
                         set_range_fences: Vec::new(),
+                        pg_intent: None,
                         overlay: None,
                     };
                     let encoded = prepared.encode()?;
@@ -4401,8 +5289,16 @@ impl Machine {
     /// Fast path: caller checks `!self.applied_fences.is_empty()` first so unsplit DBs pay one
     /// branch and zero heap allocations.
     fn validate_prepared_range_fences(&self, prepared: &Prepared) -> Result<(), Refusal> {
-        // 1. Validate EVERY explicit `RouteFence` carried by `prepared`.
-        for fence in &prepared.route_fences {
+        self.validate_ops_range_fences(&prepared.route_fences, &prepared.ops)
+    }
+
+    fn validate_ops_range_fences(
+        &self,
+        route_fences: &[RouteFence],
+        ops: &[Op],
+    ) -> Result<(), Refusal> {
+        // 1. Validate EVERY explicit `RouteFence`.
+        for fence in route_fences {
             match self.applied_fences.get(&fence.table_id) {
                 Some(applied) => {
                     if applied.epoch != fence.epoch || applied.span != Some(fence.span) {
@@ -4423,10 +5319,10 @@ impl Machine {
             }
         }
 
-        // 2. Validate EVERY op in `prepared.ops` touching a fenced table: any touched fenced table
-        // absent from `prepared.route_fences` is treated as `epoch == (0, 0)` (unsplit), and every
-        // primary-table key position must lie inside the group's durably applied owned span.
-        for op in &prepared.ops {
+        // 2. Validate EVERY op touching a fenced table: any touched fenced table absent from
+        // `route_fences` is treated as `epoch == (0, 0)` (unsplit), and every primary-table key
+        // position must lie inside the group's durably applied owned span.
+        for op in ops {
             let (tree, key_bytes, put_value) = match op {
                 Op::Put { tree, key, value } => (*tree, key.as_slice(), Some(value.as_slice())),
                 Op::Remove { tree, key } | Op::EscrowAdd { tree, key, .. } => {
@@ -4440,11 +5336,7 @@ impl Machine {
             let Some(applied) = self.applied_fences.get(&info.table_id) else {
                 continue;
             };
-            // Check carried fence presence (absent => epoch (0, 0) unsplit).
-            let carried = prepared
-                .route_fences
-                .iter()
-                .find(|f| f.table_id == info.table_id);
+            let carried = route_fences.iter().find(|f| f.table_id == info.table_id);
             match carried {
                 None => {
                     let unsplit = TableRangeEpoch::default();
@@ -4491,6 +5383,532 @@ impl Machine {
             }
         }
         Ok(())
+    }
+
+    fn collect_written_keys(&self, ops: &[Op]) -> Vec<(u64, Vec<u8>)> {
+        use amphora_engine::storage::versioned::redo::HEADER_DELTA_TREE;
+        let mut out = Vec::new();
+        for op in ops {
+            match op {
+                Op::Put { tree, key, .. }
+                | Op::Remove { tree, key }
+                | Op::EscrowAdd { tree, key, .. }
+                    if *tree != HEADER_DELTA_TREE && !self.internal_trees.contains(tree) =>
+                {
+                    out.push((*tree, key.clone()));
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn record_committed_writes(&mut self, index: u64, ops: &[Op]) {
+        if self.applied_fences.is_empty()
+            && self.active_pg_intents.is_empty()
+            && self.pg_intent_anchors.is_empty()
+            && self.pg_intent_done.is_empty()
+        {
+            return;
+        }
+        let keys = self.collect_written_keys(ops);
+        if keys.is_empty() {
+            return;
+        }
+        let bytes = keys.iter().fold(
+            std::mem::size_of::<CommittedWriteRecord>(),
+            |acc, (_, k)| {
+                acc.saturating_add(std::mem::size_of::<(u64, Vec<u8>)>())
+                    .saturating_add(k.len())
+            },
+        );
+        self.recent_committed_bytes = self.recent_committed_bytes.saturating_add(bytes);
+        self.recent_committed_writes
+            .push_back(CommittedWriteRecord { index, keys, bytes });
+        while self.recent_committed_bytes > COMMAND_BYTES {
+            let Some(oldest) = self.recent_committed_writes.pop_front() else {
+                break;
+            };
+            self.recent_committed_bytes = self.recent_committed_bytes.saturating_sub(oldest.bytes);
+            self.recent_committed_floor = self.recent_committed_floor.max(oldest.index);
+        }
+    }
+
+    fn check_ops_against_active_pg_intents(
+        &self,
+        self_txn: Option<PgIntentTxnId>,
+        ops: &[Op],
+        read_set: Option<&readsets::LogicalReadSet>,
+        validate_reads: bool,
+    ) -> Result<(), Refusal> {
+        if self.active_pg_intents.is_empty() {
+            return Ok(());
+        }
+        let own_writes = self.collect_written_keys(ops);
+        for (&holder_txn, holder) in &self.active_pg_intents {
+            if Some(holder_txn) == self_txn {
+                continue;
+            }
+            let holder_writes = holder.written_keys();
+            // 1. Write-write conflict (our writes vs holder's writes).
+            for (wt, wk) in &own_writes {
+                if holder_writes
+                    .iter()
+                    .any(|(ht, hk)| ht == wt && *hk == wk.as_slice())
+                {
+                    return Err(encode_pg_intent_conflict(&PgIntentConflict {
+                        holder_txn,
+                        anchor_group: holder.anchor_group,
+                        holder_priority: holder.priority,
+                        tree: *wt,
+                        key: wk.clone(),
+                    }));
+                }
+                // 2. Write vs holder's SERIALIZABLE read lock (`validate_reads`).
+                if holder.validate_reads
+                    && let Some(h_rs) = holder.read_set.as_ref()
+                {
+                    let key_hit = h_rs
+                        .read_keys
+                        .iter()
+                        .any(|(rt, rk)| rt == wt && rk.as_slice() == wk.as_slice());
+                    let range_hit = h_rs.read_ranges.iter().any(|r| {
+                        r.tree == *wt
+                            && readsets::range_hits_key(r, wk, self.tree_is_byte_order(*wt))
+                    });
+                    if key_hit || range_hit {
+                        return Err(encode_pg_intent_conflict(&PgIntentConflict {
+                            holder_txn,
+                            anchor_group: holder.anchor_group,
+                            holder_priority: holder.priority,
+                            tree: *wt,
+                            key: wk.clone(),
+                        }));
+                    }
+                }
+            }
+            // 3. Our SERIALIZABLE read-set vs holder's active write intents.
+            if validate_reads && let Some(own_rs) = read_set {
+                for &(ht, hk) in &holder_writes {
+                    if self.internal_trees.contains(&ht) {
+                        continue;
+                    }
+                    let key_hit = own_rs
+                        .read_keys
+                        .iter()
+                        .any(|(rt, rk)| *rt == ht && rk.as_slice() == hk);
+                    let range_hit = own_rs.read_ranges.iter().any(|r| {
+                        r.tree == ht && readsets::range_hits_key(r, hk, self.tree_is_byte_order(ht))
+                    });
+                    if key_hit || range_hit {
+                        return Err(encode_pg_intent_conflict(&PgIntentConflict {
+                            holder_txn,
+                            anchor_group: holder.anchor_group,
+                            holder_priority: holder.priority,
+                            tree: ht,
+                            key: hk.to_vec(),
+                        }));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_stage_isolation_history(
+        &self,
+        ops: &[Op],
+        read_set: Option<&readsets::LogicalReadSet>,
+        base_index: u64,
+        snapshot_index: u64,
+        validate_reads: bool,
+    ) -> Result<(), Refusal> {
+        let write_since = if snapshot_index > 0 {
+            if base_index > 0 {
+                snapshot_index.min(base_index)
+            } else {
+                snapshot_index
+            }
+        } else {
+            base_index
+        };
+        let own_writes = self.collect_written_keys(ops);
+        let check_writes = write_since > 0 && !own_writes.is_empty();
+        let check_reads = validate_reads
+            && snapshot_index > 0
+            && read_set.is_some_and(|rs| !rs.read_keys.is_empty() || !rs.read_ranges.is_empty());
+        if !check_writes && !check_reads {
+            return Ok(());
+        }
+        if check_writes && write_since < self.recent_committed_floor {
+            return Err(pg_intent_serialization_refusal(
+                "could not serialize access due to concurrent update (history window evicted)"
+                    .to_owned(),
+            ));
+        }
+        if check_reads && snapshot_index < self.recent_committed_floor {
+            return Err(pg_intent_serialization_refusal(
+                "could not serialize access due to read/write dependencies (history window evicted)"
+                    .to_owned(),
+            ));
+        }
+        for rec in &self.recent_committed_writes {
+            if check_writes && rec.index > write_since {
+                for (wt, wk) in &own_writes {
+                    if rec
+                        .keys
+                        .iter()
+                        .any(|(ct, ck)| ct == wt && ck.as_slice() == wk.as_slice())
+                    {
+                        return Err(pg_intent_serialization_refusal(
+                            "could not serialize access due to concurrent update".to_owned(),
+                        ));
+                    }
+                }
+            }
+            if check_reads
+                && rec.index > snapshot_index
+                && let Some(rs) = read_set
+            {
+                for (ct, ck) in &rec.keys {
+                    let key_hit = rs
+                        .read_keys
+                        .iter()
+                        .any(|(rt, rk)| rt == ct && rk.as_slice() == ck.as_slice());
+                    let range_hit = rs.read_ranges.iter().any(|r| {
+                        r.tree == *ct
+                            && readsets::range_hits_key(r, ck, self.tree_is_byte_order(*ct))
+                    });
+                    if key_hit || range_hit {
+                        return Err(pg_intent_serialization_refusal(
+                            "could not serialize access due to read/write dependencies among transactions"
+                                .to_owned(),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn plan_done_evictions(&self, inserting: PgIntentTxnId) -> Vec<PgIntentTxnId> {
+        let cap = pg_intent_done_cap();
+        let next_len = if self.pg_intent_done.contains_key(&inserting) {
+            self.pg_intent_done.len()
+        } else {
+            self.pg_intent_done.len().saturating_add(1)
+        };
+        if next_len <= cap {
+            return Vec::new();
+        }
+        let mut by_age: Vec<(u64, PgIntentTxnId)> = self
+            .pg_intent_done
+            .iter()
+            .filter(|&(&txn, _)| txn != inserting)
+            .map(|(&txn, &(_, idx))| (idx, txn))
+            .collect();
+        by_age.sort_unstable();
+        let drop_count = next_len.saturating_sub(cap);
+        by_age
+            .into_iter()
+            .take(drop_count)
+            .map(|(_, txn)| txn)
+            .collect()
+    }
+
+    fn evaluate_pg_intent_op(
+        &self,
+        at: Point,
+        prepared: &Prepared,
+        intent_op: &PgIntentOp,
+    ) -> Result<(Vec<Op>, Option<PgIntentPersistPlan>), Refusal> {
+        match intent_op {
+            PgIntentOp::Stage {
+                txn,
+                anchor_group,
+                priority,
+                commit_ts,
+                staging_participants,
+                validate_reads,
+                snapshot_index,
+            } => {
+                if let Some(&(done, _)) = self.pg_intent_done.get(txn) {
+                    return Err(pg_intent_late_refusal(*txn, done));
+                }
+                if let Some(PgAnchorStatus::Aborted) = self.pg_intent_anchors.get(txn) {
+                    return Err(pg_intent_late_refusal(*txn, PgIntentOutcome::Aborted));
+                }
+                if self.active_pg_intents.contains_key(txn) {
+                    // Idempotent duplicate `Stage` retry for the same transaction.
+                    return Ok((Vec::new(), None));
+                }
+                if !self.applied_fences.is_empty() {
+                    self.validate_ops_range_fences(&prepared.route_fences, &prepared.ops)?;
+                }
+                self.check_ops_against_active_pg_intents(
+                    Some(*txn),
+                    &prepared.ops,
+                    prepared.read_set.as_ref(),
+                    *validate_reads,
+                )?;
+                self.check_stage_isolation_history(
+                    &prepared.ops,
+                    prepared.read_set.as_ref(),
+                    prepared.base_index,
+                    *snapshot_index,
+                    *validate_reads,
+                )?;
+                let wire_ops: Vec<WireOp> = prepared
+                    .ops
+                    .iter()
+                    .map(WireOp::try_from)
+                    .collect::<Result<_, _>>()?;
+                let stored = StoredPgIntent {
+                    txn: *txn,
+                    anchor_group: *anchor_group,
+                    priority: *priority,
+                    commit_ts: *commit_ts,
+                    validate_reads: *validate_reads,
+                    ops: wire_ops,
+                    header_delta: prepared.header_delta.map(WireHeaderDelta::from),
+                    route_fences: prepared.route_fences.clone(),
+                    read_set: prepared.read_set.clone(),
+                };
+                let anchor = staging_participants
+                    .as_ref()
+                    .map(|parts| PgAnchorStatus::Staging {
+                        participants: parts.clone(),
+                        commit_ts: *commit_ts,
+                    });
+                // NEVER apply `prepared.ops` to visible user tables during `Stage`!
+                Ok((
+                    Vec::new(),
+                    Some(PgIntentPersistPlan::Stage { stored, anchor }),
+                ))
+            }
+            PgIntentOp::Commit {
+                txn,
+                commit_ts,
+                finalize_anchor,
+            } => {
+                if let Some(&(done, _)) = self.pg_intent_done.get(txn) {
+                    if done != PgIntentOutcome::Committed {
+                        return Err(pg_intent_decision_mismatch_refusal(format!(
+                            "cannot commit transaction {txn:?} already decided {done:?}"
+                        )));
+                    }
+                    let anchor_update = if *finalize_anchor {
+                        match self.pg_intent_anchors.get(txn) {
+                            Some(PgAnchorStatus::Committed { .. }) => None,
+                            Some(PgAnchorStatus::Aborted) => {
+                                return Err(pg_intent_decision_mismatch_refusal(format!(
+                                    "anchor for {txn:?} is Aborted, cannot finalize Committed"
+                                )));
+                            }
+                            Some(PgAnchorStatus::Staging { .. }) | None => {
+                                Some(PgAnchorStatus::Committed {
+                                    commit_ts: *commit_ts,
+                                })
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let plan = anchor_update
+                        .map(|anchor| PgIntentPersistPlan::AnchorOnly { txn: *txn, anchor });
+                    return Ok((Vec::new(), plan));
+                }
+                let anchor = if *finalize_anchor {
+                    match self.pg_intent_anchors.get(txn) {
+                        Some(PgAnchorStatus::Aborted) => {
+                            return Err(pg_intent_decision_mismatch_refusal(format!(
+                                "anchor for {txn:?} is already Aborted, cannot commit"
+                            )));
+                        }
+                        _ => Some(PgAnchorStatus::Committed {
+                            commit_ts: *commit_ts,
+                        }),
+                    }
+                } else {
+                    None
+                };
+                let materialized_ops = if let Some(stored) = self.active_pg_intents.get(txn) {
+                    let ops: Vec<Op> = stored.ops.iter().cloned().map(Op::from).collect();
+                    if !self.applied_fences.is_empty() {
+                        self.validate_ops_range_fences(&stored.route_fences, &ops)?;
+                    }
+                    ops
+                } else {
+                    Vec::new()
+                };
+                let evict_done = self.plan_done_evictions(*txn);
+                Ok((
+                    materialized_ops,
+                    Some(PgIntentPersistPlan::Resolve {
+                        txn: *txn,
+                        outcome: PgIntentOutcome::Committed,
+                        applied_index: at.index,
+                        anchor,
+                        evict_done,
+                    }),
+                ))
+            }
+            PgIntentOp::Abort {
+                txn,
+                finalize_anchor,
+            } => {
+                if let Some(&(done, _)) = self.pg_intent_done.get(txn) {
+                    if done != PgIntentOutcome::Aborted {
+                        return Err(pg_intent_decision_mismatch_refusal(format!(
+                            "cannot abort transaction {txn:?} already decided {done:?}"
+                        )));
+                    }
+                    let anchor_update = if *finalize_anchor {
+                        match self.pg_intent_anchors.get(txn) {
+                            Some(PgAnchorStatus::Aborted) => None,
+                            Some(PgAnchorStatus::Committed { .. }) => {
+                                return Err(pg_intent_decision_mismatch_refusal(format!(
+                                    "anchor for {txn:?} is Committed, cannot finalize Aborted"
+                                )));
+                            }
+                            Some(PgAnchorStatus::Staging { .. }) | None => {
+                                Some(PgAnchorStatus::Aborted)
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let plan = anchor_update
+                        .map(|anchor| PgIntentPersistPlan::AnchorOnly { txn: *txn, anchor });
+                    return Ok((Vec::new(), plan));
+                }
+                let anchor = if *finalize_anchor {
+                    match self.pg_intent_anchors.get(txn) {
+                        Some(PgAnchorStatus::Committed { .. }) => {
+                            return Err(pg_intent_decision_mismatch_refusal(format!(
+                                "anchor for {txn:?} is already Committed, cannot abort"
+                            )));
+                        }
+                        _ => Some(PgAnchorStatus::Aborted),
+                    }
+                } else {
+                    None
+                };
+                let evict_done = self.plan_done_evictions(*txn);
+                Ok((
+                    Vec::new(),
+                    Some(PgIntentPersistPlan::Resolve {
+                        txn: *txn,
+                        outcome: PgIntentOutcome::Aborted,
+                        applied_index: at.index,
+                        anchor,
+                        evict_done,
+                    }),
+                ))
+            }
+            PgIntentOp::DecideAnchor {
+                txn,
+                outcome,
+                commit_ts,
+            } => {
+                let desired = match outcome {
+                    PgIntentOutcome::Committed => PgAnchorStatus::Committed {
+                        commit_ts: *commit_ts,
+                    },
+                    PgIntentOutcome::Aborted => PgAnchorStatus::Aborted,
+                };
+                match self.pg_intent_anchors.get(txn) {
+                    Some(PgAnchorStatus::Committed { .. })
+                        if *outcome == PgIntentOutcome::Committed =>
+                    {
+                        Ok((Vec::new(), None))
+                    }
+                    Some(PgAnchorStatus::Aborted) if *outcome == PgIntentOutcome::Aborted => {
+                        Ok((Vec::new(), None))
+                    }
+                    Some(
+                        existing @ (PgAnchorStatus::Committed { .. } | PgAnchorStatus::Aborted),
+                    ) => Err(pg_intent_decision_mismatch_refusal(format!(
+                        "anchor for {txn:?} already decided {existing:?}, refusing {outcome:?}"
+                    ))),
+                    Some(PgAnchorStatus::Staging { .. }) | None => Ok((
+                        Vec::new(),
+                        Some(PgIntentPersistPlan::AnchorOnly {
+                            txn: *txn,
+                            anchor: desired,
+                        }),
+                    )),
+                }
+            }
+            PgIntentOp::Prevent { txn } => {
+                if self.active_pg_intents.contains_key(txn) {
+                    return Ok((Vec::new(), None));
+                }
+                if let Some(&(done, _)) = self.pg_intent_done.get(txn) {
+                    return match done {
+                        PgIntentOutcome::Committed | PgIntentOutcome::Aborted => {
+                            Ok((Vec::new(), None))
+                        }
+                    };
+                }
+                let evict_done = self.plan_done_evictions(*txn);
+                Ok((
+                    Vec::new(),
+                    Some(PgIntentPersistPlan::PreventAbort {
+                        txn: *txn,
+                        applied_index: at.index,
+                        evict_done,
+                    }),
+                ))
+            }
+        }
+    }
+
+    fn apply_pg_intent_plan_in_memory(&mut self, plan: PgIntentPersistPlan) {
+        match plan {
+            PgIntentPersistPlan::Stage { stored, anchor } => {
+                let txn = stored.txn;
+                self.active_pg_intents.insert(txn, stored);
+                if let Some(status) = anchor {
+                    self.pg_intent_anchors.insert(txn, status);
+                }
+            }
+            PgIntentPersistPlan::Resolve {
+                txn,
+                outcome,
+                applied_index,
+                anchor,
+                evict_done,
+            } => {
+                self.active_pg_intents.remove(&txn);
+                for dead in evict_done {
+                    self.pg_intent_done.remove(&dead);
+                }
+                self.pg_intent_done.insert(txn, (outcome, applied_index));
+                if let Some(status) = anchor {
+                    self.pg_intent_anchors.insert(txn, status);
+                }
+            }
+            PgIntentPersistPlan::AnchorOnly { txn, anchor } => {
+                self.pg_intent_anchors.insert(txn, anchor);
+            }
+            PgIntentPersistPlan::PreventAbort {
+                txn,
+                applied_index,
+                evict_done,
+            } => {
+                for dead in evict_done {
+                    self.pg_intent_done.remove(&dead);
+                }
+                self.pg_intent_done
+                    .insert(txn, (PgIntentOutcome::Aborted, applied_index));
+            }
+        }
+        self.published.sync_pg_intents(
+            &self.active_pg_intents,
+            &self.pg_intent_anchors,
+            &self.pg_intent_done,
+        );
     }
 
     fn extract_op_key_pos(
@@ -5105,6 +6523,19 @@ impl Machine {
                 self.pitr_state = closed::pitr_load_state(&self.db).map_err(failed)?;
                 self.pitr_history = closed::pitr_load_history(&self.db).map_err(failed)?;
                 self.applied_fences = load_applied_fences(&self.db).map_err(failed)?;
+                let (active_intents, intent_anchors, intent_done) =
+                    load_pg_intent_state(&self.db).map_err(failed)?;
+                self.active_pg_intents = active_intents;
+                self.pg_intent_anchors = intent_anchors;
+                self.pg_intent_done = intent_done;
+                self.recent_committed_writes.clear();
+                self.recent_committed_bytes = 0;
+                self.recent_committed_floor = at.index;
+                self.published.sync_pg_intents(
+                    &self.active_pg_intents,
+                    &self.pg_intent_anchors,
+                    &self.pg_intent_done,
+                );
                 self.load_roots();
                 self.publish_read_point(self.storage.latest_sealed());
                 answers.push(Applied {
@@ -5262,13 +6693,25 @@ impl Machine {
         let mut lock = None;
         let mut applied_data = false;
         let mut range_fence_ops: Vec<RangeFenceOp> = Vec::new();
+        let mut pg_intent_plan: Option<PgIntentPersistPlan> = None;
         if !data.is_empty() {
             self.require_baseline().map_err(failed)?;
             let prepared = Prepared::decode(data).map_err(failed)?;
             if prepared.baseline.as_ref() != self.baseline.declaration() {
                 return Err(failed("resolved delta baseline identity differs"));
             }
-            if !prepared.set_range_fences.is_empty() {
+            if let Some(intent_op) = prepared.pg_intent.as_deref() {
+                match self.evaluate_pg_intent_op(at, &prepared, intent_op) {
+                    Ok((ops, plan)) => {
+                        user_ops = ops;
+                        pg_intent_plan = plan;
+                        applied_data = true;
+                    }
+                    Err(refusal) => {
+                        result = Err(refusal);
+                    }
+                }
+            } else if !prepared.set_range_fences.is_empty() {
                 result = on_base(prepared.base_index, prepared.base_term, self.point);
                 if result.is_ok() {
                     range_fence_ops = prepared.set_range_fences;
@@ -5277,16 +6720,27 @@ impl Machine {
                     applied_data = true;
                 }
             } else {
-                // CRITICAL Raft-apply range fence check (`AC-T1.14.3`, closing B6 + colocated
-                // multi-table commits + delayed unsplit `epoch == 0` writes after first split):
-                // Single `is_empty()` branch on unsplit DBs (0 heap allocations, 0 lookups).
+                // CRITICAL Raft-apply range fence + active PG intent check (`AC-T1.14.3` /
+                // `AC-T1.14.4`): single `is_empty()` branches on unsplit/single-group DBs
+                // (0 heap allocations, 0 lookups).
                 let fence_check = if !self.applied_fences.is_empty() {
                     self.validate_prepared_range_fences(&prepared)
                 } else {
                     Ok(())
                 };
-                result = match fence_check {
+                let intent_check = match fence_check {
                     Err(stale) => Err(stale),
+                    Ok(()) if !self.active_pg_intents.is_empty() => self
+                        .check_ops_against_active_pg_intents(
+                            None,
+                            &prepared.ops,
+                            prepared.read_set.as_ref(),
+                            false,
+                        ),
+                    Ok(()) => Ok(()),
+                };
+                result = match intent_check {
+                    Err(refusal) => Err(refusal),
                     Ok(()) => on_base(prepared.base_index, prepared.base_term, self.point),
                 };
                 if result.is_ok() {
@@ -5309,6 +6763,7 @@ impl Machine {
 
         if lock.is_some()
             || !range_fence_ops.is_empty()
+            || pg_intent_plan.is_some()
             || !user_ops.iter().all(|op| self.writes_a_row(op))
         {
             self.changed();
@@ -5329,8 +6784,12 @@ impl Machine {
         let configuration = self.configuration.clone();
         let deferred_ts = if lock.is_none()
             && range_fence_ops.is_empty()
+            && pg_intent_plan.is_none()
             && let Some(roots) = self.meta_roots
         {
+            if applied_data && !user_ops.is_empty() {
+                self.record_committed_writes(at.index, &user_ops);
+            }
             buf.clear();
             buf.reserve(user_ops.len().saturating_add(4));
             buf.extend(user_ops);
@@ -5361,6 +6820,11 @@ impl Machine {
             if publish { None } else { Some(ts) }
         } else {
             let applied_fence_updates = range_fence_ops;
+            let had_pg_intent = pg_intent_plan.is_some();
+            if applied_data && !user_ops.is_empty() {
+                self.record_committed_writes(at.index, &user_ops);
+            }
+            let persist_ref = pg_intent_plan.as_ref();
             self.advance_with(at, &user_ops, &configuration, false, next.time, |db| {
                 closed::record(db, before, next.time)?;
                 if pitr_dirty {
@@ -5368,6 +6832,9 @@ impl Machine {
                 }
                 if !applied_fence_updates.is_empty() {
                     persist_range_fence_ops(db, &applied_fence_updates)?;
+                }
+                if let Some(plan) = persist_ref {
+                    persist_pg_intent_plan(db, plan)?;
                 }
                 if let Some(txn) = lock {
                     let time = next.time.ok_or_else(|| {
@@ -5377,6 +6844,9 @@ impl Machine {
                 }
                 Ok(())
             })?;
+            if let Some(plan) = pg_intent_plan {
+                self.apply_pg_intent_plan_in_memory(plan);
+            }
             if !applied_fence_updates.is_empty() {
                 for op in applied_fence_updates {
                     let RangeFenceOp::SetRangeFence {
@@ -5400,6 +6870,8 @@ impl Machine {
                         },
                     );
                 }
+                self.load_roots();
+            } else if had_pg_intent {
                 self.load_roots();
             }
             None
@@ -5862,6 +7334,7 @@ mod envelope_tests {
                 later: Vec::new(),
                 route_fences: Vec::new(),
                 set_range_fences: Vec::new(),
+                pg_intent: None,
                 overlay: None,
             };
             let unlocked = prepared.encode().unwrap();
@@ -5948,6 +7421,7 @@ mod envelope_tests {
             later: Vec::new(),
             route_fences: Vec::new(),
             set_range_fences: Vec::new(),
+            pg_intent: None,
             overlay: None,
         };
         let bytes = prepared.encode().unwrap();
@@ -6003,6 +7477,7 @@ mod envelope_tests {
                 later: Vec::new(),
                 route_fences: Vec::new(),
                 set_range_fences: Vec::new(),
+                pg_intent: None,
                 overlay: None,
             };
             assert_eq!(prepared.encode().unwrap().len(), bytes);
@@ -6031,6 +7506,7 @@ mod envelope_tests {
             later: Vec::new(),
             route_fences: Vec::new(),
             set_range_fences: Vec::new(),
+            pg_intent: None,
             overlay: None,
         };
         assert!(wider.encode().unwrap().len() > Prepared::min_encoded_len(&at));

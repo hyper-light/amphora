@@ -351,7 +351,9 @@ impl Write {
     /// What `prepared` says once its entry holds its base at `base_offset`; none where its steps
     /// count more operations than it holds.
     pub(crate) fn of(prepared: super::Prepared, base_offset: usize) -> Option<Self> {
-        let locked = prepared.lock.is_some();
+        let locked = prepared.lock.is_some()
+            || prepared.pg_intent.is_some()
+            || !prepared.set_range_fences.is_empty();
         let (empty_only, read_set) = match (locked, prepared.read_set) {
             (false, Some(read_set)) => (false, read_set),
             _ => (true, LogicalReadSet::default()),
@@ -1011,7 +1013,7 @@ fn op_compatible_with_escrow(spec: &EscrowSpec, orig_schema_cookie: u32, op: &Op
     }
 }
 
-fn range_hits_key(range: &WireReadRange, key: &[u8], byte_order: bool) -> bool {
+pub(crate) fn range_hits_key(range: &WireReadRange, key: &[u8], byte_order: bool) -> bool {
     if range.start.is_none() && range.end.is_none() {
         return true;
     }
@@ -1122,7 +1124,10 @@ pub(crate) fn wrote(data: &[u8]) -> Wrote {
     let Ok(prepared) = super::Prepared::decode(inner) else {
         return Wrote::Opaque;
     };
-    if prepared.lock.is_some() {
+    if prepared.lock.is_some()
+        || prepared.pg_intent.is_some()
+        || !prepared.set_range_fences.is_empty()
+    {
         return Wrote::Opaque;
     }
     Wrote::Delta {

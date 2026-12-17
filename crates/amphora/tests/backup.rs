@@ -691,7 +691,7 @@ fn cross_group_cut(protocol: amphora::xgroup::Protocol, skew: u64) {
         Database::open_backed_up(&dir.path().join(format!("g{group}.db")), archive, until())
             .unwrap()
     };
-    let route: amphora::xgroup::Route = Arc::new(|k: &[u8]| u32::from(k == b"b"));
+    let route: amphora::xgroup::Route = Arc::new(|k: &[u8]| u64::from(k == b"b"));
     // The coordinator over both groups, backed up. A step past its learned timeout stops an
     // incarnation as a crash would (docs/design/xgroup.md); then the groups close, and open again
     // with the coordinator's next incarnation, which finishes what the last left.

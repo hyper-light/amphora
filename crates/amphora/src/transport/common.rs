@@ -2520,7 +2520,7 @@ mod tests {
                     node,
                 },
             ];
-            let route = Arc::new(|key: &[u8]| u32::from(key[0]));
+            let route = Arc::new(|key: &[u8]| u64::from(key[0]));
             let cluster = Cluster::open_members(members, route, 1, protocol, 1, until()).unwrap();
             let puts = |keys: &[u8]| Txn {
                 reads: Vec::new(),

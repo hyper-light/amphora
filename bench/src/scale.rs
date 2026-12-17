@@ -2113,7 +2113,7 @@ mod inproc {
                 let (keys, groups) = (self.keys, self.groups.len());
                 let route: xgroup::Route = Arc::new(move |k: &[u8]| {
                     let k = <[u8; 8]>::try_from(k).map_or(0, i64::from_be_bytes);
-                    u32::try_from(key_group(k, keys, groups)).unwrap_or(0)
+                    u64::try_from(key_group(k, keys, groups)).unwrap_or(0)
                 });
                 let cluster = xgroup::Cluster::open(leaders, route, 1, protocol, o.writers, until)
                     .map_err(|e| anyhow::anyhow!("{e:?}"))?;

@@ -87,16 +87,25 @@ fn outcome_of(code: i64) -> anyhow::Result<Outcome> {
     }
 }
 
-/// Participants as a record keeps them: each group's number, four bytes big-endian.
+/// Lossless 64-bit SQL INTEGER encoding for physical [`GroupId`]s (`0..=u64::MAX`, `AC-T1.14.4`).
+fn group_to_sql(g: GroupId) -> Value {
+    Value::from_i64(i64::from_le_bytes(g.to_le_bytes()))
+}
+
+fn group_from_row(row: &amphora_engine::Row, i: usize) -> anyhow::Result<GroupId> {
+    Ok(u64::from_le_bytes(row.get::<i64>(i)?.to_le_bytes()))
+}
+
+/// Participants as a record keeps them: each physical 64-bit group ID, eight bytes big-endian.
 fn participants_bytes(groups: &[GroupId]) -> Vec<u8> {
     groups.iter().flat_map(|g| g.to_be_bytes()).collect()
 }
 
 fn participants_of(bytes: &[u8]) -> anyhow::Result<Vec<GroupId>> {
-    let (chunks, rest) = bytes.as_chunks::<4>();
+    let (chunks, rest) = bytes.as_chunks::<8>();
     if !rest.is_empty() {
         anyhow::bail!(
-            "a record's participants are {} bytes, not a multiple of 4",
+            "a record's participants are {} bytes, not a multiple of 8",
             bytes.len()
         );
     }
@@ -374,7 +383,7 @@ fn enlist(db: &Db, left: &Left) -> anyhow::Result<bool> {
             c,
             e,
             s,
-            Value::from_i64(i64::from(left.anchor)),
+            group_to_sql(left.anchor),
             blob(&participants_bytes(&left.groups))?,
         ],
         |_| Ok(true),
@@ -457,7 +466,7 @@ fn left_page(
                     epoch: u64_at(row, 0)?,
                     seq: u64_at(row, 1)?,
                 },
-                anchor: GroupId::try_from(row.get::<i64>(2)?)?,
+                anchor: group_from_row(row, 2)?,
                 groups: participants_of(&participants)?,
             });
             Ok(true)
@@ -630,7 +639,7 @@ impl Tablet for SqlTablet<'_> {
                         epoch: u64_at(row, 1)?,
                         seq: u64_at(row, 2)?,
                     },
-                    anchor: GroupId::try_from(row.get::<i64>(3)?)?,
+                    anchor: group_from_row(row, 3)?,
                     intent: intent_of(row.get::<i64>(4)?, bytes_at(row, 5))?,
                 });
                 Ok(true)
@@ -649,7 +658,7 @@ impl Tablet for SqlTablet<'_> {
                     .ok_or_else(|| anyhow::anyhow!("a lock's key isn't bytes"))?;
                 let lock = Lock {
                     txn,
-                    anchor: GroupId::try_from(row.get::<i64>(1)?)?,
+                    anchor: group_from_row(row, 1)?,
                     intent: intent_of(row.get::<i64>(2)?, bytes_at(row, 3))?,
                 };
                 locks.push((key, lock));
@@ -673,7 +682,7 @@ impl Tablet for SqlTablet<'_> {
                 coordinator,
                 epoch,
                 seq,
-                Value::from_i64(i64::from(lock.anchor)),
+                group_to_sql(lock.anchor),
                 Value::from_i64(kind),
                 value,
             ],
@@ -885,7 +894,7 @@ impl Tablet for SqlTablet<'_> {
             "SELECT DISTINCT epoch, seq, anchor FROM __amphora_xg_lock WHERE coordinator = ?1 AND epoch < ?2 AND (epoch > ?3 OR (epoch = ?3 AND seq > ?4)) ORDER BY epoch, seq LIMIT ?5",
             params()?,
             |row| {
-                found.insert(txn_at(row)?, Some(GroupId::try_from(row.get::<i64>(2)?)?));
+                found.insert(txn_at(row)?, Some(group_from_row(row, 2)?));
                 Ok(true)
             },
         )?;
@@ -1149,21 +1158,21 @@ enum Input {
     Stop,
 }
 
-/// A coordinator over fixed groups, each a [`Database`]: group `i` is `groups[i]`, group 0 the
-/// registry. One driver thread owns the [`Coordinator`]; each step runs as one call on a thread of
-/// its own, at most `in_flight` transactions' steps at once. Dropped, it stops: what it left is
-/// finished by the next [`Cluster::open`] with the same `id`.
+/// A coordinator over physical groups keyed by 64-bit [`GroupId`] (`AC-T1.14.4`). One driver
+/// thread owns the [`Coordinator`]; each step runs as one call on a thread of its own, at most
+/// `in_flight` transactions' steps at once. Dropped, it stops: what it left is finished by the
+/// next [`Cluster::open`] / [`Cluster::open_with_map`] with the same `id`.
 pub struct Cluster {
     inputs: SyncSender<Input>,
     driver: Option<JoinHandle<()>>,
     /// The groups, the route and the carried stamp the driver has too: [`Cluster::commit`]'s one
     /// group fast path runs on them without it.
-    groups: Arc<Vec<Member>>,
+    groups: Arc<BTreeMap<GroupId, Member>>,
     route: Route,
     carried: Arc<AtomicU64>,
-    /// Each group's newest closed time a step on it answered with, by group: only groups on a
-    /// node fill theirs ([`closed_at`]); 0, none heard.
-    closed: Arc<Vec<AtomicU64>>,
+    /// Each group's newest closed time a step on it answered with, by physical group ID: only
+    /// groups on a node fill theirs ([`closed_at`]); 0, none heard.
+    closed: Arc<BTreeMap<GroupId, AtomicU64>>,
     instruments: Instruments,
 }
 
@@ -1309,7 +1318,7 @@ impl Cluster {
     }
 
     /// [`Cluster::open_members`] with `options`: what it does with a refusal before a step was
-    /// taken, and the fault seam.
+    /// taken, and the fault seam. Maps dense positions `0..groups.len()` to physical [`GroupId`]s.
     pub fn open_with(
         groups: Vec<Member>,
         route: Route,
@@ -1319,25 +1328,50 @@ impl Cluster {
         options: Options,
         until: Instant,
     ) -> Result<Self, Refusal> {
-        let count = GroupId::try_from(groups.len())
-            .map_err(|_| amphora_api::invalid("cross-group cluster", "too many groups"))?;
+        let mut map = BTreeMap::new();
+        for (idx, member) in groups.into_iter().enumerate() {
+            let gid = GroupId::try_from(idx)
+                .map_err(|_| amphora_api::invalid("cross-group cluster", "too many groups"))?;
+            map.insert(gid, member);
+        }
+        let registry = map.keys().next().copied().unwrap_or(0);
+        Self::open_with_map(
+            map, registry, route, id, protocol, in_flight, options, until,
+        )
+    }
+
+    /// Opens coordinator `id` over arbitrary physical 64-bit [`GroupId`]s (including sparse sets
+    /// like `{2, 9}` and above-`u32` IDs like `4_294_967_297`), using `registry` as the registry
+    /// group (`AC-T1.14.4`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_map(
+        groups: BTreeMap<GroupId, Member>,
+        registry: GroupId,
+        route: Route,
+        id: u64,
+        protocol: Protocol,
+        in_flight: usize,
+        options: Options,
+        until: Instant,
+    ) -> Result<Self, Refusal> {
+        let group_ids: Vec<GroupId> = groups.keys().copied().collect();
         let config = Config {
             id,
             protocol,
-            registry: 0,
-            groups: (0..count).collect(),
+            registry,
+            groups: group_ids,
             in_flight,
         };
         // A registry this process holds keeps the manifest, and recovery asks only what it names;
         // a registry on a node keeps none (no step of the wire carries it), and recovery scans
         // every group.
-        let manifest = match groups.first() {
-            Some(Member::Local(registry)) => Some(registry.clone()),
+        let manifest = match groups.get(&registry) {
+            Some(Member::Local(registry_db)) => Some(registry_db.clone()),
             Some(Member::Node { .. }) | None => None,
         };
         let (coordinator, first) = match &manifest {
-            Some(registry) => {
-                let left = take_over(registry, id, groups.len(), until)?;
+            Some(registry_db) => {
+                let left = take_over(registry_db, id, groups.len(), until)?;
                 Coordinator::start_knowing(config, left)?
             }
             None => Coordinator::start(config)?,
@@ -1351,10 +1385,10 @@ impl Cluster {
             .ok_or_else(|| amphora_api::invalid("cross-group cluster", "too many steps out"))?;
         let (inputs, receiver) = mpsc::sync_channel(room);
         let (ready, is_ready) = mpsc::sync_channel(1);
+        let closed: Arc<BTreeMap<GroupId, AtomicU64>> =
+            Arc::new(groups.keys().map(|&gid| (gid, AtomicU64::new(0))).collect());
         let groups = Arc::new(groups);
         let carried: Arc<AtomicU64> = Arc::default();
-        let closed: Arc<Vec<AtomicU64>> =
-            Arc::new(groups.iter().map(|_| AtomicU64::new(0)).collect());
         let instruments: Instruments = Arc::default();
         let driver = Driver {
             groups: Arc::clone(&groups),
@@ -1410,8 +1444,7 @@ impl Cluster {
         let began = Instant::now();
         // Every participant speaks the version that finishes it, or nothing is locked anywhere.
         for group in self.touched(&txn) {
-            let member = usize::try_from(group).ok().and_then(|i| self.groups.get(i));
-            if let Some(Member::Node { nodes, node }) = member {
+            if let Some(Member::Node { nodes, node }) = self.groups.get(&group) {
                 nodes.finishes(*node, until)?;
             }
         }
@@ -1430,9 +1463,9 @@ impl Cluster {
         result
     }
 
-    /// The groups, group `i` at `i`: what a database's reads across groups read
+    /// The groups keyed by physical [`GroupId`]: what a database's reads across groups read
     /// ([`Database::across`]).
-    pub(crate) fn groups(&self) -> &[Member] {
+    pub(crate) fn groups(&self) -> &BTreeMap<GroupId, Member> {
         &self.groups
     }
 
@@ -1501,10 +1534,10 @@ impl Cluster {
         conditioned(&txn)?;
         let touched = self.touched(&txn);
         let one = match (touched.first(), touched.len()) {
-            (Some(group), 1) => usize::try_from(*group).ok(),
+            (Some(group), 1) => Some(*group),
             _ => None,
         };
-        match one.and_then(|i| self.groups.get(i)) {
+        match one.and_then(|group| self.groups.get(&group)) {
             Some(Member::Local(group)) => {
                 let declared = commit_answer(&txn);
                 let answer = step(group, &self.carried, until, declared, move |db| {
@@ -1658,21 +1691,18 @@ fn commit_across(
 /// [`AnswerAt::Resolved`] its last step resolved the commit there before the answer came, so that
 /// time is at or past the commit's rows.
 fn closed_at(
-    groups: &[Member],
-    closed: &[AtomicU64],
+    groups: &BTreeMap<GroupId, Member>,
+    closed: &BTreeMap<GroupId, AtomicU64>,
     touched: &BTreeSet<GroupId>,
     until: Instant,
 ) -> Result<Option<u64>, Refusal> {
     let mut newest = None;
-    for i in touched
-        .iter()
-        .filter_map(|group| usize::try_from(*group).ok())
-    {
-        let heard = match groups.get(i) {
+    for group in touched {
+        let heard = match groups.get(group) {
             Some(Member::Local(database)) => database.cross_clock(until)?,
             // 0: nothing heard from it yet.
             Some(Member::Node { .. }) => closed
-                .get(i)
+                .get(group)
                 .map(|closed| closed.load(Ordering::Acquire))
                 .filter(|micros| *micros > 0),
             None => None,
@@ -1816,7 +1846,7 @@ struct Out {
 }
 
 struct Driver {
-    groups: Arc<Vec<Member>>,
+    groups: Arc<BTreeMap<GroupId, Member>>,
     route: Route,
     coordinator: Coordinator,
     inputs: SyncSender<Input>,
@@ -1839,7 +1869,7 @@ struct Driver {
     /// its commit after every commit the coordinator heard of before sending it.
     carried: Arc<AtomicU64>,
     /// Each group's newest closed time a step on it answered with ([`Cluster`]'s, shared).
-    closed: Arc<Vec<AtomicU64>>,
+    closed: Arc<BTreeMap<GroupId, AtomicU64>>,
     options: Options,
     /// Steps a group refused before taking, each to be sent again at its instant
     /// ([`OnRefused::Retry`]): its group, transaction, envelope and refusals so far. At most the
@@ -2165,11 +2195,9 @@ impl Driver {
                 "a cross-group step found no answer within its budget; open the coordinator again to finish it".into(),
             ));
         }
-        let index = usize::try_from(here)
-            .map_err(|_| amphora_api::invalid("cross-group step", "group number"))?;
         let group = self
             .groups
-            .get(index)
+            .get(&here)
             .cloned()
             .ok_or_else(|| amphora_api::invalid("cross-group step", "no such group"))?;
         let inputs = self.inputs.clone();
@@ -2193,7 +2221,7 @@ impl Driver {
                 let (reply, clock) = match fault.and_then(|fault| fault(here, &envelope)) {
                     Some(refusal) => (Err(refusal), None),
                     None => {
-                        match step_on(&group, &carried, closed.get(index), until, here, envelope) {
+                        match step_on(&group, &carried, closed.get(&here), until, here, envelope) {
                             Ok((reply, clock)) => (Ok(reply), clock),
                             Err(refusal) => (Err(refusal), None),
                         }
@@ -2578,7 +2606,7 @@ mod sessions {
     }
 
     /// Routes by the row's first byte: a Records row's own key, or a key of the key-value space.
-    fn route_of(groups: u32) -> Route {
+    fn route_of(groups: GroupId) -> Route {
         Arc::new(move |key: &[u8]| {
             let row = record_of(key).ok().flatten().map_or(key, |(_, _, row)| row);
             row.first().map_or(0, |b| GroupId::from(*b) % groups)
@@ -2590,7 +2618,7 @@ mod sessions {
         record_key("ns", "rows", &[k]).unwrap()
     }
 
-    fn open(dir: &std::path::Path, groups: u32, id: u64, protocol: Protocol) -> Cluster {
+    fn open(dir: &std::path::Path, groups: GroupId, id: u64, protocol: Protocol) -> Cluster {
         let databases = (0..groups)
             .map(|g| Database::open(&dir.join(format!("group{g}.db")), until()).unwrap())
             .collect();
@@ -2631,14 +2659,14 @@ mod sessions {
         }
     }
 
-    fn databases(dir: &std::path::Path, groups: u32) -> Vec<Database> {
+    fn databases(dir: &std::path::Path, groups: GroupId) -> Vec<Database> {
         (0..groups)
             .map(|g| Database::open(&dir.join(format!("group{g}.db")), until()).unwrap())
             .collect()
     }
 
     fn open_over(databases: &[Database], id: u64, protocol: Protocol, options: Options) -> Cluster {
-        let groups = u32::try_from(databases.len()).unwrap();
+        let groups = GroupId::try_from(databases.len()).unwrap();
         for group in databases {
             prepare(group, until()).unwrap();
         }
@@ -2865,7 +2893,7 @@ mod sessions {
         in_flight: usize,
         options: Options,
     ) -> Result<Cluster, Refusal> {
-        let groups = u32::try_from(dbs.len()).unwrap();
+        let groups = GroupId::try_from(dbs.len()).unwrap();
         for group in dbs {
             prepare(group, until()).unwrap();
         }
@@ -3318,7 +3346,7 @@ mod sessions {
         for group in dbs {
             prepare(group, until()).unwrap();
         }
-        let route = route_of(u32::try_from(dbs.len()).unwrap());
+        let route = route_of(GroupId::try_from(dbs.len()).unwrap());
         let members = dbs.iter().cloned().map(Member::Local).collect();
         let options = Options {
             fault: Some(Arc::clone(&gate.fault)),

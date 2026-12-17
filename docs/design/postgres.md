@@ -2567,6 +2567,65 @@ sequenceDiagram
 
 **What would falsify it.** Any single-group split-table transaction emitting `> 1` Raft commit or touching Group 1 / sibling groups (`w49_2_a_one_group_transaction_sends_no_hold`), any balance or history drift across 2-range/4-range splits or node restart, any leaked `active_remote_txns()` or `pending_client_rpcs()` after disconnect/rollback/duplicate commit, any non-zero heap allocation on unsplit `range_epoch == 0` routing (`w49_1_unsplit_database_routing_allocates_exact_zero_heap_bytes`), or `--release` per-hop CPU exceeding R48's `49.26 us/hop` budget.
 
+## Decision (W49-3): Durable Invisible PG Intents, Cross-Group Parallel Commits, & Dead-Coordinator Anchor Recovery (2026-12-17, AC-T1.14.4, T-T1.14.4)
+
+**Context.** W49-2 (`AC-T1.14.3`) pinned single-group transactions (`simple-update`) directly to their target range leader with zero 2PC holds, refusing cross-group transactions with `0A000`. Real multi-range PostgreSQL transactions (`tpcb_like` spanning `pgbench_accounts`, `pgbench_tellers`, and `pgbench_branches` across 3+ range groups, or explicit multi-key `BEGIN; UPDATE ...; UPDATE ...; COMMIT;` across ranges) require atomic cross-group commit, strict isolation (`READ COMMITTED`, `REPEATABLE READ`, `SERIALIZABLE`), invisibility of uncommitted participant writes before commit, and progress when the coordinator node dies permanently.
+
+**Decision.**
+- **Zero-regression single-group fast path preserved:** Every explicit transaction starts in `ActiveGroupTxn::None` -> `HomeLocal` / `LocalRange` / `Remote` (100% unchanged W49-2 zero-2PC fast path). Promotion to `ActiveGroupTxn::MultiGroup(Box<MultiGroupTxn>)` happens lazily only when a statement inside `BEGIN` touches a second distinct range group (`KeyMap::Local` inserts such as `pgbench_history` inherit the anchor group via `ActiveGroupTxn::group()`). Unsplit databases (`range_epoch == 0`) still allocate exact `0` heap bytes.
+- **One-round Parallel Commits over `MUX_PG_REMOTE` (`postgres/{remote,execute}.rs`):**
+  - `MUX_PG_REMOTE` adds five correlated control operations: `StageIntent`, `QueryAnchor`, `PreventAnchor`, `QueryIntentState`, and `ResolveIntent`.
+  - On `COMMIT` of `ActiveGroupTxn::MultiGroup`, `anchor_group = min(participants)` is chosen deterministically. In **one parallel consensus round**, the coordinator dispatches `StageIntent` concurrently to all remote participants and stages local participants (`HomeSelf` / `Local`). The anchor's `StageIntent` carries `staging_participants: Some(participants)` so the anchor's durable `PgAnchorStatus::Staging { participants, commit_ts }` record and its invisible write intent commit in the same Raft round.
+  - Once every participant returns `IntentStaged`, the transaction has crossed its atomic commit point in **1 consensus round** (`parallel_commit_rounds_total == parallel_commits_total`). The coordinator enqueues asynchronous post-ack `ResolveIntent(Committed)` jobs onto `RemotePgHub`'s bounded lazy worker pool (0 idle threads at startup, cleanly drained on shutdown) and immediately replies `CommandComplete("COMMIT")` to the client.
+  - On any failure (`40001` serialization refusal, `StaleRange`, `NotLeader`, timeout), the coordinator runs `PreventAnchor(Aborted)` on `anchor_group`, sends `ResolveIntent(Aborted)` to staged participants, rolls back unstaged participants, and returns the exact PostgreSQL SQLSTATE (`40001`, etc.).
+- **Linearizable read visibility barrier & paused-vote invisibility:**
+  - `PublishedReadPoint` exposes wait-free `has_active_pg_intents()` (1 `AtomicUsize::load`, zero cost when empty).
+  - Before reading on a group with active write intents, `RemotePgHub::ensure_read_visibility_barrier` queries the intent's anchor read-only (`QueryAnchor`). If the anchor is `Committed` — or `Staging` and read-only `QueryIntentState(prevent_if_absent = false)` proves **all** participants are `Staged | Done(Committed)` — the barrier finalizes and materializes the committed intent before the reader's `ReadIndex`, preserving linearizable read-after-Parallel-Commit. If the anchor is `None` or any participant is still `Absent`, the barrier leaves the paused intent untouched so uncommitted votes remain strictly invisible across reads and full cluster restarts.
+- **Dead-coordinator anchor recovery without coordinator restart:**
+  - When any writer (autocommit, single-group, or concurrent multi-group `StageIntent`) collides with a live invisible PG intent, Raft apply returns `encode_pg_intent_conflict` (`Refusal::Serialization { what: "pg_intent_conflict", .. }`) naming `(holder_txn, anchor_group, holder_priority, tree, key)`.
+  - Any surviving node invokes `RemotePgHub::resolve_pg_intent_via_anchor` directly against the durable `anchor_group` and `participants`: for `Staging`, it runs `QueryIntentState(prevent_if_absent = true)` on every participant (durably writing an `Aborted` prevention tombstone on any missing leg so late `Stage`s are permanently refused), commits or aborts the write-once anchor via `PreventAnchor`, resolves all participants, increments `anchor_recoveries_total`, and retries the blocked write — all without restarting the dead coordinator.
+- **Cross-group isolation (`READ COMMITTED`, `REPEATABLE READ`, `SERIALIZABLE`):**
+  - Each participant's `Stage` validates against both live `active_pg_intents` (ww / rw / range overlap) and `Machine::recent_committed_writes` since `snapshot_index` (bounded by `COMMAND_BYTES` with fail-closed `recent_committed_floor`). Under `SERIALIZABLE`, read-only participants still stage their captured `LogicalReadSet` (`validate_reads = true`) so cross-group write skew deterministically refuses with SQLSTATE `40001`.
+
+```mermaid
+sequenceDiagram
+    participant C as PG Client
+    participant GW as Coordinator Gateway
+    participant A as Anchor Group (min GroupId)
+    participant P as Peer Participant Group(s)
+    participant R as Independent Reader / Writer
+
+    C->>GW: BEGIN; DML(A); DML(P); COMMIT
+    par 1 Parallel Consensus Round (Protocol::Parallel)
+        GW->>A: StageIntent(pg_txn, Staging{participants, ts})
+        GW->>P: StageIntent(pg_txn, anchor=A, ts)
+    end
+    Note over A,P: Durable in __amphora_pg_intents (+ __amphora_pg_intent_anchors on A); visible user tables UNTOUCHED
+    A-->>GW: IntentStaged
+    P-->>GW: IntentStaged
+    GW-->>C: CommandComplete("COMMIT") [after 1 consensus round]
+    par Async Post-Ack Resolve (bounded lazy worker pool)
+        GW-)A: ResolveIntent(Committed, finalize_anchor=true)
+        GW-)P: ResolveIntent(Committed, finalize_anchor=false)
+    end
+    opt Reader arrives before async resolve OR Coordinator died
+        R->>P: SELECT / UPDATE
+        P->>A: QueryAnchor / PreventAnchor + QueryIntentState(prevent_if_absent)
+        A-->>P: Committed or Aborted (write-once)
+        P-->>R: Materialized visible row (or cleaned-up abort)
+    end
+```
+
+**Evidence.** Verified by:
+- `tests/w49_xgroup_pg.rs::w49_3_paused_vote_writes_are_invisible_to_independent_readers_and_survive_restart`
+- `tests/w49_xgroup_pg.rs::w49_3_sparse_and_above_u32_physical_group_ids_commit_restart_and_resolve`
+- `tests/w49_xgroup_pg.rs::w49_3_a_crash_at_every_step_ends_everywhere_the_same`
+- `tests/w49_xgroup_pg.rs::w49_3_dead_coordinator_holds_are_resolved_by_anchor_without_restart`
+- `tests/w49_xgroup_pg.rs::w49_3_cross_group_repeatable_read_and_serializable_enforce_40001`
+- `tests/w49_multirange_exec.rs::w49_2_*` (single-group 1-Raft-entry / 0-hold fast path preserved; unfiltered `FullScan` write still refuses `0A000`).
+
+**What would falsify it.** Any paused staged intent leaking into visible reads before or after restart; any crash step leaving divergent commit/abort outcomes or balance drift across 3 groups; any dead-coordinator hold requiring coordinator restart to clear; any cross-group `REPEATABLE READ` lost update or `SERIALIZABLE` write skew committing instead of returning `40001`; or any Parallel Commit requiring `> 1` consensus round before client ack.
+
 ## Choices for Ada
 
 Ada answered all four on 2026-11-23. Her answers bind.

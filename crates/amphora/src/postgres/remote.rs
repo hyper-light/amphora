@@ -12,19 +12,25 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::task::{Context, Poll, Wake, Waker};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use hyper_durable::Point;
 use serde::{Deserialize, Serialize};
 
 use crate::memory::Budget;
 use crate::postgres::catalog::{ADMIN_SHUTDOWN, CONFIGURATION_LIMIT_EXCEEDED};
 use crate::postgres::databases::PgDatabases;
-use crate::postgres::execute::{Executor, SessionRole};
+use crate::postgres::execute::{Executor, SessionRole, StageIntentOutcome};
 use crate::postgres::extended::Message;
 use crate::postgres::runtime::PgRuntime;
 use crate::postgres::session::{Flow, Statements};
 use crate::postgres::wire::{self, PgError, Severity, SqlState};
-use crate::replication::{RouteFence, SNAPSHOT_CHUNK_TARGET_BYTES, is_stale_range_refusal};
+use crate::replication::{
+    PG_INTENT_CONFLICT_WHAT, PG_INTENT_DECISION_MISMATCH_WHAT, PgAnchorStatus, PgIntentConflict,
+    PgIntentOp, PgIntentOutcome, PgIntentParticipantState, PgIntentPriority, PgIntentTxnId,
+    Prepared as ReplicatedPrepared, RouteFence, SNAPSHOT_CHUNK_TARGET_BYTES,
+    decode_pg_intent_conflict, is_stale_range_refusal,
+};
 use crate::reshard::{GroupId, NodeId};
 use crate::serve::MuxPeerHub;
 
@@ -78,6 +84,41 @@ pub enum RemoteReqKind {
     Rollback,
     /// Execute a read-only query against a target group for multi-group scatter-gather reads.
     ReadQuery { stmt: RemoteStmt },
+    /// Stage the open stateful remote transaction's speculative capture as a durable invisible
+    /// PG intent (`PgIntentOp::Stage`) in ONE Raft consensus round (`Protocol::Parallel`,
+    /// `AC-T1.14.4`).
+    StageIntent {
+        pg_txn: PgIntentTxnId,
+        anchor_group: GroupId,
+        priority: PgIntentPriority,
+        commit_ts: u64,
+        staging_participants: Option<Vec<GroupId>>,
+        validate_reads: bool,
+    },
+    /// Linearizable read of `pg_txn`'s durable anchor record on the anchor group (`AC-T1.14.4`).
+    QueryAnchor { pg_txn: PgIntentTxnId },
+    /// Write-once anchor decision (`Staging -> Committed/Aborted` or `None -> Aborted`) returning
+    /// the authoritative standing decision (`AC-T1.14.4`).
+    PreventAnchor {
+        pg_txn: PgIntentTxnId,
+        outcome: PgIntentOutcome,
+        commit_ts: u64,
+    },
+    /// Linearizable participant intent state query; when `prevent_if_absent` is `true`, durably
+    /// writes an `Aborted` tombstone if absent so late `StageIntent` messages are permanently
+    /// refused (`AC-T1.14.4`).
+    QueryIntentState {
+        pg_txn: PgIntentTxnId,
+        prevent_if_absent: bool,
+    },
+    /// Idempotent participant/anchor intent resolution (`Commit` materializes stored invisible
+    /// ops to visible tables; `Abort` drops the invisible intent cleanly; `AC-T1.14.4`).
+    ResolveIntent {
+        pg_txn: PgIntentTxnId,
+        outcome: PgIntentOutcome,
+        commit_ts: u64,
+        finalize_anchor: bool,
+    },
 }
 
 /// Correlated request sent from a client-facing gateway node to a target range group's leader.
@@ -181,6 +222,19 @@ pub enum RemotePgReply {
     StaleRange { message: String },
     /// Execution or admission error on the remote leader.
     PgError(WirePgError),
+    /// Durable invisible PG intent staged successfully in Raft quorum (`AC-T1.14.4`).
+    IntentStaged {
+        applied_index: u64,
+        commit_ts: u64,
+        leader_work_ns: u64,
+        queue_wait_ns: u64,
+    },
+    /// Staging collided with a live active invisible PG intent (`Wound-Wait` / anchor recovery).
+    IntentConflict { conflict: PgIntentConflict },
+    /// Linearizable anchor status returned by `QueryAnchor` / `PreventAnchor`.
+    AnchorStatus { status: Option<PgAnchorStatus> },
+    /// Linearizable participant intent status returned by `QueryIntentState`.
+    IntentState { state: PgIntentParticipantState },
 }
 
 /// Top-level frame carried over `MUX_PG_REMOTE` (`b'X'`).
@@ -607,6 +661,20 @@ impl LocalGroupTxn {
         self.in_explicit_block = false;
         Ok((out, work_ns))
     }
+
+    /// Stages this open explicit transaction's speculative capture as a durable invisible PG
+    /// intent without mutating visible user tables (`AC-T1.14.4`).
+    pub(crate) fn stage_intent(
+        &mut self,
+        op: PgIntentOp,
+        until: Instant,
+    ) -> Result<(StageIntentOutcome, u64), PgError> {
+        let t0 = Instant::now();
+        self.exec.set_route_fences(self.active_fences.clone());
+        let outcome = self.exec.stage_replicated_intent(op, until)?;
+        self.in_explicit_block = false;
+        Ok((outcome, duration_ns(t0.elapsed())))
+    }
 }
 
 fn encode_parse_body(stmt_name: &str, sql: &str, param_oids: &[u32]) -> Vec<u8> {
@@ -777,6 +845,11 @@ impl RemoteRpcWaiter {
                         | RemotePgReply::Ok {
                             leader_work_ns,
                             queue_wait_ns,
+                        }
+                        | RemotePgReply::IntentStaged {
+                            leader_work_ns,
+                            queue_wait_ns,
+                            ..
                         },
                     ) => (*leader_work_ns, *queue_wait_ns),
                     _ => (0, 0),
@@ -879,6 +952,27 @@ impl CompletedCache {
     }
 }
 
+/// Asynchronous post-ack intent resolution task dispatched after a 1-round Parallel Commit
+/// (`Protocol::Parallel`, `AC-T1.14.4`).
+#[derive(Debug, Clone)]
+pub struct AsyncResolveJob {
+    pub database: String,
+    pub group: GroupId,
+    pub pg_txn: PgIntentTxnId,
+    pub outcome: PgIntentOutcome,
+    pub commit_ts: u64,
+    pub finalize_anchor: bool,
+}
+
+/// Cross-group PG Parallel Commits and anchor-recovery telemetry counters (`AC-T1.14.4`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct XGroupPgMetrics {
+    pub parallel_commits_total: u64,
+    pub parallel_commit_rounds_total: u64,
+    pub anchor_recoveries_total: u64,
+    pub async_resolves_dispatched: u64,
+}
+
 struct InboundJob {
     from: u64,
     wire_id: u64,
@@ -886,8 +980,13 @@ struct InboundJob {
     enqueued_at: Instant,
 }
 
+enum WorkerTask {
+    Inbound(InboundJob),
+    AsyncResolve(AsyncResolveJob),
+}
+
 struct WorkerPoolState {
-    queue: VecDeque<InboundJob>,
+    queue: VecDeque<WorkerTask>,
     stopped: bool,
     spawned: usize,
     max_workers: usize,
@@ -903,12 +1002,15 @@ struct WorkerPoolState {
 ///   queue are all bounded by `session_limit` (`CLAUDE.md §2`, `no-picked-constants`).
 pub struct RemotePgHub {
     node_id: NodeId,
+    node_epoch: u64,
     deadline: Duration,
     max_sessions: usize,
     budget: Arc<Budget>,
     databases: Weak<PgDatabases>,
     peer_hub: Arc<MuxPeerHub>,
     next_txn_seq: AtomicU64,
+    next_pg_intent_seq: AtomicU64,
+    last_commit_ts: AtomicU64,
     next_wire_id: AtomicU64,
     pending: Mutex<BTreeMap<u64, PendingEntry>>,
     active: Mutex<BTreeMap<RemoteTxnId, Arc<Mutex<ActiveRemoteSession>>>>,
@@ -917,6 +1019,17 @@ pub struct RemotePgHub {
     worker_cv: Condvar,
     stopped: AtomicBool,
     metrics: HopMetrics,
+    parallel_commits_total: AtomicU64,
+    parallel_commit_rounds_total: AtomicU64,
+    anchor_recoveries_total: AtomicU64,
+    async_resolves_dispatched: AtomicU64,
+}
+
+fn current_epoch_nanos() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(1, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+        .max(1)
 }
 
 impl RemotePgHub {
@@ -935,14 +1048,18 @@ impl RemotePgHub {
             .map(std::num::NonZeroUsize::get)
             .unwrap_or(1);
         let max_workers = hw_cores.min(max_sessions).max(1);
+        let epoch_now = current_epoch_nanos();
         Arc::new(Self {
             node_id,
+            node_epoch: epoch_now,
             deadline,
             max_sessions,
             budget,
             databases,
             peer_hub,
             next_txn_seq: AtomicU64::new(1),
+            next_pg_intent_seq: AtomicU64::new(1),
+            last_commit_ts: AtomicU64::new(epoch_now),
             next_wire_id: AtomicU64::new(1),
             pending: Mutex::new(BTreeMap::new()),
             active: Mutex::new(BTreeMap::new()),
@@ -958,6 +1075,10 @@ impl RemotePgHub {
             worker_cv: Condvar::new(),
             stopped: AtomicBool::new(false),
             metrics: HopMetrics::new(),
+            parallel_commits_total: AtomicU64::new(0),
+            parallel_commit_rounds_total: AtomicU64::new(0),
+            anchor_recoveries_total: AtomicU64::new(0),
+            async_resolves_dispatched: AtomicU64::new(0),
         })
     }
 
@@ -981,6 +1102,77 @@ impl RemotePgHub {
             origin: self.node_id.0,
             seq,
         }
+    }
+
+    /// Allocates a restart-unique [`PgIntentTxnId`] originating from this coordinator node.
+    #[must_use]
+    pub fn next_pg_intent_txn_id(&self) -> PgIntentTxnId {
+        let seq = self.next_pg_intent_seq.fetch_add(1, Ordering::Relaxed);
+        PgIntentTxnId {
+            coordinator: self.node_id.0,
+            epoch: self.node_epoch,
+            seq,
+        }
+    }
+
+    /// Allocates a strictly monotonic HLC-like commit timestamp (`u64` nanoseconds).
+    #[must_use]
+    pub fn next_commit_ts(&self) -> u64 {
+        let wall = current_epoch_nanos();
+        let mut cur = self.last_commit_ts.load(Ordering::Relaxed);
+        loop {
+            let next = cur.max(wall).saturating_add(1);
+            match self.last_commit_ts.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return next,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Records one completed Parallel Commit and the number of consensus rounds taken before ack.
+    pub fn record_parallel_commit(&self, consensus_rounds: u64) {
+        self.parallel_commits_total.fetch_add(1, Ordering::Relaxed);
+        self.parallel_commit_rounds_total
+            .fetch_add(consensus_rounds, Ordering::Relaxed);
+    }
+
+    /// Records one completed dead-coordinator / conflict anchor recovery.
+    pub fn record_anchor_recovery(&self) {
+        self.anchor_recoveries_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Snapshot of cross-group Parallel Commits and anchor-recovery telemetry.
+    #[must_use]
+    pub fn xgroup_metrics(&self) -> XGroupPgMetrics {
+        XGroupPgMetrics {
+            parallel_commits_total: self.parallel_commits_total.load(Ordering::Relaxed),
+            parallel_commit_rounds_total: self.parallel_commit_rounds_total.load(Ordering::Relaxed),
+            anchor_recoveries_total: self.anchor_recoveries_total.load(Ordering::Relaxed),
+            async_resolves_dispatched: self.async_resolves_dispatched.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Enqueues an asynchronous post-ack intent resolution job onto the bounded lazy worker pool.
+    /// Safe to drop under backpressure: Parallel Commits readers and writers recover any
+    /// unresolved staged intent linearly via its anchor record (`safe-to-rerun`).
+    pub fn enqueue_async_resolve(self: &Arc<Self>, job: AsyncResolveJob) {
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.stopped || guard.queue.len() >= guard.max_queue {
+            return;
+        }
+        guard.queue.push_back(WorkerTask::AsyncResolve(job));
+        self.async_resolves_dispatched
+            .fetch_add(1, Ordering::Relaxed);
+        self.ensure_worker_locked(&mut guard);
+        self.worker_cv.notify_one();
     }
 
     /// Exact count of currently open stateful remote transactions hosted by this node.
@@ -1310,8 +1502,30 @@ impl RemotePgHub {
             );
             return;
         }
-        guard.queue.push_back(job);
-        if guard.spawned < guard.max_workers && guard.queue.len() > guard.spawned {
+        guard.queue.push_back(WorkerTask::Inbound(job));
+        if !self.ensure_worker_locked(&mut guard) {
+            let dropped = guard.queue.pop_back();
+            drop(guard);
+            if let Some(WorkerTask::Inbound(job)) = dropped {
+                self.send_reply(
+                    job.from,
+                    job.request.group,
+                    job.wire_id,
+                    RemotePgReply::PgError(WirePgError::from_pg(&PgError::error(
+                        SqlState::INTERNAL_ERROR,
+                        "spawning remote PG worker failed",
+                    ))),
+                );
+            }
+            return;
+        }
+        self.worker_cv.notify_one();
+    }
+
+    fn ensure_worker_locked(self: &Arc<Self>, guard: &mut WorkerPoolState) -> bool {
+        if guard.spawned < guard.max_workers
+            && (guard.spawned == 0 || guard.queue.len() > guard.spawned)
+        {
             let hub = Arc::clone(self);
             let idx = guard.spawned;
             match std::thread::Builder::new()
@@ -1321,6 +1535,7 @@ impl RemotePgHub {
                 Ok(handle) => {
                     guard.spawned = guard.spawned.saturating_add(1);
                     guard.threads.push(handle);
+                    return true;
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -1329,42 +1544,16 @@ impl RemotePgHub {
                         error = %err,
                         "failed spawning bounded remote PG worker"
                     );
-                }
-            }
-        } else if guard.spawned == 0 {
-            let hub = Arc::clone(self);
-            match std::thread::Builder::new()
-                .name("amphora.pg-remote-0".into())
-                .spawn(move || hub.worker_loop())
-            {
-                Ok(handle) => {
-                    guard.spawned = 1;
-                    guard.threads.push(handle);
-                }
-                Err(err) => {
-                    let dropped = guard.queue.pop_back();
-                    drop(guard);
-                    if let Some(job) = dropped {
-                        self.send_reply(
-                            job.from,
-                            job.request.group,
-                            job.wire_id,
-                            RemotePgReply::PgError(WirePgError::from_pg(&PgError::error(
-                                SqlState::INTERNAL_ERROR,
-                                format!("spawning remote PG worker: {err}"),
-                            ))),
-                        );
-                    }
-                    return;
+                    return guard.spawned > 0;
                 }
             }
         }
-        self.worker_cv.notify_one();
+        guard.spawned > 0
     }
 
     fn worker_loop(self: Arc<Self>) {
         loop {
-            let job = {
+            let task = {
                 let mut guard = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
                 while guard.queue.is_empty() && !guard.stopped {
                     guard = self
@@ -1377,14 +1566,32 @@ impl RemotePgHub {
                 }
                 guard.queue.pop_front()
             };
-            let Some(job) = job else {
+            let Some(task) = task else {
                 continue;
             };
-            let queue_wait_ns = duration_ns(job.enqueued_at.elapsed());
-            let group = job.request.group;
-            let reply = self.handle_request(job.request, queue_wait_ns);
-            self.metrics.record_server_hop();
-            self.send_reply(job.from, group, job.wire_id, reply);
+            match task {
+                WorkerTask::Inbound(job) => {
+                    let queue_wait_ns = duration_ns(job.enqueued_at.elapsed());
+                    let group = job.request.group;
+                    let reply = self.handle_request(job.request, queue_wait_ns);
+                    self.metrics.record_server_hop();
+                    self.send_reply(job.from, group, job.wire_id, reply);
+                }
+                WorkerTask::AsyncResolve(job) => {
+                    let until = Instant::now()
+                        .checked_add(self.deadline)
+                        .unwrap_or_else(Instant::now);
+                    let _ = self.resolve_intent_on_group(
+                        &job.database,
+                        job.group,
+                        job.pg_txn,
+                        job.outcome,
+                        job.commit_ts,
+                        job.finalize_anchor,
+                        until,
+                    );
+                }
+            }
         }
     }
 
@@ -1422,7 +1629,7 @@ impl RemotePgHub {
         }
     }
 
-    fn handle_request(&self, req: RemotePgRequest, queue_wait_ns: u64) -> RemotePgReply {
+    fn handle_request(self: &Arc<Self>, req: RemotePgRequest, queue_wait_ns: u64) -> RemotePgReply {
         let work_start = Instant::now();
         self.reap_expired_sessions();
         let until = Instant::now()
@@ -1479,6 +1686,14 @@ impl RemotePgHub {
                 let reply = match txn.commit(until) {
                     Ok((bytes, exec_work_ns)) => {
                         if let Some(err) = extract_wire_error(&bytes) {
+                            if let Some(conflict) = decode_pg_intent_conflict_pg_error(&err) {
+                                let _ = self.resolve_pg_intent_via_anchor(
+                                    &req.database,
+                                    req.group,
+                                    &conflict,
+                                    until,
+                                );
+                            }
                             if is_stale_range_pg_error(&err) {
                                 RemotePgReply::StaleRange {
                                     message: err.message,
@@ -1499,6 +1714,14 @@ impl RemotePgHub {
                         }
                     }
                     Err(err) => {
+                        if let Some(conflict) = decode_pg_intent_conflict_pg_error(&err) {
+                            let _ = self.resolve_pg_intent_via_anchor(
+                                &req.database,
+                                req.group,
+                                &conflict,
+                                until,
+                            );
+                        }
                         if is_stale_range_pg_error(&err) {
                             RemotePgReply::StaleRange {
                                 message: err.message,
@@ -1545,6 +1768,7 @@ impl RemotePgHub {
                     )));
                 }
                 txn.merge_fences(&req.route_fences);
+                let _ = self.ensure_read_visibility_barrier(&req.database, req.group, until);
                 match txn.exec_stmt(&stmt, until) {
                     Ok((bytes, exec_work_ns)) => RemotePgReply::Wire {
                         bytes,
@@ -1559,55 +1783,89 @@ impl RemotePgHub {
                     Ok(rt) => rt,
                     Err(reply) => return reply,
                 };
-                let mut txn = match LocalGroupTxn::open(
-                    req.group,
-                    &runtime,
-                    &self.budget,
-                    &req.role,
-                    req.superuser,
-                    &req.time_zone,
-                    req.route_fences,
-                ) {
-                    Ok(txn) => txn,
-                    Err(err) => return RemotePgReply::PgError(WirePgError::from_pg(&err)),
-                };
-                match txn.exec_stmt(&stmt, until) {
-                    Ok((bytes, exec_work_ns)) => {
-                        if let Some(err) = extract_wire_error(&bytes) {
-                            if is_stale_range_pg_error(&err) {
-                                RemotePgReply::StaleRange {
-                                    message: err.message,
+                let _ = self.ensure_read_visibility_barrier(&req.database, req.group, until);
+                let max_attempts = self
+                    .max_sessions
+                    .min(self.peer_hub.peer_ids().len().saturating_add(2))
+                    .max(2);
+                let mut attempts = 0usize;
+                loop {
+                    attempts = attempts.saturating_add(1);
+                    let mut txn = match LocalGroupTxn::open(
+                        req.group,
+                        &runtime,
+                        &self.budget,
+                        &req.role,
+                        req.superuser,
+                        &req.time_zone,
+                        req.route_fences.clone(),
+                    ) {
+                        Ok(txn) => txn,
+                        Err(err) => return RemotePgReply::PgError(WirePgError::from_pg(&err)),
+                    };
+                    match txn.exec_stmt(&stmt, until) {
+                        Ok((bytes, exec_work_ns)) => {
+                            if let Some(err) = extract_wire_error(&bytes) {
+                                if let Some(conflict) = decode_pg_intent_conflict_pg_error(&err)
+                                    && attempts < max_attempts
+                                    && Instant::now() < until
+                                    && self
+                                        .resolve_pg_intent_via_anchor(
+                                            &req.database,
+                                            req.group,
+                                            &conflict,
+                                            until,
+                                        )
+                                        .is_ok()
+                                {
+                                    continue;
                                 }
-                            } else if is_not_leader_pg_error(&err) {
-                                RemotePgReply::NotLeader {
-                                    leader: self.current_leader_hint(req.group),
+                                if is_stale_range_pg_error(&err) {
+                                    return RemotePgReply::StaleRange {
+                                        message: err.message,
+                                    };
+                                } else if is_not_leader_pg_error(&err) {
+                                    return RemotePgReply::NotLeader {
+                                        leader: self.current_leader_hint(req.group),
+                                    };
                                 }
-                            } else {
-                                RemotePgReply::Wire {
+                                return RemotePgReply::Wire {
                                     bytes,
                                     leader_work_ns: exec_work_ns,
                                     queue_wait_ns,
-                                }
+                                };
                             }
-                        } else {
-                            RemotePgReply::Wire {
+                            return RemotePgReply::Wire {
                                 bytes,
                                 leader_work_ns: exec_work_ns,
                                 queue_wait_ns,
-                            }
+                            };
                         }
-                    }
-                    Err(err) => {
-                        if is_stale_range_pg_error(&err) {
-                            RemotePgReply::StaleRange {
-                                message: err.message,
+                        Err(err) => {
+                            if let Some(conflict) = decode_pg_intent_conflict_pg_error(&err)
+                                && attempts < max_attempts
+                                && Instant::now() < until
+                                && self
+                                    .resolve_pg_intent_via_anchor(
+                                        &req.database,
+                                        req.group,
+                                        &conflict,
+                                        until,
+                                    )
+                                    .is_ok()
+                            {
+                                continue;
                             }
-                        } else if is_not_leader_pg_error(&err) {
-                            RemotePgReply::NotLeader {
-                                leader: self.current_leader_hint(req.group),
+                            if is_stale_range_pg_error(&err) {
+                                return RemotePgReply::StaleRange {
+                                    message: err.message,
+                                };
+                            } else if is_not_leader_pg_error(&err) {
+                                return RemotePgReply::NotLeader {
+                                    leader: self.current_leader_hint(req.group),
+                                };
                             }
-                        } else {
-                            RemotePgReply::PgError(WirePgError::from_pg(&err))
+                            return RemotePgReply::PgError(WirePgError::from_pg(&err));
                         }
                     }
                 }
@@ -1617,6 +1875,7 @@ impl RemotePgHub {
                     Ok(rt) => rt,
                     Err(reply) => return reply,
                 };
+                let _ = self.ensure_read_visibility_barrier(&req.database, req.group, until);
                 let mut txn = match LocalGroupTxn::open(
                     req.group,
                     &runtime,
@@ -1665,6 +1924,7 @@ impl RemotePgHub {
                     Ok(rt) => rt,
                     Err(reply) => return reply,
                 };
+                let _ = self.ensure_read_visibility_barrier(&req.database, req.group, until);
                 let mut txn = match LocalGroupTxn::open(
                     req.group,
                     &runtime,
@@ -1751,7 +2011,824 @@ impl RemotePgHub {
                     queue_wait_ns,
                 }
             }
+            RemoteReqKind::StageIntent {
+                pg_txn,
+                anchor_group,
+                priority,
+                commit_ts,
+                staging_participants,
+                validate_reads,
+            } => {
+                let slot = self
+                    .active
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(&req.txn_id)
+                    .cloned();
+                let Some(slot) = slot else {
+                    return RemotePgReply::PgError(WirePgError::from_pg(&PgError::error(
+                        SqlState::new("25000"),
+                        "remote transaction no longer exists for StageIntent",
+                    )));
+                };
+                let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.expires_at = until;
+                let Some(txn) = guard.txn.as_mut() else {
+                    return RemotePgReply::PgError(WirePgError::from_pg(&PgError::error(
+                        SqlState::new("25000"),
+                        "remote transaction already ended before StageIntent",
+                    )));
+                };
+                txn.merge_fences(&req.route_fences);
+                let op = PgIntentOp::Stage {
+                    txn: pg_txn,
+                    anchor_group: anchor_group.0,
+                    priority,
+                    commit_ts,
+                    staging_participants: staging_participants
+                        .map(|parts| parts.into_iter().map(|g| g.0).collect()),
+                    validate_reads,
+                    snapshot_index: 0,
+                };
+                let staged = txn.stage_intent(op, until);
+                match staged {
+                    Ok((
+                        StageIntentOutcome::Staged {
+                            applied_index,
+                            commit_ts,
+                        },
+                        exec_work_ns,
+                    )) => {
+                        let _ = guard.txn.take();
+                        drop(guard);
+                        self.active
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .remove(&req.txn_id);
+                        RemotePgReply::IntentStaged {
+                            applied_index,
+                            commit_ts,
+                            leader_work_ns: exec_work_ns,
+                            queue_wait_ns,
+                        }
+                    }
+                    Ok((StageIntentOutcome::Conflict(conflict), _)) => {
+                        // Keep `req.txn_id` open in `self.active` so the coordinator can resolve
+                        // the holder via its anchor and retry `StageIntent` cleanly.
+                        RemotePgReply::IntentConflict { conflict }
+                    }
+                    Err(err) => {
+                        let _ = guard.txn.take();
+                        drop(guard);
+                        self.active
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .remove(&req.txn_id);
+                        if is_stale_range_pg_error(&err) {
+                            RemotePgReply::StaleRange {
+                                message: err.message,
+                            }
+                        } else if is_not_leader_pg_error(&err) {
+                            RemotePgReply::NotLeader {
+                                leader: self.current_leader_hint(req.group),
+                            }
+                        } else {
+                            RemotePgReply::PgError(WirePgError::from_pg(&err))
+                        }
+                    }
+                }
+            }
+            RemoteReqKind::QueryAnchor { pg_txn } => {
+                match self.query_anchor_local(req.group, pg_txn, until) {
+                    Ok(status) => RemotePgReply::AnchorStatus { status },
+                    Err(reply) => reply,
+                }
+            }
+            RemoteReqKind::PreventAnchor {
+                pg_txn,
+                outcome,
+                commit_ts,
+            } => match self.prevent_anchor_local(req.group, pg_txn, outcome, commit_ts, until) {
+                Ok(status) => RemotePgReply::AnchorStatus { status },
+                Err(reply) => reply,
+            },
+            RemoteReqKind::QueryIntentState {
+                pg_txn,
+                prevent_if_absent,
+            } => match self.query_intent_state_local(req.group, pg_txn, prevent_if_absent, until) {
+                Ok(state) => RemotePgReply::IntentState { state },
+                Err(reply) => reply,
+            },
+            RemoteReqKind::ResolveIntent {
+                pg_txn,
+                outcome,
+                commit_ts,
+                finalize_anchor,
+            } => match self.resolve_intent_local(
+                req.group,
+                pg_txn,
+                outcome,
+                commit_ts,
+                finalize_anchor,
+                until,
+            ) {
+                Ok(leader_work_ns) => RemotePgReply::Ok {
+                    leader_work_ns,
+                    queue_wait_ns,
+                },
+                Err(reply) => reply,
+            },
         }
+    }
+
+    fn query_anchor_local(
+        &self,
+        group: GroupId,
+        pg_txn: PgIntentTxnId,
+        until: Instant,
+    ) -> Result<Option<PgAnchorStatus>, RemotePgReply> {
+        let runtime = self.resolve_local_leader_runtime(group, true)?;
+        let Some(replica) = runtime.replica.as_ref() else {
+            return Ok(None);
+        };
+        if let Err(refusal) = replica.read_index_pg(until) {
+            return Err(self.refusal_to_remote_reply(group, refusal));
+        }
+        Ok(replica.published_read_point().pg_anchor_status(pg_txn))
+    }
+
+    fn prevent_anchor_local(
+        &self,
+        group: GroupId,
+        pg_txn: PgIntentTxnId,
+        outcome: PgIntentOutcome,
+        commit_ts: u64,
+        until: Instant,
+    ) -> Result<Option<PgAnchorStatus>, RemotePgReply> {
+        let runtime = self.resolve_local_leader_runtime(group, true)?;
+        let Some(replica) = runtime.replica.as_ref() else {
+            return Ok(Some(match outcome {
+                PgIntentOutcome::Committed => PgAnchorStatus::Committed { commit_ts },
+                PgIntentOutcome::Aborted => PgAnchorStatus::Aborted,
+            }));
+        };
+        let rp = replica
+            .read_index_pg(until)
+            .map_err(|r| self.refusal_to_remote_reply(group, r))?;
+        let prepared = ReplicatedPrepared::pg_intent_control(
+            Point {
+                index: rp.applied_index,
+                term: rp.applied_term,
+            },
+            PgIntentOp::DecideAnchor {
+                txn: pg_txn,
+                outcome,
+                commit_ts,
+            },
+        );
+        match replica.propose_pg_prepared_sync(prepared, 0, until) {
+            Ok(_) => {}
+            Err(amphora_api::Refusal::Serialization { ref what, .. })
+                if what == PG_INTENT_DECISION_MISMATCH_WHAT =>
+            {
+                let _ = replica.read_index_pg(until);
+            }
+            Err(refusal) => return Err(self.refusal_to_remote_reply(group, refusal)),
+        }
+        Ok(replica.published_read_point().pg_anchor_status(pg_txn))
+    }
+
+    fn query_intent_state_local(
+        &self,
+        group: GroupId,
+        pg_txn: PgIntentTxnId,
+        prevent_if_absent: bool,
+        until: Instant,
+    ) -> Result<PgIntentParticipantState, RemotePgReply> {
+        let runtime = self.resolve_local_leader_runtime(group, true)?;
+        let Some(replica) = runtime.replica.as_ref() else {
+            return Ok(PgIntentParticipantState::Absent);
+        };
+        let rp = replica
+            .read_index_pg(until)
+            .map_err(|r| self.refusal_to_remote_reply(group, r))?;
+        if prevent_if_absent {
+            let prepared = ReplicatedPrepared::pg_intent_control(
+                Point {
+                    index: rp.applied_index,
+                    term: rp.applied_term,
+                },
+                PgIntentOp::Prevent { txn: pg_txn },
+            );
+            replica
+                .propose_pg_prepared_sync(prepared, 0, until)
+                .map_err(|r| self.refusal_to_remote_reply(group, r))?;
+        }
+        Ok(replica
+            .published_read_point()
+            .pg_intent_participant_state(pg_txn))
+    }
+
+    fn resolve_intent_local(
+        &self,
+        group: GroupId,
+        pg_txn: PgIntentTxnId,
+        outcome: PgIntentOutcome,
+        commit_ts: u64,
+        finalize_anchor: bool,
+        until: Instant,
+    ) -> Result<u64, RemotePgReply> {
+        let t0 = Instant::now();
+        let runtime = self.resolve_local_leader_runtime(group, true)?;
+        let Some(replica) = runtime.replica.as_ref() else {
+            return Ok(duration_ns(t0.elapsed()));
+        };
+        let rp = replica
+            .read_index_pg(until)
+            .map_err(|r| self.refusal_to_remote_reply(group, r))?;
+        let op = match outcome {
+            PgIntentOutcome::Committed => PgIntentOp::Commit {
+                txn: pg_txn,
+                commit_ts,
+                finalize_anchor,
+            },
+            PgIntentOutcome::Aborted => PgIntentOp::Abort {
+                txn: pg_txn,
+                finalize_anchor,
+            },
+        };
+        let prepared = ReplicatedPrepared::pg_intent_control(
+            Point {
+                index: rp.applied_index,
+                term: rp.applied_term,
+            },
+            op,
+        );
+        replica
+            .propose_pg_prepared_sync(prepared, 0, until)
+            .map_err(|r| self.refusal_to_remote_reply(group, r))?;
+        Ok(duration_ns(t0.elapsed()))
+    }
+
+    fn refusal_to_remote_reply(
+        &self,
+        group: GroupId,
+        refusal: amphora_api::Refusal,
+    ) -> RemotePgReply {
+        if is_stale_range_refusal(&refusal) {
+            return RemotePgReply::StaleRange {
+                message: refusal.to_string(),
+            };
+        }
+        match refusal {
+            amphora_api::Refusal::NotLeader { leader, .. } => RemotePgReply::NotLeader {
+                leader: leader
+                    .filter(|&id| id != 0)
+                    .or_else(|| self.current_leader_hint(group)),
+            },
+            other => {
+                let err = match other {
+                    amphora_api::Refusal::Serialization { what, why } => {
+                        let mut err = PgError::error(SqlState::new("40001"), why);
+                        if what == PG_INTENT_CONFLICT_WHAT {
+                            err = err.with_detail(what);
+                        }
+                        err
+                    }
+                    amphora_api::Refusal::Timeout => {
+                        PgError::error(SqlState::new("57014"), "replicated operation timed out")
+                    }
+                    amphora_api::Refusal::Fenced(why) => PgError::error(ADMIN_SHUTDOWN, why),
+                    amphora_api::Refusal::Unavailable(why) => {
+                        PgError::error(crate::postgres::catalog::CANNOT_CONNECT_NOW, why)
+                    }
+                    other => PgError::error(SqlState::new("40001"), other.to_string()),
+                };
+                RemotePgReply::PgError(WirePgError::from_pg(&err))
+            }
+        }
+    }
+
+    fn send_control_to_group(
+        self: &Arc<Self>,
+        database: &str,
+        group: GroupId,
+        kind: RemoteReqKind,
+        until: Instant,
+    ) -> Result<RemotePgReply, PgError> {
+        let mut candidates = Vec::new();
+        if let Some(hint) = self.current_leader_hint(group)
+            && hint != self.node_id.0
+        {
+            candidates.push(NodeId(hint));
+        }
+        for peer in self.peer_ids() {
+            if peer != self.node_id && !candidates.contains(&peer) {
+                candidates.push(peer);
+            }
+        }
+        let max_attempts = candidates.len().saturating_mul(2).max(2);
+        let mut next_idx = 0usize;
+        let mut preferred: Option<NodeId> = None;
+        let mut last_err: Option<PgError> = None;
+        for _ in 0..max_attempts {
+            if Instant::now() >= until {
+                break;
+            }
+            if let Ok(local_reply) = self.try_control_local(group, &kind, until) {
+                return Ok(local_reply);
+            }
+            let target = if let Some(p) = preferred.take() {
+                p
+            } else if let Some(&p) = candidates.get(next_idx) {
+                next_idx = next_idx.saturating_add(1);
+                if next_idx >= candidates.len() {
+                    next_idx = 0;
+                }
+                p
+            } else {
+                break;
+            };
+            let request = RemotePgRequest {
+                txn_id: self.next_txn_id(),
+                req_id: 1,
+                database: database.to_owned(),
+                group,
+                role: String::new(),
+                superuser: true,
+                time_zone: "UTC".to_owned(),
+                route_fences: Vec::new(),
+                kind: kind.clone(),
+            };
+            match self.send_request(target, request) {
+                Ok(waiter) => match waiter.wait_until(until) {
+                    Ok(RemotePgReply::NotLeader { leader }) => {
+                        if let Some(id) = leader
+                            && id != 0
+                        {
+                            if id == self.node_id.0 {
+                                if let Ok(local_reply) = self.try_control_local(group, &kind, until)
+                                {
+                                    return Ok(local_reply);
+                                }
+                            } else {
+                                preferred = Some(NodeId(id));
+                            }
+                        }
+                    }
+                    Ok(reply) => return Ok(reply),
+                    Err(err) => {
+                        last_err = Some(err);
+                    }
+                },
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            PgError::error(
+                SqlState::new("25006"),
+                format!("range group {} has no reachable leader", group.0),
+            )
+        }))
+    }
+
+    fn try_control_local(
+        &self,
+        group: GroupId,
+        kind: &RemoteReqKind,
+        until: Instant,
+    ) -> Result<RemotePgReply, RemotePgReply> {
+        match kind {
+            RemoteReqKind::QueryAnchor { pg_txn } => self
+                .query_anchor_local(group, *pg_txn, until)
+                .map(|status| RemotePgReply::AnchorStatus { status }),
+            RemoteReqKind::PreventAnchor {
+                pg_txn,
+                outcome,
+                commit_ts,
+            } => self
+                .prevent_anchor_local(group, *pg_txn, *outcome, *commit_ts, until)
+                .map(|status| RemotePgReply::AnchorStatus { status }),
+            RemoteReqKind::QueryIntentState {
+                pg_txn,
+                prevent_if_absent,
+            } => self
+                .query_intent_state_local(group, *pg_txn, *prevent_if_absent, until)
+                .map(|state| RemotePgReply::IntentState { state }),
+            RemoteReqKind::ResolveIntent {
+                pg_txn,
+                outcome,
+                commit_ts,
+                finalize_anchor,
+            } => self
+                .resolve_intent_local(
+                    group,
+                    *pg_txn,
+                    *outcome,
+                    *commit_ts,
+                    *finalize_anchor,
+                    until,
+                )
+                .map(|leader_work_ns| RemotePgReply::Ok {
+                    leader_work_ns,
+                    queue_wait_ns: 0,
+                }),
+            _ => Err(RemotePgReply::NotLeader { leader: None }),
+        }
+    }
+
+    /// Linearizable anchor status query on `group` (local fast path if locally led, else peer RPC).
+    pub fn query_anchor_on_group(
+        self: &Arc<Self>,
+        database: &str,
+        group: GroupId,
+        pg_txn: PgIntentTxnId,
+        until: Instant,
+    ) -> Result<Option<PgAnchorStatus>, PgError> {
+        match self.send_control_to_group(
+            database,
+            group,
+            RemoteReqKind::QueryAnchor { pg_txn },
+            until,
+        )? {
+            RemotePgReply::AnchorStatus { status } => Ok(status),
+            RemotePgReply::PgError(err) => Err(err.into_pg()),
+            other => Err(PgError::error(
+                SqlState::INTERNAL_ERROR,
+                format!("unexpected QueryAnchor reply: {other:?}"),
+            )),
+        }
+    }
+
+    /// Write-once anchor decision (`Staging -> Committed/Aborted` or `None -> Aborted`) on
+    /// `group`, returning the authoritative standing decision (`safe-to-rerun`).
+    pub fn prevent_anchor_on_group(
+        self: &Arc<Self>,
+        database: &str,
+        group: GroupId,
+        pg_txn: PgIntentTxnId,
+        outcome: PgIntentOutcome,
+        commit_ts: u64,
+        until: Instant,
+    ) -> Result<Option<PgAnchorStatus>, PgError> {
+        match self.send_control_to_group(
+            database,
+            group,
+            RemoteReqKind::PreventAnchor {
+                pg_txn,
+                outcome,
+                commit_ts,
+            },
+            until,
+        )? {
+            RemotePgReply::AnchorStatus { status } => Ok(status),
+            RemotePgReply::PgError(err) => Err(err.into_pg()),
+            other => Err(PgError::error(
+                SqlState::INTERNAL_ERROR,
+                format!("unexpected PreventAnchor reply: {other:?}"),
+            )),
+        }
+    }
+
+    /// Linearizable participant intent state query on `group`, optionally writing an `Aborted`
+    /// prevention tombstone when absent (`prevent_if_absent`).
+    pub fn query_intent_state_on_group(
+        self: &Arc<Self>,
+        database: &str,
+        group: GroupId,
+        pg_txn: PgIntentTxnId,
+        prevent_if_absent: bool,
+        until: Instant,
+    ) -> Result<PgIntentParticipantState, PgError> {
+        match self.send_control_to_group(
+            database,
+            group,
+            RemoteReqKind::QueryIntentState {
+                pg_txn,
+                prevent_if_absent,
+            },
+            until,
+        )? {
+            RemotePgReply::IntentState { state } => Ok(state),
+            RemotePgReply::PgError(err) => Err(err.into_pg()),
+            other => Err(PgError::error(
+                SqlState::INTERNAL_ERROR,
+                format!("unexpected QueryIntentState reply: {other:?}"),
+            )),
+        }
+    }
+
+    /// Idempotently resolves a staged invisible PG intent on `group` (`Commit` materializes writes
+    /// to visible user tables; `Abort` discards the staged intent cleanly).
+    pub fn resolve_intent_on_group(
+        self: &Arc<Self>,
+        database: &str,
+        group: GroupId,
+        pg_txn: PgIntentTxnId,
+        outcome: PgIntentOutcome,
+        commit_ts: u64,
+        finalize_anchor: bool,
+        until: Instant,
+    ) -> Result<(), PgError> {
+        match self.send_control_to_group(
+            database,
+            group,
+            RemoteReqKind::ResolveIntent {
+                pg_txn,
+                outcome,
+                commit_ts,
+                finalize_anchor,
+            },
+            until,
+        )? {
+            RemotePgReply::Ok { .. } => Ok(()),
+            RemotePgReply::StaleRange { message } => {
+                Err(PgError::error(SqlState::new("40001"), message))
+            }
+            RemotePgReply::PgError(err) => Err(err.into_pg()),
+            other => Err(PgError::error(
+                SqlState::INTERNAL_ERROR,
+                format!("unexpected ResolveIntent reply: {other:?}"),
+            )),
+        }
+    }
+
+    /// Resolves a conflicting or dead-coordinator invisible PG intent through its durable anchor
+    /// record WITHOUT requiring the original coordinator to be alive or restarted (`AC-T1.14.4`).
+    pub fn resolve_pg_intent_via_anchor(
+        self: &Arc<Self>,
+        database: &str,
+        conflict_group: GroupId,
+        conflict: &PgIntentConflict,
+        until: Instant,
+    ) -> Result<PgIntentOutcome, PgError> {
+        let anchor_group = GroupId(conflict.anchor_group);
+        let pg_txn = conflict.holder_txn;
+        let anchor_status = self.query_anchor_on_group(database, anchor_group, pg_txn, until)?;
+        match anchor_status {
+            Some(PgAnchorStatus::Committed { commit_ts }) => {
+                self.resolve_intent_on_group(
+                    database,
+                    conflict_group,
+                    pg_txn,
+                    PgIntentOutcome::Committed,
+                    commit_ts,
+                    conflict_group == anchor_group,
+                    until,
+                )?;
+                self.record_anchor_recovery();
+                Ok(PgIntentOutcome::Committed)
+            }
+            Some(PgAnchorStatus::Aborted) => {
+                self.resolve_intent_on_group(
+                    database,
+                    conflict_group,
+                    pg_txn,
+                    PgIntentOutcome::Aborted,
+                    0,
+                    conflict_group == anchor_group,
+                    until,
+                )?;
+                self.record_anchor_recovery();
+                Ok(PgIntentOutcome::Aborted)
+            }
+            Some(PgAnchorStatus::Staging {
+                participants,
+                commit_ts,
+            }) => {
+                let mut all_staged = !participants.is_empty();
+                for &part_raw in &participants {
+                    let state = self.query_intent_state_on_group(
+                        database,
+                        GroupId(part_raw),
+                        pg_txn,
+                        true,
+                        until,
+                    )?;
+                    match state {
+                        PgIntentParticipantState::Staged { .. }
+                        | PgIntentParticipantState::Done(PgIntentOutcome::Committed) => {}
+                        PgIntentParticipantState::Absent
+                        | PgIntentParticipantState::Done(PgIntentOutcome::Aborted) => {
+                            all_staged = false;
+                        }
+                    }
+                }
+                let proposed = if all_staged {
+                    PgIntentOutcome::Committed
+                } else {
+                    PgIntentOutcome::Aborted
+                };
+                let standing = self.prevent_anchor_on_group(
+                    database,
+                    anchor_group,
+                    pg_txn,
+                    proposed,
+                    commit_ts,
+                    until,
+                )?;
+                let (final_outcome, final_ts) = match standing {
+                    Some(PgAnchorStatus::Committed { commit_ts: ts }) => {
+                        (PgIntentOutcome::Committed, ts)
+                    }
+                    _ => (PgIntentOutcome::Aborted, 0),
+                };
+                let mut resolved_conflict_group = false;
+                for &part_raw in &participants {
+                    let part = GroupId(part_raw);
+                    if part == conflict_group {
+                        resolved_conflict_group = true;
+                    }
+                    let _ = self.resolve_intent_on_group(
+                        database,
+                        part,
+                        pg_txn,
+                        final_outcome,
+                        final_ts,
+                        part == anchor_group,
+                        until,
+                    );
+                }
+                if !resolved_conflict_group {
+                    self.resolve_intent_on_group(
+                        database,
+                        conflict_group,
+                        pg_txn,
+                        final_outcome,
+                        final_ts,
+                        conflict_group == anchor_group,
+                        until,
+                    )?;
+                }
+                self.record_anchor_recovery();
+                Ok(final_outcome)
+            }
+            None => {
+                let standing = self.prevent_anchor_on_group(
+                    database,
+                    anchor_group,
+                    pg_txn,
+                    PgIntentOutcome::Aborted,
+                    0,
+                    until,
+                )?;
+                let (final_outcome, final_ts) = match standing {
+                    Some(PgAnchorStatus::Committed { commit_ts: ts }) => {
+                        (PgIntentOutcome::Committed, ts)
+                    }
+                    _ => (PgIntentOutcome::Aborted, 0),
+                };
+                self.resolve_intent_on_group(
+                    database,
+                    conflict_group,
+                    pg_txn,
+                    final_outcome,
+                    final_ts,
+                    conflict_group == anchor_group,
+                    until,
+                )?;
+                if conflict_group != anchor_group {
+                    let _ = self.resolve_intent_on_group(
+                        database,
+                        anchor_group,
+                        pg_txn,
+                        final_outcome,
+                        final_ts,
+                        true,
+                        until,
+                    );
+                }
+                self.record_anchor_recovery();
+                Ok(final_outcome)
+            }
+        }
+    }
+
+    /// Linearizable read visibility barrier for 1-round Parallel Commits (`AC-T1.14.4`).
+    ///
+    /// Fast path: 1 wait-free `AtomicUsize::load` (`has_active_pg_intents()`); zero overhead when
+    /// no PG intents are staged on `group`. When staged write intents exist, materializes any
+    /// intent whose anchor is `Committed` or whose `Staging` anchor has ALL participants staged,
+    /// while leaving paused/incomplete uncommitted votes strictly invisible and untouched!
+    pub fn ensure_read_visibility_barrier(
+        self: &Arc<Self>,
+        database: &str,
+        group: GroupId,
+        until: Instant,
+    ) -> Result<(), PgError> {
+        let Some(dbs) = self.databases.upgrade() else {
+            return Ok(());
+        };
+        let Some(rt) = dbs.group_runtime(group) else {
+            return Ok(());
+        };
+        let Some(replica) = rt.replica.as_ref() else {
+            return Ok(());
+        };
+        let published = replica.published_read_point();
+        if !published.has_active_pg_intents() {
+            return Ok(());
+        }
+        let active = published.pg_active_intents();
+        for summary in active {
+            if !summary.has_writes {
+                continue;
+            }
+            let anchor_group = GroupId(summary.anchor_group);
+            let Ok(anchor_status) =
+                self.query_anchor_on_group(database, anchor_group, summary.txn, until)
+            else {
+                continue;
+            };
+            match anchor_status {
+                Some(PgAnchorStatus::Committed { commit_ts }) => {
+                    let _ = self.resolve_intent_on_group(
+                        database,
+                        group,
+                        summary.txn,
+                        PgIntentOutcome::Committed,
+                        commit_ts,
+                        group == anchor_group,
+                        until,
+                    );
+                }
+                Some(PgAnchorStatus::Aborted) => {
+                    let _ = self.resolve_intent_on_group(
+                        database,
+                        group,
+                        summary.txn,
+                        PgIntentOutcome::Aborted,
+                        0,
+                        group == anchor_group,
+                        until,
+                    );
+                }
+                Some(PgAnchorStatus::Staging {
+                    participants,
+                    commit_ts,
+                }) => {
+                    let mut all_staged = !participants.is_empty();
+                    let mut any_aborted = false;
+                    for &part_raw in &participants {
+                        match self.query_intent_state_on_group(
+                            database,
+                            GroupId(part_raw),
+                            summary.txn,
+                            false,
+                            until,
+                        ) {
+                            Ok(
+                                PgIntentParticipantState::Staged { .. }
+                                | PgIntentParticipantState::Done(PgIntentOutcome::Committed),
+                            ) => {}
+                            Ok(PgIntentParticipantState::Done(PgIntentOutcome::Aborted)) => {
+                                all_staged = false;
+                                any_aborted = true;
+                            }
+                            Ok(PgIntentParticipantState::Absent) | Err(_) => {
+                                all_staged = false;
+                            }
+                        }
+                    }
+                    if all_staged {
+                        if let Ok(Some(PgAnchorStatus::Committed { commit_ts: ts })) = self
+                            .prevent_anchor_on_group(
+                                database,
+                                anchor_group,
+                                summary.txn,
+                                PgIntentOutcome::Committed,
+                                commit_ts,
+                                until,
+                            )
+                        {
+                            let _ = self.resolve_intent_on_group(
+                                database,
+                                group,
+                                summary.txn,
+                                PgIntentOutcome::Committed,
+                                ts,
+                                group == anchor_group,
+                                until,
+                            );
+                        }
+                    } else if any_aborted {
+                        let _ = self.resolve_intent_on_group(
+                            database,
+                            group,
+                            summary.txn,
+                            PgIntentOutcome::Aborted,
+                            0,
+                            group == anchor_group,
+                            until,
+                        );
+                    }
+                }
+                None => {}
+            }
+        }
+        Ok(())
     }
 
     fn current_leader_hint(&self, group: GroupId) -> Option<u64> {
@@ -1862,6 +2939,21 @@ pub(crate) fn is_stale_range_pg_error(err: &PgError) -> bool {
                 .detail
                 .as_deref()
                 .is_some_and(|d| d.contains("stale_range")))
+}
+
+/// Decodes a [`PgIntentConflict`] carried inside a PostgreSQL [`PgError`] (`detail ==
+/// PG_INTENT_CONFLICT_WHAT`).
+#[must_use]
+pub(crate) fn decode_pg_intent_conflict_pg_error(err: &PgError) -> Option<PgIntentConflict> {
+    let detail = err.detail.as_deref()?;
+    if detail != PG_INTENT_CONFLICT_WHAT {
+        return None;
+    }
+    let refusal = amphora_api::Refusal::Serialization {
+        what: detail.to_owned(),
+        why: err.message.clone(),
+    };
+    decode_pg_intent_conflict(&refusal)
 }
 
 /// Helper checking a [`amphora_api::Refusal`] directly via `replication::is_stale_range_refusal`.

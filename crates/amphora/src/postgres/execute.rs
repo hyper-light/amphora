@@ -72,9 +72,10 @@ use super::ranges::{
     route_statement_with_inputs,
 };
 use super::remote::{
-    LocalGroupTxn, RemoteIsolation, RemotePgHub, RemotePgReply, RemotePgRequest, RemoteReqKind,
-    RemoteRpcWaiter, RemoteStmt, RemoteTxnId, WireColumnDesc, decode_wire_select_result,
-    encode_wire_select_result, extract_wire_error,
+    AsyncResolveJob, LocalGroupTxn, RemoteIsolation, RemotePgHub, RemotePgReply, RemotePgRequest,
+    RemoteReqKind, RemoteRpcWaiter, RemoteStmt, RemoteTxnId, WireColumnDesc,
+    decode_pg_intent_conflict_pg_error, decode_wire_select_result, encode_wire_select_result,
+    extract_wire_error,
 };
 use super::session::{Copy, Flow, Statements, TxStatus, WaitLimits};
 use super::settings::{Settings, Transactional, level_name, level_named};
@@ -83,8 +84,10 @@ use crate::database::replicated::ReplicaWaiter;
 use crate::memory::{Budget, Charge, Lease, Use};
 use crate::replication::readsets::LogicalReadSet;
 use crate::replication::{
-    AppliedReadPoint, Prepared as ReplicatedPrepared, PublishedReadPoint, ReplicaHandle,
-    RouteFence, STALE_RANGE_WHAT, Written, is_stale_range_refusal,
+    AppliedReadPoint, PG_INTENT_CONFLICT_WHAT, PgIntentConflict, PgIntentOp, PgIntentOutcome,
+    PgIntentPriority, PgIntentTxnId, Prepared as ReplicatedPrepared, PublishedReadPoint,
+    ReplicaHandle, RouteFence, STALE_RANGE_WHAT, Written, decode_pg_intent_conflict,
+    is_stale_range_refusal,
 };
 use crate::reshard::{GroupId, NodeId as ReshardNodeId};
 use hyper_durable::Point;
@@ -1404,7 +1407,7 @@ fn refusal_to_pg_error(refusal: amphora_api::Refusal) -> PgError {
     match refusal {
         Refusal::Serialization { what, why } => {
             let mut err = PgError::error(SqlState::new("40001"), why);
-            if what == STALE_RANGE_WHAT {
+            if what == STALE_RANGE_WHAT || what == PG_INTENT_CONFLICT_WHAT {
                 err = err.with_detail(what);
             }
             err
@@ -2938,7 +2941,40 @@ enum CommitState {
     RemoteGather,
 }
 
-/// Explicit single-group transaction affinity on a split / multi-range database (`AC-T1.14.3`,
+/// Outcome of staging one participant's speculative capture as a durable invisible PG intent
+/// (`AC-T1.14.4`).
+pub(crate) enum StageIntentOutcome {
+    Staged { applied_index: u64, commit_ts: u64 },
+    Conflict(PgIntentConflict),
+}
+
+/// One participant inside an explicit cross-group PostgreSQL transaction (`Protocol::Parallel`).
+enum MultiGroupParticipant {
+    /// This session's own home `Executor` (`self.conn`, `self.replicated_spec`).
+    HomeSelf { fences: Vec<RouteFence> },
+    /// Locally led group executed directly via `LocalGroupTxn`.
+    Local { txn: Box<LocalGroupTxn> },
+    /// Remote group led on `peer` over `MUX_PG_REMOTE`.
+    Remote {
+        peer: ReshardNodeId,
+        txn_id: RemoteTxnId,
+        next_req_id: u64,
+        fences: Vec<RouteFence>,
+    },
+}
+
+/// Explicit cross-group transaction coordinator state (`Protocol::Parallel`, `AC-T1.14.4`).
+///
+/// Only allocated when an explicit transaction touches >= 2 distinct range groups; single-group
+/// and unsplit transactions never construct this struct.
+struct MultiGroupTxn {
+    pg_txn: PgIntentTxnId,
+    priority: PgIntentPriority,
+    /// Deterministic ordered participant set; first key is the Parallel Commits anchor group.
+    participants: BTreeMap<GroupId, MultiGroupParticipant>,
+}
+
+/// Explicit transaction group affinity on a split / multi-range database (`AC-T1.14.3–4`,
 /// `no-implicit-states`). Unsplit databases (`range_epoch == 0`) remain `None` with zero allocs.
 enum ActiveGroupTxn {
     None,
@@ -2961,6 +2997,8 @@ enum ActiveGroupTxn {
         fences: Vec<RouteFence>,
         started_remote: bool,
     },
+    /// Explicit cross-group transaction coordinated with 1-round Parallel Commits (`AC-T1.14.4`).
+    MultiGroup(Box<MultiGroupTxn>),
 }
 
 impl ActiveGroupTxn {
@@ -2976,6 +3014,7 @@ impl ActiveGroupTxn {
             Self::HomeLocal { group, .. }
             | Self::LocalRange { group, .. }
             | Self::Remote { group, .. } => Some(*group),
+            Self::MultiGroup(mg) => mg.participants.keys().next().copied(),
         }
     }
 
@@ -2988,6 +3027,7 @@ impl ActiveGroupTxn {
             Self::LocalRange { txn, .. } => {
                 txn.merge_fences(incoming);
             }
+            Self::MultiGroup(_) => {}
         }
     }
 }
@@ -3462,7 +3502,10 @@ pub struct Executor {
     /// Explicit `(table_id, span, epoch)` route fences attached to the next replicated commit
     /// (`AC-T1.14.3`; empty on unsplit DBs for zero allocations).
     route_fences: Vec<RouteFence>,
-    /// Active single-group transaction affinity on a split database (`ActiveGroupTxn::None` on
+    /// Cached extracted `(prepared, spent_oid, snapshot_index)` retained across `IntentConflict`
+    /// retries during Parallel Commits staging (`AC-T1.14.4`).
+    pending_intent_prepared: Option<(Box<ReplicatedPrepared>, u32, u64)>,
+    /// Active transaction group affinity on a split database (`ActiveGroupTxn::None` on
     /// unsplit DBs; zero allocations).
     group_txn: ActiveGroupTxn,
     /// Remaining statements in a multi-statement routed Simple Query waiting behind an async step.
@@ -3679,6 +3722,7 @@ impl Executor {
             last_route: RefCell::new(None),
             route_reroutes: Cell::new(0),
             route_fences: Vec::new(),
+            pending_intent_prepared: None,
             group_txn: ActiveGroupTxn::None,
             routed_remaining: VecDeque::new(),
             remote_prepared: BTreeMap::new(),
@@ -3957,6 +4001,7 @@ impl Executor {
         self.remote_portals.clear();
         self.routed_remaining.clear();
         self.route_fences.clear();
+        self.pending_intent_prepared = None;
         self.fresh.clear();
         self.change_settings(Transactional::rollback);
         if let Some(stopped) = self.stopped.take() {
@@ -4983,7 +5028,7 @@ impl Executor {
         drop(spec.active_overlay);
         drop(spec.overlay);
         self.refund(held);
-        let route_fences = std::mem::take(&mut self.route_fences);
+        let route_fences = self.route_fences.clone();
         match res {
             Ok(prepared) => SpeculativeFinish::Prepared {
                 prepared: Box::new(if route_fences.is_empty() {
@@ -5000,10 +5045,189 @@ impl Executor {
         }
     }
 
+    /// Extracts (once, caching for `IntentConflict` retry) and proposes this session's speculative
+    /// capture as a durable invisible PG intent (`PgIntentOp::Stage`) without mutating visible
+    /// user tables (`AC-T1.14.4`).
+    pub(crate) fn stage_replicated_intent(
+        &mut self,
+        mut op: PgIntentOp,
+        until: Instant,
+    ) -> Result<StageIntentOutcome, PgError> {
+        let Some(rep) = self.replica.clone() else {
+            // Standalone non-replicated fallback: commit directly without Raft staging.
+            if let Some(conn) = &self.conn
+                && !conn.get_auto_commit()
+            {
+                self.run_txn_control(TxnOp::Commit).map_err(engine)?;
+            }
+            let commit_ts = match &op {
+                PgIntentOp::Stage { commit_ts, .. } => *commit_ts,
+                _ => 0,
+            };
+            return Ok(StageIntentOutcome::Staged {
+                applied_index: 0,
+                commit_ts,
+            });
+        };
+        let validate_reads = matches!(
+            &op,
+            PgIntentOp::Stage {
+                validate_reads: true,
+                ..
+            }
+        );
+        if self.pending_intent_prepared.is_none() {
+            let (base_prepared, spent_oid, snapshot_index) =
+                if let Some(mut spec) = self.replicated_spec.take() {
+                    let conn = match self.conn() {
+                        Ok(conn) => Arc::clone(conn),
+                        Err(error) => {
+                            self.drop_replicated_spec(spec);
+                            return Err(error);
+                        }
+                    };
+                    let committed_oid = self
+                        .storage
+                        .as_ref()
+                        .map_or(0, |s| s.header_metadata().pg_next_oid);
+                    let initial_pg_next_oid = spec.initial_pg_next_oid;
+                    let speculative_schema = conn.current_schema();
+                    let mut resolved = match conn.finish_speculative() {
+                        Ok(resolved) => resolved,
+                        Err(err) => {
+                            self.drop_replicated_spec(spec);
+                            let _ = conn.abort_speculative();
+                            return Err(engine(err));
+                        }
+                    };
+                    if let Err(e) = crate::db::Db::append_missing_made_tree_orders(
+                        &speculative_schema,
+                        &mut resolved.ops,
+                    ) {
+                        self.drop_replicated_spec(spec);
+                        return Err(internal(&format!(
+                            "failed encoding tree order for replicated PG intent: {e}"
+                        )));
+                    }
+                    let dialect_oid = conn.dialect().current_next_oid();
+                    let spent_oid =
+                        if dialect_oid > initial_pg_next_oid && dialect_oid > committed_oid {
+                            dialect_oid
+                        } else {
+                            0
+                        };
+                    let snapshot_index = spec.base.index;
+                    let read_set = if validate_reads {
+                        LogicalReadSet::from(&resolved.read_set)
+                    } else {
+                        self.checked_reads(&spec, &resolved, &speculative_schema)
+                    };
+                    let route_fences = self.route_fences.clone();
+                    let prepared = if resolved.ops.is_empty()
+                        && spec.written.is_empty()
+                        && spent_oid == 0
+                        && !validate_reads
+                    {
+                        let base = spec.base;
+                        self.drop_replicated_spec(spec);
+                        let p = ReplicatedPrepared::pg_intent_control(base, op.clone());
+                        if route_fences.is_empty() {
+                            p
+                        } else {
+                            p.with_route_fences(route_fences)
+                        }
+                    } else {
+                        demote_read_escrow_steps(
+                            &mut spec.written,
+                            spec.overlay.as_deref(),
+                            &resolved.read_set,
+                        );
+                        let held = spec.held.take();
+                        let res = ReplicatedPrepared::from_resolved_pg(
+                            spec.base,
+                            spec.orig_schema_cookie,
+                            spec.written,
+                            (spec.read_index, resolved, read_set),
+                        );
+                        drop(spec.active_overlay);
+                        drop(spec.overlay);
+                        self.refund(held);
+                        let p = res.map_err(refusal_to_pg_error)?;
+                        if route_fences.is_empty() {
+                            p
+                        } else {
+                            p.with_route_fences(route_fences)
+                        }
+                    };
+                    (prepared, spent_oid, snapshot_index)
+                } else {
+                    let rp = rep
+                        .handle
+                        .read_index_pg(until)
+                        .map_err(refusal_to_pg_error)?;
+                    let route_fences = self.route_fences.clone();
+                    let base = Point {
+                        index: rp.applied_index,
+                        term: rp.applied_term,
+                    };
+                    let p = ReplicatedPrepared::pg_intent_control(base, op.clone());
+                    let prepared = if route_fences.is_empty() {
+                        p
+                    } else {
+                        p.with_route_fences(route_fences)
+                    };
+                    (prepared, 0, rp.applied_index)
+                };
+            self.pending_intent_prepared =
+                Some((Box::new(base_prepared), spent_oid, snapshot_index));
+        }
+
+        let Some((cached, spent_oid, snapshot_index)) = self.pending_intent_prepared.as_ref()
+        else {
+            return Err(internal("missing cached PG intent proposal"));
+        };
+        let spent_oid = *spent_oid;
+        let snapshot_index = *snapshot_index;
+        let commit_ts = match &mut op {
+            PgIntentOp::Stage {
+                snapshot_index: slot,
+                commit_ts,
+                ..
+            } => {
+                *slot = snapshot_index;
+                *commit_ts
+            }
+            _ => 0,
+        };
+        let proposal = cached.clone_with_pg_intent(op);
+        match rep
+            .handle
+            .propose_pg_prepared_sync(proposal, spent_oid, until)
+        {
+            Ok(rp) => {
+                self.pending_intent_prepared = None;
+                Ok(StageIntentOutcome::Staged {
+                    applied_index: rp.applied_index,
+                    commit_ts,
+                })
+            }
+            Err(refusal) => {
+                if let Some(conflict) = decode_pg_intent_conflict(&refusal) {
+                    // Retain `pending_intent_prepared` so caller can resolve conflict and retry.
+                    Ok(StageIntentOutcome::Conflict(conflict))
+                } else {
+                    self.pending_intent_prepared = None;
+                    Err(refusal_to_pg_error(refusal))
+                }
+            }
+        }
+    }
+
     /// Aborts any active speculative capture and returns `Some(spent_pg_next_oid)` iff this
     /// aborted transaction consumed a PostgreSQL OID above both its starting OID and the
     /// storage's committed `pg_next_oid` floor.
     fn abort_replicated_speculative(&mut self) -> Option<u32> {
+        self.pending_intent_prepared = None;
         let spec = self.replicated_spec.take()?;
         let initial_pg_next_oid = spec.initial_pg_next_oid;
         self.drop_replicated_spec(spec);
@@ -6779,6 +7003,7 @@ impl Executor {
         self.clear_portals();
         self.remote_portals.clear();
         self.route_fences.clear();
+        self.pending_intent_prepared = None;
         self.fresh.clear();
         self.replicated_rp = None;
         self.replicated_lone = None;
@@ -8782,6 +9007,23 @@ impl Executor {
         refusal: amphora_api::Refusal,
         out: &mut Vec<u8>,
     ) -> Result<Flow, PgError> {
+        if let Some(conflict) = decode_pg_intent_conflict(&refusal)
+            && let Some(hub) = self
+                .databases
+                .as_ref()
+                .and_then(|dbs| dbs.remote_hub().cloned())
+            && let Some(home) = self
+                .database_target
+                .as_ref()
+                .map(DatabaseTarget::home_group)
+        {
+            let _ = hub.resolve_pg_intent_via_anchor(
+                self.session_database_name(),
+                home,
+                &conflict,
+                self.effective_deadline(),
+            );
+        }
         let again = match self.again(then, &refusal) {
             Ok(again) => again,
             Err(then) => return self.fail_commit(*then, refusal_to_pg_error(refusal), out),
@@ -8818,8 +9060,10 @@ impl Executor {
         match again {
             Again::Query(query) => {
                 let point = self.replicated_rp;
+                let fences = std::mem::take(&mut self.route_fences);
                 self.end();
                 self.replicated_rp = point;
+                self.route_fences = fences;
                 self.run_query(query, None, out)
             }
             Again::Execute(lone) => {
@@ -9880,6 +10124,22 @@ impl Statements for Executor {
             return self.run_routed_simple_query(sql, out);
         }
         if let Some(rep) = self.replica.clone() {
+            if rep.published.has_active_pg_intents()
+                && let Some(hub) = self
+                    .databases
+                    .as_ref()
+                    .and_then(|dbs| dbs.remote_hub().cloned())
+                && let Some(home) = self
+                    .database_target
+                    .as_ref()
+                    .map(DatabaseTarget::home_group)
+            {
+                let _ = hub.ensure_read_visibility_barrier(
+                    self.session_database_name(),
+                    home,
+                    self.effective_deadline(),
+                );
+            }
             self.sync_replicated_catalog();
             if self.block != Block::Failed
                 && !is_pure_tx_control(sql)
@@ -9981,6 +10241,22 @@ impl Statements for Executor {
             }
         }
         if let Some(rep) = self.replica.clone() {
+            if rep.published.has_active_pg_intents()
+                && let Some(hub) = self
+                    .databases
+                    .as_ref()
+                    .and_then(|dbs| dbs.remote_hub().cloned())
+                && let Some(home) = self
+                    .database_target
+                    .as_ref()
+                    .map(DatabaseTarget::home_group)
+            {
+                let _ = hub.ensure_read_visibility_barrier(
+                    self.session_database_name(),
+                    home,
+                    self.effective_deadline(),
+                );
+            }
             self.sync_replicated_catalog();
             self.replicated_lone = None;
             let needs_read_index = match &message {
@@ -10240,7 +10516,9 @@ impl Statements for Executor {
             && (self.block == Block::Explicit
                 || matches!(
                     self.group_txn,
-                    ActiveGroupTxn::LocalRange { .. } | ActiveGroupTxn::Remote { .. }
+                    ActiveGroupTxn::LocalRange { .. }
+                        | ActiveGroupTxn::Remote { .. }
+                        | ActiveGroupTxn::MultiGroup(..)
                 ))
         {
             self.replicated_rp = None;
@@ -11321,7 +11599,7 @@ impl Executor {
         self.budget.clone().unwrap_or_else(crate::memory::process)
     }
 
-    /// Best-effort cleanup of any open non-home single-group transaction on disconnect / `Drop`
+    /// Best-effort cleanup of any open non-home or multi-group transaction on disconnect / `Drop`
     /// (`fail-safely`, `cleanup`).
     fn abort_active_group_txn_best_effort(&mut self) {
         let until = self.effective_deadline();
@@ -11348,6 +11626,39 @@ impl Executor {
                         txn_id,
                         next_req_id,
                     );
+                }
+            }
+            ActiveGroupTxn::MultiGroup(mg) => {
+                let hub_opt = self
+                    .databases
+                    .as_ref()
+                    .and_then(|dbs| dbs.remote_hub().cloned());
+                let db_name = self.session_database_name().to_owned();
+                for (group, part) in mg.participants {
+                    match part {
+                        MultiGroupParticipant::HomeSelf { .. } => {
+                            let _ = self.abort_replicated_speculative();
+                        }
+                        MultiGroupParticipant::Local { txn } => {
+                            let _ = txn.rollback(until);
+                        }
+                        MultiGroupParticipant::Remote {
+                            peer,
+                            txn_id,
+                            next_req_id,
+                            ..
+                        } => {
+                            if let Some(hub) = &hub_opt {
+                                hub.send_abort_best_effort(
+                                    peer,
+                                    db_name.clone(),
+                                    group,
+                                    txn_id,
+                                    next_req_id,
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -11831,6 +12142,9 @@ impl Executor {
                             out,
                         )
                     }
+                    ActiveGroupTxn::MultiGroup(mg) => {
+                        self.commit_multi_group_txn(*mg, is_extended, out)
+                    }
                 }
             }
             (TransactionStmtKind::Commit, Block::None) => {
@@ -11974,6 +12288,9 @@ impl Executor {
                             out,
                         )
                     }
+                    ActiveGroupTxn::MultiGroup(mg) => {
+                        self.rollback_multi_group_txn(*mg, is_extended, out)
+                    }
                 }
             }
         }
@@ -11988,6 +12305,22 @@ impl Executor {
         out: &mut Vec<u8>,
     ) -> Result<Flow, PgError> {
         if let Some(rep) = self.replica.clone() {
+            if rep.published.has_active_pg_intents()
+                && let Some(hub) = self
+                    .databases
+                    .as_ref()
+                    .and_then(|dbs| dbs.remote_hub().cloned())
+                && let Some(home) = self
+                    .database_target
+                    .as_ref()
+                    .map(DatabaseTarget::home_group)
+            {
+                let _ = hub.ensure_read_visibility_barrier(
+                    self.session_database_name(),
+                    home,
+                    self.effective_deadline(),
+                );
+            }
             self.sync_replicated_catalog();
             if self.block != Block::Failed
                 && !is_pure_tx_control(stmt_sql)
@@ -12056,6 +12389,14 @@ impl Executor {
                             fences: fences.clone(),
                         };
                     }
+                    ActiveGroupTxn::MultiGroup(mg) => {
+                        if let Some(MultiGroupParticipant::HomeSelf {
+                            fences: active_fences,
+                        }) = mg.participants.get_mut(&home)
+                        {
+                            merge_route_fences(active_fences, &fences);
+                        }
+                    }
                     ActiveGroupTxn::LocalRange { .. } | ActiveGroupTxn::Remote { .. } => {}
                 }
             }
@@ -12090,19 +12431,25 @@ impl Executor {
         } else {
             Flow::Done
         };
-        // Enforce single-group transaction affinity: refuse touching a second group until W49-3.
-        if let Some(pinned) = self.group_txn.group()
-            && pinned != group
+        // Promote explicit transactions touching >= 2 distinct groups into Parallel Commits
+        // (`Protocol::Parallel`, `AC-T1.14.4`). Single-group transactions remain on the exact
+        // zero-2PC fast path below!
+        if self.block == Block::Explicit
+            && (matches!(self.group_txn, ActiveGroupTxn::MultiGroup(_))
+                || self.group_txn.group().is_some_and(|pinned| pinned != group))
         {
-            let err = PgError::error(
-                SqlState::FEATURE_NOT_SUPPORTED,
-                format!(
-                    "cross-group transaction ({} -> {}) requires Parallel Commits",
-                    pinned.0, group.0
-                ),
+            return self.dispatch_multi_group_stmt(
+                SingleGroupCall {
+                    group,
+                    home,
+                    live,
+                    fences,
+                    local_write,
+                    stmt,
+                    origin,
+                },
+                out,
             );
-            self.record_routed_error(&err, out)?;
-            return Ok(refused_flow);
         }
 
         let Some(databases) = self.databases.clone() else {
@@ -12220,7 +12567,7 @@ impl Executor {
                     out,
                 );
             }
-            ActiveGroupTxn::None => {}
+            ActiveGroupTxn::None | ActiveGroupTxn::MultiGroup(_) => {}
         }
 
         // Case 2: Fresh autocommit statement OR first routed statement inside `BEGIN`.
@@ -12236,22 +12583,26 @@ impl Executor {
             let budget = self.effective_budget();
             let tz = self.time_zone_name();
             let until = self.effective_deadline();
-            let mut txn = match LocalGroupTxn::open(
-                group,
-                &rt,
-                &budget,
-                &self.role,
-                self.superuser,
-                &tz,
-                fences,
-            ) {
-                Ok(t) => t,
-                Err(err) => {
-                    self.record_routed_error(&err, out)?;
-                    return Ok(refused_flow);
-                }
-            };
+            if let Some(hub) = databases.remote_hub().cloned() {
+                let _ =
+                    hub.ensure_read_visibility_barrier(self.session_database_name(), group, until);
+            }
             if self.block == Block::Explicit {
+                let mut txn = match LocalGroupTxn::open(
+                    group,
+                    &rt,
+                    &budget,
+                    &self.role,
+                    self.superuser,
+                    &tz,
+                    fences,
+                ) {
+                    Ok(t) => t,
+                    Err(err) => {
+                        self.record_routed_error(&err, out)?;
+                        return Ok(refused_flow);
+                    }
+                };
                 if let Err(err) = txn.begin_explicit(self.remote_isolation(), self.read_only, until)
                 {
                     self.record_routed_error(&err, out)?;
@@ -12281,20 +12632,75 @@ impl Executor {
                     }
                 }
             }
-            return match txn.exec_stmt(&stmt, until) {
-                Ok((bytes, _)) => {
-                    let has_err = extract_wire_error(&bytes).is_some();
-                    out.extend_from_slice(&bytes);
-                    if is_extended && !has_err {
-                        self.pipelining = true;
+            let hub_opt = databases.remote_hub().cloned();
+            let max_attempts = hub_opt
+                .as_ref()
+                .map_or(1, |h| h.peer_ids().len().saturating_add(2))
+                .max(2);
+            let mut attempt = 0usize;
+            loop {
+                attempt = attempt.saturating_add(1);
+                let mut txn = match LocalGroupTxn::open(
+                    group,
+                    &rt,
+                    &budget,
+                    &self.role,
+                    self.superuser,
+                    &tz,
+                    fences.clone(),
+                ) {
+                    Ok(t) => t,
+                    Err(err) => {
+                        self.record_routed_error(&err, out)?;
+                        return Ok(refused_flow);
                     }
-                    Ok(if has_err { refused_flow } else { Flow::Done })
+                };
+                match txn.exec_stmt(&stmt, until) {
+                    Ok((bytes, _)) => {
+                        if let Some(err) = extract_wire_error(&bytes)
+                            && let Some(conflict) = decode_pg_intent_conflict_pg_error(&err)
+                            && let Some(hub) = &hub_opt
+                            && attempt < max_attempts
+                            && Instant::now() < until
+                            && hub
+                                .resolve_pg_intent_via_anchor(
+                                    self.session_database_name(),
+                                    group,
+                                    &conflict,
+                                    until,
+                                )
+                                .is_ok()
+                        {
+                            continue;
+                        }
+                        let has_err = extract_wire_error(&bytes).is_some();
+                        out.extend_from_slice(&bytes);
+                        if is_extended && !has_err {
+                            self.pipelining = true;
+                        }
+                        return Ok(if has_err { refused_flow } else { Flow::Done });
+                    }
+                    Err(err) => {
+                        if let Some(conflict) = decode_pg_intent_conflict_pg_error(&err)
+                            && let Some(hub) = &hub_opt
+                            && attempt < max_attempts
+                            && Instant::now() < until
+                            && hub
+                                .resolve_pg_intent_via_anchor(
+                                    self.session_database_name(),
+                                    group,
+                                    &conflict,
+                                    until,
+                                )
+                                .is_ok()
+                        {
+                            continue;
+                        }
+                        self.record_routed_error(&err, out)?;
+                        return Ok(refused_flow);
+                    }
                 }
-                Err(err) => {
-                    self.record_routed_error(&err, out)?;
-                    Ok(refused_flow)
-                }
-            };
+            }
         }
 
         if let Some(hub) = databases.remote_hub().cloned() {
@@ -12360,6 +12766,887 @@ impl Executor {
         );
         self.record_routed_error(&err, out)?;
         Ok(refused_flow)
+    }
+
+    /// Promotes an open explicit single-group transaction into `ActiveGroupTxn::MultiGroup` and
+    /// executes `stmt` on `group`'s participant (`Protocol::Parallel`, `AC-T1.14.4`).
+    fn dispatch_multi_group_stmt(
+        &mut self,
+        call: SingleGroupCall<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<Flow, PgError> {
+        let SingleGroupCall {
+            group,
+            home,
+            live,
+            fences,
+            local_write,
+            stmt,
+            origin,
+        } = call;
+        let is_extended = !matches!(origin, RemoteRpcOrigin::Simple);
+        let refused_flow = if is_extended {
+            Flow::Refused
+        } else {
+            Flow::Done
+        };
+        let Some(databases) = self.databases.clone() else {
+            let err = PgError::error(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                "cross-group transactions require a bound database registry",
+            );
+            self.record_routed_error(&err, out)?;
+            return Ok(refused_flow);
+        };
+        let hub_opt = databases.remote_hub().cloned();
+        let local_leader = is_group_local_leader(&databases, group);
+        if !local_leader && hub_opt.is_none() && databases.group_runtime(group).is_none() {
+            let err = PgError::error(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                format!(
+                    "statement routed to non-home range group {}; remote execution is not enabled yet",
+                    group.0
+                ),
+            );
+            self.record_routed_error(&err, out)?;
+            return Ok(refused_flow);
+        }
+        if local_write
+            && group != home
+            && !live.local_holders.contains(&group)
+            && let Err(err) = databases.ensure_local_holder(self.session_database_name(), group)
+        {
+            self.record_routed_error(&err, out)?;
+            return Ok(refused_flow);
+        }
+
+        // Promote existing single-group affinity into `MultiGroup` once.
+        if !matches!(self.group_txn, ActiveGroupTxn::MultiGroup(_)) {
+            let prev = std::mem::replace(&mut self.group_txn, ActiveGroupTxn::None);
+            let mut participants = BTreeMap::new();
+            match prev {
+                ActiveGroupTxn::None => {}
+                ActiveGroupTxn::HomeLocal {
+                    group: g,
+                    fences: fs,
+                } => {
+                    participants.insert(g, MultiGroupParticipant::HomeSelf { fences: fs });
+                }
+                ActiveGroupTxn::LocalRange { group: g, txn } => {
+                    participants.insert(g, MultiGroupParticipant::Local { txn });
+                }
+                ActiveGroupTxn::Remote {
+                    group: g,
+                    peer,
+                    txn_id,
+                    next_req_id,
+                    fences: fs,
+                    started_remote,
+                } => {
+                    if started_remote {
+                        participants.insert(
+                            g,
+                            MultiGroupParticipant::Remote {
+                                peer,
+                                txn_id,
+                                next_req_id,
+                                fences: fs,
+                            },
+                        );
+                    }
+                }
+                ActiveGroupTxn::MultiGroup(_) => {}
+            }
+            let (pg_txn, begin_hlc) = if let Some(hub) = &hub_opt {
+                (hub.next_pg_intent_txn_id(), hub.next_commit_ts())
+            } else {
+                static STANDALONE_SEQ: AtomicU64 = AtomicU64::new(1);
+                let seq = STANDALONE_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+                let ts = u64::try_from(self.began).unwrap_or(seq).max(1);
+                (
+                    PgIntentTxnId {
+                        coordinator: databases.node_id().0,
+                        epoch: 1,
+                        seq,
+                    },
+                    ts,
+                )
+            };
+            self.group_txn = ActiveGroupTxn::MultiGroup(Box::new(MultiGroupTxn {
+                pg_txn,
+                priority: PgIntentPriority {
+                    begin_hlc,
+                    txn: pg_txn,
+                },
+                participants,
+            }));
+        }
+
+        let until = self.effective_deadline();
+        let has_existing = match &self.group_txn {
+            ActiveGroupTxn::MultiGroup(mg) => mg.participants.contains_key(&group),
+            _ => false,
+        };
+
+        if has_existing {
+            let is_home_self = match &self.group_txn {
+                ActiveGroupTxn::MultiGroup(mg) => matches!(
+                    mg.participants.get(&group),
+                    Some(MultiGroupParticipant::HomeSelf { .. })
+                ),
+                _ => false,
+            };
+            if is_home_self {
+                return match stmt {
+                    RemoteStmt::Simple { sql } => {
+                        self.run_home_local_simple_stmt(&sql, fences, out)
+                    }
+                    RemoteStmt::Extended { .. } => {
+                        let err = PgError::error(
+                            SqlState::FEATURE_NOT_SUPPORTED,
+                            "mixing Simple and Extended statements on home group inside one cross-group transaction is not supported",
+                        );
+                        self.record_routed_error(&err, out)?;
+                        Ok(refused_flow)
+                    }
+                };
+            }
+            let db_name = self.session_database_name().to_owned();
+            let local_outcome = if let ActiveGroupTxn::MultiGroup(mg) = &mut self.group_txn
+                && let Some(MultiGroupParticipant::Local { txn }) = mg.participants.get_mut(&group)
+            {
+                txn.merge_fences(&fences);
+                if let Some(hub) = &hub_opt {
+                    let _ = hub.ensure_read_visibility_barrier(&db_name, group, until);
+                }
+                Some(txn.exec_stmt(&stmt, until))
+            } else {
+                None
+            };
+            if let Some(res) = local_outcome {
+                return match res {
+                    Ok((bytes, _)) => {
+                        let has_err = extract_wire_error(&bytes).is_some();
+                        if has_err {
+                            self.block = Block::Failed;
+                            self.routed_remaining.clear();
+                        }
+                        out.extend_from_slice(&bytes);
+                        if is_extended && !has_err {
+                            self.pipelining = true;
+                        }
+                        Ok(if has_err { refused_flow } else { Flow::Done })
+                    }
+                    Err(err) => {
+                        self.record_routed_error(&err, out)?;
+                        Ok(refused_flow)
+                    }
+                };
+            }
+            let remote_call = if let ActiveGroupTxn::MultiGroup(mg) = &mut self.group_txn
+                && let Some(MultiGroupParticipant::Remote {
+                    peer,
+                    txn_id,
+                    next_req_id,
+                    fences: active_fences,
+                }) = mg.participants.get_mut(&group)
+            {
+                merge_route_fences(active_fences, &fences);
+                let req_id = *next_req_id;
+                *next_req_id = next_req_id.saturating_add(1);
+                Some((*peer, *txn_id, req_id, active_fences.clone()))
+            } else {
+                None
+            };
+            if let Some((peer, txn_id, req_id, all_fences)) = remote_call {
+                let Some(hub) = &hub_opt else {
+                    let err = internal("remote PG hub missing during cross-group Exec");
+                    self.record_routed_error(&err, out)?;
+                    return Ok(refused_flow);
+                };
+                let request = RemotePgRequest {
+                    txn_id,
+                    req_id,
+                    database: self.session_database_name().to_owned(),
+                    group,
+                    role: self.role.clone(),
+                    superuser: self.superuser,
+                    time_zone: self.time_zone_name(),
+                    route_fences: all_fences,
+                    kind: RemoteReqKind::Exec { stmt },
+                };
+                return match hub
+                    .send_request(peer, request)
+                    .and_then(|w| w.wait_until(until))
+                {
+                    Ok(RemotePgReply::Wire { bytes, .. }) => {
+                        let has_err = extract_wire_error(&bytes).is_some();
+                        if has_err {
+                            self.block = Block::Failed;
+                            self.routed_remaining.clear();
+                        }
+                        out.extend_from_slice(&bytes);
+                        if is_extended && !has_err {
+                            self.pipelining = true;
+                        }
+                        Ok(if has_err { refused_flow } else { Flow::Done })
+                    }
+                    Ok(RemotePgReply::StaleRange { message }) => {
+                        let err = PgError::error(SqlState::new("40001"), message)
+                            .with_detail(STALE_RANGE_WHAT);
+                        self.record_routed_error(&err, out)?;
+                        Ok(refused_flow)
+                    }
+                    Ok(RemotePgReply::PgError(werr)) => {
+                        self.record_routed_error(&werr.into_pg(), out)?;
+                        Ok(refused_flow)
+                    }
+                    Ok(other) => {
+                        let err =
+                            internal(&format!("unexpected cross-group Exec reply: {other:?}"));
+                        self.record_routed_error(&err, out)?;
+                        Ok(refused_flow)
+                    }
+                    Err(err) => {
+                        self.record_routed_error(&err, out)?;
+                        Ok(refused_flow)
+                    }
+                };
+            }
+        }
+
+        // Open a brand-new participant for `group` inside the active `MultiGroupTxn`.
+        if group == home
+            && (local_leader || hub_opt.is_none())
+            && matches!(stmt, RemoteStmt::Simple { .. })
+        {
+            if let ActiveGroupTxn::MultiGroup(mg) = &mut self.group_txn {
+                mg.participants.insert(
+                    group,
+                    MultiGroupParticipant::HomeSelf {
+                        fences: fences.clone(),
+                    },
+                );
+            }
+            if let RemoteStmt::Simple { sql } = stmt {
+                return self.run_home_local_simple_stmt(&sql, fences, out);
+            }
+        }
+
+        if (local_leader || hub_opt.is_none())
+            && let Some(rt) = databases.group_runtime(group)
+        {
+            if let Some(hub) = &hub_opt {
+                let _ =
+                    hub.ensure_read_visibility_barrier(self.session_database_name(), group, until);
+            }
+            let budget = self.effective_budget();
+            let tz = self.time_zone_name();
+            let mut txn = match LocalGroupTxn::open(
+                group,
+                &rt,
+                &budget,
+                &self.role,
+                self.superuser,
+                &tz,
+                fences,
+            ) {
+                Ok(t) => t,
+                Err(err) => {
+                    self.record_routed_error(&err, out)?;
+                    return Ok(refused_flow);
+                }
+            };
+            if let Err(err) = txn.begin_explicit(self.remote_isolation(), self.read_only, until) {
+                self.record_routed_error(&err, out)?;
+                return Ok(refused_flow);
+            }
+            return match txn.exec_stmt(&stmt, until) {
+                Ok((bytes, _)) => {
+                    let has_err = extract_wire_error(&bytes).is_some();
+                    if has_err {
+                        self.block = Block::Failed;
+                        self.routed_remaining.clear();
+                    }
+                    if let ActiveGroupTxn::MultiGroup(mg) = &mut self.group_txn {
+                        mg.participants
+                            .insert(group, MultiGroupParticipant::Local { txn: Box::new(txn) });
+                    }
+                    out.extend_from_slice(&bytes);
+                    if is_extended && !has_err {
+                        self.pipelining = true;
+                    }
+                    Ok(if has_err { refused_flow } else { Flow::Done })
+                }
+                Err(err) => {
+                    let _ = txn.rollback(until);
+                    self.record_routed_error(&err, out)?;
+                    Ok(refused_flow)
+                }
+            };
+        }
+
+        let Some(hub) = hub_opt else {
+            let err = PgError::error(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                format!(
+                    "statement routed to non-home range group {}; remote execution is not enabled yet",
+                    group.0
+                ),
+            );
+            self.record_routed_error(&err, out)?;
+            return Ok(refused_flow);
+        };
+        let candidates = candidate_peers_for_group(&databases, live, home, group, &hub);
+        let txn_id = hub.next_txn_id();
+        let request = RemotePgRequest {
+            txn_id,
+            req_id: 1,
+            database: self.session_database_name().to_owned(),
+            group,
+            role: self.role.clone(),
+            superuser: self.superuser,
+            time_zone: self.time_zone_name(),
+            route_fences: fences.clone(),
+            kind: RemoteReqKind::BeginAndExec {
+                stmt,
+                isolation: self.remote_isolation(),
+                read_only: self.read_only,
+            },
+        };
+        match self.send_multi_group_remote_sync(&hub, &candidates, request, until) {
+            Ok((peer, RemotePgReply::Wire { bytes, .. })) => {
+                let has_err = extract_wire_error(&bytes).is_some();
+                if has_err {
+                    self.block = Block::Failed;
+                    self.routed_remaining.clear();
+                }
+                if let ActiveGroupTxn::MultiGroup(mg) = &mut self.group_txn {
+                    mg.participants.insert(
+                        group,
+                        MultiGroupParticipant::Remote {
+                            peer,
+                            txn_id,
+                            next_req_id: 2,
+                            fences,
+                        },
+                    );
+                }
+                out.extend_from_slice(&bytes);
+                if is_extended && !has_err {
+                    self.pipelining = true;
+                }
+                Ok(if has_err { refused_flow } else { Flow::Done })
+            }
+            Ok((_, RemotePgReply::StaleRange { message })) => {
+                let err =
+                    PgError::error(SqlState::new("40001"), message).with_detail(STALE_RANGE_WHAT);
+                self.record_routed_error(&err, out)?;
+                Ok(refused_flow)
+            }
+            Ok((_, RemotePgReply::PgError(werr))) => {
+                self.record_routed_error(&werr.into_pg(), out)?;
+                Ok(refused_flow)
+            }
+            Ok((_, other)) => {
+                let err = internal(&format!(
+                    "unexpected cross-group BeginAndExec reply: {other:?}"
+                ));
+                self.record_routed_error(&err, out)?;
+                Ok(refused_flow)
+            }
+            Err(err) => {
+                self.record_routed_error(&err, out)?;
+                Ok(refused_flow)
+            }
+        }
+    }
+
+    fn send_multi_group_remote_sync(
+        &self,
+        hub: &Arc<RemotePgHub>,
+        candidates: &[ReshardNodeId],
+        request: RemotePgRequest,
+        until: Instant,
+    ) -> Result<(ReshardNodeId, RemotePgReply), PgError> {
+        let mut preferred: Option<ReshardNodeId> = None;
+        let mut idx = 0usize;
+        let max_attempts = candidates.len().saturating_mul(2).max(1);
+        let mut last_err: Option<PgError> = None;
+        for _ in 0..max_attempts {
+            if Instant::now() >= until {
+                break;
+            }
+            let target = if let Some(p) = preferred.take() {
+                p
+            } else if let Some(&p) = candidates.get(idx) {
+                idx = idx.saturating_add(1);
+                if idx >= candidates.len() {
+                    idx = 0;
+                }
+                p
+            } else {
+                break;
+            };
+            match hub
+                .send_request(target, request.clone())
+                .and_then(|w| w.wait_until(until))
+            {
+                Ok(RemotePgReply::NotLeader { leader }) => {
+                    if let Some(id) = leader
+                        && id != 0
+                        && id != hub.node_id().0
+                    {
+                        preferred = Some(ReshardNodeId(id));
+                    }
+                }
+                Ok(reply) => return Ok((target, reply)),
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            PgError::error(
+                SqlState::new("25006"),
+                format!("range group {} has no reachable leader", request.group.0),
+            )
+        }))
+    }
+
+    /// Commits a cross-group transaction in ONE parallel consensus round (`Protocol::Parallel`,
+    /// `AC-T1.14.4`): stages durable invisible PG intents across all participants in parallel with
+    /// an atomic `Staging` anchor on `anchor_group = min(participants)`, acks `COMMIT` immediately
+    /// once all participants stage, and resolves visible materialization asynchronously.
+    fn commit_multi_group_txn(
+        &mut self,
+        mut mg: MultiGroupTxn,
+        is_extended: bool,
+        out: &mut Vec<u8>,
+    ) -> Result<Flow, PgError> {
+        let refused_flow = if is_extended {
+            Flow::Refused
+        } else {
+            Flow::Done
+        };
+        let participant_groups: Vec<GroupId> = mg.participants.keys().copied().collect();
+        let Some(&anchor_group) = participant_groups.first() else {
+            self.change_settings(Transactional::commit);
+            self.end();
+            complete(out, "COMMIT")?;
+            if is_extended {
+                self.pipelining = true;
+            }
+            return Ok(Flow::Done);
+        };
+        let hub_opt = self
+            .databases
+            .as_ref()
+            .and_then(|dbs| dbs.remote_hub().cloned());
+        let db_name = self.session_database_name().to_owned();
+        let until = self.effective_deadline();
+        let commit_ts = hub_opt
+            .as_ref()
+            .map_or(mg.priority.begin_hlc.saturating_add(1), |h| {
+                h.next_commit_ts()
+            });
+        let validate_reads = self.level == Level::Serializable;
+        let max_conflict_rounds = participant_groups.len().saturating_add(4);
+
+        let mut staged_groups: BTreeSet<GroupId> = BTreeSet::new();
+        let mut to_stage: Vec<GroupId> = participant_groups.clone();
+        let mut failure: Option<PgError> = None;
+
+        for _round in 0..max_conflict_rounds {
+            if to_stage.is_empty() {
+                break;
+            }
+            // 1. Dispatch ALL remote `StageIntent` proposals concurrently BEFORE waiting so every
+            //    remote group's Raft consensus round executes in parallel (`Protocol::Parallel`).
+            let mut pending_remote: Vec<(GroupId, RemoteRpcWaiter)> = Vec::new();
+            let mut local_targets: Vec<GroupId> = Vec::new();
+            let mut round_conflicts: Vec<(GroupId, PgIntentConflict)> = Vec::new();
+
+            for &g in &to_stage {
+                let is_anchor = g == anchor_group;
+                let staging_participants = if is_anchor {
+                    Some(participant_groups.clone())
+                } else {
+                    None
+                };
+                match mg.participants.get_mut(&g) {
+                    Some(MultiGroupParticipant::Remote {
+                        peer,
+                        txn_id,
+                        next_req_id,
+                        fences,
+                    }) => {
+                        let Some(hub) = &hub_opt else {
+                            failure = Some(internal("remote PG hub missing during StageIntent"));
+                            break;
+                        };
+                        let req_id = *next_req_id;
+                        *next_req_id = next_req_id.saturating_add(1);
+                        let req = RemotePgRequest {
+                            txn_id: *txn_id,
+                            req_id,
+                            database: db_name.clone(),
+                            group: g,
+                            role: self.role.clone(),
+                            superuser: self.superuser,
+                            time_zone: self.time_zone_name(),
+                            route_fences: fences.clone(),
+                            kind: RemoteReqKind::StageIntent {
+                                pg_txn: mg.pg_txn,
+                                anchor_group,
+                                priority: mg.priority,
+                                commit_ts,
+                                staging_participants,
+                                validate_reads,
+                            },
+                        };
+                        match hub.send_request(*peer, req) {
+                            Ok(waiter) => pending_remote.push((g, waiter)),
+                            Err(err) => {
+                                failure = Some(err);
+                                break;
+                            }
+                        }
+                    }
+                    Some(
+                        MultiGroupParticipant::HomeSelf { .. }
+                        | MultiGroupParticipant::Local { .. },
+                    ) => {
+                        local_targets.push(g);
+                    }
+                    None => {}
+                }
+            }
+
+            // 2. While remote Raft rounds are in flight, stage local participants.
+            if failure.is_none() {
+                for g in local_targets {
+                    let is_anchor = g == anchor_group;
+                    let staging_participants = if is_anchor {
+                        Some(participant_groups.iter().map(|id| id.0).collect())
+                    } else {
+                        None
+                    };
+                    let op = PgIntentOp::Stage {
+                        txn: mg.pg_txn,
+                        anchor_group: anchor_group.0,
+                        priority: mg.priority,
+                        commit_ts,
+                        staging_participants,
+                        validate_reads,
+                        snapshot_index: 0,
+                    };
+                    let outcome = match mg.participants.get_mut(&g) {
+                        Some(MultiGroupParticipant::HomeSelf { fences }) => {
+                            self.set_route_fences(fences.clone());
+                            self.stage_replicated_intent(op, until)
+                        }
+                        Some(MultiGroupParticipant::Local { txn }) => {
+                            txn.stage_intent(op, until).map(|(out, _)| out)
+                        }
+                        _ => continue,
+                    };
+                    match outcome {
+                        Ok(StageIntentOutcome::Staged { .. }) => {
+                            staged_groups.insert(g);
+                        }
+                        Ok(StageIntentOutcome::Conflict(conflict)) => {
+                            round_conflicts.push((g, conflict));
+                        }
+                        Err(err) => {
+                            failure = Some(err);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // 3. Collect all parallel remote `StageIntent` replies.
+            for (g, waiter) in pending_remote {
+                match waiter.wait_until(until) {
+                    Ok(RemotePgReply::IntentStaged { .. }) => {
+                        staged_groups.insert(g);
+                    }
+                    Ok(RemotePgReply::IntentConflict { conflict }) => {
+                        round_conflicts.push((g, conflict));
+                    }
+                    Ok(RemotePgReply::StaleRange { message }) => {
+                        if failure.is_none() {
+                            failure = Some(
+                                PgError::error(SqlState::new("40001"), message)
+                                    .with_detail(STALE_RANGE_WHAT),
+                            );
+                        }
+                    }
+                    Ok(RemotePgReply::NotLeader { .. }) => {
+                        if failure.is_none() {
+                            failure = Some(PgError::error(
+                                SqlState::new("25006"),
+                                format!("range group {} lost leadership during commit", g.0),
+                            ));
+                        }
+                    }
+                    Ok(RemotePgReply::PgError(werr)) => {
+                        if failure.is_none() {
+                            failure = Some(werr.into_pg());
+                        }
+                    }
+                    Ok(other) => {
+                        if failure.is_none() {
+                            failure = Some(internal(&format!(
+                                "unexpected StageIntent reply from group {}: {other:?}",
+                                g.0
+                            )));
+                        }
+                    }
+                    Err(err) => {
+                        if failure.is_none() {
+                            failure = Some(err);
+                        }
+                    }
+                }
+            }
+
+            if failure.is_some() {
+                break;
+            }
+            if round_conflicts.is_empty() {
+                to_stage.clear();
+                break;
+            }
+            // Resolve each conflicting holder via its durable anchor record and retry ONLY the
+            // conflicted participant(s) (`AC-T1.14.4`).
+            to_stage.clear();
+            for (g, conflict) in round_conflicts {
+                let resolved = if let Some(hub) = &hub_opt {
+                    hub.resolve_pg_intent_via_anchor(&db_name, g, &conflict, until)
+                } else {
+                    Err(PgError::error(
+                        SqlState::new("40001"),
+                        "serialization conflict with concurrent cross-group intent",
+                    ))
+                };
+                match resolved {
+                    Ok(_) => to_stage.push(g),
+                    Err(err) => {
+                        failure = Some(err);
+                        break;
+                    }
+                }
+            }
+            if failure.is_some() {
+                break;
+            }
+        }
+
+        if failure.is_none() && staged_groups.len() != participant_groups.len() {
+            failure = Some(PgError::error(
+                SqlState::new("40001"),
+                "could not serialize cross-group transaction after conflict recovery retries",
+            ));
+        }
+
+        if let Some(err) = failure {
+            self.abort_failed_multi_group(
+                mg,
+                &participant_groups,
+                &staged_groups,
+                anchor_group,
+                &db_name,
+                hub_opt.as_ref(),
+                until,
+            );
+            self.end();
+            self.routed_remaining.clear();
+            wire::error_response(out, &err)?;
+            return Ok(refused_flow);
+        }
+
+        // ALL participants staged durably (and anchor holds `Staging { participants, commit_ts }`):
+        // transaction is atomically committed in ONE consensus round! Dispatch async resolve across
+        // all participants and immediately acknowledge `COMMIT` to the client (`Protocol::Parallel`).
+        if let Some(hub) = &hub_opt {
+            hub.record_parallel_commit(1);
+            for &g in &participant_groups {
+                hub.enqueue_async_resolve(AsyncResolveJob {
+                    database: db_name.clone(),
+                    group: g,
+                    pg_txn: mg.pg_txn,
+                    outcome: PgIntentOutcome::Committed,
+                    commit_ts,
+                    finalize_anchor: g == anchor_group,
+                });
+            }
+        } else if let Some(databases) = &self.databases {
+            // Standalone local multi-group fallback (no `RemotePgHub`): resolve directly on local replicas.
+            for &g in &participant_groups {
+                if let Some(rt) = databases.group_runtime(g)
+                    && let Some(rep) = rt.replica.as_ref()
+                    && let Ok(rp) = rep.read_index_pg(until)
+                {
+                    let prepared = ReplicatedPrepared::pg_intent_control(
+                        Point {
+                            index: rp.applied_index,
+                            term: rp.applied_term,
+                        },
+                        PgIntentOp::Commit {
+                            txn: mg.pg_txn,
+                            commit_ts,
+                            finalize_anchor: g == anchor_group,
+                        },
+                    );
+                    let _ = rep.propose_pg_prepared_sync(prepared, 0, until);
+                }
+            }
+        }
+        self.change_settings(Transactional::commit);
+        self.end();
+        complete(out, "COMMIT")?;
+        if is_extended {
+            self.pipelining = true;
+        }
+        Ok(Flow::Done)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn abort_failed_multi_group(
+        &mut self,
+        mg: MultiGroupTxn,
+        participant_groups: &[GroupId],
+        staged_groups: &BTreeSet<GroupId>,
+        anchor_group: GroupId,
+        db_name: &str,
+        hub_opt: Option<&Arc<RemotePgHub>>,
+        until: Instant,
+    ) {
+        if let Some(hub) = hub_opt {
+            let _ = hub.prevent_anchor_on_group(
+                db_name,
+                anchor_group,
+                mg.pg_txn,
+                PgIntentOutcome::Aborted,
+                0,
+                until,
+            );
+            for &g in participant_groups {
+                if staged_groups.contains(&g) || g == anchor_group {
+                    let _ = hub.resolve_intent_on_group(
+                        db_name,
+                        g,
+                        mg.pg_txn,
+                        PgIntentOutcome::Aborted,
+                        0,
+                        g == anchor_group,
+                        until,
+                    );
+                }
+            }
+        } else if let Some(databases) = &self.databases {
+            for &g in participant_groups {
+                if (staged_groups.contains(&g) || g == anchor_group)
+                    && let Some(rt) = databases.group_runtime(g)
+                    && let Some(rep) = rt.replica.as_ref()
+                    && let Ok(rp) = rep.read_index_pg(until)
+                {
+                    let prepared = ReplicatedPrepared::pg_intent_control(
+                        Point {
+                            index: rp.applied_index,
+                            term: rp.applied_term,
+                        },
+                        PgIntentOp::Abort {
+                            txn: mg.pg_txn,
+                            finalize_anchor: g == anchor_group,
+                        },
+                    );
+                    let _ = rep.propose_pg_prepared_sync(prepared, 0, until);
+                }
+            }
+        }
+        for (g, part) in mg.participants {
+            if staged_groups.contains(&g) {
+                continue;
+            }
+            match part {
+                MultiGroupParticipant::HomeSelf { .. } => {
+                    let _ = self.abort_replicated_speculative();
+                }
+                MultiGroupParticipant::Local { txn } => {
+                    let _ = txn.rollback(until);
+                }
+                MultiGroupParticipant::Remote {
+                    peer,
+                    txn_id,
+                    next_req_id,
+                    ..
+                } => {
+                    if let Some(hub) = hub_opt {
+                        hub.send_abort_best_effort(
+                            peer,
+                            db_name.to_owned(),
+                            g,
+                            txn_id,
+                            next_req_id,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn rollback_multi_group_txn(
+        &mut self,
+        mg: MultiGroupTxn,
+        is_extended: bool,
+        out: &mut Vec<u8>,
+    ) -> Result<Flow, PgError> {
+        let until = self.effective_deadline();
+        let hub_opt = self
+            .databases
+            .as_ref()
+            .and_then(|dbs| dbs.remote_hub().cloned());
+        let db_name = self.session_database_name().to_owned();
+        for (group, part) in mg.participants {
+            match part {
+                MultiGroupParticipant::HomeSelf { .. } => {
+                    let _ = self.abort_replicated_speculative();
+                }
+                MultiGroupParticipant::Local { txn } => {
+                    let _ = txn.rollback(until);
+                }
+                MultiGroupParticipant::Remote {
+                    peer,
+                    txn_id,
+                    next_req_id,
+                    ..
+                } => {
+                    if let Some(hub) = &hub_opt {
+                        let req = RemotePgRequest {
+                            txn_id,
+                            req_id: next_req_id,
+                            database: db_name.clone(),
+                            group,
+                            role: self.role.clone(),
+                            superuser: self.superuser,
+                            time_zone: self.time_zone_name(),
+                            route_fences: Vec::new(),
+                            kind: RemoteReqKind::Rollback,
+                        };
+                        let _ = hub.send_idempotent_sync(peer, req, until);
+                    }
+                }
+            }
+        }
+        self.end();
+        complete(out, "ROLLBACK")?;
+        if is_extended {
+            self.pipelining = true;
+        }
+        Ok(Flow::Done)
     }
 
     fn exec_home_local_stmt(
@@ -12785,6 +14072,23 @@ impl Executor {
                 }
                 Ok(refused_flow)
             }
+            Ok(
+                RemotePgReply::IntentStaged { .. }
+                | RemotePgReply::IntentConflict { .. }
+                | RemotePgReply::AnchorStatus { .. }
+                | RemotePgReply::IntentState { .. },
+            ) => {
+                let err = internal("unexpected PG intent control reply on single-group RPC");
+                if matches!(ctx.op, RemoteRpcOp::Commit | RemoteRpcOp::Rollback) {
+                    self.group_txn = ActiveGroupTxn::None;
+                    self.end();
+                    self.routed_remaining.clear();
+                    wire::error_response(out, &err)?;
+                } else {
+                    self.record_routed_error(&err, out)?;
+                }
+                Ok(refused_flow)
+            }
             Err(err) => {
                 if matches!(ctx.op, RemoteRpcOp::Commit | RemoteRpcOp::Rollback) {
                     self.group_txn = ActiveGroupTxn::None;
@@ -12880,6 +14184,13 @@ impl Executor {
             if (local_leader || hub_opt.is_none())
                 && let Some(rt) = databases.group_runtime(group)
             {
+                if let Some(hub) = &hub_opt {
+                    let _ = hub.ensure_read_visibility_barrier(
+                        self.session_database_name(),
+                        group,
+                        until,
+                    );
+                }
                 let res = LocalGroupTxn::open(
                     group,
                     &rt,
@@ -13088,6 +14399,16 @@ impl Executor {
                         }
                         Ok(RemotePgReply::Ok { .. }) => {
                             next_shards.push(GatherShardSlot::Done(Ok(Vec::new())));
+                        }
+                        Ok(
+                            RemotePgReply::IntentStaged { .. }
+                            | RemotePgReply::IntentConflict { .. }
+                            | RemotePgReply::AnchorStatus { .. }
+                            | RemotePgReply::IntentState { .. },
+                        ) => {
+                            next_shards.push(GatherShardSlot::Done(Err(internal(
+                                "unexpected PG intent control reply on scatter-gather read",
+                            ))));
                         }
                         Err(err) => {
                             next_shards.push(GatherShardSlot::Done(Err(err)));

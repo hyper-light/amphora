@@ -6239,7 +6239,7 @@ mod records_reads {
             .map(|g| Database::open(&dir.path().join(format!("g{g}.db")), until).unwrap())
             .collect();
         let route: crate::xgroup::sql::Route =
-            Arc::new(|key: &[u8]| u32::from(key.last() == Some(&b'b')));
+            Arc::new(|key: &[u8]| u64::from(key.last() == Some(&b'b')));
         let cluster = Arc::new(
             crate::xgroup::Cluster::open(
                 groups.clone(),

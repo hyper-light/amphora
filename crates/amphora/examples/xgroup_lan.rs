@@ -387,13 +387,13 @@ fn refusals(args: &Args) -> anyhow::Result<()> {
             } else {
                 args.members()?
             };
-            let count = u32::try_from(members.len())?;
+            let count = u64::try_from(members.len())?;
             if count == 0 {
                 anyhow::bail!("no groups: --node, or --dir and --groups");
             }
             let route: Route = Arc::new(move |key: &[u8]| {
                 key.first()
-                    .map_or(0, |b| u32::from(*b).checked_rem(count).unwrap_or(0))
+                    .map_or(0, |b| u64::from(*b).checked_rem(count).unwrap_or(0))
             });
             let open = |fault: Option<Fault>| {
                 Cluster::open_with(
@@ -629,12 +629,12 @@ fn ryw(args: &Args) -> anyhow::Result<()> {
                     Ok(database)
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?;
-            let count = u32::from(groups);
+            let count = u64::from(groups);
             // A row's group is its key's first byte.
             let route: Route = Arc::new(move |key: &[u8]| {
                 let row = record_of(key).ok().flatten().map_or(key, |(_, _, row)| row);
                 row.first()
-                    .map_or(0, |b| u32::from(*b).checked_rem(count).unwrap_or(0))
+                    .map_or(0, |b| u64::from(*b).checked_rem(count).unwrap_or(0))
             });
             let members = databases.iter().cloned().map(Member::Local).collect();
             let options = Options {
