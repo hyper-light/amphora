@@ -641,6 +641,9 @@ pub(crate) struct PublishedReadPoint {
     mvcc_ts: AtomicU64,
     gen_id: AtomicU64,
     last_data_commit_ts: AtomicU64,
+    applied_schema_version: AtomicU64,
+    schema_lease_horizon_hlc: AtomicU64,
+    schema_prior_lease_horizon_hlc: AtomicU64,
     pg_intents: PgIntentView,
 }
 
@@ -655,8 +658,44 @@ impl PublishedReadPoint {
             mvcc_ts: AtomicU64::new(point.mvcc_ts),
             gen_id: AtomicU64::new(point.gen_id),
             last_data_commit_ts: AtomicU64::new(0),
+            applied_schema_version: AtomicU64::new(0),
+            schema_lease_horizon_hlc: AtomicU64::new(0),
+            schema_prior_lease_horizon_hlc: AtomicU64::new(0),
             pg_intents: PgIntentView::default(),
         }
+    }
+
+    /// Wait-free durably applied F1 schema version on this Raft group (`0` on unsplit / no-F1-DDL
+    /// groups; `AC-T1.14.5`).
+    #[inline]
+    pub(crate) fn schema_version(&self) -> u64 {
+        self.applied_schema_version.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn schema_fence(&self) -> (u64, u64, u64) {
+        (
+            self.applied_schema_version.load(Ordering::Acquire),
+            self.schema_lease_horizon_hlc.load(Ordering::Acquire),
+            self.schema_prior_lease_horizon_hlc.load(Ordering::Acquire),
+        )
+    }
+
+    /// Publishes the durably applied F1 schema fence from Raft apply / reopen (`0` locks, `0` allocs).
+    #[inline]
+    pub(crate) fn set_schema_fence(
+        &self,
+        version: u64,
+        lease_horizon_hlc: u64,
+        prior_lease_horizon_hlc: u64,
+    ) {
+        self.schema_lease_horizon_hlc
+            .store(lease_horizon_hlc, Ordering::Release);
+        self.schema_prior_lease_horizon_hlc
+            .store(prior_lease_horizon_hlc, Ordering::Release);
+        self.applied_schema_version
+            .store(version, Ordering::Release);
     }
 
     /// Wait-free monotonic HLC timestamp of the newest visible data write committed on this group
@@ -1074,6 +1113,25 @@ pub fn is_stale_range_refusal(refusal: &Refusal) -> bool {
     matches!(refusal, Refusal::Serialization { what, .. } if what == STALE_RANGE_WHAT)
 }
 
+/// Canonical `Refusal::Serialization { what, .. }` marker emitted when Raft-apply or remote
+/// execution F1 schema fencing rejects a stale or out-of-window schema version (`AC-T1.14.5`).
+pub const STALE_SCHEMA_WHAT: &str = "stale_schema";
+
+/// Constructs the typed `StaleSchema` refusal (`AC-T1.14.5`).
+#[must_use]
+pub fn stale_schema_refusal(detail: String) -> Refusal {
+    Refusal::Serialization {
+        what: STALE_SCHEMA_WHAT.to_owned(),
+        why: detail,
+    }
+}
+
+/// Returns `true` when `refusal` is a `StaleSchema` fence rejection.
+#[must_use]
+pub fn is_stale_schema_refusal(refusal: &Refusal) -> bool {
+    matches!(refusal, Refusal::Serialization { what, .. } if what == STALE_SCHEMA_WHAT)
+}
+
 /// Serialization `what` tag when a PG intent stage or ordinary write collides with an active
 /// invisible PG intent (`AC-T1.14.4`). `why` carries structured [`PgIntentConflict`] metadata.
 pub const PG_INTENT_CONFLICT_WHAT: &str = "pg_intent_conflict";
@@ -1251,6 +1309,8 @@ pub(crate) struct StoredPgIntent {
     header_delta: Option<WireHeaderDelta>,
     route_fences: Vec<RouteFence>,
     read_set: Option<readsets::LogicalReadSet>,
+    #[serde(default)]
+    expected_schema_version: Option<u64>,
 }
 
 impl StoredPgIntent {
@@ -1522,6 +1582,16 @@ const RANGE_EXT_TAG: u8 = 0x00;
 /// Durable range-fencing metadata table stored lazily inside a fenced group's `Versioned` DB.
 const RANGE_FENCES_TABLE: &str = "__amphora_range_fences";
 
+/// Durable F1 schema-fence metadata table stored lazily inside a schema-fenced group's `Versioned` DB.
+const SCHEMA_FENCE_TABLE: &str = "__amphora_schema_fence";
+
+const CREATE_SCHEMA_FENCE_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS __amphora_schema_fence (\
+    singleton INTEGER PRIMARY KEY, \
+    schema_version TEXT NOT NULL, \
+    lease_horizon_hlc TEXT NOT NULL, \
+    prior_lease_horizon_hlc TEXT NOT NULL\
+)";
+
 const CREATE_RANGE_FENCES_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS __amphora_range_fences (\
     table_id INTEGER PRIMARY KEY, \
     has_span INTEGER NOT NULL, \
@@ -1552,6 +1622,21 @@ pub enum RangeFenceOp {
         #[serde(default)]
         key_map: Option<KeyMap>,
     },
+    /// Durable F1 online schema fence installed atomically inside each range group's Raft log
+    /// (`AC-T1.14.5`).
+    SetSchemaFence {
+        schema_version: u64,
+        lease_horizon_hlc: u64,
+        prior_lease_horizon_hlc: u64,
+    },
+}
+
+/// Durably applied F1 schema fence state inside [`Machine`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AppliedSchemaFence {
+    pub schema_version: u64,
+    pub lease_horizon_hlc: u64,
+    pub prior_lease_horizon_hlc: u64,
 }
 
 /// Durably applied range ownership state for one table inside [`Machine`].
@@ -1578,6 +1663,8 @@ struct WireRangeExtension {
     set_range_fences: Vec<RangeFenceOp>,
     #[serde(default)]
     pg_intent: Option<PgIntentOp>,
+    #[serde(default)]
+    expected_schema_version: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -1585,6 +1672,7 @@ struct WireRangeExtensionRef<'a> {
     route_fences: &'a [RouteFence],
     set_range_fences: &'a [RangeFenceOp],
     pg_intent: Option<&'a PgIntentOp>,
+    expected_schema_version: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1669,6 +1757,9 @@ pub struct Prepared {
     /// Optional durable invisible PG intent or anchor state transition (`None` on unsplit and
     /// single-group DBs: 0 extra wire bytes and 0 heap allocations, `AC-T1.14.4`).
     pub(crate) pg_intent: Option<Box<PgIntentOp>>,
+    /// Optional F1 schema version expected on the target group at Raft apply (`None` on unsplit /
+    /// `schema_version == 0` DBs: 0 extra wire bytes and 0 heap allocations, `AC-T1.14.5`).
+    pub(crate) expected_schema_version: Option<u64>,
     /// Frozen budget-charged `VersionedOverlay` chainable under the next write in a `C4` batch.
     overlay: Option<Arc<VersionedOverlay>>,
 }
@@ -1745,6 +1836,7 @@ pub(crate) fn prepare_at<R>(
         route_fences: Vec::new(),
         set_range_fences: Vec::new(),
         pg_intent: None,
+        expected_schema_version: None,
         overlay: Some(resolved.overlay),
     };
     Ok((prepared, answer))
@@ -1953,6 +2045,7 @@ impl Prepared {
             route_fences: Vec::new(),
             set_range_fences: Vec::new(),
             pg_intent: None,
+            expected_schema_version: None,
             overlay: Some(resolved.overlay),
         })
     }
@@ -1962,6 +2055,21 @@ impl Prepared {
     #[must_use]
     pub(crate) fn with_route_fences(mut self, route_fences: Vec<RouteFence>) -> Self {
         self.route_fences = route_fences;
+        self
+    }
+
+    /// Attaches an expected F1 schema version fence verified at Raft apply (`AC-T1.14.5`).
+    #[must_use]
+    pub fn with_expected_schema_version(mut self, expected_schema_version: Option<u64>) -> Self {
+        self.expected_schema_version = expected_schema_version;
+        self
+    }
+
+    /// Attaches durable [`RangeFenceOp`] barriers (`SetRangeFence` / `SetSchemaFence`) to commit
+    /// atomically alongside this prepared proposal's `ops` (`AC-T1.14.5`).
+    #[must_use]
+    pub(crate) fn with_set_range_fences(mut self, set_range_fences: Vec<RangeFenceOp>) -> Self {
+        self.set_range_fences = set_range_fences;
         self
     }
 
@@ -1992,6 +2100,7 @@ impl Prepared {
             route_fences: self.route_fences.clone(),
             set_range_fences: self.set_range_fences.clone(),
             pg_intent: Some(Box::new(op)),
+            expected_schema_version: self.expected_schema_version,
             overlay: None,
         }
     }
@@ -2015,6 +2124,7 @@ impl Prepared {
             route_fences: Vec::new(),
             set_range_fences: Vec::new(),
             pg_intent: Some(Box::new(op)),
+            expected_schema_version: None,
             overlay: None,
         }
     }
@@ -2037,6 +2147,55 @@ impl Prepared {
             route_fences: Vec::new(),
             set_range_fences: fences,
             pg_intent: None,
+            expected_schema_version: None,
+            overlay: None,
+        }
+    }
+
+    /// Builds a durable replicated `SetSchemaFence` barrier proposal ordered inside the target
+    /// group's Raft log (`AC-T1.14.5`).
+    #[must_use]
+    pub fn set_schema_fence(
+        base: Point,
+        schema_version: u64,
+        lease_horizon_hlc: u64,
+        prior_lease_horizon_hlc: u64,
+    ) -> Self {
+        Self::set_range_fence(
+            base,
+            vec![RangeFenceOp::SetSchemaFence {
+                schema_version,
+                lease_horizon_hlc,
+                prior_lease_horizon_hlc,
+            }],
+        )
+    }
+
+    /// Builds a durable replicated atomic schema-mutation (`sqlite_schema` + optional row rewrites)
+    /// bundled with `SetRangeFence`/`SetSchemaFence` barriers under strict `base_index` +
+    /// `orig_schema_cookie` validation (`AC-T1.14.5`).
+    #[must_use]
+    pub(crate) fn schema_ops_with_fence(
+        base: Point,
+        orig_schema_cookie: u32,
+        ops: Vec<Op>,
+        fences: Vec<RangeFenceOp>,
+    ) -> Self {
+        Self {
+            base_index: base.index,
+            base_term: base.term,
+            baseline: None,
+            lock: None,
+            orig_schema_cookie,
+            ops,
+            header_delta: None,
+            escrow_specs: Vec::new(),
+            read_set: None,
+            later: Vec::new(),
+            route_fences: Vec::new(),
+            set_range_fences: fences,
+            pg_intent: None,
+            expected_schema_version: None,
             overlay: None,
         }
     }
@@ -2061,6 +2220,7 @@ impl Prepared {
             route_fences: Vec::new(),
             set_range_fences: Vec::new(),
             pg_intent: None,
+            expected_schema_version: None,
             overlay: None,
         }
     }
@@ -2151,12 +2311,14 @@ impl Prepared {
             if !self.route_fences.is_empty()
                 || !self.set_range_fences.is_empty()
                 || self.pg_intent.is_some()
+                || self.expected_schema_version.is_some()
             {
                 bytes.push(RANGE_EXT_TAG);
                 let ext = WireRangeExtensionRef {
                     route_fences: &self.route_fences,
                     set_range_fences: &self.set_range_fences,
                     pg_intent: self.pg_intent.as_deref(),
+                    expected_schema_version: self.expected_schema_version,
                 };
                 bytes = postcard::to_extend(&ext, bytes).map_err(unavailable)?;
             }
@@ -2273,32 +2435,35 @@ impl Prepared {
             trailing = rem;
             later
         };
-        let (route_fences, set_range_fences, pg_intent) = if trailing.is_empty() {
-            (Vec::new(), Vec::new(), None)
-        } else if let Some(ext_bytes) = trailing.strip_prefix(&[RANGE_EXT_TAG]) {
-            let (ext, rem): (WireRangeExtension, &[u8]) = postcard::take_from_bytes(ext_bytes)
-                .map_err(|e| api::invalid("replicated command", &e.to_string()))?;
-            if !rem.is_empty()
-                || (ext.route_fences.is_empty()
-                    && ext.set_range_fences.is_empty()
-                    && ext.pg_intent.is_none())
-            {
+        let (route_fences, set_range_fences, pg_intent, expected_schema_version) =
+            if trailing.is_empty() {
+                (Vec::new(), Vec::new(), None, None)
+            } else if let Some(ext_bytes) = trailing.strip_prefix(&[RANGE_EXT_TAG]) {
+                let (ext, rem): (WireRangeExtension, &[u8]) = postcard::take_from_bytes(ext_bytes)
+                    .map_err(|e| api::invalid("replicated command", &e.to_string()))?;
+                if !rem.is_empty()
+                    || (ext.route_fences.is_empty()
+                        && ext.set_range_fences.is_empty()
+                        && ext.pg_intent.is_none()
+                        && ext.expected_schema_version.is_none())
+                {
+                    return Err(api::invalid(
+                        "replicated command",
+                        "trailing bytes after amphora.delta.v2 range extension",
+                    ));
+                }
+                (
+                    ext.route_fences,
+                    ext.set_range_fences,
+                    ext.pg_intent.map(Box::new),
+                    ext.expected_schema_version,
+                )
+            } else {
                 return Err(api::invalid(
                     "replicated command",
-                    "trailing bytes after amphora.delta.v2 range extension",
+                    "trailing bytes after amphora.delta.v2 payload",
                 ));
-            }
-            (
-                ext.route_fences,
-                ext.set_range_fences,
-                ext.pg_intent.map(Box::new),
-            )
-        } else {
-            return Err(api::invalid(
-                "replicated command",
-                "trailing bytes after amphora.delta.v2 payload",
-            ));
-        };
+            };
         let ops: Vec<Op> = body.ops.into_iter().map(Op::from).collect();
         let escrow_specs: Vec<EscrowSpec> = body
             .escrow_specs
@@ -2319,6 +2484,7 @@ impl Prepared {
             route_fences,
             set_range_fences,
             pg_intent,
+            expected_schema_version,
             overlay: None,
         })
     }
@@ -2535,6 +2701,9 @@ pub struct Machine {
     /// Durably applied per-table range ownership fences (`AC-T1.14.3`; empty on unsplit DBs for
     /// a single `is_empty()` fast-path check with zero heap allocations).
     applied_fences: BTreeMap<u32, AppliedRangeFence>,
+    /// Durably applied F1 online schema fence (`schema_version == 0` on unsplit / no-F1-DDL DBs;
+    /// single integer check on hot path, `AC-T1.14.5`).
+    applied_schema_fence: AppliedSchemaFence,
     /// Cached engine `tree_id -> FencedTreeInfo` lookup populated only when `applied_fences` is
     /// non-empty (`AC-T1.14.3`).
     fenced_trees: BTreeMap<u64, FencedTreeInfo>,
@@ -3148,6 +3317,7 @@ fn load_internal_trees(db: &Db) -> Vec<u64> {
             "__amphora_class",
             "__amphora_member_bound",
             RANGE_FENCES_TABLE,
+            SCHEMA_FENCE_TABLE,
             PG_INTENTS_TABLE,
             PG_INTENT_ANCHORS_TABLE,
             PG_INTENT_DONE_TABLE,
@@ -3264,7 +3434,7 @@ fn load_pg_intent_state(db: &Db) -> anyhow::Result<LoadedPgIntentState> {
 
 enum PgIntentPersistPlan {
     Stage {
-        stored: StoredPgIntent,
+        stored: Box<StoredPgIntent>,
         anchor: Option<PgAnchorStatus>,
     },
     Resolve {
@@ -3479,47 +3649,113 @@ fn load_applied_fences(db: &Db) -> Result<BTreeMap<u32, AppliedRangeFence>, anyh
     Ok(fences)
 }
 
+fn load_applied_schema_fence(db: &Db) -> Result<AppliedSchemaFence, anyhow::Error> {
+    let mut exists = false;
+    db.query(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = '__amphora_schema_fence'",
+        [],
+        |_| {
+            exists = true;
+            Ok(false)
+        },
+    )?;
+    if !exists {
+        return Ok(AppliedSchemaFence::default());
+    }
+    let mut out = AppliedSchemaFence::default();
+    db.query(
+        "SELECT schema_version, lease_horizon_hlc, prior_lease_horizon_hlc FROM __amphora_schema_fence WHERE singleton = 1",
+        [],
+        |row| {
+            let parse_u64 = |idx: usize, field: &str| -> anyhow::Result<u64> {
+                row.get::<String>(idx)?
+                    .parse::<u64>()
+                    .map_err(|e| anyhow::anyhow!("invalid {field}: {e}"))
+            };
+            out = AppliedSchemaFence {
+                schema_version: parse_u64(0, "schema_version")?,
+                lease_horizon_hlc: parse_u64(1, "lease_horizon_hlc")?,
+                prior_lease_horizon_hlc: parse_u64(2, "prior_lease_horizon_hlc")?,
+            };
+            Ok(false)
+        },
+    )?;
+    Ok(out)
+}
+
 fn persist_range_fence_ops(db: &Db, ops: &[RangeFenceOp]) -> anyhow::Result<()> {
-    db.exec(CREATE_RANGE_FENCES_TABLE_SQL)?;
+    let mut range_table_ready = false;
+    let mut schema_table_ready = false;
     for op in ops {
-        let RangeFenceOp::SetRangeFence {
-            table_id,
-            span,
-            epoch,
-            key_map,
-        } = op;
-        let (has_span, span_lo, span_hi) = match span {
-            Some(s) => (1i64, s.lo().to_string(), s.hi().to_string()),
-            None => (0i64, "0".to_owned(), "0".to_owned()),
-        };
-        let key_map_val = match key_map {
-            Some(km) => Value::from_blob(
-                postcard::to_allocvec(km)
-                    .map_err(|e| anyhow::anyhow!("encoding range fence key_map: {e}"))?,
-            ),
-            None => Value::Null,
-        };
-        db.query(
-            "INSERT INTO __amphora_range_fences (table_id, has_span, span_lo, span_hi, version, conf_version, key_map) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
-             ON CONFLICT(table_id) DO UPDATE SET \
-                has_span = excluded.has_span, \
-                span_lo = excluded.span_lo, \
-                span_hi = excluded.span_hi, \
-                version = excluded.version, \
-                conf_version = excluded.conf_version, \
-                key_map = COALESCE(excluded.key_map, __amphora_range_fences.key_map)",
-            [
-                Value::from_i64(i64::from(*table_id)),
-                Value::from_i64(has_span),
-                Value::from_text(span_lo),
-                Value::from_text(span_hi),
-                Value::from_text(epoch.version.to_string()),
-                Value::from_text(epoch.conf_version.to_string()),
-                key_map_val,
-            ],
-            |_| Ok(false),
-        )?;
+        match op {
+            RangeFenceOp::SetRangeFence {
+                table_id,
+                span,
+                epoch,
+                key_map,
+            } => {
+                if !range_table_ready {
+                    db.exec(CREATE_RANGE_FENCES_TABLE_SQL)?;
+                    range_table_ready = true;
+                }
+                let (has_span, span_lo, span_hi) = match span {
+                    Some(s) => (1i64, s.lo().to_string(), s.hi().to_string()),
+                    None => (0i64, "0".to_owned(), "0".to_owned()),
+                };
+                let key_map_val = match key_map {
+                    Some(km) => Value::from_blob(
+                        postcard::to_allocvec(km)
+                            .map_err(|e| anyhow::anyhow!("encoding range fence key_map: {e}"))?,
+                    ),
+                    None => Value::Null,
+                };
+                db.query(
+                    "INSERT INTO __amphora_range_fences (table_id, has_span, span_lo, span_hi, version, conf_version, key_map) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+                     ON CONFLICT(table_id) DO UPDATE SET \
+                        has_span = excluded.has_span, \
+                        span_lo = excluded.span_lo, \
+                        span_hi = excluded.span_hi, \
+                        version = excluded.version, \
+                        conf_version = excluded.conf_version, \
+                        key_map = COALESCE(excluded.key_map, __amphora_range_fences.key_map)",
+                    [
+                        Value::from_i64(i64::from(*table_id)),
+                        Value::from_i64(has_span),
+                        Value::from_text(span_lo),
+                        Value::from_text(span_hi),
+                        Value::from_text(epoch.version.to_string()),
+                        Value::from_text(epoch.conf_version.to_string()),
+                        key_map_val,
+                    ],
+                    |_| Ok(false),
+                )?;
+            }
+            RangeFenceOp::SetSchemaFence {
+                schema_version,
+                lease_horizon_hlc,
+                prior_lease_horizon_hlc,
+            } => {
+                if !schema_table_ready {
+                    db.exec(CREATE_SCHEMA_FENCE_TABLE_SQL)?;
+                    schema_table_ready = true;
+                }
+                db.query(
+                    "INSERT INTO __amphora_schema_fence (singleton, schema_version, lease_horizon_hlc, prior_lease_horizon_hlc) \
+                     VALUES (1, ?1, ?2, ?3) \
+                     ON CONFLICT(singleton) DO UPDATE SET \
+                        schema_version = excluded.schema_version, \
+                        lease_horizon_hlc = excluded.lease_horizon_hlc, \
+                        prior_lease_horizon_hlc = excluded.prior_lease_horizon_hlc",
+                    [
+                        Value::from_text(schema_version.to_string()),
+                        Value::from_text(lease_horizon_hlc.to_string()),
+                        Value::from_text(prior_lease_horizon_hlc.to_string()),
+                    ],
+                    |_| Ok(false),
+                )?;
+            }
+        }
     }
     Ok(())
 }
@@ -4331,6 +4567,12 @@ impl Machine {
             Vec::new()
         };
         let applied_fences = load_applied_fences(&db).map_err(unavailable)?;
+        let applied_schema_fence = load_applied_schema_fence(&db).map_err(unavailable)?;
+        published.set_schema_fence(
+            applied_schema_fence.schema_version,
+            applied_schema_fence.lease_horizon_hlc,
+            applied_schema_fence.prior_lease_horizon_hlc,
+        );
         let fenced_trees = build_fenced_trees(&db, dialect, &applied_fences);
         let LoadedPgIntentState {
             active: active_pg_intents,
@@ -4359,6 +4601,7 @@ impl Machine {
             floor_trees,
             pg_databases_trees,
             applied_fences,
+            applied_schema_fence,
             fenced_trees,
             active_pg_intents,
             pg_intent_anchors,
@@ -4963,6 +5206,12 @@ impl Machine {
         self.last_installed_meta = Some(restored);
         self.take_configuration(configuration);
         self.applied_fences = load_applied_fences(&self.db).map_err(failed)?;
+        self.applied_schema_fence = load_applied_schema_fence(&self.db).map_err(failed)?;
+        self.published.set_schema_fence(
+            self.applied_schema_fence.schema_version,
+            self.applied_schema_fence.lease_horizon_hlc,
+            self.applied_schema_fence.prior_lease_horizon_hlc,
+        );
         let LoadedPgIntentState {
             active: active_intents,
             anchors: intent_anchors,
@@ -5249,6 +5498,7 @@ impl Machine {
                         route_fences: Vec::new(),
                         set_range_fences: Vec::new(),
                         pg_intent: None,
+                        expected_schema_version: None,
                         overlay: None,
                     };
                     let encoded = prepared.encode()?;
@@ -5333,6 +5583,58 @@ impl Machine {
     ///
     /// Fast path: caller checks `!self.applied_fences.is_empty()` first so unsplit DBs pay one
     /// branch and zero heap allocations.
+    fn has_user_ops(&self, ops: &[Op]) -> bool {
+        use amphora_engine::storage::versioned::redo::HEADER_DELTA_TREE;
+        ops.iter().any(|op| {
+            let tree = match op {
+                Op::Put { tree, .. }
+                | Op::Remove { tree, .. }
+                | Op::EscrowAdd { tree, .. }
+                | Op::Made { tree }
+                | Op::Dropped { tree }
+                | Op::Ordered { tree, .. } => *tree,
+                Op::Header(_) | Op::EpochSeal { .. } => return false,
+            };
+            tree != HEADER_DELTA_TREE
+                && !self.internal_trees.contains(&tree)
+                && !self.pg_databases_trees.contains(&tree)
+        })
+    }
+
+    /// Validates `expected_schema_version` against this group's durably applied F1 schema version
+    /// (`AC-T1.14.5`, "no statement runs on two schemas"):
+    /// - Fast path: `self.applied_schema_fence.schema_version == 0 && expected.is_none()` -> `Ok`.
+    /// - Explicit `Some(v)` must exactly match `self.applied_schema_fence.schema_version` (and
+    ///   surfaces window violation when `|v - applied| > 1`).
+    /// - When `self.applied_schema_fence.schema_version > 0`, a missing (`None`) version on a
+    ///   user-data mutation (`has_user_writes`) is treated as version `0` and refused fail-closed.
+    fn validate_expected_schema_version(
+        &self,
+        expected: Option<u64>,
+        has_user_writes: bool,
+    ) -> Result<(), Refusal> {
+        let applied = self.applied_schema_fence.schema_version;
+        match expected {
+            None if applied == 0 => Ok(()),
+            None if !has_user_writes => Ok(()),
+            None => Err(stale_schema_refusal(format!(
+                "write carries no schema version (0) against shard applied schema version {applied}"
+            ))),
+            Some(exp) if exp == applied => Ok(()),
+            Some(exp) => {
+                if !crate::schema_f1::SchemaLease::within_two_version_window(exp, applied) {
+                    Err(stale_schema_refusal(format!(
+                        "schema version {exp} violates F1 two-version window against shard version {applied}"
+                    )))
+                } else {
+                    Err(stale_schema_refusal(format!(
+                        "stale schema version {exp} against shard applied schema version {applied}"
+                    )))
+                }
+            }
+        }
+    }
+
     fn validate_prepared_range_fences(&self, prepared: &Prepared) -> Result<(), Refusal> {
         self.validate_ops_range_fences(&prepared.route_fences, &prepared.ops)
     }
@@ -5690,6 +5992,15 @@ impl Machine {
                 if !self.applied_fences.is_empty() {
                     self.validate_ops_range_fences(&prepared.route_fences, &prepared.ops)?;
                 }
+                if self.applied_schema_fence.schema_version != 0
+                    || prepared.expected_schema_version.is_some()
+                {
+                    let has_user_writes = self.has_user_ops(&prepared.ops);
+                    self.validate_expected_schema_version(
+                        prepared.expected_schema_version,
+                        has_user_writes,
+                    )?;
+                }
                 self.check_ops_against_active_pg_intents(
                     Some(*txn),
                     &prepared.ops,
@@ -5718,6 +6029,7 @@ impl Machine {
                     header_delta: prepared.header_delta.map(WireHeaderDelta::from),
                     route_fences: prepared.route_fences.clone(),
                     read_set: prepared.read_set.clone(),
+                    expected_schema_version: prepared.expected_schema_version,
                 };
                 let anchor = staging_participants
                     .as_ref()
@@ -5728,7 +6040,10 @@ impl Machine {
                 // NEVER apply `prepared.ops` to visible user tables during `Stage`!
                 Ok((
                     Vec::new(),
-                    Some(PgIntentPersistPlan::Stage { stored, anchor }),
+                    Some(PgIntentPersistPlan::Stage {
+                        stored: Box::new(stored),
+                        anchor,
+                    }),
                 ))
             }
             PgIntentOp::Commit {
@@ -5913,7 +6228,7 @@ impl Machine {
         match plan {
             PgIntentPersistPlan::Stage { stored, anchor } => {
                 let txn = stored.txn;
-                self.active_pg_intents.insert(txn, stored);
+                self.active_pg_intents.insert(txn, *stored);
                 if let Some(status) = anchor {
                     self.pg_intent_anchors.insert(txn, status);
                 }
@@ -6568,6 +6883,12 @@ impl Machine {
                 self.pitr_state = closed::pitr_load_state(&self.db).map_err(failed)?;
                 self.pitr_history = closed::pitr_load_history(&self.db).map_err(failed)?;
                 self.applied_fences = load_applied_fences(&self.db).map_err(failed)?;
+                self.applied_schema_fence = load_applied_schema_fence(&self.db).map_err(failed)?;
+                self.published.set_schema_fence(
+                    self.applied_schema_fence.schema_version,
+                    self.applied_schema_fence.lease_horizon_hlc,
+                    self.applied_schema_fence.prior_lease_horizon_hlc,
+                );
                 let LoadedPgIntentState {
                     active: active_intents,
                     anchors: intent_anchors,
@@ -6764,7 +7085,15 @@ impl Machine {
                     }
                 }
             } else if !prepared.set_range_fences.is_empty() {
-                result = on_base(prepared.base_index, prepared.base_term, self.point);
+                let schema_check = if let Some(exp) = prepared.expected_schema_version {
+                    self.validate_expected_schema_version(Some(exp), true)
+                } else {
+                    Ok(())
+                };
+                result = match schema_check {
+                    Err(stale) => Err(stale),
+                    Ok(()) => on_base(prepared.base_index, prepared.base_term, self.point),
+                };
                 if result.is_ok() {
                     range_fence_ops = prepared.set_range_fences;
                     user_ops = prepared.ops;
@@ -6772,13 +7101,26 @@ impl Machine {
                     applied_data = true;
                 }
             } else {
-                // CRITICAL Raft-apply range fence + active PG intent check (`AC-T1.14.3` /
-                // `AC-T1.14.4`): single `is_empty()` branches on unsplit/single-group DBs
-                // (0 heap allocations, 0 lookups).
-                let fence_check = if !self.applied_fences.is_empty() {
-                    self.validate_prepared_range_fences(&prepared)
+                // CRITICAL Raft-apply range fence + schema fence + active PG intent check
+                // (`AC-T1.14.3` / `AC-T1.14.4` / `AC-T1.14.5`): single integer / `is_empty()`
+                // branches on unsplit DBs (0 heap allocations, 0 lookups).
+                let schema_check = if self.applied_schema_fence.schema_version != 0
+                    || prepared.expected_schema_version.is_some()
+                {
+                    let has_user_writes = self.has_user_ops(&prepared.ops);
+                    self.validate_expected_schema_version(
+                        prepared.expected_schema_version,
+                        has_user_writes,
+                    )
                 } else {
                     Ok(())
+                };
+                let fence_check = match schema_check {
+                    Err(stale) => Err(stale),
+                    Ok(()) if !self.applied_fences.is_empty() => {
+                        self.validate_prepared_range_fences(&prepared)
+                    }
+                    Ok(()) => Ok(()),
                 };
                 let intent_check = match fence_check {
                     Err(stale) => Err(stale),
@@ -6909,27 +7251,51 @@ impl Machine {
                 self.apply_pg_intent_plan_in_memory(plan);
             }
             if !applied_fence_updates.is_empty() {
+                let mut schema_fence_changed = false;
                 for op in applied_fence_updates {
-                    let RangeFenceOp::SetRangeFence {
-                        table_id,
-                        span,
-                        epoch,
-                        key_map,
-                    } = op;
-                    let merged_km = key_map.or_else(|| {
-                        self.applied_fences
-                            .get(&table_id)
-                            .and_then(|prev| prev.key_map.clone())
-                    });
-                    self.applied_fences.insert(
-                        table_id,
-                        AppliedRangeFence {
+                    match op {
+                        RangeFenceOp::SetRangeFence {
                             table_id,
                             span,
                             epoch,
-                            key_map: merged_km,
-                        },
-                    );
+                            key_map,
+                        } => {
+                            let merged_km = key_map.or_else(|| {
+                                self.applied_fences
+                                    .get(&table_id)
+                                    .and_then(|prev| prev.key_map.clone())
+                            });
+                            self.applied_fences.insert(
+                                table_id,
+                                AppliedRangeFence {
+                                    table_id,
+                                    span,
+                                    epoch,
+                                    key_map: merged_km,
+                                },
+                            );
+                        }
+                        RangeFenceOp::SetSchemaFence {
+                            schema_version,
+                            lease_horizon_hlc,
+                            prior_lease_horizon_hlc,
+                        } => {
+                            self.applied_schema_fence = AppliedSchemaFence {
+                                schema_version,
+                                lease_horizon_hlc,
+                                prior_lease_horizon_hlc,
+                            };
+                            self.published.set_schema_fence(
+                                schema_version,
+                                lease_horizon_hlc,
+                                prior_lease_horizon_hlc,
+                            );
+                            schema_fence_changed = true;
+                        }
+                    }
+                }
+                if schema_fence_changed && self.dialect == MachineDialect::Postgres {
+                    self.catalog_epoch.fetch_add(1, Ordering::AcqRel);
                 }
                 self.load_roots();
             } else if had_pg_intent {
@@ -7396,6 +7762,7 @@ mod envelope_tests {
                 route_fences: Vec::new(),
                 set_range_fences: Vec::new(),
                 pg_intent: None,
+                expected_schema_version: None,
                 overlay: None,
             };
             let unlocked = prepared.encode().unwrap();
@@ -7483,6 +7850,7 @@ mod envelope_tests {
             route_fences: Vec::new(),
             set_range_fences: Vec::new(),
             pg_intent: None,
+            expected_schema_version: None,
             overlay: None,
         };
         let bytes = prepared.encode().unwrap();
@@ -7539,6 +7907,7 @@ mod envelope_tests {
                 route_fences: Vec::new(),
                 set_range_fences: Vec::new(),
                 pg_intent: None,
+                expected_schema_version: None,
                 overlay: None,
             };
             assert_eq!(prepared.encode().unwrap().len(), bytes);
@@ -7568,6 +7937,7 @@ mod envelope_tests {
             route_fences: Vec::new(),
             set_range_fences: Vec::new(),
             pg_intent: None,
+            expected_schema_version: None,
             overlay: None,
         };
         assert!(wider.encode().unwrap().len() > Prepared::min_encoded_len(&at));
@@ -9985,5 +10355,141 @@ mod batch_tests {
         )
         .unwrap_err();
         assert!(is_stale_range_refusal(&err_reopen));
+    }
+
+    /// AC-T1.14.5: `expected_schema_version: None` adds exact 0 wire bytes on unsplit DBs,
+    /// `SetSchemaFence` persists across reopen, and Raft apply refuses mismatched/missing/
+    /// out-of-window `expected_schema_version` with `stale_schema` BEFORE mutating any row.
+    #[test]
+    fn w49_5a_schema_fence_wire_zero_bytes_when_none_and_raft_apply_refuses_stale_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("schema_f1.db");
+        let conf = ConfState {
+            voters: vec![1],
+            ..Default::default()
+        };
+        let mut machine = Machine::open(&path, conf.clone()).unwrap();
+        assert_eq!(machine.published.schema_version(), 0);
+
+        let base0 = machine.session_base().unwrap();
+        let ddl = staged(
+            &mut machine,
+            &base0,
+            None,
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, val INTEGER)",
+        );
+        // Zero extra wire bytes when expected_schema_version is None.
+        let bytes_none = ddl.encode().unwrap();
+        let decoded_none = Prepared::decode(&bytes_none).unwrap();
+        assert_eq!(decoded_none.expected_schema_version, None);
+        apply(&mut machine, Point { index: 1, term: 1 }, &bytes_none).unwrap();
+
+        // Install SetSchemaFence(version=2, horizon=500, prior=200) durably through Raft apply.
+        let base1 = machine.session_base().unwrap();
+        let fence_op = Prepared::set_schema_fence(base1.point(), 2, 500, 200);
+        apply(
+            &mut machine,
+            Point { index: 2, term: 1 },
+            &fence_op.encode().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(machine.published.schema_fence(), (2, 500, 200));
+
+        // 1. Delayed write with None (v=0) is refused fail-closed with stale_schema.
+        let base2 = machine.session_base().unwrap();
+        let w_none = staged(
+            &mut machine,
+            &base2,
+            None,
+            "INSERT INTO items VALUES (1, 10)",
+        );
+        let err_none = apply(
+            &mut machine,
+            Point { index: 3, term: 1 },
+            &w_none.encode().unwrap(),
+        )
+        .unwrap_err();
+        assert!(is_stale_schema_refusal(&err_none), "{err_none:?}");
+
+        // 2. Write carrying stale adjacent version (v=1) is refused fail-closed.
+        let base3 = machine.session_base().unwrap();
+        let w_stale = staged(
+            &mut machine,
+            &base3,
+            None,
+            "INSERT INTO items VALUES (2, 20)",
+        )
+        .with_expected_schema_version(Some(1));
+        let err_stale = apply(
+            &mut machine,
+            Point { index: 4, term: 1 },
+            &w_stale.encode().unwrap(),
+        )
+        .unwrap_err();
+        assert!(is_stale_schema_refusal(&err_stale), "{err_stale:?}");
+
+        // 3. Write carrying out-of-window version (v=4, |4-2|>1) is refused fail-closed.
+        let base4 = machine.session_base().unwrap();
+        let w_oob = staged(
+            &mut machine,
+            &base4,
+            None,
+            "INSERT INTO items VALUES (3, 30)",
+        )
+        .with_expected_schema_version(Some(4));
+        let err_oob = apply(
+            &mut machine,
+            Point { index: 5, term: 1 },
+            &w_oob.encode().unwrap(),
+        )
+        .unwrap_err();
+        assert!(is_stale_schema_refusal(&err_oob), "{err_oob:?}");
+
+        // 4. Write carrying exact matching version (v=2) applies cleanly.
+        let base5 = machine.session_base().unwrap();
+        let w_ok = staged(
+            &mut machine,
+            &base5,
+            None,
+            "INSERT INTO items VALUES (4, 40)",
+        )
+        .with_expected_schema_version(Some(2));
+        apply(
+            &mut machine,
+            Point { index: 6, term: 1 },
+            &w_ok.encode().unwrap(),
+        )
+        .unwrap();
+
+        let mut count = 0i64;
+        machine
+            .db
+            .query("SELECT COUNT(*) FROM items", [], |r| {
+                count = r.get::<i64>(0)?;
+                Ok(false)
+            })
+            .unwrap();
+        assert_eq!(count, 1, "only the version-matched write may land");
+
+        // 5. Durability across reopen: schema fence survives flush + reopen and still refuses v=1.
+        machine.flush_durable().unwrap();
+        drop(machine);
+        let mut reopened = Machine::open(&path, conf).unwrap();
+        assert_eq!(reopened.published.schema_fence(), (2, 500, 200));
+        let base_re = reopened.session_base().unwrap();
+        let w_re_stale = staged(
+            &mut reopened,
+            &base_re,
+            None,
+            "INSERT INTO items VALUES (5, 50)",
+        )
+        .with_expected_schema_version(Some(1));
+        let err_re = apply(
+            &mut reopened,
+            Point { index: 7, term: 1 },
+            &w_re_stale.encode().unwrap(),
+        )
+        .unwrap_err();
+        assert!(is_stale_schema_refusal(&err_re));
     }
 }

@@ -23,6 +23,8 @@
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering, fence};
 
+use serde::{Deserialize, Serialize};
+
 use super::backfill::StorageFence;
 use crate::replication::bounded_clock::{
     BoundedClock, LocalHlcClock, ShmBoundedClock, SimulatedBoundedClock, TimeInterval,
@@ -30,7 +32,7 @@ use crate::replication::bounded_clock::{
 
 /// Where one schema element (a column, index or constraint) stands. At most two adjacent states
 /// are in use across the cluster at once.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum SchemaElementState {
     /// No node knows the element.
@@ -44,7 +46,7 @@ pub enum SchemaElementState {
 }
 
 /// What a schema element is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SchemaElementKind {
     Column,
     Index,
@@ -53,7 +55,7 @@ pub enum SchemaElementKind {
 }
 
 /// Which way an element moves through the states.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SchemaDirection {
     /// `Absent -> DeleteOnly -> WriteOnly -> Public`.
     Adding,
@@ -121,6 +123,15 @@ pub enum SchemaRefusal {
         expected: u64,
         found: u64,
     },
+    /// Statement schema version and target schema version exceed F1's two-version window (`|v_a - v_b| > 1`).
+    #[error(
+        "table {table_id} schema version {expected} is outside the two-version window of {current}"
+    )]
+    TwoVersionWindowViolated {
+        table_id: u64,
+        expected: u64,
+        current: u64,
+    },
     /// Another coordinator saved the backfill cursor first.
     #[error("element {element_id} of table {table_id}'s backfill cursor moved")]
     CursorConflict { table_id: u64, element_id: u64 },
@@ -177,7 +188,7 @@ pub enum SchemaRefusal {
 }
 
 /// A node's lease on one version of a table's schema.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchemaLease {
     pub table_id: u64,
     pub version: u64,
@@ -205,6 +216,43 @@ impl SchemaLease {
         clock: &C,
     ) -> Result<(), SchemaRefusal> {
         self.assert_valid(clock.reading()?.latest_ns)
+    }
+
+    /// Returns `true` iff `v_a` and `v_b` lie within F1's two-version window (`|v_a - v_b| <= 1`).
+    #[inline]
+    #[must_use]
+    pub const fn within_two_version_window(v_a: u64, v_b: u64) -> bool {
+        v_a.abs_diff(v_b) <= 1
+    }
+
+    /// Validates that this lease is unexpired at `now_latest_hlc`, that `expected_version` lies
+    /// within F1's two-version window of `current_version`, and that the statement executes on one
+    /// exact schema version (`self.version == expected_version == current_version`).
+    #[inline]
+    pub fn validate_for_statement(
+        &self,
+        expected_version: u64,
+        current_version: u64,
+        now_latest_hlc: u64,
+    ) -> Result<(), SchemaRefusal> {
+        self.assert_valid(now_latest_hlc)?;
+        if !Self::within_two_version_window(expected_version, current_version)
+            || !Self::within_two_version_window(self.version, current_version)
+        {
+            return Err(SchemaRefusal::TwoVersionWindowViolated {
+                table_id: self.table_id,
+                expected: expected_version,
+                current: current_version,
+            });
+        }
+        if self.version != expected_version || expected_version != current_version {
+            return Err(SchemaRefusal::VersionConflict {
+                table_id: self.table_id,
+                expected: expected_version,
+                found: current_version,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -787,5 +835,43 @@ mod tests {
         assert_eq!(state, Absent);
         assert!(Absent.adjacent(DeleteOnly) && WriteOnly.adjacent(Public));
         assert!(!Absent.adjacent(WriteOnly) && !DeleteOnly.adjacent(Public));
+    }
+
+    /// AC-T1.14.5: statement schema validation enforces lease expiry, F1 two-version window
+    /// (`|v_a - v_b| <= 1`), and exact per-statement version match (`no statement runs on two schemas`).
+    #[test]
+    fn w49_5a_lease_validate_for_statement_enforces_expiry_window_and_exact_version() {
+        let lease = SchemaLease {
+            table_id: 42,
+            version: 4,
+            lease_expiry_hlc: 1_000,
+        };
+        assert_eq!(lease.validate_for_statement(4, 4, 999), Ok(()));
+        assert_eq!(
+            lease.validate_for_statement(4, 4, 1_000),
+            Err(SchemaRefusal::LeaseExpired {
+                table_id: 42,
+                version: 4,
+            })
+        );
+        assert_eq!(
+            lease.validate_for_statement(4, 5, 999),
+            Err(SchemaRefusal::VersionConflict {
+                table_id: 42,
+                expected: 4,
+                found: 5,
+            })
+        );
+        assert_eq!(
+            lease.validate_for_statement(4, 6, 999),
+            Err(SchemaRefusal::TwoVersionWindowViolated {
+                table_id: 42,
+                expected: 4,
+                current: 6,
+            })
+        );
+        let bytes = postcard::to_allocvec(&lease).unwrap();
+        let decoded: SchemaLease = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded, lease);
     }
 }

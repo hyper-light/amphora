@@ -28,10 +28,12 @@ use crate::postgres::wire::{self, PgError, Severity, SqlState};
 use crate::replication::{
     PG_INTENT_CONFLICT_WHAT, PG_INTENT_DECISION_MISMATCH_WHAT, PgAnchorStatus, PgIntentConflict,
     PgIntentOp, PgIntentOutcome, PgIntentParticipantState, PgIntentPriority, PgIntentTxnId,
-    Prepared as ReplicatedPrepared, RouteFence, SNAPSHOT_CHUNK_TARGET_BYTES, advance_hlc_ns,
-    decode_pg_intent_conflict, is_stale_range_refusal,
+    Prepared as ReplicatedPrepared, RangeFenceOp, RouteFence, SNAPSHOT_CHUNK_TARGET_BYTES,
+    STALE_SCHEMA_WHAT, advance_hlc_ns, decode_pg_intent_conflict, is_stale_range_refusal,
+    is_stale_schema_refusal,
 };
 use crate::reshard::{GroupId, NodeId};
+use crate::schema_f1::SchemaLease;
 use crate::serve::MuxPeerHub;
 
 const TARGET: &str = "amphora.postgres.remote";
@@ -62,6 +64,21 @@ pub enum RemoteStmt {
         param_oids: Vec<u32>,
         raw_bind_bytes: Vec<u8>,
         max_rows: i32,
+    },
+}
+
+/// What one bounded multi-range `WriteOnly` backfill batch executes on a shard (`AC-T1.14.5`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BackfillBatchAction {
+    /// Scans rows in primary-key order and fills any `NULL` column entries with `default_sql`.
+    FillColumnDefault {
+        column_name: String,
+        default_sql: Option<String>,
+    },
+    /// Scans rows in primary-key order to verify/cover secondary index entries during `WriteOnly`.
+    VerifyIndexRange {
+        index_name: String,
+        columns: Vec<String>,
     },
 }
 
@@ -134,6 +151,38 @@ pub enum RemoteReqKind {
         commit_ts: u64,
         finalize_anchor: bool,
     },
+    /// Wraps any statement/transaction RPC with an F1 expected schema version and optional lease
+    /// expiry HLC (`None` / unwrapped on unsplit `schema_version == 0` DBs -> 0 extra wire bytes,
+    /// `AC-T1.14.5`).
+    SchemaFenced {
+        expected_schema_version: u64,
+        lease_expiry_hlc: Option<u64>,
+        inner: Box<RemoteReqKind>,
+    },
+    /// Installs an F1 schema phase fence (and optional atomic shard DDL) into a target range
+    /// group's Raft log (`AC-T1.14.5`, `safe-to-rerun`).
+    ApplySchemaPhase {
+        schema_version: u64,
+        lease_horizon_hlc: u64,
+        prior_lease_horizon_hlc: u64,
+        ddl_sql: Option<String>,
+    },
+    /// Pushes a coordinator-granted F1 schema lease to a peer node so it immediately adopts the
+    /// new schema version without waiting for lease expiry (`AC-T1.14.5`).
+    AdoptSchemaLease {
+        schema_version: u64,
+        lease_expiry_hlc: u64,
+    },
+    /// Runs one bounded, paced, idempotent `WriteOnly` backfill batch on a target range group
+    /// (`AC-T1.14.5`, `schema_f1::backfill`).
+    BackfillBatch {
+        expected_schema_version: u64,
+        table_name: String,
+        pk_column: String,
+        after_pk: Option<i64>,
+        max_rows: usize,
+        action: BackfillBatchAction,
+    },
 }
 
 /// Correlated request sent from a client-facing gateway node to a target range group's leader.
@@ -148,6 +197,46 @@ pub struct RemotePgRequest {
     pub time_zone: String,
     pub route_fences: Vec<RouteFence>,
     pub kind: RemoteReqKind,
+}
+
+impl RemotePgRequest {
+    /// Stamps an F1 expected schema version and optional lease expiry onto this request.
+    /// No-op (`0` extra wire bytes) when `expected_schema_version` is `None`.
+    #[must_use]
+    pub fn with_schema_fence(
+        mut self,
+        expected_schema_version: Option<u64>,
+        lease_expiry_hlc: Option<u64>,
+    ) -> Self {
+        if let Some(version) = expected_schema_version {
+            let inner = match self.kind {
+                RemoteReqKind::SchemaFenced { inner, .. } => *inner,
+                other => other,
+            };
+            self.kind = RemoteReqKind::SchemaFenced {
+                expected_schema_version: version,
+                lease_expiry_hlc,
+                inner: Box::new(inner),
+            };
+        }
+        self
+    }
+
+    /// Returns the expected F1 schema version carried by this request, if any.
+    #[must_use]
+    pub fn expected_schema_version(&self) -> Option<u64> {
+        match &self.kind {
+            RemoteReqKind::SchemaFenced {
+                expected_schema_version,
+                ..
+            } => Some(*expected_schema_version),
+            RemoteReqKind::BackfillBatch {
+                expected_schema_version,
+                ..
+            } => Some(*expected_schema_version),
+            _ => None,
+        }
+    }
 }
 
 /// Wire-serializable PostgreSQL error preserving SQLSTATE, severity, detail, and hint.
@@ -235,6 +324,22 @@ pub enum RemotePgReply {
     NotLeader { leader: Option<u64> },
     /// Raft-apply range fence rejected the proposal (`StaleRange`).
     StaleRange { message: String },
+    /// Target shard's applied F1 schema version or lease rejected the statement (`StaleSchema`,
+    /// PG `40001`, detail `stale_schema`; `AC-T1.14.5`).
+    StaleSchema {
+        expected: u64,
+        found: u64,
+        message: String,
+    },
+    /// Bounded `WriteOnly` backfill batch outcome on one range group (`AC-T1.14.5`).
+    BackfillBatchResult {
+        last_pk: Option<i64>,
+        rows_scanned: u64,
+        rows_updated: u64,
+        exhausted: bool,
+        elapsed_ns: u64,
+        waiting_ops: u64,
+    },
     /// Execution or admission error on the remote leader.
     PgError(WirePgError),
     /// Durable invisible PG intent staged successfully in Raft quorum (`AC-T1.14.4`).
@@ -535,6 +640,19 @@ impl LocalGroupTxn {
             }
         }
         self.exec.set_route_fences(self.active_fences.clone());
+    }
+
+    /// Stamps the expected F1 schema version onto this local/remote executor so every Raft write
+    /// proposal carries it into `replication.rs` (`AC-T1.14.5`).
+    pub(crate) fn set_expected_schema_version(&mut self, version: Option<u64>) {
+        self.exec.set_expected_schema_version(version);
+    }
+
+    /// Attaches `db` as the F1 schema visibility source so non-public (`DeleteOnly`/`WriteOnly`)
+    /// columns are hidden from user `SELECT *` and positional `INSERT` statements on non-home
+    /// range shards (`AC-T1.14.5`).
+    pub(crate) fn set_schema_source(&mut self, db: Arc<super::databases::PgDatabase>) {
+        self.exec.set_schema_source(db);
     }
 
     /// Starts an explicit transaction block on this group with `isolation` / `read_only`.
@@ -1015,6 +1133,8 @@ struct ReadQueryArgs {
     time_zone: String,
     stmt: RemoteStmt,
     read_ts: Option<u64>,
+    expected_schema_version: Option<u64>,
+    lease_expiry_hlc: Option<u64>,
     queue_wait_ns: u64,
     until: Instant,
 }
@@ -1031,8 +1151,111 @@ struct BeginExecArgs {
     isolation: RemoteIsolation,
     read_only: bool,
     read_ts: Option<u64>,
+    expected_schema_version: Option<u64>,
+    lease_expiry_hlc: Option<u64>,
     queue_wait_ns: u64,
     until: Instant,
+}
+
+/// Parameters for [`RemotePgHub::apply_schema_phase_on_group`].
+#[derive(Debug, Clone)]
+pub struct ApplySchemaPhaseArgs {
+    pub schema_version: u64,
+    pub lease_horizon_hlc: u64,
+    pub prior_lease_horizon_hlc: u64,
+    pub ddl_sql: Option<String>,
+}
+
+/// Parameters for [`RemotePgHub::run_backfill_batch_on_group`].
+#[derive(Debug, Clone)]
+pub struct BackfillBatchArgs {
+    pub expected_schema_version: u64,
+    pub table_name: String,
+    pub pk_column: String,
+    pub after_pk: Option<i64>,
+    pub max_rows: usize,
+    pub action: BackfillBatchAction,
+}
+
+/// Outcome returned by [`RemotePgHub::run_backfill_batch_on_group`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackfillBatchOutcome {
+    pub last_pk: Option<i64>,
+    pub rows_scanned: u64,
+    pub rows_updated: u64,
+    pub exhausted: bool,
+    pub elapsed_ns: u64,
+    pub waiting_ops: u64,
+}
+
+/// Snapshot of online F1 schema fencing & backfill counters (`AC-T1.14.5`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SchemaF1MetricsSnapshot {
+    pub stale_schema_refusals_total: u64,
+    pub schema_phases_applied_total: u64,
+    pub backfill_rows_scanned_total: u64,
+    pub backfill_rows_updated_total: u64,
+}
+
+/// Validates a statement's F1 schema fence (`expected_schema_version`, optional `lease_expiry_hlc`)
+/// against `runtime`'s durably applied `SetSchemaFence` and `database_schema_version` BEFORE
+/// executing any read or write (`AC-T1.14.5`, "no statement runs on two schemas").
+pub(crate) fn validate_local_shard_schema_fence(
+    runtime: &PgRuntime,
+    group: GroupId,
+    expected_schema_version: Option<u64>,
+    lease_expiry_hlc: Option<u64>,
+    database_schema_version: u64,
+) -> Result<(), Box<(u64, u64, PgError)>> {
+    let applied_v = runtime
+        .replica
+        .as_ref()
+        .map_or(database_schema_version, |r| {
+            r.published_read_point().schema_version()
+        });
+    if expected_schema_version.is_none() && applied_v == 0 && database_schema_version == 0 {
+        return Ok(());
+    }
+    let exp = expected_schema_version.unwrap_or(0);
+    if let Some(expiry) = lease_expiry_hlc {
+        let now_hlc = advance_hlc_ns(0);
+        let lease = SchemaLease {
+            table_id: 0,
+            version: exp,
+            lease_expiry_hlc: expiry,
+        };
+        if let Err(refusal) = lease.validate_for_statement(exp, applied_v, now_hlc) {
+            return Err(Box::new((
+                exp,
+                applied_v,
+                stale_schema_pg_error(format!("group {}: {refusal}", group.0)),
+            )));
+        }
+    }
+    if !SchemaLease::within_two_version_window(exp, applied_v)
+        || (database_schema_version > 0
+            && !SchemaLease::within_two_version_window(exp, database_schema_version))
+    {
+        return Err(Box::new((
+            exp,
+            applied_v,
+            stale_schema_pg_error(format!(
+                "group {} schema version {} outside F1 two-version window (applied {}, catalog {})",
+                group.0, exp, applied_v, database_schema_version
+            )),
+        )));
+    }
+    if exp != applied_v {
+        return Err(Box::new((
+            exp,
+            applied_v,
+            stale_schema_pg_error(format!(
+                "group {} applied schema version {} disagrees with statement expected version {}",
+                group.0, applied_v, exp
+            )),
+        )));
+    }
+    Ok(())
 }
 
 /// Linearizable snapshot-timestamp barrier for newly touched range groups inside a
@@ -1086,7 +1309,7 @@ struct InboundJob {
 }
 
 enum WorkerTask {
-    Inbound(InboundJob),
+    Inbound(Box<InboundJob>),
     AsyncResolve(AsyncResolveJob),
 }
 
@@ -1133,6 +1356,10 @@ pub struct RemotePgHub {
     gather_last_shard_count: AtomicU64,
     gather_colocated_joins_total: AtomicU64,
     gather_coordinator_joins_total: AtomicU64,
+    stale_schema_refusals_total: AtomicU64,
+    schema_phases_applied_total: AtomicU64,
+    backfill_rows_scanned_total: AtomicU64,
+    backfill_rows_updated_total: AtomicU64,
 }
 
 fn current_epoch_nanos() -> u64 {
@@ -1194,7 +1421,28 @@ impl RemotePgHub {
             gather_last_shard_count: AtomicU64::new(0),
             gather_colocated_joins_total: AtomicU64::new(0),
             gather_coordinator_joins_total: AtomicU64::new(0),
+            stale_schema_refusals_total: AtomicU64::new(0),
+            schema_phases_applied_total: AtomicU64::new(0),
+            backfill_rows_scanned_total: AtomicU64::new(0),
+            backfill_rows_updated_total: AtomicU64::new(0),
         })
+    }
+
+    /// Snapshot of online F1 schema fencing and backfill telemetry (`AC-T1.14.5`).
+    #[must_use]
+    pub fn schema_f1_metrics(&self) -> SchemaF1MetricsSnapshot {
+        SchemaF1MetricsSnapshot {
+            stale_schema_refusals_total: self.stale_schema_refusals_total.load(Ordering::Relaxed),
+            schema_phases_applied_total: self.schema_phases_applied_total.load(Ordering::Relaxed),
+            backfill_rows_scanned_total: self.backfill_rows_scanned_total.load(Ordering::Relaxed),
+            backfill_rows_updated_total: self.backfill_rows_updated_total.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Increments the stale-schema refusal counter (`AC-T1.14.5`).
+    pub fn record_stale_schema_refusal(&self) {
+        self.stale_schema_refusals_total
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Local node ID owning this hub.
@@ -1604,7 +1852,14 @@ impl RemotePgHub {
             return;
         }
         // Fast-path idempotency hit on `Commit` without taking a worker slot (`safe-to-rerun`).
-        if matches!(request.kind, RemoteReqKind::Commit)
+        let is_commit = match &request.kind {
+            RemoteReqKind::Commit => true,
+            RemoteReqKind::SchemaFenced { inner, .. } => {
+                matches!(inner.as_ref(), RemoteReqKind::Commit)
+            }
+            _ => false,
+        };
+        if is_commit
             && let Some(cached) = self
                 .completed
                 .lock()
@@ -1650,7 +1905,7 @@ impl RemotePgHub {
             );
             return;
         }
-        guard.queue.push_back(WorkerTask::Inbound(job));
+        guard.queue.push_back(WorkerTask::Inbound(Box::new(job)));
         if !self.ensure_worker_locked(&mut guard) {
             let dropped = guard.queue.pop_back();
             drop(guard);
@@ -1719,6 +1974,7 @@ impl RemotePgHub {
             };
             match task {
                 WorkerTask::Inbound(job) => {
+                    let job = *job;
                     let queue_wait_ns = duration_ns(job.enqueued_at.elapsed());
                     let group = job.request.group;
                     let reply = self.handle_request(job.request, queue_wait_ns);
@@ -1779,6 +2035,36 @@ impl RemotePgHub {
         }
     }
 
+    fn check_shard_schema_fence(
+        &self,
+        database: &str,
+        group: GroupId,
+        runtime: &PgRuntime,
+        expected_schema_version: Option<u64>,
+        lease_expiry_hlc: Option<u64>,
+    ) -> Result<(), RemotePgReply> {
+        let db_v = self
+            .databases
+            .upgrade()
+            .map_or(0, |dbs| dbs.database_schema_version(database));
+        if let Err(boxed) = validate_local_shard_schema_fence(
+            runtime,
+            group,
+            expected_schema_version,
+            lease_expiry_hlc,
+            db_v,
+        ) {
+            let (expected, found, err) = *boxed;
+            self.record_stale_schema_refusal();
+            return Err(RemotePgReply::StaleSchema {
+                expected,
+                found,
+                message: err.message,
+            });
+        }
+        Ok(())
+    }
+
     fn handle_request(self: &Arc<Self>, req: RemotePgRequest, queue_wait_ns: u64) -> RemotePgReply {
         let work_start = Instant::now();
         self.reap_expired_sessions();
@@ -1786,7 +2072,16 @@ impl RemotePgHub {
             .checked_add(self.deadline)
             .unwrap_or_else(Instant::now);
 
-        match req.kind {
+        let (expected_schema_version, lease_expiry_hlc, kind) = match req.kind {
+            RemoteReqKind::SchemaFenced {
+                expected_schema_version,
+                lease_expiry_hlc,
+                inner,
+            } => (Some(expected_schema_version), lease_expiry_hlc, *inner),
+            other => (None, None, other),
+        };
+
+        match kind {
             RemoteReqKind::Rollback => {
                 let removed = self
                     .active
@@ -1833,6 +2128,9 @@ impl RemotePgHub {
                 };
                 drop(guard);
                 txn.merge_fences(&req.route_fences);
+                if expected_schema_version.is_some() {
+                    txn.set_expected_schema_version(expected_schema_version);
+                }
                 let reply = match txn.commit(until) {
                     Ok((bytes, exec_work_ns)) => {
                         if let Some(err) = extract_wire_error(&bytes) {
@@ -1844,7 +2142,15 @@ impl RemotePgHub {
                                     until,
                                 );
                             }
-                            if is_stale_range_pg_error(&err) {
+                            if is_stale_schema_pg_error(&err) {
+                                self.record_stale_schema_refusal();
+                                let found = self.shard_schema_version(req.group);
+                                RemotePgReply::StaleSchema {
+                                    expected: expected_schema_version.unwrap_or(0),
+                                    found,
+                                    message: err.message,
+                                }
+                            } else if is_stale_range_pg_error(&err) {
                                 RemotePgReply::StaleRange {
                                     message: err.message,
                                 }
@@ -1872,7 +2178,15 @@ impl RemotePgHub {
                                 until,
                             );
                         }
-                        if is_stale_range_pg_error(&err) {
+                        if is_stale_schema_pg_error(&err) {
+                            self.record_stale_schema_refusal();
+                            let found = self.shard_schema_version(req.group);
+                            RemotePgReply::StaleSchema {
+                                expected: expected_schema_version.unwrap_or(0),
+                                found,
+                                message: err.message,
+                            }
+                        } else if is_stale_range_pg_error(&err) {
                             RemotePgReply::StaleRange {
                                 message: err.message,
                             }
@@ -1917,14 +2231,50 @@ impl RemotePgHub {
                         ),
                     )));
                 }
+                if let Ok(rt) = self.resolve_local_leader_runtime(req.group, false)
+                    && let Err(stale) = self.check_shard_schema_fence(
+                        &req.database,
+                        req.group,
+                        &rt,
+                        expected_schema_version,
+                        lease_expiry_hlc,
+                    )
+                {
+                    return stale;
+                }
                 txn.merge_fences(&req.route_fences);
+                if expected_schema_version.is_some() {
+                    txn.set_expected_schema_version(expected_schema_version);
+                }
                 let _ = self.ensure_read_visibility_barrier(&req.database, req.group, until);
                 match txn.exec_stmt(&stmt, until) {
-                    Ok((bytes, exec_work_ns)) => RemotePgReply::Wire {
-                        bytes,
-                        leader_work_ns: exec_work_ns,
-                        queue_wait_ns,
-                    },
+                    Ok((bytes, exec_work_ns)) => {
+                        if let Some(err) = extract_wire_error(&bytes)
+                            && is_stale_schema_pg_error(&err)
+                        {
+                            self.record_stale_schema_refusal();
+                            let found = self.shard_schema_version(req.group);
+                            return RemotePgReply::StaleSchema {
+                                expected: expected_schema_version.unwrap_or(0),
+                                found,
+                                message: err.message,
+                            };
+                        }
+                        RemotePgReply::Wire {
+                            bytes,
+                            leader_work_ns: exec_work_ns,
+                            queue_wait_ns,
+                        }
+                    }
+                    Err(err) if is_stale_schema_pg_error(&err) => {
+                        self.record_stale_schema_refusal();
+                        let found = self.shard_schema_version(req.group);
+                        RemotePgReply::StaleSchema {
+                            expected: expected_schema_version.unwrap_or(0),
+                            found,
+                            message: err.message,
+                        }
+                    }
                     Err(err) => RemotePgReply::PgError(WirePgError::from_pg(&err)),
                 }
             }
@@ -1933,6 +2283,15 @@ impl RemotePgHub {
                     Ok(rt) => rt,
                     Err(reply) => return reply,
                 };
+                if let Err(stale) = self.check_shard_schema_fence(
+                    &req.database,
+                    req.group,
+                    &runtime,
+                    expected_schema_version,
+                    lease_expiry_hlc,
+                ) {
+                    return stale;
+                }
                 let _ = self.ensure_read_visibility_barrier(&req.database, req.group, until);
                 let max_attempts = self
                     .max_sessions
@@ -1950,7 +2309,18 @@ impl RemotePgHub {
                         &req.time_zone,
                         req.route_fences.clone(),
                     ) {
-                        Ok(txn) => txn,
+                        Ok(mut txn) => {
+                            txn.set_expected_schema_version(expected_schema_version);
+                            if expected_schema_version.is_some()
+                                && let Some(db) = self
+                                    .databases
+                                    .upgrade()
+                                    .and_then(|dbs| dbs.open_database_by_name(&req.database))
+                            {
+                                txn.set_schema_source(db);
+                            }
+                            txn
+                        }
                         Err(err) => return RemotePgReply::PgError(WirePgError::from_pg(&err)),
                     };
                     match txn.exec_stmt(&stmt, until) {
@@ -1970,7 +2340,15 @@ impl RemotePgHub {
                                 {
                                     continue;
                                 }
-                                if is_stale_range_pg_error(&err) {
+                                if is_stale_schema_pg_error(&err) {
+                                    self.record_stale_schema_refusal();
+                                    let found = self.shard_schema_version(req.group);
+                                    return RemotePgReply::StaleSchema {
+                                        expected: expected_schema_version.unwrap_or(0),
+                                        found,
+                                        message: err.message,
+                                    };
+                                } else if is_stale_range_pg_error(&err) {
                                     return RemotePgReply::StaleRange {
                                         message: err.message,
                                     };
@@ -2006,7 +2384,15 @@ impl RemotePgHub {
                             {
                                 continue;
                             }
-                            if is_stale_range_pg_error(&err) {
+                            if is_stale_schema_pg_error(&err) {
+                                self.record_stale_schema_refusal();
+                                let found = self.shard_schema_version(req.group);
+                                return RemotePgReply::StaleSchema {
+                                    expected: expected_schema_version.unwrap_or(0),
+                                    found,
+                                    message: err.message,
+                                };
+                            } else if is_stale_range_pg_error(&err) {
                                 return RemotePgReply::StaleRange {
                                     message: err.message,
                                 };
@@ -2028,6 +2414,8 @@ impl RemotePgHub {
                 time_zone: req.time_zone,
                 stmt,
                 read_ts: None,
+                expected_schema_version,
+                lease_expiry_hlc,
                 queue_wait_ns,
                 until,
             }),
@@ -2039,6 +2427,8 @@ impl RemotePgHub {
                 time_zone: req.time_zone,
                 stmt,
                 read_ts,
+                expected_schema_version,
+                lease_expiry_hlc,
                 queue_wait_ns,
                 until,
             }),
@@ -2058,6 +2448,8 @@ impl RemotePgHub {
                 isolation,
                 read_only,
                 read_ts: None,
+                expected_schema_version,
+                lease_expiry_hlc,
                 queue_wait_ns,
                 until,
             }),
@@ -2078,6 +2470,8 @@ impl RemotePgHub {
                 isolation,
                 read_only,
                 read_ts,
+                expected_schema_version,
+                lease_expiry_hlc,
                 queue_wait_ns,
                 until,
             }),
@@ -2089,6 +2483,21 @@ impl RemotePgHub {
                 staging_participants,
                 validate_reads,
             } => {
+                if expected_schema_version.is_some()
+                    && let Some(runtime) = self
+                        .databases
+                        .upgrade()
+                        .and_then(|dbs| dbs.group_runtime(req.group))
+                    && let Err(stale) = self.check_shard_schema_fence(
+                        &req.database,
+                        req.group,
+                        &runtime,
+                        expected_schema_version,
+                        lease_expiry_hlc,
+                    )
+                {
+                    return stale;
+                }
                 let slot = self
                     .active
                     .lock()
@@ -2109,7 +2518,27 @@ impl RemotePgHub {
                         "remote transaction already ended before StageIntent",
                     )));
                 };
+                if let Ok(rt) = self.resolve_local_leader_runtime(req.group, true)
+                    && let Err(stale) = self.check_shard_schema_fence(
+                        &req.database,
+                        req.group,
+                        &rt,
+                        expected_schema_version,
+                        lease_expiry_hlc,
+                    )
+                {
+                    let _ = guard.txn.take();
+                    drop(guard);
+                    self.active
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(&req.txn_id);
+                    return stale;
+                }
                 txn.merge_fences(&req.route_fences);
+                if expected_schema_version.is_some() {
+                    txn.set_expected_schema_version(expected_schema_version);
+                }
                 let op = PgIntentOp::Stage {
                     txn: pg_txn,
                     anchor_group: anchor_group.0,
@@ -2154,7 +2583,15 @@ impl RemotePgHub {
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
                             .remove(&req.txn_id);
-                        if is_stale_range_pg_error(&err) {
+                        if is_stale_schema_pg_error(&err) {
+                            self.record_stale_schema_refusal();
+                            let found = self.shard_schema_version(req.group);
+                            RemotePgReply::StaleSchema {
+                                expected: expected_schema_version.unwrap_or(0),
+                                found,
+                                message: err.message,
+                            }
+                        } else if is_stale_range_pg_error(&err) {
                             RemotePgReply::StaleRange {
                                 message: err.message,
                             }
@@ -2208,7 +2645,75 @@ impl RemotePgHub {
                 },
                 Err(reply) => reply,
             },
+            RemoteReqKind::ApplySchemaPhase {
+                schema_version,
+                lease_horizon_hlc,
+                prior_lease_horizon_hlc,
+                ddl_sql,
+            } => match self.apply_schema_phase_local(
+                req.group,
+                ApplySchemaPhaseArgs {
+                    schema_version,
+                    lease_horizon_hlc,
+                    prior_lease_horizon_hlc,
+                    ddl_sql,
+                },
+                until,
+            ) {
+                Ok(leader_work_ns) => RemotePgReply::Ok {
+                    leader_work_ns,
+                    queue_wait_ns,
+                },
+                Err(reply) => reply,
+            },
+            RemoteReqKind::AdoptSchemaLease {
+                schema_version,
+                lease_expiry_hlc,
+            } => {
+                if let Some(dbs) = self.databases.upgrade() {
+                    dbs.adopt_schema_lease(&req.database, schema_version, lease_expiry_hlc);
+                }
+                RemotePgReply::Ok {
+                    leader_work_ns: duration_ns(work_start.elapsed()),
+                    queue_wait_ns,
+                }
+            }
+            RemoteReqKind::BackfillBatch {
+                expected_schema_version: batch_v,
+                table_name,
+                pk_column,
+                after_pk,
+                max_rows,
+                action,
+            } => self.handle_backfill_batch_local(
+                &req.database,
+                req.group,
+                BackfillBatchArgs {
+                    expected_schema_version: batch_v,
+                    table_name,
+                    pk_column,
+                    after_pk,
+                    max_rows,
+                    action,
+                },
+                until,
+            ),
+            RemoteReqKind::SchemaFenced { .. } => RemotePgReply::PgError(WirePgError::from_pg(
+                &PgError::error(SqlState::INTERNAL_ERROR, "nested SchemaFenced request"),
+            )),
         }
+    }
+
+    fn shard_schema_version(&self, group: GroupId) -> u64 {
+        self.databases
+            .upgrade()
+            .and_then(|dbs| dbs.group_runtime(group))
+            .and_then(|rt| {
+                rt.replica
+                    .as_ref()
+                    .map(|r| r.published_read_point().schema_version())
+            })
+            .unwrap_or(0)
     }
 
     fn handle_read_query(self: &Arc<Self>, args: ReadQueryArgs) -> RemotePgReply {
@@ -2220,6 +2725,8 @@ impl RemotePgHub {
             time_zone,
             stmt,
             read_ts,
+            expected_schema_version,
+            lease_expiry_hlc,
             queue_wait_ns,
             until,
         } = args;
@@ -2227,6 +2734,15 @@ impl RemotePgHub {
             Ok(rt) => rt,
             Err(reply) => return reply,
         };
+        if let Err(stale) = self.check_shard_schema_fence(
+            &database,
+            group,
+            &runtime,
+            expected_schema_version,
+            lease_expiry_hlc,
+        ) {
+            return stale;
+        }
         if let Some(ts) = read_ts {
             self.observe_ts(ts);
         }
@@ -2239,6 +2755,15 @@ impl RemotePgHub {
             }
             return RemotePgReply::PgError(WirePgError::from_pg(&err));
         }
+        if let Err(stale) = self.check_shard_schema_fence(
+            &database,
+            group,
+            &runtime,
+            expected_schema_version,
+            lease_expiry_hlc,
+        ) {
+            return stale;
+        }
         let mut txn = match LocalGroupTxn::open(
             group,
             &runtime,
@@ -2248,27 +2773,54 @@ impl RemotePgHub {
             &time_zone,
             Vec::new(),
         ) {
-            Ok(txn) => txn,
+            Ok(mut txn) => {
+                txn.set_expected_schema_version(expected_schema_version);
+                if expected_schema_version.is_some()
+                    && let Some(db) = self
+                        .databases
+                        .upgrade()
+                        .and_then(|dbs| dbs.open_database_by_name(&database))
+                {
+                    txn.set_schema_source(db);
+                }
+                txn
+            }
             Err(err) => return RemotePgReply::PgError(WirePgError::from_pg(&err)),
         };
         match txn.exec_stmt(&stmt, until) {
             Ok((bytes, exec_work_ns)) => {
-                if let Some(err) = extract_wire_error(&bytes)
-                    && is_not_leader_pg_error(&err)
-                {
-                    RemotePgReply::NotLeader {
-                        leader: self.current_leader_hint(group),
+                if let Some(err) = extract_wire_error(&bytes) {
+                    if is_stale_schema_pg_error(&err) {
+                        self.record_stale_schema_refusal();
+                        let found = self.shard_schema_version(group);
+                        return RemotePgReply::StaleSchema {
+                            expected: expected_schema_version.unwrap_or(0),
+                            found,
+                            message: err.message,
+                        };
                     }
-                } else {
-                    RemotePgReply::Wire {
-                        bytes,
-                        leader_work_ns: exec_work_ns,
-                        queue_wait_ns,
+                    if is_not_leader_pg_error(&err) {
+                        return RemotePgReply::NotLeader {
+                            leader: self.current_leader_hint(group),
+                        };
                     }
+                }
+                RemotePgReply::Wire {
+                    bytes,
+                    leader_work_ns: exec_work_ns,
+                    queue_wait_ns,
                 }
             }
             Err(err) => {
-                if is_not_leader_pg_error(&err) {
+                if is_stale_schema_pg_error(&err) {
+                    self.record_stale_schema_refusal();
+                    let found = self.shard_schema_version(group);
+                    RemotePgReply::StaleSchema {
+                        expected: expected_schema_version.unwrap_or(0),
+                        found,
+                        message: err.message,
+                    }
+                } else if is_not_leader_pg_error(&err) {
                     RemotePgReply::NotLeader {
                         leader: self.current_leader_hint(group),
                     }
@@ -2292,6 +2844,8 @@ impl RemotePgHub {
             isolation,
             read_only,
             read_ts,
+            expected_schema_version,
+            lease_expiry_hlc,
             queue_wait_ns,
             until,
         } = args;
@@ -2299,6 +2853,15 @@ impl RemotePgHub {
             Ok(rt) => rt,
             Err(reply) => return reply,
         };
+        if let Err(stale) = self.check_shard_schema_fence(
+            &database,
+            group,
+            &runtime,
+            expected_schema_version,
+            lease_expiry_hlc,
+        ) {
+            return stale;
+        }
         if let Some(ts) = read_ts {
             self.observe_ts(ts);
         }
@@ -2311,6 +2874,15 @@ impl RemotePgHub {
             }
             return RemotePgReply::PgError(WirePgError::from_pg(&err));
         }
+        if let Err(stale) = self.check_shard_schema_fence(
+            &database,
+            group,
+            &runtime,
+            expected_schema_version,
+            lease_expiry_hlc,
+        ) {
+            return stale;
+        }
         let mut txn = match LocalGroupTxn::open(
             group,
             &runtime,
@@ -2320,7 +2892,18 @@ impl RemotePgHub {
             &time_zone,
             route_fences,
         ) {
-            Ok(txn) => txn,
+            Ok(mut txn) => {
+                txn.set_expected_schema_version(expected_schema_version);
+                if expected_schema_version.is_some()
+                    && let Some(db) = self
+                        .databases
+                        .upgrade()
+                        .and_then(|dbs| dbs.open_database_by_name(&database))
+                {
+                    txn.set_schema_source(db);
+                }
+                txn
+            }
             Err(err) => return RemotePgReply::PgError(WirePgError::from_pg(&err)),
         };
         let begin_work = match txn.begin_explicit(isolation, read_only, until) {
@@ -2338,6 +2921,15 @@ impl RemotePgHub {
             Ok(pair) => pair,
             Err(err) => {
                 let _ = txn.rollback(until);
+                if is_stale_schema_pg_error(&err) {
+                    self.record_stale_schema_refusal();
+                    let found = self.shard_schema_version(group);
+                    return RemotePgReply::StaleSchema {
+                        expected: expected_schema_version.unwrap_or(0),
+                        found,
+                        message: err.message,
+                    };
+                }
                 if is_stale_range_pg_error(&err) {
                     return RemotePgReply::StaleRange {
                         message: err.message,
@@ -2352,6 +2944,16 @@ impl RemotePgHub {
             }
         };
         if let Some(err) = extract_wire_error(&bytes) {
+            if is_stale_schema_pg_error(&err) {
+                let _ = txn.rollback(until);
+                self.record_stale_schema_refusal();
+                let found = self.shard_schema_version(group);
+                return RemotePgReply::StaleSchema {
+                    expected: expected_schema_version.unwrap_or(0),
+                    found,
+                    message: err.message,
+                };
+            }
             if is_stale_range_pg_error(&err) {
                 let _ = txn.rollback(until);
                 return RemotePgReply::StaleRange {
@@ -2532,6 +3134,14 @@ impl RemotePgHub {
         group: GroupId,
         refusal: amphora_api::Refusal,
     ) -> RemotePgReply {
+        if is_stale_schema_refusal(&refusal) {
+            self.record_stale_schema_refusal();
+            return RemotePgReply::StaleSchema {
+                expected: 0,
+                found: self.shard_schema_version(group),
+                message: refusal.to_string(),
+            };
+        }
         if is_stale_range_refusal(&refusal) {
             return RemotePgReply::StaleRange {
                 message: refusal.to_string(),
@@ -2592,7 +3202,7 @@ impl RemotePgHub {
             if Instant::now() >= until {
                 break;
             }
-            if let Ok(local_reply) = self.try_control_local(group, &kind, until) {
+            if let Ok(local_reply) = self.try_control_local(database, group, &kind, until) {
                 return Ok(local_reply);
             }
             let target = if let Some(p) = preferred.take() {
@@ -2624,7 +3234,8 @@ impl RemotePgHub {
                             && id != 0
                         {
                             if id == self.node_id.0 {
-                                if let Ok(local_reply) = self.try_control_local(group, &kind, until)
+                                if let Ok(local_reply) =
+                                    self.try_control_local(database, group, &kind, until)
                                 {
                                     return Ok(local_reply);
                                 }
@@ -2653,6 +3264,7 @@ impl RemotePgHub {
 
     fn try_control_local(
         &self,
+        database: &str,
         group: GroupId,
         kind: &RemoteReqKind,
         until: Instant,
@@ -2692,8 +3304,447 @@ impl RemotePgHub {
                     leader_work_ns,
                     queue_wait_ns: 0,
                 }),
+            RemoteReqKind::ApplySchemaPhase {
+                schema_version,
+                lease_horizon_hlc,
+                prior_lease_horizon_hlc,
+                ddl_sql,
+            } => self
+                .apply_schema_phase_local(
+                    group,
+                    ApplySchemaPhaseArgs {
+                        schema_version: *schema_version,
+                        lease_horizon_hlc: *lease_horizon_hlc,
+                        prior_lease_horizon_hlc: *prior_lease_horizon_hlc,
+                        ddl_sql: ddl_sql.clone(),
+                    },
+                    until,
+                )
+                .map(|leader_work_ns| RemotePgReply::Ok {
+                    leader_work_ns,
+                    queue_wait_ns: 0,
+                }),
+            RemoteReqKind::BackfillBatch {
+                expected_schema_version,
+                table_name,
+                pk_column,
+                after_pk,
+                max_rows,
+                action,
+            } => {
+                let reply = self.handle_backfill_batch_local(
+                    database,
+                    group,
+                    BackfillBatchArgs {
+                        expected_schema_version: *expected_schema_version,
+                        table_name: table_name.clone(),
+                        pk_column: pk_column.clone(),
+                        after_pk: *after_pk,
+                        max_rows: *max_rows,
+                        action: action.clone(),
+                    },
+                    until,
+                );
+                if matches!(reply, RemotePgReply::NotLeader { .. }) {
+                    Err(reply)
+                } else {
+                    Ok(reply)
+                }
+            }
             _ => Err(RemotePgReply::NotLeader { leader: None }),
         }
+    }
+
+    fn apply_schema_phase_local(
+        &self,
+        group: GroupId,
+        args: ApplySchemaPhaseArgs,
+        until: Instant,
+    ) -> Result<u64, RemotePgReply> {
+        let t0 = Instant::now();
+        let runtime = self.resolve_local_leader_runtime(group, true)?;
+        let fence_op = RangeFenceOp::SetSchemaFence {
+            schema_version: args.schema_version,
+            lease_horizon_hlc: args.lease_horizon_hlc,
+            prior_lease_horizon_hlc: args.prior_lease_horizon_hlc,
+        };
+        if let Some(replica) = runtime.replica.as_ref() {
+            if let Err(refusal) = replica.read_index_pg(until) {
+                return Err(self.refusal_to_remote_reply(group, refusal));
+            }
+            if replica.published_read_point().schema_version() >= args.schema_version {
+                return Ok(duration_ns(t0.elapsed()));
+            }
+        }
+        match args.ddl_sql {
+            None => {
+                if let Some(replica) = runtime.replica.as_ref() {
+                    crate::postgres::host::install_schema_fence_sync(
+                        replica,
+                        args.schema_version,
+                        args.lease_horizon_hlc,
+                        args.prior_lease_horizon_hlc,
+                        until,
+                    )
+                    .map_err(|r| self.refusal_to_remote_reply(group, r))?;
+                }
+            }
+            Some(ref engine_sql) => {
+                let mut exec = runtime
+                    .db
+                    .session(
+                        SessionRole {
+                            name: "postgres",
+                            superuser: true,
+                        },
+                        "UTC",
+                        0,
+                    )
+                    .map_err(|e| RemotePgReply::PgError(WirePgError::from_pg(&e)))?
+                    .charged_to(Arc::clone(&self.budget));
+                if let Some(commits) = runtime.commits.clone() {
+                    exec = exec.with_committer(commits);
+                }
+                if let Some(coalescer) = runtime.coalescer.clone() {
+                    exec = exec.with_coalescer(coalescer);
+                }
+                exec.exec_replicated_ddl_with_schema_fence(
+                    engine_sql,
+                    fence_op,
+                    args.schema_version,
+                    until,
+                )
+                .map_err(|err| {
+                    if is_not_leader_pg_error(&err) {
+                        RemotePgReply::NotLeader {
+                            leader: self.current_leader_hint(group),
+                        }
+                    } else {
+                        RemotePgReply::PgError(WirePgError::from_pg(&err))
+                    }
+                })?;
+            }
+        }
+        self.schema_phases_applied_total
+            .fetch_add(1, Ordering::Relaxed);
+        Ok(duration_ns(t0.elapsed()))
+    }
+
+    fn handle_backfill_batch_local(
+        &self,
+        database: &str,
+        group: GroupId,
+        args: BackfillBatchArgs,
+        until: Instant,
+    ) -> RemotePgReply {
+        let t0 = Instant::now();
+        let runtime = match self.resolve_local_leader_runtime(group, true) {
+            Ok(rt) => rt,
+            Err(reply) => return reply,
+        };
+        if let Err(stale) = self.check_shard_schema_fence(
+            database,
+            group,
+            &runtime,
+            Some(args.expected_schema_version),
+            None,
+        ) {
+            return stale;
+        }
+        let max_rows = args.max_rows.max(1);
+        let probe_limit = max_rows.saturating_add(1);
+        let q_tbl = quote_pg_ident(&args.table_name);
+        let q_pk = quote_pg_ident(&args.pk_column);
+        let where_clause = match args.after_pk {
+            Some(prev) => format!(" WHERE {q_pk} > {prev}"),
+            None => String::new(),
+        };
+        let scan_sql = match &args.action {
+            BackfillBatchAction::FillColumnDefault { column_name, .. } => {
+                let q_col = quote_pg_ident(column_name);
+                format!(
+                    "SELECT {q_pk}, {q_col} FROM {q_tbl}{where_clause} ORDER BY {q_pk} ASC LIMIT {probe_limit}"
+                )
+            }
+            BackfillBatchAction::VerifyIndexRange { .. } => {
+                format!(
+                    "SELECT {q_pk} FROM {q_tbl}{where_clause} ORDER BY {q_pk} ASC LIMIT {probe_limit}"
+                )
+            }
+        };
+        let mut txn = match LocalGroupTxn::open(
+            group,
+            &runtime,
+            &self.budget,
+            "postgres",
+            true,
+            "UTC",
+            Vec::new(),
+        ) {
+            Ok(mut txn) => {
+                txn.set_expected_schema_version(Some(args.expected_schema_version));
+                txn
+            }
+            Err(err) => return RemotePgReply::PgError(WirePgError::from_pg(&err)),
+        };
+        let wire_bytes = match txn.exec_stmt(&RemoteStmt::Simple { sql: scan_sql }, until) {
+            Ok((bytes, _)) => bytes,
+            Err(err) => {
+                if is_stale_schema_pg_error(&err) {
+                    return RemotePgReply::StaleSchema {
+                        expected: args.expected_schema_version,
+                        found: self.shard_schema_version(group),
+                        message: err.message,
+                    };
+                }
+                if is_not_leader_pg_error(&err) {
+                    return RemotePgReply::NotLeader {
+                        leader: self.current_leader_hint(group),
+                    };
+                }
+                return RemotePgReply::PgError(WirePgError::from_pg(&err));
+            }
+        };
+        let decoded = match decode_wire_select_result(&wire_bytes) {
+            Ok(d) => d,
+            Err(err) => {
+                if is_stale_schema_pg_error(&err) {
+                    return RemotePgReply::StaleSchema {
+                        expected: args.expected_schema_version,
+                        found: self.shard_schema_version(group),
+                        message: err.message,
+                    };
+                }
+                if is_not_leader_pg_error(&err) {
+                    return RemotePgReply::NotLeader {
+                        leader: self.current_leader_hint(group),
+                    };
+                }
+                return RemotePgReply::PgError(WirePgError::from_pg(&err));
+            }
+        };
+        let exhausted = decoded.rows.len() <= max_rows;
+        let batch_len = decoded.rows.len().min(max_rows);
+        let batch = decoded.rows.get(..batch_len).unwrap_or_default();
+        let mut last_pk = args.after_pk;
+        let mut null_pks: Vec<i64> = Vec::new();
+        for row in batch {
+            if let Some(Some(pk_str)) = row.first()
+                && let Ok(pk_val) = pk_str.parse::<i64>()
+            {
+                last_pk = Some(pk_val);
+                if matches!(
+                    &args.action,
+                    BackfillBatchAction::FillColumnDefault {
+                        default_sql: Some(_),
+                        ..
+                    }
+                ) && row.get(1).is_none_or(Option::is_none)
+                {
+                    null_pks.push(pk_val);
+                }
+            }
+        }
+        let mut rows_updated: u64 = 0;
+        if let BackfillBatchAction::FillColumnDefault {
+            column_name,
+            default_sql: Some(def_sql),
+        } = &args.action
+            && !null_pks.is_empty()
+        {
+            let q_col = quote_pg_ident(column_name);
+            let pk_list: Vec<String> = null_pks.iter().map(i64::to_string).collect();
+            let upd_sql = format!(
+                "UPDATE {q_tbl} SET {q_col} = {def_sql} WHERE {q_pk} IN ({}) AND {q_col} IS NULL",
+                pk_list.join(", ")
+            );
+            let mut upd_txn = match LocalGroupTxn::open(
+                group,
+                &runtime,
+                &self.budget,
+                "postgres",
+                true,
+                "UTC",
+                Vec::new(),
+            ) {
+                Ok(mut t) => {
+                    t.set_expected_schema_version(Some(args.expected_schema_version));
+                    t
+                }
+                Err(err) => return RemotePgReply::PgError(WirePgError::from_pg(&err)),
+            };
+            match upd_txn.exec_stmt(&RemoteStmt::Simple { sql: upd_sql }, until) {
+                Ok((bytes, _)) => {
+                    if let Some(err) = extract_wire_error(&bytes) {
+                        if is_stale_schema_pg_error(&err) {
+                            return RemotePgReply::StaleSchema {
+                                expected: args.expected_schema_version,
+                                found: self.shard_schema_version(group),
+                                message: err.message,
+                            };
+                        }
+                        if is_not_leader_pg_error(&err) {
+                            return RemotePgReply::NotLeader {
+                                leader: self.current_leader_hint(group),
+                            };
+                        }
+                        return RemotePgReply::PgError(WirePgError::from_pg(&err));
+                    }
+                    rows_updated = u64::try_from(null_pks.len()).unwrap_or(u64::MAX);
+                }
+                Err(err) => {
+                    if is_stale_schema_pg_error(&err) {
+                        return RemotePgReply::StaleSchema {
+                            expected: args.expected_schema_version,
+                            found: self.shard_schema_version(group),
+                            message: err.message,
+                        };
+                    }
+                    if is_not_leader_pg_error(&err) {
+                        return RemotePgReply::NotLeader {
+                            leader: self.current_leader_hint(group),
+                        };
+                    }
+                    return RemotePgReply::PgError(WirePgError::from_pg(&err));
+                }
+            }
+        }
+        let rows_scanned = u64::try_from(batch.len()).unwrap_or(u64::MAX);
+        self.backfill_rows_scanned_total
+            .fetch_add(rows_scanned, Ordering::Relaxed);
+        self.backfill_rows_updated_total
+            .fetch_add(rows_updated, Ordering::Relaxed);
+        RemotePgReply::BackfillBatchResult {
+            last_pk,
+            rows_scanned,
+            rows_updated,
+            exhausted,
+            elapsed_ns: duration_ns(t0.elapsed()).max(1),
+            waiting_ops: u64::try_from(self.active_remote_txns()).unwrap_or(0),
+        }
+    }
+
+    /// Applies an F1 schema phase fence (and optional atomic shard DDL) to `group`'s Raft leader
+    /// (local fast path or peer-forwarded with leader redirect, `AC-T1.14.5`).
+    pub fn apply_schema_phase_on_group(
+        self: &Arc<Self>,
+        database: &str,
+        group: GroupId,
+        args: ApplySchemaPhaseArgs,
+        until: Instant,
+    ) -> Result<(), PgError> {
+        match self.send_control_to_group(
+            database,
+            group,
+            RemoteReqKind::ApplySchemaPhase {
+                schema_version: args.schema_version,
+                lease_horizon_hlc: args.lease_horizon_hlc,
+                prior_lease_horizon_hlc: args.prior_lease_horizon_hlc,
+                ddl_sql: args.ddl_sql,
+            },
+            until,
+        )? {
+            RemotePgReply::Ok { .. } => Ok(()),
+            RemotePgReply::StaleSchema { message, .. } => Err(stale_schema_pg_error(message)),
+            RemotePgReply::PgError(err) => Err(err.into_pg()),
+            other => Err(PgError::error(
+                SqlState::INTERNAL_ERROR,
+                format!("unexpected ApplySchemaPhase reply: {other:?}"),
+            )),
+        }
+    }
+
+    /// Executes one bounded, paced `WriteOnly` backfill batch on `group`'s Raft leader
+    /// (`AC-T1.14.5`).
+    pub fn run_backfill_batch_on_group(
+        self: &Arc<Self>,
+        database: &str,
+        group: GroupId,
+        args: BackfillBatchArgs,
+        until: Instant,
+    ) -> Result<BackfillBatchOutcome, PgError> {
+        match self.send_control_to_group(
+            database,
+            group,
+            RemoteReqKind::BackfillBatch {
+                expected_schema_version: args.expected_schema_version,
+                table_name: args.table_name,
+                pk_column: args.pk_column,
+                after_pk: args.after_pk,
+                max_rows: args.max_rows,
+                action: args.action,
+            },
+            until,
+        )? {
+            RemotePgReply::BackfillBatchResult {
+                last_pk,
+                rows_scanned,
+                rows_updated,
+                exhausted,
+                elapsed_ns,
+                waiting_ops,
+            } => Ok(BackfillBatchOutcome {
+                last_pk,
+                rows_scanned,
+                rows_updated,
+                exhausted,
+                elapsed_ns,
+                waiting_ops,
+            }),
+            RemotePgReply::StaleSchema { message, .. } => Err(stale_schema_pg_error(message)),
+            RemotePgReply::PgError(err) => Err(err.into_pg()),
+            other => Err(PgError::error(
+                SqlState::INTERNAL_ERROR,
+                format!("unexpected BackfillBatch reply: {other:?}"),
+            )),
+        }
+    }
+
+    /// Pushes a newly granted F1 [`SchemaLease`] to every peer node in `peers` (plus adopts
+    /// locally), returning `true` iff every targeted peer acknowledged adoption before `until`
+    /// (`AC-T1.14.5`, F1 two-version lease barrier).
+    pub fn broadcast_adopt_schema_lease(
+        self: &Arc<Self>,
+        database: &str,
+        group: GroupId,
+        schema_version: u64,
+        lease_expiry_hlc: u64,
+        peers: &[NodeId],
+        until: Instant,
+    ) -> bool {
+        if let Some(dbs) = self.databases.upgrade() {
+            dbs.adopt_schema_lease(database, schema_version, lease_expiry_hlc);
+        }
+        let mut waiters = Vec::new();
+        for &peer in peers {
+            if peer == self.node_id {
+                continue;
+            }
+            let req = RemotePgRequest {
+                txn_id: self.next_txn_id(),
+                req_id: 1,
+                database: database.to_owned(),
+                group,
+                role: String::new(),
+                superuser: true,
+                time_zone: "UTC".to_owned(),
+                route_fences: Vec::new(),
+                kind: RemoteReqKind::AdoptSchemaLease {
+                    schema_version,
+                    lease_expiry_hlc,
+                },
+            };
+            match self.send_request(peer, req) {
+                Ok(w) => waiters.push(w),
+                Err(_) => return false,
+            }
+        }
+        for waiter in waiters {
+            if !matches!(waiter.wait_until(until), Ok(RemotePgReply::Ok { .. })) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Linearizable anchor status query on `group` (local fast path if locally led, else peer RPC).
@@ -3202,6 +4253,34 @@ impl Drop for RemotePgHub {
 #[must_use]
 pub(crate) fn is_not_leader_pg_error(err: &PgError) -> bool {
     err.code.code() == "25006" && err.message == "replica is not leader"
+}
+
+/// Constructs a PostgreSQL `40001` (`serialization_failure`) error carrying `detail = "stale_schema"`.
+#[must_use]
+pub fn stale_schema_pg_error(message: impl Into<String>) -> PgError {
+    PgError::error(SqlState::new("40001"), message.into()).with_detail(STALE_SCHEMA_WHAT)
+}
+
+/// Returns `true` when a [`PgError`] represents an F1 `StaleSchema` fence refusal (`40001`,
+/// detail `stale_schema`; `AC-T1.14.5`).
+#[must_use]
+pub fn is_stale_schema_pg_error(err: &PgError) -> bool {
+    err.code.code() == "40001"
+        && (err
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains(STALE_SCHEMA_WHAT))
+            || err.message.contains(STALE_SCHEMA_WHAT))
+}
+
+/// Helper checking a [`amphora_api::Refusal`] directly via `replication::is_stale_schema_refusal`.
+#[must_use]
+pub fn refusal_is_stale_schema(refusal: &amphora_api::Refusal) -> bool {
+    is_stale_schema_refusal(refusal)
+}
+
+fn quote_pg_ident(ident: &str) -> String {
+    format!("\"{}\"", ident.replace('"', "\"\""))
 }
 
 /// Returns `true` when a [`PgError`] represents a Raft-apply `StaleRange` fence refusal.

@@ -24,6 +24,11 @@ use crate::placement::shard_manager::{
 use crate::postgres::wire::{PgError, SqlState};
 use crate::reshard::directory::{Change, Directory};
 use crate::reshard::{GroupId, NodeId};
+use crate::schema_f1::{
+    BackfillCursor, ElementSchema, JobGoal, LeaseGrant, RevertReason, SchemaDialect,
+    SchemaElementKind, SchemaElementState, SchemaJob, SchemaJobPhase, SchemaLease, TableSchema,
+    next_phase, read_plan,
+};
 
 /// Built-in default database name created in every PostgreSQL cluster.
 pub const POSTGRES_DB_NAME: &str = "postgres";
@@ -451,12 +456,343 @@ fn validate_table_ranges_entry(
     Ok(())
 }
 
-/// Where a database's rows live (`R48 §4.1`, `§5.2`, `AC-T1.14.2`).
+/// Online DDL specification persisted inside [`SchemaF1State`] (`AC-T1.14.5`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OnlineDdlSpec {
+    AddColumn {
+        table_name: String,
+        column_name: String,
+        column_type_sql: String,
+        default_sql: Option<String>,
+        not_null: bool,
+    },
+    DropColumn {
+        table_name: String,
+        column_name: String,
+    },
+    CreateIndex {
+        table_name: String,
+        index_name: String,
+        columns_sql: Vec<String>,
+        unique: bool,
+    },
+    DropIndex {
+        table_name: String,
+        index_name: String,
+    },
+}
+
+impl OnlineDdlSpec {
+    /// Element kind represented by this online DDL specification.
+    #[must_use]
+    pub const fn element_kind(&self) -> SchemaElementKind {
+        match self {
+            Self::AddColumn { .. } | Self::DropColumn { .. } => SchemaElementKind::Column,
+            Self::CreateIndex { unique: true, .. } => SchemaElementKind::UniqueIndex,
+            Self::CreateIndex { unique: false, .. } | Self::DropIndex { .. } => {
+                SchemaElementKind::Index
+            }
+        }
+    }
+
+    /// Logical element name (`column_name` or `index_name`).
+    #[must_use]
+    pub fn element_name(&self) -> &str {
+        match self {
+            Self::AddColumn { column_name, .. } | Self::DropColumn { column_name, .. } => {
+                column_name
+            }
+            Self::CreateIndex { index_name, .. } | Self::DropIndex { index_name, .. } => index_name,
+        }
+    }
+
+    /// Target table name.
+    #[must_use]
+    pub fn table_name(&self) -> &str {
+        match self {
+            Self::AddColumn { table_name, .. }
+            | Self::DropColumn { table_name, .. }
+            | Self::CreateIndex { table_name, .. }
+            | Self::DropIndex { table_name, .. } => table_name,
+        }
+    }
+}
+
+/// Durable per-range backfill cursor persisted for an active F1 schema job (`AC-T1.14.5`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RangeBackfillProgress {
+    pub cursor: BackfillCursor,
+    pub rows_backfilled: u64,
+}
+
+/// Active multi-range F1 online DDL job persisted in [`PgCatalog`] (`safe-to-rerun`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveSchemaJob {
+    pub job: SchemaJob,
+    pub spec: OnlineDdlSpec,
+    pub target_groups: Vec<GroupId>,
+    #[serde(default)]
+    pub range_cursors: BTreeMap<GroupId, RangeBackfillProgress>,
+}
+
+/// Durable per-database F1 schema state (`Absent`/`DeleteOnly`/`WriteOnly`/`Public`, active jobs,
+/// per-range backfill cursors, and lease horizons). Empty with zero heap allocations on unsplit /
+/// no-F1-DDL databases (`AC-T1.14.5`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchemaF1State {
+    #[serde(default)]
+    pub tables: BTreeMap<u64, TableSchema>,
+    #[serde(default)]
+    pub element_specs: BTreeMap<(u64, u64), OnlineDdlSpec>,
+    #[serde(default)]
+    pub active_jobs: BTreeMap<(u64, u64), ActiveSchemaJob>,
+    #[serde(default)]
+    pub next_element_id: u64,
+    #[serde(default)]
+    pub next_job_id: u64,
+    #[serde(default)]
+    pub lease_horizon_hlc: u64,
+    #[serde(default)]
+    pub prior_lease_horizon_hlc: u64,
+    #[serde(default)]
+    pub cluster_epoch: u64,
+}
+
+impl SchemaF1State {
+    /// Returns `true` when no F1 schema tables, elements, or jobs exist.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.tables.is_empty() && self.active_jobs.is_empty() && self.element_specs.is_empty()
+    }
+
+    /// Returns `true` when `column_name` on `table_oid` is readable under PostgreSQL F1 read
+    /// visibility rules (columns not tracked by an in-flight/hidden F1 element are readable).
+    #[must_use]
+    pub fn is_column_readable(&self, table_oid: u32, column_name: &str) -> bool {
+        if self.tables.is_empty() {
+            return true;
+        }
+        let table_id = u64::from(table_oid);
+        let Some(table) = self.tables.get(&table_id) else {
+            return true;
+        };
+        for elem in &table.elements {
+            if elem.kind != SchemaElementKind::Column {
+                continue;
+            }
+            if let Some(spec) = self.element_specs.get(&(table_id, elem.element_id))
+                && spec.element_name().eq_ignore_ascii_case(column_name)
+            {
+                return read_plan(SchemaDialect::Postgres, elem.kind, elem.state).readable;
+            }
+        }
+        true
+    }
+
+    /// Returns `true` when `index_name` on `table_oid` is valid/readable under F1 rules.
+    #[must_use]
+    pub fn is_index_readable(&self, table_oid: u32, index_name: &str) -> bool {
+        if self.tables.is_empty() {
+            return true;
+        }
+        let table_id = u64::from(table_oid);
+        let Some(table) = self.tables.get(&table_id) else {
+            return true;
+        };
+        for elem in &table.elements {
+            if !matches!(
+                elem.kind,
+                SchemaElementKind::Index | SchemaElementKind::UniqueIndex
+            ) {
+                continue;
+            }
+            if let Some(spec) = self.element_specs.get(&(table_id, elem.element_id))
+                && spec.element_name().eq_ignore_ascii_case(index_name)
+            {
+                return read_plan(SchemaDialect::Postgres, elem.kind, elem.state).readable;
+            }
+        }
+        true
+    }
+
+    /// Looks up a tracked element's ID by `(table_id, kind, name)`.
+    #[must_use]
+    pub fn find_element_id(
+        &self,
+        table_id: u64,
+        kind: SchemaElementKind,
+        name: &str,
+    ) -> Option<u64> {
+        let table = self.tables.get(&table_id)?;
+        for elem in &table.elements {
+            let kind_matches = elem.kind == kind
+                || (matches!(
+                    kind,
+                    SchemaElementKind::Index | SchemaElementKind::UniqueIndex
+                ) && matches!(
+                    elem.kind,
+                    SchemaElementKind::Index | SchemaElementKind::UniqueIndex
+                ));
+            if kind_matches
+                && let Some(spec) = self.element_specs.get(&(table_id, elem.element_id))
+                && spec.element_name().eq_ignore_ascii_case(name)
+            {
+                return Some(elem.element_id);
+            }
+        }
+        None
+    }
+
+    /// Validates all internal F1 state invariants at decode/mutation boundaries
+    /// (`check-your-boundaries`).
+    pub fn validate(&self, db_schema_version: u64) -> Result<(), CatalogError> {
+        for (&table_id, table) in &self.tables {
+            if table.table_id != table_id {
+                return Err(CatalogError::InvalidRange {
+                    reason: format!(
+                        "schema_f1 table key {table_id} disagrees with TableSchema.table_id {}",
+                        table.table_id
+                    ),
+                });
+            }
+            if table.version > db_schema_version && db_schema_version > 0 {
+                return Err(CatalogError::InvalidRange {
+                    reason: format!(
+                        "table {table_id} schema version {} exceeds database schema_version {db_schema_version}",
+                        table.version
+                    ),
+                });
+            }
+            let mut seen = BTreeSet::new();
+            for elem in &table.elements {
+                if !seen.insert(elem.element_id) {
+                    return Err(CatalogError::InvalidRange {
+                        reason: format!(
+                            "duplicate schema_f1 element_id {} on table {table_id}",
+                            elem.element_id
+                        ),
+                    });
+                }
+            }
+        }
+        for (&(table_id, element_id), active) in &self.active_jobs {
+            if active.job.table_id != table_id || active.job.element_id != element_id {
+                return Err(CatalogError::InvalidRange {
+                    reason: format!(
+                        "active schema job key ({table_id}, {element_id}) disagrees with job ({}, {})",
+                        active.job.table_id, active.job.element_id
+                    ),
+                });
+            }
+            if active.job.job_id == 0 || active.job.job_id > self.next_job_id {
+                return Err(CatalogError::InvalidRange {
+                    reason: format!(
+                        "active schema job {} exceeds next_job_id {}",
+                        active.job.job_id, self.next_job_id
+                    ),
+                });
+            }
+            let Some(table) = self.tables.get(&table_id) else {
+                return Err(CatalogError::InvalidRange {
+                    reason: format!("active schema job references unknown table {table_id}"),
+                });
+            };
+            if table.element(element_id).is_none() {
+                return Err(CatalogError::InvalidRange {
+                    reason: format!(
+                        "active schema job references unknown element {element_id} on table {table_id}"
+                    ),
+                });
+            }
+            for group in active.range_cursors.keys() {
+                if !active.target_groups.contains(group) {
+                    return Err(CatalogError::InvalidRange {
+                        reason: format!(
+                            "backfill cursor group {} is not in job target_groups",
+                            group.0
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Parameters for [`PgCatalog::advance_schema_job`].
+pub struct AdvanceSchemaJobArgs {
+    pub database: String,
+    pub table_id: u64,
+    pub element_id: Option<u64>,
+    pub kind: SchemaElementKind,
+    pub goal: JobGoal,
+    pub spec: OnlineDdlSpec,
+    pub target_groups: Vec<GroupId>,
+}
+
+/// Parameters for [`PgCatalog::commit_schema_step`].
+pub struct CommitSchemaStepArgs {
+    pub database: String,
+    pub table_id: u64,
+    pub expected_version: u64,
+    pub element_id: u64,
+    pub job_id: u64,
+    pub from: SchemaElementState,
+    pub to: SchemaElementState,
+}
+
+/// Parameters for [`PgCatalog::record_backfill_cursor`].
+pub struct RecordBackfillCursorArgs {
+    pub database: String,
+    pub table_id: u64,
+    pub element_id: u64,
+    pub job_id: u64,
+    pub expected_version: u64,
+    pub expected_cursor: Option<BackfillCursor>,
+    pub next_cursor: BackfillCursor,
+    pub range_progress: Option<(GroupId, RangeBackfillProgress)>,
+}
+
+/// Parameters for [`PgCatalog::abort_schema_job`].
+pub struct AbortSchemaJobArgs {
+    pub database: String,
+    pub table_id: u64,
+    pub element_id: u64,
+    pub job_id: u64,
+    pub reason: RevertReason,
+}
+
+/// Parameters for [`PgCatalog::finish_schema_job`].
+pub struct FinishSchemaJobArgs {
+    pub database: String,
+    pub table_id: u64,
+    pub element_id: u64,
+    pub job_id: u64,
+    pub expected_version: u64,
+    pub state: SchemaElementState,
+}
+
+/// Parameters for [`PgCatalog::grant_schema_lease`].
+pub struct GrantSchemaLeaseArgs {
+    pub database: String,
+    pub table_id: u64,
+    pub now_latest_hlc: u64,
+    pub term_ns: u64,
+}
+
+/// Where a database's rows live (`R48 §4.1`, `§5.2`, `AC-T1.14.2`, `AC-T1.14.5`).
 ///
-/// Empty in Option A, meaning every table resides at the database's `home` group.
+/// Empty in Option A, meaning every table resides at the database's `home` group with
+/// `schema_version == 0` and empty `schema_f1` (zero heap allocations).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RangeMap {
     pub tables: BTreeMap<u32, TableRanges>,
+    /// Monotonic F1 online schema version (`0` on unsplit / no-F1-DDL databases).
+    #[serde(default)]
+    pub schema_version: u64,
+    /// Durable F1 schema descriptors, active jobs, backfill cursors, and lease horizons.
+    #[serde(default)]
+    pub schema_f1: SchemaF1State,
 }
 
 impl RangeMap {
@@ -567,6 +903,18 @@ impl DatabaseRow {
         self.ranges.is_empty() && self.local_holders.is_empty()
     }
 
+    /// Monotonic F1 online schema version (`0` on unsplit / no-F1-DDL databases).
+    #[must_use]
+    pub fn schema_version(&self) -> u64 {
+        self.ranges.schema_version
+    }
+
+    /// Durable F1 online schema state for this database.
+    #[must_use]
+    pub fn schema_f1(&self) -> &SchemaF1State {
+        &self.ranges.schema_f1
+    }
+
     /// Whether new sessions may connect to this database (`pg_database.datallowconn`).
     #[must_use]
     pub fn allow_connections(&self) -> bool {
@@ -664,6 +1012,8 @@ pub enum CatalogError {
     Overflow { what: &'static str },
     /// `XX000`: range map or physical group boundary invariant violated.
     InvalidRange { reason: String },
+    /// `40001`: F1 schema version / state-machine refusal (`AC-T1.14.5`).
+    SchemaConflict { reason: String },
 }
 
 impl std::fmt::Display for CatalogError {
@@ -704,6 +1054,10 @@ impl CatalogError {
                 SqlState::INTERNAL_ERROR,
                 format!("invalid range map: {reason}"),
             ),
+            Self::SchemaConflict { reason } => {
+                PgError::error(SqlState::new("40001"), reason.clone())
+                    .with_detail(crate::replication::STALE_SCHEMA_WHAT)
+            }
         }
     }
 }
@@ -938,6 +1292,7 @@ impl PgCatalog {
                     }
                 }
             }
+            row.ranges.schema_f1.validate(row.ranges.schema_version)?;
         }
         for (&group, reserved) in &self.reserved_groups {
             if group == CONTROL_GROUP_ID {
@@ -1221,6 +1576,541 @@ impl PgCatalog {
         next.databases
             .insert(database.to_owned(), Arc::new(updated));
         Some(next)
+    }
+
+    /// Opens an online F1 schema job on `(database, table_id)` (`AC-T1.14.5`, `check-your-boundaries`).
+    ///
+    /// Lazily initializes `TableSchema` on first F1 DDL for `table_id` (and seeds pre-existing
+    /// elements as `Public` for `JobGoal::Drop`), allocates monotonic `(element_id, job_id)`, and
+    /// refuses overlapping jobs on the same element.
+    pub fn advance_schema_job(
+        &self,
+        args: AdvanceSchemaJobArgs,
+    ) -> Result<(Self, ActiveSchemaJob), CatalogError> {
+        let Some(row) = self.databases.get(&args.database) else {
+            return Err(CatalogError::DoesNotExist {
+                name: args.database,
+            });
+        };
+        if row.state != DatabaseState::Ready {
+            return Err(CatalogError::ObjectInUse {
+                message: format!("database \"{}\" is not ready for online DDL", args.database),
+            });
+        }
+        if args.target_groups.is_empty() {
+            return Err(CatalogError::InvalidRange {
+                reason: "online schema job requires at least one target range group".to_owned(),
+            });
+        }
+        let epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or(CatalogError::Overflow { what: "epoch" })?;
+        let mut updated = (**row).clone();
+        let f1 = &mut updated.ranges.schema_f1;
+        let db_version = updated.ranges.schema_version;
+        let element_id = match args.element_id {
+            Some(id) => {
+                if id > f1.next_element_id {
+                    f1.next_element_id = id;
+                }
+                id
+            }
+            None => {
+                if args.goal == JobGoal::Drop {
+                    if let Some(existing) =
+                        f1.find_element_id(args.table_id, args.kind, args.spec.element_name())
+                    {
+                        existing
+                    } else {
+                        let allocated = f1
+                            .next_element_id
+                            .checked_add(1)
+                            .ok_or(CatalogError::Overflow { what: "element_id" })?;
+                        f1.next_element_id = allocated;
+                        allocated
+                    }
+                } else {
+                    let allocated = f1
+                        .next_element_id
+                        .checked_add(1)
+                        .ok_or(CatalogError::Overflow { what: "element_id" })?;
+                    f1.next_element_id = allocated;
+                    allocated
+                }
+            }
+        };
+        let table_entry = f1
+            .tables
+            .entry(args.table_id)
+            .or_insert_with(|| TableSchema {
+                table_id: args.table_id,
+                version: db_version,
+                elements: Vec::new(),
+                lease_horizon_hlc: f1.lease_horizon_hlc,
+                prior_lease_horizon_hlc: f1.prior_lease_horizon_hlc,
+            });
+
+        if f1.active_jobs.contains_key(&(args.table_id, element_id)) {
+            return Err(CatalogError::SchemaConflict {
+                reason: format!(
+                    "element {element_id} of table {} already has a schema job in flight",
+                    args.table_id
+                ),
+            });
+        }
+
+        let job_id = f1
+            .next_job_id
+            .checked_add(1)
+            .ok_or(CatalogError::Overflow { what: "job_id" })?;
+        let listed = table_entry.element(element_id).copied();
+        match (args.goal, listed) {
+            (JobGoal::Add, None) => {
+                table_entry.elements.push(ElementSchema {
+                    element_id,
+                    kind: args.kind,
+                    state: SchemaElementState::Absent,
+                });
+            }
+            (JobGoal::Drop, None) => {
+                // Pre-existing column/index created before F1 tracking starts as Public.
+                table_entry.elements.push(ElementSchema {
+                    element_id,
+                    kind: args.kind,
+                    state: SchemaElementState::Public,
+                });
+            }
+            (JobGoal::Drop, Some(e)) if e.state == SchemaElementState::Public => {}
+            (goal, Some(e)) => {
+                return Err(CatalogError::SchemaConflict {
+                    reason: format!(
+                        "cannot begin {goal:?} on element {element_id} in state {:?}",
+                        e.state
+                    ),
+                });
+            }
+            (JobGoal::Revert(_), None) => {
+                return Err(CatalogError::SchemaConflict {
+                    reason: format!("cannot begin Revert on absent element {element_id}"),
+                });
+            }
+        }
+
+        let job = SchemaJob {
+            job_id,
+            table_id: args.table_id,
+            element_id,
+            kind: args.kind,
+            goal: args.goal,
+            cursor: None,
+        };
+        let active = ActiveSchemaJob {
+            job,
+            spec: args.spec.clone(),
+            target_groups: args.target_groups,
+            range_cursors: BTreeMap::new(),
+        };
+        f1.next_job_id = job_id;
+        f1.element_specs
+            .insert((args.table_id, element_id), args.spec);
+        f1.active_jobs
+            .insert((args.table_id, element_id), active.clone());
+        f1.cluster_epoch = f1
+            .cluster_epoch
+            .checked_add(1)
+            .ok_or(CatalogError::Overflow {
+                what: "cluster_epoch",
+            })?;
+
+        let mut next = self.clone();
+        next.epoch = epoch;
+        next.databases.insert(args.database, Arc::new(updated));
+        next.validate_ranges()?;
+        Ok((next, active))
+    }
+
+    /// Commits one F1 state transition (`from -> to`) via compare-and-swap on `expected_version`,
+    /// bumping the database's monotonic `schema_version`, updating `TableSchema.version`, and
+    /// shifting `prior_lease_horizon_hlc = max(prior_lease_horizon_hlc, lease_horizon_hlc)`
+    /// (`AC-T1.14.5`).
+    pub fn commit_schema_step(
+        &self,
+        args: CommitSchemaStepArgs,
+    ) -> Result<(Self, TableSchema, u64), CatalogError> {
+        let Some(row) = self.databases.get(&args.database) else {
+            return Err(CatalogError::DoesNotExist {
+                name: args.database,
+            });
+        };
+        let epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or(CatalogError::Overflow { what: "epoch" })?;
+        let mut updated = (**row).clone();
+        let f1 = &mut updated.ranges.schema_f1;
+        let table =
+            f1.tables
+                .get_mut(&args.table_id)
+                .ok_or_else(|| CatalogError::SchemaConflict {
+                    reason: format!("table {} is unknown in schema_f1", args.table_id),
+                })?;
+        if table.version != args.expected_version {
+            return Err(CatalogError::SchemaConflict {
+                reason: format!(
+                    "table {} is at version {}, expected {}",
+                    args.table_id, table.version, args.expected_version
+                ),
+            });
+        }
+        let active = f1
+            .active_jobs
+            .get(&(args.table_id, args.element_id))
+            .ok_or_else(|| CatalogError::SchemaConflict {
+                reason: format!(
+                    "no active schema job on ({}, {})",
+                    args.table_id, args.element_id
+                ),
+            })?;
+        if active.job.job_id != args.job_id {
+            return Err(CatalogError::SchemaConflict {
+                reason: format!(
+                    "schema job {} is fenced off by {}",
+                    args.job_id, active.job.job_id
+                ),
+            });
+        }
+        let elem = table
+            .elements
+            .iter_mut()
+            .find(|e| e.element_id == args.element_id)
+            .ok_or_else(|| CatalogError::SchemaConflict {
+                reason: format!(
+                    "element {} of table {} is unknown",
+                    args.element_id, args.table_id
+                ),
+            })?;
+        let expected_phase =
+            next_phase(active.job.goal, elem.state, active.job.cursor).map_err(|err| {
+                CatalogError::SchemaConflict {
+                    reason: err.to_string(),
+                }
+            })?;
+        if expected_phase
+            != (SchemaJobPhase::Advance {
+                from: args.from,
+                to: args.to,
+            })
+        {
+            return Err(CatalogError::SchemaConflict {
+                reason: format!(
+                    "illegal F1 transition {:?} -> {:?} (expected {:?})",
+                    args.from, args.to, expected_phase
+                ),
+            });
+        }
+        let next_db_version =
+            updated
+                .ranges
+                .schema_version
+                .checked_add(1)
+                .ok_or(CatalogError::Overflow {
+                    what: "schema_version",
+                })?;
+        elem.state = args.to;
+        table.version = next_db_version;
+        table.prior_lease_horizon_hlc = table.prior_lease_horizon_hlc.max(table.lease_horizon_hlc);
+        table.lease_horizon_hlc = 0;
+        let table_snap = table.clone();
+
+        f1.prior_lease_horizon_hlc = f1
+            .prior_lease_horizon_hlc
+            .max(f1.lease_horizon_hlc)
+            .max(table_snap.prior_lease_horizon_hlc);
+        f1.lease_horizon_hlc = 0;
+        f1.cluster_epoch = f1
+            .cluster_epoch
+            .checked_add(1)
+            .ok_or(CatalogError::Overflow {
+                what: "cluster_epoch",
+            })?;
+        updated.ranges.schema_version = next_db_version;
+
+        let mut next = self.clone();
+        next.epoch = epoch;
+        next.databases.insert(args.database, Arc::new(updated));
+        next.validate_ranges()?;
+        Ok((next, table_snap, next_db_version))
+    }
+
+    /// Durably records backfill progress (both overall [`BackfillCursor`] and per-range
+    /// [`RangeBackfillProgress`]) while the element is `WriteOnly` (`AC-T1.14.5`, `safe-to-rerun`).
+    pub fn record_backfill_cursor(
+        &self,
+        args: RecordBackfillCursorArgs,
+    ) -> Result<Self, CatalogError> {
+        let Some(row) = self.databases.get(&args.database) else {
+            return Err(CatalogError::DoesNotExist {
+                name: args.database,
+            });
+        };
+        let epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or(CatalogError::Overflow { what: "epoch" })?;
+        let mut updated = (**row).clone();
+        let f1 = &mut updated.ranges.schema_f1;
+        let table = f1
+            .tables
+            .get(&args.table_id)
+            .ok_or_else(|| CatalogError::SchemaConflict {
+                reason: format!("table {} is unknown in schema_f1", args.table_id),
+            })?;
+        if table.version != args.expected_version {
+            return Err(CatalogError::SchemaConflict {
+                reason: format!(
+                    "table {} version {} != expected {}",
+                    args.table_id, table.version, args.expected_version
+                ),
+            });
+        }
+        if table.state_of(args.element_id) != SchemaElementState::WriteOnly {
+            return Err(CatalogError::SchemaConflict {
+                reason: format!(
+                    "element {} of table {} is {:?}, not WriteOnly",
+                    args.element_id,
+                    args.table_id,
+                    table.state_of(args.element_id)
+                ),
+            });
+        }
+        let active = f1
+            .active_jobs
+            .get_mut(&(args.table_id, args.element_id))
+            .ok_or_else(|| CatalogError::SchemaConflict {
+                reason: format!(
+                    "no active schema job on ({}, {})",
+                    args.table_id, args.element_id
+                ),
+            })?;
+        if active.job.job_id != args.job_id {
+            return Err(CatalogError::SchemaConflict {
+                reason: format!(
+                    "schema job {} is fenced off by {}",
+                    args.job_id, active.job.job_id
+                ),
+            });
+        }
+        if active.job.cursor != args.expected_cursor || active.job.goal != JobGoal::Add {
+            return Err(CatalogError::SchemaConflict {
+                reason: format!(
+                    "backfill cursor conflict on ({}, {})",
+                    args.table_id, args.element_id
+                ),
+            });
+        }
+        active.job.cursor = Some(args.next_cursor);
+        if let Some((group, progress)) = args.range_progress {
+            if !active.target_groups.contains(&group) {
+                return Err(CatalogError::InvalidRange {
+                    reason: format!(
+                        "backfill cursor group {} is not in job target_groups",
+                        group.0
+                    ),
+                });
+            }
+            active.range_cursors.insert(group, progress);
+        }
+
+        let mut next = self.clone();
+        next.epoch = epoch;
+        next.databases.insert(args.database, Arc::new(updated));
+        next.validate_ranges()?;
+        Ok(next)
+    }
+
+    /// Reverts an in-flight `Add` schema job (before `Public`) to `JobGoal::Revert(reason)` so
+    /// F1 walks cleanly back through `DeleteOnly -> Absent` (`AC-T1.14.5`).
+    pub fn abort_schema_job(
+        &self,
+        args: AbortSchemaJobArgs,
+    ) -> Result<(Self, SchemaJob), CatalogError> {
+        let Some(row) = self.databases.get(&args.database) else {
+            return Err(CatalogError::DoesNotExist {
+                name: args.database,
+            });
+        };
+        let epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or(CatalogError::Overflow { what: "epoch" })?;
+        let mut updated = (**row).clone();
+        let f1 = &mut updated.ranges.schema_f1;
+        let current = f1
+            .tables
+            .get(&args.table_id)
+            .map_or(SchemaElementState::Absent, |t| t.state_of(args.element_id));
+        let active = f1
+            .active_jobs
+            .get_mut(&(args.table_id, args.element_id))
+            .ok_or_else(|| CatalogError::SchemaConflict {
+                reason: format!(
+                    "no active schema job on ({}, {})",
+                    args.table_id, args.element_id
+                ),
+            })?;
+        if active.job.job_id != args.job_id {
+            return Err(CatalogError::SchemaConflict {
+                reason: format!(
+                    "schema job {} is fenced off by {}",
+                    args.job_id, active.job.job_id
+                ),
+            });
+        }
+        match active.job.goal {
+            JobGoal::Add if current != SchemaElementState::Public => {
+                active.job.goal = JobGoal::Revert(args.reason);
+            }
+            JobGoal::Revert(_) => {}
+            JobGoal::Add | JobGoal::Drop => {
+                return Err(CatalogError::SchemaConflict {
+                    reason: format!("cannot abort schema job in state {current:?}"),
+                });
+            }
+        }
+        let job = active.job;
+        let mut next = self.clone();
+        next.epoch = epoch;
+        next.databases.insert(args.database, Arc::new(updated));
+        next.validate_ranges()?;
+        Ok((next, job))
+    }
+
+    /// Finishes an active F1 schema job once its element reaches `Public` or `Absent`
+    /// (`AC-T1.14.5`), removing `Absent` elements cleanly.
+    pub fn finish_schema_job(&self, args: FinishSchemaJobArgs) -> Result<Self, CatalogError> {
+        let Some(row) = self.databases.get(&args.database) else {
+            return Err(CatalogError::DoesNotExist {
+                name: args.database,
+            });
+        };
+        let epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or(CatalogError::Overflow { what: "epoch" })?;
+        let mut updated = (**row).clone();
+        let f1 = &mut updated.ranges.schema_f1;
+        let table =
+            f1.tables
+                .get_mut(&args.table_id)
+                .ok_or_else(|| CatalogError::SchemaConflict {
+                    reason: format!("table {} is unknown in schema_f1", args.table_id),
+                })?;
+        if table.version != args.expected_version {
+            return Err(CatalogError::SchemaConflict {
+                reason: format!(
+                    "table {} version {} != expected {}",
+                    args.table_id, table.version, args.expected_version
+                ),
+            });
+        }
+        let active = f1
+            .active_jobs
+            .get(&(args.table_id, args.element_id))
+            .ok_or_else(|| CatalogError::SchemaConflict {
+                reason: format!(
+                    "no active schema job on ({}, {})",
+                    args.table_id, args.element_id
+                ),
+            })?;
+        if active.job.job_id != args.job_id {
+            return Err(CatalogError::SchemaConflict {
+                reason: format!(
+                    "schema job {} is fenced off by {}",
+                    args.job_id, active.job.job_id
+                ),
+            });
+        }
+        let current = table.state_of(args.element_id);
+        let expected_phase =
+            next_phase(active.job.goal, current, active.job.cursor).map_err(|err| {
+                CatalogError::SchemaConflict {
+                    reason: err.to_string(),
+                }
+            })?;
+        if current != args.state || expected_phase != SchemaJobPhase::Finish(args.state) {
+            return Err(CatalogError::SchemaConflict {
+                reason: format!(
+                    "cannot finish schema job in state {current:?} (expected {:?})",
+                    args.state
+                ),
+            });
+        }
+        f1.active_jobs.remove(&(args.table_id, args.element_id));
+        if current == SchemaElementState::Absent {
+            table.elements.retain(|e| e.element_id != args.element_id);
+            f1.element_specs.remove(&(args.table_id, args.element_id));
+        }
+
+        let mut next = self.clone();
+        next.epoch = epoch;
+        next.databases.insert(args.database, Arc::new(updated));
+        next.validate_ranges()?;
+        Ok(next)
+    }
+
+    /// Grants an F1 schema lease on `(database, table_id)` expiring at `now_latest_hlc + term_ns`
+    /// and raises the durable `lease_horizon_hlc` watermark (`AC-T1.14.5`).
+    pub fn grant_schema_lease(
+        &self,
+        args: GrantSchemaLeaseArgs,
+    ) -> Result<(Self, LeaseGrant), CatalogError> {
+        let Some(row) = self.databases.get(&args.database) else {
+            return Err(CatalogError::DoesNotExist {
+                name: args.database,
+            });
+        };
+        let expiry = args
+            .now_latest_hlc
+            .checked_add(args.term_ns)
+            .filter(|e| *e != u64::MAX)
+            .ok_or(CatalogError::Overflow {
+                what: "lease_expiry_hlc",
+            })?;
+        let epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or(CatalogError::Overflow { what: "epoch" })?;
+        let mut updated = (**row).clone();
+        let db_version = updated.ranges.schema_version;
+        let f1 = &mut updated.ranges.schema_f1;
+        let table = f1
+            .tables
+            .entry(args.table_id)
+            .or_insert_with(|| TableSchema {
+                table_id: args.table_id,
+                version: db_version,
+                elements: Vec::new(),
+                lease_horizon_hlc: f1.lease_horizon_hlc,
+                prior_lease_horizon_hlc: f1.prior_lease_horizon_hlc,
+            });
+        table.lease_horizon_hlc = table.lease_horizon_hlc.max(expiry);
+        let schema_snap = table.clone();
+        f1.lease_horizon_hlc = f1.lease_horizon_hlc.max(expiry);
+        let grant = LeaseGrant {
+            lease: SchemaLease {
+                table_id: args.table_id,
+                version: schema_snap.version,
+                lease_expiry_hlc: expiry,
+            },
+            schema: schema_snap,
+        };
+
+        let mut next = self.clone();
+        next.epoch = epoch;
+        next.databases.insert(args.database, Arc::new(updated));
+        next.validate_ranges()?;
+        Ok((next, grant))
     }
 
     /// Pure idempotent transition: `Creating { op } -> Ready` once the new group has elected and

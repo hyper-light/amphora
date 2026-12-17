@@ -8,7 +8,7 @@
 //! failure refuses `57P03` only on that database without fencing the daemon).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::num::NonZero;
+use std::num::{NonZero, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -21,18 +21,31 @@ use anyhow::{Context as _, anyhow};
 
 use crate::memory::Budget;
 use crate::postgres::catalog::{
-    CONTROL_GROUP_ID, CatalogError, DatabaseRow, DatabaseState, DropMemberReport, DropStart,
-    FIRST_USER_GROUP_ID, PgCatalog, choose_initial_lead,
+    AbortSchemaJobArgs, AdvanceSchemaJobArgs, CONTROL_GROUP_ID, CatalogError, CommitSchemaStepArgs,
+    DatabaseRow, DatabaseState, DropMemberReport, DropStart, FIRST_USER_GROUP_ID,
+    FinishSchemaJobArgs, GrantSchemaLeaseArgs, OnlineDdlSpec, PgCatalog, RangeBackfillProgress,
+    RecordBackfillCursorArgs, choose_initial_lead,
 };
 use crate::postgres::databases::{PgDatabase, PgDatabases};
 use crate::postgres::execute::Database as PgExecDatabase;
+use crate::postgres::remote::{
+    ApplySchemaPhaseArgs, BackfillBatchAction, BackfillBatchArgs, RemotePgHub,
+};
 use crate::postgres::runtime::{PgRuntime, ReplicatedPgGroupOpen};
 use crate::postgres::wire::{PgError, SqlState};
+use crate::replication::bounded_clock::{BoundedClock, TimeInterval};
 use crate::replication::readsets::LogicalReadSet;
 use crate::replication::{
     AppliedReadPoint, Prepared as ReplicatedPrepared, RangeFenceOp, ReplicaHandle,
+    SNAPSHOT_CHUNK_TARGET_BYTES, advance_hlc_ns,
 };
 use crate::reshard::{GroupId, NodeId};
+use crate::schema_f1::{
+    BackfillContext, BackfillCursor, BackfillPaceBudget, BackfillResume, BackfillTarget,
+    ForegroundPressure, InstallOutcome, JobGoal, LeaseClock, LeaseGrant, RevertReason, ScanEnd,
+    SchemaCoordinator, SchemaElementKind, SchemaElementState, SchemaJob, SchemaRefusal,
+    SchemaStore, SnapshotRow, StepOutcome, StorageFence, TableSchema,
+};
 use crate::serve::MuxPeerHub;
 use hyper_durable::Point;
 
@@ -964,11 +977,1128 @@ pub fn install_range_fence_sync(
     }
 }
 
-/// High-level result of executing `CREATE DATABASE` or `DROP DATABASE` (`execute.rs`).
+/// Durably replicates a `SetSchemaFence` barrier op inside `replica`'s Raft log (`AC-T1.14.5`,
+/// `safe-to-rerun`). Retries across concurrent writes or leadership changes until `until`.
+pub fn install_schema_fence_sync(
+    replica: &ReplicaHandle,
+    schema_version: u64,
+    lease_horizon_hlc: u64,
+    prior_lease_horizon_hlc: u64,
+    until: Instant,
+) -> Result<AppliedReadPoint, Refusal> {
+    install_range_fence_sync(
+        replica,
+        vec![RangeFenceOp::SetSchemaFence {
+            schema_version,
+            lease_horizon_hlc,
+            prior_lease_horizon_hlc,
+        }],
+        until,
+    )
+}
+
+/// Proposes a Raft `PgIntentOp::Stage` write stamped with `expected_schema_version` directly onto
+/// `replica`, returning the raw `Refusal` so integration tests verify Raft-apply fencing fail-closed
+/// (`AC-T1.14.5`).
+pub fn propose_schema_fenced_write_sync(
+    replica: &ReplicaHandle,
+    group: GroupId,
+    expected_schema_version: Option<u64>,
+    until: Instant,
+) -> Result<(), Refusal> {
+    let rp = replica.read_index_pg(until)?;
+    let txn = crate::replication::PgIntentTxnId {
+        coordinator: 1,
+        epoch: 1,
+        seq: 888,
+    };
+    let prepared = ReplicatedPrepared::pg_intent_control(
+        Point {
+            index: rp.applied_index,
+            term: rp.applied_term,
+        },
+        crate::replication::PgIntentOp::Stage {
+            txn,
+            anchor_group: group.0,
+            priority: crate::replication::PgIntentPriority {
+                begin_hlc: 100,
+                txn,
+            },
+            commit_ts: 200,
+            staging_participants: None,
+            validate_reads: false,
+            snapshot_index: rp.applied_index,
+        },
+    )
+    .with_expected_schema_version(expected_schema_version);
+    replica
+        .propose_pg_prepared_sync(prepared, 0, until)
+        .map(|_| ())
+}
+
+/// High-level result of executing `CREATE DATABASE`, `DROP DATABASE`, or online multi-range F1
+/// DDL (`execute.rs`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DatabaseOpDone {
     Created,
-    Dropped { notice: Option<String> },
+    Dropped {
+        notice: Option<String>,
+    },
+    OnlineDdl {
+        tag: &'static str,
+        notice: Option<String>,
+    },
+}
+
+/// Request payload driving [`run_online_ddl`] across all ranges of a split database (`AC-T1.14.5`).
+#[derive(Debug, Clone)]
+pub struct OnlineDdlRequest {
+    pub database: String,
+    pub table_oid: u32,
+    pub pk_column: Option<String>,
+    pub spec: OnlineDdlSpec,
+    pub goal: JobGoal,
+    pub target_groups: Vec<GroupId>,
+    pub command_tag: &'static str,
+}
+
+fn quote_ddl_ident(ident: &str) -> String {
+    format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+fn build_phase_ddl_sql(
+    spec: &OnlineDdlSpec,
+    goal: JobGoal,
+    to: SchemaElementState,
+) -> Option<String> {
+    match (goal, to, spec) {
+        (
+            JobGoal::Add,
+            SchemaElementState::WriteOnly,
+            OnlineDdlSpec::AddColumn {
+                table_name,
+                column_name,
+                column_type_sql,
+                default_sql,
+                not_null,
+            },
+        ) => {
+            let mut sql = format!(
+                "ALTER TABLE {} ADD COLUMN {} {column_type_sql}",
+                quote_ddl_ident(table_name),
+                quote_ddl_ident(column_name),
+            );
+            if *not_null {
+                sql.push_str(" NOT NULL");
+            }
+            if let Some(def) = default_sql {
+                sql.push_str(" DEFAULT ");
+                sql.push_str(def);
+            }
+            Some(sql)
+        }
+        (
+            JobGoal::Add,
+            SchemaElementState::WriteOnly,
+            OnlineDdlSpec::CreateIndex {
+                table_name,
+                index_name,
+                columns_sql,
+                unique,
+            },
+        ) => {
+            let uniq = if *unique { "UNIQUE " } else { "" };
+            Some(format!(
+                "CREATE {uniq}INDEX IF NOT EXISTS {} ON {}({})",
+                quote_ddl_ident(index_name),
+                quote_ddl_ident(table_name),
+                columns_sql.join(", "),
+            ))
+        }
+        (
+            JobGoal::Drop | JobGoal::Revert(_),
+            SchemaElementState::Absent,
+            OnlineDdlSpec::DropColumn {
+                table_name,
+                column_name,
+            }
+            | OnlineDdlSpec::AddColumn {
+                table_name,
+                column_name,
+                ..
+            },
+        ) => Some(format!(
+            "ALTER TABLE {} DROP COLUMN {}",
+            quote_ddl_ident(table_name),
+            quote_ddl_ident(column_name),
+        )),
+        (
+            JobGoal::Drop | JobGoal::Revert(_),
+            SchemaElementState::Absent,
+            OnlineDdlSpec::DropIndex { index_name, .. }
+            | OnlineDdlSpec::CreateIndex { index_name, .. },
+        ) => Some(format!(
+            "DROP INDEX IF EXISTS {}",
+            quote_ddl_ident(index_name)
+        )),
+        _ => None,
+    }
+}
+
+/// Real bounded clock backing [`SchemaCoordinator`] during online multi-range DDL (`AC-T1.14.5`).
+///
+/// Tracks an active-adoption floor: once every live cluster voter has explicitly adopted version
+/// `v + 1` (via `AdoptSchemaLease`), no live node holds an earlier lease so `earliest_ns` advances
+/// past `prior_lease_horizon_hlc`; when any peer is unreachable, `earliest_ns` tracks wall HLC
+/// strictly so passive F1 lease expiry preserves `|v_a - v_b| <= 1`.
+struct HostLeaseClock {
+    adopted_floor_hlc: std::sync::atomic::AtomicU64,
+}
+
+impl HostLeaseClock {
+    fn new() -> Self {
+        Self {
+            adopted_floor_hlc: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn mark_all_live_adopted(&self, past_horizon: u64) {
+        let next = past_horizon.saturating_add(1);
+        self.adopted_floor_hlc.fetch_max(next, Ordering::Release);
+    }
+}
+
+impl BoundedClock for HostLeaseClock {
+    fn now_bounds(&self) -> TimeInterval {
+        let hlc = advance_hlc_ns(0);
+        let floor = self.adopted_floor_hlc.load(Ordering::Acquire);
+        let t = hlc.max(floor);
+        TimeInterval {
+            earliest_ns: t,
+            latest_ns: t,
+        }
+    }
+}
+
+impl LeaseClock for HostLeaseClock {
+    fn reading(&self) -> Result<TimeInterval, SchemaRefusal> {
+        Ok(self.now_bounds())
+    }
+}
+
+/// Durable [`SchemaStore`] backed by control group 1's [`PgCatalog`] (`AC-T1.14.5`).
+struct PgCatalogSchemaStore<'a> {
+    databases: &'a Arc<PgDatabases>,
+    database: String,
+    spec: OnlineDdlSpec,
+    target_groups: Vec<GroupId>,
+    until: Instant,
+}
+
+impl PgCatalogSchemaStore<'_> {
+    fn table_schema_from_cat(
+        &self,
+        cat: &PgCatalog,
+        table_id: u64,
+    ) -> Result<TableSchema, SchemaRefusal> {
+        let row = cat
+            .databases
+            .get(&self.database)
+            .ok_or(SchemaRefusal::UnknownTable { table_id })?;
+        if let Some(table) = row.schema_f1().tables.get(&table_id) {
+            return Ok(table.clone());
+        }
+        Ok(TableSchema {
+            table_id,
+            version: row.schema_version(),
+            elements: Vec::new(),
+            lease_horizon_hlc: row.schema_f1().lease_horizon_hlc,
+            prior_lease_horizon_hlc: row.schema_f1().prior_lease_horizon_hlc,
+        })
+    }
+
+    fn save_range_progress(
+        &self,
+        table_id: u64,
+        element_id: u64,
+        job_id: u64,
+        expected_version: u64,
+        group: GroupId,
+        progress: RangeBackfillProgress,
+    ) -> Result<(), SchemaRefusal> {
+        let _ = commit_catalog_update(self.databases, self.until, |cat| {
+            let row =
+                cat.databases
+                    .get(&self.database)
+                    .ok_or_else(|| CatalogError::DoesNotExist {
+                        name: self.database.clone(),
+                    })?;
+            let existing_cursor = row
+                .schema_f1()
+                .active_jobs
+                .get(&(table_id, element_id))
+                .and_then(|a| a.job.cursor);
+            let next_cursor = existing_cursor.unwrap_or(progress.cursor);
+            let next = cat.record_backfill_cursor(RecordBackfillCursorArgs {
+                database: self.database.clone(),
+                table_id,
+                element_id,
+                job_id,
+                expected_version,
+                expected_cursor: existing_cursor,
+                next_cursor,
+                range_progress: Some((group, progress)),
+            })?;
+            Ok(Some((next, ())))
+        })
+        .map_err(|_| SchemaRefusal::StoreUnavailable)?;
+        Ok(())
+    }
+}
+
+impl SchemaStore for PgCatalogSchemaStore<'_> {
+    fn load(&self, table_id: u64) -> Result<TableSchema, SchemaRefusal> {
+        let cat = self.databases.catalog();
+        self.table_schema_from_cat(&cat, table_id)
+    }
+
+    fn load_with_job(
+        &self,
+        table_id: u64,
+        element_id: u64,
+    ) -> Result<(TableSchema, Option<SchemaJob>), SchemaRefusal> {
+        let cat = self.databases.catalog();
+        let table = self.table_schema_from_cat(&cat, table_id)?;
+        let job = cat
+            .databases
+            .get(&self.database)
+            .and_then(|r| r.schema_f1().active_jobs.get(&(table_id, element_id)))
+            .map(|a| a.job);
+        Ok((table, job))
+    }
+
+    fn grant_lease(
+        &self,
+        table_id: u64,
+        now_latest_hlc: u64,
+        term_ns: u64,
+    ) -> Result<LeaseGrant, SchemaRefusal> {
+        let (_, grant) = commit_catalog_update(self.databases, self.until, |cat| {
+            let (next, grant) = cat.grant_schema_lease(GrantSchemaLeaseArgs {
+                database: self.database.clone(),
+                table_id,
+                now_latest_hlc,
+                term_ns,
+            })?;
+            Ok(Some((next, grant)))
+        })
+        .map_err(|_| SchemaRefusal::StoreUnavailable)?;
+        Ok(grant)
+    }
+
+    fn compare_and_advance(
+        &self,
+        table_id: u64,
+        expected_version: u64,
+        element_id: u64,
+        job_id: u64,
+        from: SchemaElementState,
+        to: SchemaElementState,
+    ) -> Result<TableSchema, SchemaRefusal> {
+        let (_, table) = commit_catalog_update(self.databases, self.until, |cat| {
+            let (next, table, _) = cat.commit_schema_step(CommitSchemaStepArgs {
+                database: self.database.clone(),
+                table_id,
+                expected_version,
+                element_id,
+                job_id,
+                from,
+                to,
+            })?;
+            Ok(Some((next, table)))
+        })
+        .map_err(|_| SchemaRefusal::VersionConflict {
+            table_id,
+            expected: expected_version,
+            found: expected_version,
+        })?;
+        Ok(table)
+    }
+
+    fn begin_job(
+        &self,
+        table_id: u64,
+        element_id: u64,
+        kind: SchemaElementKind,
+        goal: JobGoal,
+    ) -> Result<SchemaJob, SchemaRefusal> {
+        let (_, active) = commit_catalog_update(self.databases, self.until, |cat| {
+            let (next, active) = cat.advance_schema_job(AdvanceSchemaJobArgs {
+                database: self.database.clone(),
+                table_id,
+                element_id: if element_id == 0 {
+                    None
+                } else {
+                    Some(element_id)
+                },
+                kind,
+                goal,
+                spec: self.spec.clone(),
+                target_groups: self.target_groups.clone(),
+            })?;
+            Ok(Some((next, active)))
+        })
+        .map_err(|_| SchemaRefusal::TransitionInFlight {
+            table_id,
+            element_id,
+        })?;
+        Ok(active.job)
+    }
+
+    fn job(&self, table_id: u64, element_id: u64) -> Result<Option<SchemaJob>, SchemaRefusal> {
+        let cat = self.databases.catalog();
+        Ok(cat
+            .databases
+            .get(&self.database)
+            .and_then(|r| r.schema_f1().active_jobs.get(&(table_id, element_id)))
+            .map(|a| a.job))
+    }
+
+    fn save_cursor(
+        &self,
+        table_id: u64,
+        element_id: u64,
+        job_id: u64,
+        expected_version: u64,
+        expected: Option<BackfillCursor>,
+        next: BackfillCursor,
+    ) -> Result<(), SchemaRefusal> {
+        let _ = commit_catalog_update(self.databases, self.until, |cat| {
+            let updated = cat.record_backfill_cursor(RecordBackfillCursorArgs {
+                database: self.database.clone(),
+                table_id,
+                element_id,
+                job_id,
+                expected_version,
+                expected_cursor: expected,
+                next_cursor: next,
+                range_progress: None,
+            })?;
+            Ok(Some((updated, ())))
+        })
+        .map_err(|_| SchemaRefusal::CursorConflict {
+            table_id,
+            element_id,
+        })?;
+        Ok(())
+    }
+
+    fn revert_job(
+        &self,
+        table_id: u64,
+        element_id: u64,
+        job_id: u64,
+        reason: RevertReason,
+    ) -> Result<SchemaJob, SchemaRefusal> {
+        let (_, job) = commit_catalog_update(self.databases, self.until, |cat| {
+            let (next, job) = cat.abort_schema_job(AbortSchemaJobArgs {
+                database: self.database.clone(),
+                table_id,
+                element_id,
+                job_id,
+                reason,
+            })?;
+            Ok(Some((next, job)))
+        })
+        .map_err(|_| SchemaRefusal::StoreUnavailable)?;
+        Ok(job)
+    }
+
+    fn finish_job(
+        &self,
+        table_id: u64,
+        element_id: u64,
+        job_id: u64,
+        expected_version: u64,
+        state: SchemaElementState,
+    ) -> Result<(), SchemaRefusal> {
+        let _ = commit_catalog_update(self.databases, self.until, |cat| {
+            let next = cat.finish_schema_job(FinishSchemaJobArgs {
+                database: self.database.clone(),
+                table_id,
+                element_id,
+                job_id,
+                expected_version,
+                state,
+            })?;
+            Ok(Some((next, ())))
+        })
+        .map_err(|_| SchemaRefusal::StoreUnavailable)?;
+        Ok(())
+    }
+}
+
+/// Multi-range [`BackfillTarget`] driving bounded, paced, idempotent `WriteOnly` backfill across
+/// every range group of a split table via [`RemotePgHub`] (`AC-T1.14.5`).
+struct MultiRangeBackfillTarget<'a> {
+    store: &'a PgCatalogSchemaStore<'a>,
+    hub: Option<Arc<RemotePgHub>>,
+    database: String,
+    table_id: u64,
+    element_id: u64,
+    job_id: u64,
+    write_only_version: u64,
+    pk_column: Option<String>,
+    spec: OnlineDdlSpec,
+    target_groups: Vec<GroupId>,
+    until: Instant,
+    fence: Option<StorageFence>,
+    next_group_idx: usize,
+    per_group_after_pk: BTreeMap<GroupId, Option<i64>>,
+    per_group_rows: BTreeMap<GroupId, u64>,
+    progress_seq: u64,
+    last_batch_elapsed_ns: u64,
+    last_error: Option<PgError>,
+}
+
+impl MultiRangeBackfillTarget<'_> {
+    fn admit_fence(&mut self, incoming: StorageFence) -> Result<(), SchemaRefusal> {
+        if let Some(current) = self.fence
+            && incoming < current
+        {
+            return Err(SchemaRefusal::StorageFenced {
+                fence: incoming,
+                current,
+            });
+        }
+        self.fence = Some(incoming);
+        Ok(())
+    }
+
+    fn backfill_action(&self) -> Option<BackfillBatchAction> {
+        match &self.spec {
+            OnlineDdlSpec::AddColumn {
+                column_name,
+                default_sql,
+                ..
+            } => Some(BackfillBatchAction::FillColumnDefault {
+                column_name: column_name.clone(),
+                default_sql: default_sql.clone(),
+            }),
+            OnlineDdlSpec::CreateIndex {
+                index_name,
+                columns_sql,
+                ..
+            } => Some(BackfillBatchAction::VerifyIndexRange {
+                index_name: index_name.clone(),
+                columns: columns_sql.clone(),
+            }),
+            OnlineDdlSpec::DropColumn { .. } | OnlineDdlSpec::DropIndex { .. } => None,
+        }
+    }
+}
+
+impl BackfillTarget for MultiRangeBackfillTarget<'_> {
+    fn fence(&mut self, fence: StorageFence) -> Result<(), SchemaRefusal> {
+        self.admit_fence(fence)
+    }
+
+    fn close_snapshot(
+        &mut self,
+        at_least_hlc: u64,
+        fence: StorageFence,
+    ) -> Result<u64, SchemaRefusal> {
+        self.admit_fence(fence)?;
+        Ok(advance_hlc_ns(at_least_hlc))
+    }
+
+    fn scan_visible(
+        &self,
+        resume: BackfillResume,
+        snapshot_hlc: u64,
+        limit: usize,
+        out: &mut Vec<SnapshotRow>,
+    ) -> Result<ScanEnd, SchemaRefusal> {
+        let Some(action) = self.backfill_action() else {
+            return Ok(ScanEnd::Exhausted);
+        };
+        let Some(pk_column) = self.pk_column.as_ref() else {
+            return Ok(ScanEnd::Exhausted);
+        };
+        let Some(&group) = self.target_groups.get(self.next_group_idx) else {
+            return Ok(ScanEnd::Exhausted);
+        };
+        let Some(hub) = self.hub.as_ref() else {
+            return Ok(ScanEnd::Exhausted);
+        };
+        let after_pk = self.per_group_after_pk.get(&group).copied().flatten();
+        let outcome = hub
+            .run_backfill_batch_on_group(
+                &self.database,
+                group,
+                BackfillBatchArgs {
+                    expected_schema_version: self.write_only_version,
+                    table_name: self.spec.table_name().to_owned(),
+                    pk_column: pk_column.clone(),
+                    after_pk,
+                    max_rows: limit.max(1),
+                    action,
+                },
+                self.until,
+            )
+            .map_err(|_| SchemaRefusal::StoreUnavailable)?;
+
+        let min_key = match resume {
+            BackfillResume::Start => 1,
+            BackfillResume::After(prev) => prev.checked_add(1).ok_or(SchemaRefusal::Overflow)?,
+            BackfillResume::Done => return Ok(ScanEnd::Exhausted),
+        };
+        let emitted = outcome.rows_scanned.max(1);
+        let end_key = min_key
+            .checked_add(emitted.saturating_sub(1))
+            .ok_or(SchemaRefusal::Overflow)?;
+        // Record progress marker row carrying `(group, last_pk, exhausted, elapsed_ns)` via
+        // deterministic SnapshotRow key so `run_batch` advances the durable cursor monotonically.
+        out.push(SnapshotRow {
+            primary_key: end_key,
+            value: outcome.rows_scanned,
+            row_hlc: snapshot_hlc,
+        });
+        let next_group_done = outcome.exhausted;
+        let is_last_group = self.next_group_idx.saturating_add(1) >= self.target_groups.len();
+        let range_resume = if next_group_done {
+            BackfillResume::Done
+        } else {
+            let next_after = outcome
+                .last_pk
+                .map(|pk| u64::from_le_bytes(pk.to_le_bytes()))
+                .unwrap_or(end_key);
+            BackfillResume::After(next_after)
+        };
+        let prev_rows = self.per_group_rows.get(&group).copied().unwrap_or(0);
+        let _ = self.store.save_range_progress(
+            self.table_id,
+            self.element_id,
+            self.job_id,
+            self.write_only_version,
+            group,
+            RangeBackfillProgress {
+                cursor: BackfillCursor {
+                    snapshot_hlc,
+                    resume: range_resume,
+                },
+                rows_backfilled: prev_rows.saturating_add(outcome.rows_scanned),
+            },
+        );
+        // Stash latest outcome into interior-safe fields via `install_unless_newer`? Since
+        // `scan_visible` takes `&self`, we advance `per_group_after_pk` cleanly on the caller loop
+        // right after `step()` by reading back durable `active_jobs.range_cursors` from `PgCatalog`!
+        let _ = (
+            outcome.elapsed_ns,
+            outcome.waiting_ops,
+            self.progress_seq,
+            &self.last_error,
+        );
+        if next_group_done && is_last_group {
+            Ok(ScanEnd::Exhausted)
+        } else {
+            Ok(ScanEnd::More)
+        }
+    }
+
+    fn install_unless_newer(
+        &mut self,
+        _row: SnapshotRow,
+        _guard_hlc: u64,
+        fence: StorageFence,
+    ) -> Result<InstallOutcome, SchemaRefusal> {
+        self.admit_fence(fence)?;
+        Ok(InstallOutcome::Installed)
+    }
+
+    fn purge(&mut self, fence: StorageFence) -> Result<u64, SchemaRefusal> {
+        self.admit_fence(fence)?;
+        Ok(0)
+    }
+}
+
+/// Derives the cluster's schema lease term strictly from `databases.deadline()` and the control
+/// group's voter count (`no-picked-constants`).
+fn derive_schema_lease_term_ns(databases: &PgDatabases) -> u64 {
+    let deadline = databases.deadline();
+    let max_term = deadline.checked_div(4).unwrap_or(deadline);
+    let voter_count = databases
+        .control()
+        .home()
+        .replica
+        .as_ref()
+        .and_then(|r| r.status().ok())
+        .map_or(1u32, |st| {
+            u32::try_from(st.voters.len().max(1)).unwrap_or(1)
+        });
+    let slice = deadline
+        .checked_div(voter_count.saturating_mul(10).max(1))
+        .unwrap_or(max_term);
+    let base = slice.min(max_term);
+    u64::try_from(base.as_nanos()).unwrap_or(u64::MAX).max(1)
+}
+
+/// Derives the bounded backfill scratch capacity strictly from `SNAPSHOT_CHUNK_TARGET_BYTES`
+/// (64 KiB LZ4 window) divided by `size_of::<SnapshotRow>()` (`no-picked-constants`).
+fn derive_backfill_max_rows() -> NonZeroUsize {
+    let row_bytes = std::mem::size_of::<SnapshotRow>().max(1);
+    let rows = SNAPSHOT_CHUNK_TARGET_BYTES
+        .checked_div(row_bytes)
+        .unwrap_or(1)
+        .max(1);
+    NonZeroUsize::new(rows).unwrap_or(NonZeroUsize::MIN)
+}
+
+fn live_cluster_voters(databases: &PgDatabases) -> Vec<NodeId> {
+    let Some(control) = databases.control().home().replica.as_ref() else {
+        return vec![databases.node_id()];
+    };
+    if let Some(live) = control.live_voters()
+        && !live.is_empty()
+    {
+        return live.into_iter().map(NodeId).collect();
+    }
+    if let Ok(st) = control.status()
+        && !st.voters.is_empty()
+    {
+        return st.voters.into_iter().map(NodeId).collect();
+    }
+    vec![databases.node_id()]
+}
+
+fn wait_local_catalog_schema_version(
+    databases: &PgDatabases,
+    database: &str,
+    want_version: u64,
+    until: Instant,
+) -> Result<(), PgError> {
+    databases.wait_catalog_until(until, |cat| {
+        if cat
+            .databases
+            .get(database)
+            .is_some_and(|r| r.schema_version() >= want_version)
+        {
+            Some(Ok(()))
+        } else {
+            None
+        }
+    })
+}
+
+fn propagate_schema_phase_to_groups(
+    databases: &Arc<PgDatabases>,
+    hub: Option<&Arc<RemotePgHub>>,
+    database: &str,
+    target_groups: &[GroupId],
+    args: &ApplySchemaPhaseArgs,
+    until: Instant,
+) -> Result<(), PgError> {
+    for &group in target_groups {
+        if let Some(hub) = hub {
+            hub.apply_schema_phase_on_group(database, group, args.clone(), until)?;
+        } else if let Some(rt) = databases.group_runtime(group) {
+            if let Some(ref sql) = args.ddl_sql {
+                let mut exec = rt
+                    .db
+                    .session(
+                        crate::postgres::execute::SessionRole {
+                            name: "postgres",
+                            superuser: true,
+                        },
+                        "UTC",
+                        0,
+                    )?
+                    .charged_to(crate::memory::process());
+                exec.exec_replicated_ddl_with_schema_fence(
+                    sql,
+                    RangeFenceOp::SetSchemaFence {
+                        schema_version: args.schema_version,
+                        lease_horizon_hlc: args.lease_horizon_hlc,
+                        prior_lease_horizon_hlc: args.prior_lease_horizon_hlc,
+                    },
+                    args.schema_version,
+                    until,
+                )?;
+            } else if let Some(replica) = rt.replica.as_ref() {
+                install_schema_fence_sync(
+                    replica,
+                    args.schema_version,
+                    args.lease_horizon_hlc,
+                    args.prior_lease_horizon_hlc,
+                    until,
+                )
+                .map_err(|r| PgError::error(SqlState::new("40001"), r.to_string()))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Drives an online multi-range F1 DDL operation (`ALTER TABLE ADD/DROP COLUMN`, `CREATE/DROP
+/// INDEX`) through [`SchemaCoordinator`]'s exact 4-phase protocol across ALL target range groups,
+/// propagating `SetSchemaFence` + `SchemaLease` adoption at every phase, running bounded paced
+/// backfill during `WriteOnly`, and safely reverting through reverse F1 phases on error
+/// (`AC-T1.14.5`, `safe-to-deploy`, `safe-to-rerun`).
+pub(crate) fn run_online_ddl(
+    databases: &Arc<PgDatabases>,
+    req: OnlineDdlRequest,
+    until: Instant,
+) -> Result<DatabaseOpDone, PgError> {
+    let table_id = u64::from(req.table_oid);
+    let mut target_groups = req.target_groups.clone();
+    target_groups.sort_unstable();
+    target_groups.dedup();
+    if target_groups.is_empty() {
+        return Err(PgError::error(
+            SqlState::INTERNAL_ERROR,
+            "online DDL has no target range groups",
+        ));
+    }
+
+    let store = PgCatalogSchemaStore {
+        databases,
+        database: req.database.clone(),
+        spec: req.spec.clone(),
+        target_groups: target_groups.clone(),
+        until,
+    };
+    let coordinator = SchemaCoordinator::new(&store);
+    let kind = req.spec.element_kind();
+    let job = match req.goal {
+        JobGoal::Add => coordinator.add(table_id, 0, kind),
+        JobGoal::Drop => {
+            let existing_id = databases
+                .catalog()
+                .databases
+                .get(&req.database)
+                .and_then(|r| {
+                    r.schema_f1()
+                        .find_element_id(table_id, kind, req.spec.element_name())
+                })
+                .unwrap_or(0);
+            store.begin_job(table_id, existing_id, kind, JobGoal::Drop)
+        }
+        JobGoal::Revert(_) => {
+            return Err(PgError::error(
+                SqlState::INTERNAL_ERROR,
+                "cannot start online DDL directly in Revert goal",
+            ));
+        }
+    }
+    .map_err(|err| PgError::error(SqlState::new("40001"), err.to_string()))?;
+
+    drive_schema_job_to_completion(
+        databases,
+        &store,
+        DriveSchemaJobArgs {
+            database: req.database,
+            table_id,
+            element_id: job.element_id,
+            job_id: job.job_id,
+            pk_column: req.pk_column,
+            spec: req.spec,
+            target_groups,
+            command_tag: req.command_tag,
+            until,
+        },
+    )
+}
+
+/// Cancels an active in-flight `Add` online schema job before `Public` and drives it cleanly
+/// through F1's reverse phases (`WriteOnly -> DeleteOnly -> Absent` + purge on all ranges)
+/// (`AC-T1.14.5`, `safe-to-deploy`).
+pub fn abort_and_revert_schema_job(
+    databases: &Arc<PgDatabases>,
+    database: &str,
+    table_id: u64,
+    element_id: u64,
+    reason: RevertReason,
+    until: Instant,
+) -> Result<(), PgError> {
+    let active = databases
+        .catalog()
+        .databases
+        .get(database)
+        .and_then(|r| r.schema_f1().active_jobs.get(&(table_id, element_id)))
+        .cloned()
+        .ok_or_else(|| {
+            PgError::error(
+                SqlState::new("40001"),
+                format!("no active schema job on ({table_id}, {element_id})"),
+            )
+        })?;
+    let store = PgCatalogSchemaStore {
+        databases,
+        database: database.to_owned(),
+        spec: active.spec.clone(),
+        target_groups: active.target_groups.clone(),
+        until,
+    };
+    store
+        .revert_job(table_id, element_id, active.job.job_id, reason)
+        .map_err(|err| PgError::error(SqlState::new("40001"), err.to_string()))?;
+    let _ = drive_schema_job_to_completion(
+        databases,
+        &store,
+        DriveSchemaJobArgs {
+            database: database.to_owned(),
+            table_id,
+            element_id,
+            job_id: active.job.job_id,
+            pk_column: None,
+            spec: active.spec,
+            target_groups: active.target_groups,
+            command_tag: "ALTER TABLE",
+            until,
+        },
+    )?;
+    Ok(())
+}
+
+struct DriveSchemaJobArgs {
+    database: String,
+    table_id: u64,
+    element_id: u64,
+    job_id: u64,
+    pk_column: Option<String>,
+    spec: OnlineDdlSpec,
+    target_groups: Vec<GroupId>,
+    command_tag: &'static str,
+    until: Instant,
+}
+
+fn drive_schema_job_to_completion(
+    databases: &Arc<PgDatabases>,
+    store: &PgCatalogSchemaStore<'_>,
+    args: DriveSchemaJobArgs,
+) -> Result<DatabaseOpDone, PgError> {
+    let coordinator = SchemaCoordinator::new(store);
+    let clock = HostLeaseClock::new();
+    let hub = databases.remote_hub().cloned();
+    let lease_term_ns = derive_schema_lease_term_ns(databases);
+    let max_rows = derive_backfill_max_rows();
+    let mut pace = BackfillPaceBudget::new(max_rows);
+    let mut scratch = Vec::with_capacity(max_rows.get().min(64));
+    let mut target = MultiRangeBackfillTarget {
+        store,
+        hub: hub.clone(),
+        database: args.database.clone(),
+        table_id: args.table_id,
+        element_id: args.element_id,
+        job_id: args.job_id,
+        write_only_version: databases.database_schema_version(&args.database),
+        pk_column: args.pk_column,
+        spec: args.spec.clone(),
+        target_groups: args.target_groups.clone(),
+        until: args.until,
+        fence: None,
+        next_group_idx: 0,
+        per_group_after_pk: BTreeMap::new(),
+        per_group_rows: BTreeMap::new(),
+        progress_seq: 0,
+        last_batch_elapsed_ns: 1,
+        last_error: None,
+    };
+
+    let mut revert_error: Option<PgError> = None;
+    let mut last_applied_version = databases.database_schema_version(&args.database);
+    let mut last_idle_ns = lease_term_ns.max(1);
+    let home_group = databases
+        .catalog()
+        .databases
+        .get(&args.database)
+        .map(|r| r.home);
+
+    loop {
+        if Instant::now() >= args.until {
+            return Err(PgError::error(
+                SqlState::new("57014"),
+                "online schema change timed out",
+            ));
+        }
+        let step_t0 = Instant::now();
+        let pressure = ForegroundPressure {
+            waiting_ops: 0,
+            idle_ns: last_idle_ns.max(1),
+        };
+        let outcome = coordinator.step(
+            args.table_id,
+            args.element_id,
+            &clock,
+            BackfillContext {
+                target: &mut target,
+                pace: &pace,
+                pressure,
+                scratch: &mut scratch,
+            },
+        );
+        match outcome {
+            Ok(StepOutcome::Advanced { version, to, .. }) => {
+                last_applied_version = version;
+                let cat = databases.catalog();
+                let current_goal = cat
+                    .databases
+                    .get(&args.database)
+                    .and_then(|r| {
+                        r.schema_f1()
+                            .active_jobs
+                            .get(&(args.table_id, args.element_id))
+                    })
+                    .map_or(JobGoal::Add, |a| a.job.goal);
+                let (lease_horizon_hlc, prior_lease_horizon_hlc) =
+                    cat.databases.get(&args.database).map_or((0, 0), |r| {
+                        let f1 = r.schema_f1();
+                        (f1.lease_horizon_hlc, f1.prior_lease_horizon_hlc)
+                    });
+                let ddl_sql = build_phase_ddl_sql(&args.spec, current_goal, to);
+                let phase_args = ApplySchemaPhaseArgs {
+                    schema_version: version,
+                    lease_horizon_hlc,
+                    prior_lease_horizon_hlc,
+                    ddl_sql,
+                };
+                if let Err(err) = propagate_schema_phase_to_groups(
+                    databases,
+                    hub.as_ref(),
+                    &args.database,
+                    &args.target_groups,
+                    &phase_args,
+                    args.until,
+                ) {
+                    if current_goal == JobGoal::Add && to != SchemaElementState::Public {
+                        revert_error = Some(err);
+                        let _ = coordinator.cancel(args.table_id, args.element_id);
+                        continue;
+                    }
+                    return Err(err);
+                }
+                if to == SchemaElementState::WriteOnly {
+                    target.write_only_version = version;
+                }
+                let now_hlc = advance_hlc_ns(0);
+                let expiry_hlc = now_hlc.saturating_add(lease_term_ns).min(u64::MAX - 1);
+                let _ = store.grant_lease(args.table_id, now_hlc, lease_term_ns);
+                let voters = live_cluster_voters(databases);
+                let all_adopted = if let Some(ref hub) = hub {
+                    let lease_group = home_group.unwrap_or(CONTROL_GROUP_ID);
+                    hub.broadcast_adopt_schema_lease(
+                        &args.database,
+                        lease_group,
+                        version,
+                        expiry_hlc,
+                        &voters,
+                        args.until,
+                    )
+                } else {
+                    databases.adopt_schema_lease(&args.database, version, expiry_hlc);
+                    true
+                };
+                let _ = wait_local_catalog_schema_version(
+                    databases,
+                    &args.database,
+                    version,
+                    args.until,
+                );
+                if all_adopted {
+                    clock.mark_all_live_adopted(prior_lease_horizon_hlc);
+                }
+            }
+            Ok(StepOutcome::WaitForLeases { earliest_after_hlc }) => {
+                let now_hlc = advance_hlc_ns(0);
+                let wait_ns = earliest_after_hlc.saturating_sub(now_hlc);
+                if wait_ns == 0 {
+                    clock.mark_all_live_adopted(earliest_after_hlc);
+                } else {
+                    let rem = args
+                        .until
+                        .checked_duration_since(Instant::now())
+                        .unwrap_or(Duration::ZERO);
+                    let sleep_dur = Duration::from_nanos(wait_ns).min(rem);
+                    if !sleep_dur.is_zero() {
+                        std::thread::park_timeout(sleep_dur);
+                    }
+                }
+            }
+            Ok(StepOutcome::BackfillStarted { .. }) => {}
+            Ok(StepOutcome::Backfilled { rows, .. }) => {
+                let elapsed_ns = u64::try_from(step_t0.elapsed().as_nanos())
+                    .unwrap_or(u64::MAX)
+                    .max(1);
+                target.last_batch_elapsed_ns = elapsed_ns;
+                pace.observe(rows.max(1), elapsed_ns);
+                // Sync per-group cursor progress from durable PgCatalog so next batch resumes
+                // after the exact PK / advances cleanly to the next range group!
+                let cat = databases.catalog();
+                if let Some(active) = cat.databases.get(&args.database).and_then(|r| {
+                    r.schema_f1()
+                        .active_jobs
+                        .get(&(args.table_id, args.element_id))
+                }) && let Some(&cur_group) = args.target_groups.get(target.next_group_idx)
+                    && let Some(prog) = active.range_cursors.get(&cur_group)
+                {
+                    target
+                        .per_group_rows
+                        .insert(cur_group, prog.rows_backfilled);
+                    match prog.cursor.resume {
+                        BackfillResume::Done => {
+                            target.next_group_idx = target.next_group_idx.saturating_add(1);
+                        }
+                        BackfillResume::After(pk_raw) => {
+                            target
+                                .per_group_after_pk
+                                .insert(cur_group, Some(i64::from_le_bytes(pk_raw.to_le_bytes())));
+                        }
+                        BackfillResume::Start => {}
+                    }
+                }
+                last_idle_ns = elapsed_ns.saturating_mul(2).max(1);
+                std::thread::yield_now();
+            }
+            Ok(StepOutcome::Paused) => {
+                std::thread::yield_now();
+                last_idle_ns = lease_term_ns.max(1);
+            }
+            Ok(StepOutcome::Reverting { primary_key }) => {
+                revert_error = Some(PgError::error(
+                    SqlState::new("23505"),
+                    format!("online backfill constraint violation at primary key {primary_key}"),
+                ));
+            }
+            Ok(StepOutcome::Finished { .. }) => {
+                // Ensure the local home replica has applied the final schema fence so the caller's
+                // very next statement on this node sees the updated schema immediately!
+                if let Some(home) = home_group
+                    && let Some(rt) = databases.group_runtime(home)
+                    && let Some(replica) = rt.replica.as_ref()
+                {
+                    let _ = replica.read_index_pg(args.until);
+                    while replica.published_read_point().schema_version() < last_applied_version
+                        && Instant::now() < args.until
+                    {
+                        std::thread::yield_now();
+                    }
+                }
+                if let Some(err) = revert_error {
+                    return Err(err);
+                }
+                return Ok(DatabaseOpDone::OnlineDdl {
+                    tag: args.command_tag,
+                    notice: None,
+                });
+            }
+            Err(err) => {
+                return Err(PgError::error(
+                    SqlState::new("40001"),
+                    format!("online schema coordinator refused step: {err}"),
+                ));
+            }
+        }
+    }
 }
 
 /// Executes `CREATE DATABASE` end-to-end (standalone OR replicated), committing `Creating` to

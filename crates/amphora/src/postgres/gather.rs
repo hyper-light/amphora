@@ -594,6 +594,9 @@ pub struct ShardFanoutPlan {
     pub output_columns: Vec<WireColumnDesc>,
     pub merge: MergePlan,
     pub is_colocated_join: bool,
+    /// Uniform F1 schema version stamped onto every shard request in this fan-out
+    /// (`None` when `schema_version == 0`; `AC-T1.14.5`).
+    pub expected_schema_version: Option<u64>,
 }
 
 /// One table fetch inside a [`CoordinatorJoinPlan`].
@@ -633,6 +636,8 @@ pub struct CoordinatorJoinPlan {
     pub param_oids: Vec<u32>,
     pub raw_bind_bytes: Option<Vec<u8>>,
     pub requested_types: Vec<u32>,
+    /// Uniform F1 schema version stamped onto every shard fetch in this join (`AC-T1.14.5`).
+    pub expected_schema_version: Option<u64>,
 }
 
 /// One shard-level fetch request emitted by [`execute_coordinator_join`].
@@ -655,6 +660,15 @@ impl GatherPlan {
         match self {
             Self::ShardFanout(p) => &p.output_columns,
             Self::CoordinatorJoin(p) => &p.output_columns,
+        }
+    }
+
+    /// Uniform F1 schema version expected across every shard in this plan (`None` when `0`).
+    #[must_use]
+    pub const fn expected_schema_version(&self) -> Option<u64> {
+        match self {
+            Self::ShardFanout(p) => p.expected_schema_version,
+            Self::CoordinatorJoin(p) => p.expected_schema_version,
         }
     }
 }
@@ -757,6 +771,12 @@ pub fn plan_gather_select(req: GatherPlanRequest<'_>) -> Result<GatherPlan, PgEr
         return Err(feature_not_supported("empty SELECT target list"));
     }
 
+    let expected_schema_version = if req.live.ranges.schema_version > 0 {
+        Some(req.live.ranges.schema_version)
+    } else {
+        None
+    };
+
     // Check multi-table join: colocated vs coordinator join!
     if tables.len() > 1 {
         if let Some(colocated_groups) = detect_colocated_join(
@@ -783,6 +803,7 @@ pub fn plan_gather_select(req: GatherPlanRequest<'_>) -> Result<GatherPlan, PgEr
                 requested_types: req.requested_types,
                 raw_bind_bytes: req.raw_bind_bytes,
                 is_colocated_join: true,
+                expected_schema_version,
             })?;
             return Ok(GatherPlan::ShardFanout(Box::new(plan)));
         }
@@ -802,6 +823,7 @@ pub fn plan_gather_select(req: GatherPlanRequest<'_>) -> Result<GatherPlan, PgEr
             param_oids: req.param_oids,
             requested_types: req.requested_types,
             raw_bind_bytes: req.raw_bind_bytes,
+            expected_schema_version,
         })?;
         return Ok(GatherPlan::CoordinatorJoin(Box::new(join_plan)));
     }
@@ -835,6 +857,7 @@ pub fn plan_gather_select(req: GatherPlanRequest<'_>) -> Result<GatherPlan, PgEr
         requested_types: req.requested_types,
         raw_bind_bytes: req.raw_bind_bytes,
         is_colocated_join: false,
+        expected_schema_version,
     })?;
     Ok(GatherPlan::ShardFanout(Box::new(plan)))
 }
@@ -862,6 +885,7 @@ struct BuildFanoutArgs<'a> {
     requested_types: &'a [u32],
     raw_bind_bytes: Option<&'a [u8]>,
     is_colocated_join: bool,
+    expected_schema_version: Option<u64>,
 }
 
 fn build_shard_fanout_plan(args: BuildFanoutArgs<'_>) -> Result<ShardFanoutPlan, PgError> {
@@ -880,6 +904,7 @@ fn build_shard_fanout_plan(args: BuildFanoutArgs<'_>) -> Result<ShardFanoutPlan,
         requested_types,
         raw_bind_bytes,
         is_colocated_join,
+        expected_schema_version,
     } = args;
 
     // Collect all aggregate calls across SELECT targets, HAVING, and ORDER BY.
@@ -1059,6 +1084,7 @@ fn build_shard_fanout_plan(args: BuildFanoutArgs<'_>) -> Result<ShardFanoutPlan,
                 offset,
             },
             is_colocated_join,
+            expected_schema_version,
         });
     }
 
@@ -1295,6 +1321,7 @@ fn build_shard_fanout_plan(args: BuildFanoutArgs<'_>) -> Result<ShardFanoutPlan,
                 group_col_bindings,
             },
             is_colocated_join,
+            expected_schema_version,
         });
     }
 
@@ -1381,6 +1408,7 @@ fn build_shard_fanout_plan(args: BuildFanoutArgs<'_>) -> Result<ShardFanoutPlan,
             group_col_bindings,
         },
         is_colocated_join,
+        expected_schema_version,
     })
 }
 
@@ -1399,6 +1427,7 @@ struct BuildCoordJoinArgs<'a> {
     param_oids: &'a [u32],
     requested_types: &'a [u32],
     raw_bind_bytes: Option<&'a [u8]>,
+    expected_schema_version: Option<u64>,
 }
 
 fn build_coordinator_join_plan(
@@ -1419,6 +1448,7 @@ fn build_coordinator_join_plan(
         param_oids,
         requested_types,
         raw_bind_bytes,
+        expected_schema_version,
     } = args;
 
     // Split top-level WHERE conjunctions into single-table pushdowns (safe on table 0 always,
@@ -1624,6 +1654,7 @@ fn build_coordinator_join_plan(
         param_oids: param_oids.to_vec(),
         raw_bind_bytes: raw_bind_bytes.map(<[u8]>::to_vec),
         requested_types: requested_types.to_vec(),
+        expected_schema_version,
     })
 }
 

@@ -18,6 +18,8 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard};
 
+use serde::{Deserialize, Serialize};
+
 use super::backfill::{
     BackfillCursor, BackfillPaceBudget, BackfillTarget, BatchResult, ForegroundPressure,
     SnapshotRow, StorageFence, StoragePhase, run_batch,
@@ -27,7 +29,7 @@ use super::lease::{
 };
 
 /// One element of a table's schema at one version.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ElementSchema {
     pub element_id: u64,
     pub kind: SchemaElementKind,
@@ -35,7 +37,7 @@ pub struct ElementSchema {
 }
 
 /// A table's schema descriptor at one version.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableSchema {
     pub table_id: u64,
     pub version: u64,
@@ -63,7 +65,7 @@ impl TableSchema {
 }
 
 /// Why a change is being reversed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RevertReason {
     /// `CANCEL` of an add before it went public.
     Cancelled,
@@ -72,7 +74,7 @@ pub enum RevertReason {
 }
 
 /// Where a job is taking its element.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JobGoal {
     Add,
     Drop,
@@ -81,7 +83,7 @@ pub enum JobGoal {
 }
 
 /// A schema change in flight: at most one per element.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchemaJob {
     /// Allocated by [`SchemaStore::begin_job`], larger than every earlier job's: the fencing
     /// token every later write of the job carries.

@@ -2676,6 +2676,75 @@ flowchart TD
 
 **What would falsify it.** Any split-vs-unsplit answer divergence across supported `SELECT` shapes; `IN`/`= ANY` hitting all shards instead of the pruned subset; skewed `AVG` computing an average-of-averages; `COUNT(DISTINCT)` summing local shard counts instead of globally deduplicating; Extended portal resume dropping, duplicating, or mis-framing `PortalSuspended`; any mid-transaction read on a newly-touched group under `REPEATABLE READ`/`SERIALIZABLE` leaking a commit `t1 > t0` instead of returning `40001`; any unsupported multi-group shape returning a wrong answer instead of `0A000`; or any unsplit `range_epoch == 0` routing path allocating `> 0` heap bytes.
 
+## Decision (W49-5a): Online Multi-Range F1 Schema Changes & Backfill (2026-12-17, AC-T1.14.5, T-T1.14.5)
+
+**Problem.** On a multi-range split PostgreSQL database, running `ALTER TABLE ADD/DROP COLUMN`, `CREATE [UNIQUE] INDEX`, or `DROP INDEX` naively on one range at a time breaks atomicity across shards: two concurrent statements or two shards in one scatter-gather read can observe incompatible column sets or partially built indexes, corrupting writes or returning rows mixed from two schemas.
+
+**Choice.** Wire `crates/amphora/src/schema_f1/` (Google F1 online schema protocol, Shute et al. VLDB 2013) directly into `PgCatalog`, `PgDatabases`, `replication.rs`, `postgres/{remote,gather,host,execute}.rs` with strict two-version statement & Raft-apply fencing and bounded resumable multi-range backfill:
+
+- **Authoritative F1 catalog state & zero-alloc unsplit fast path (`postgres/{catalog,databases}.rs`):**
+  - `RangeMap` persists `#[serde(default)] schema_version: u64` and `#[serde(default)] schema_f1: SchemaF1State` (per-table `TableSchema`, active jobs, resumable `RangeBackfillProgress` cursors, and lease horizons) inside control group 1's `PgCatalog`, validated on decode (`validate_ranges`).
+  - `PgDatabase` maintains lock-free `schema_version: AtomicU64` and lazy `OnceLock<SchemaLeaseCache>`. Unsplit databases where `range_epoch == 0 && schema_version == 0` execute `2` `AtomicU64::load(Acquire)` checks and `0` heap allocations (and `0` extra wire bytes on `WireRangeExtension` / `RemotePgRequest`).
+  - `Catalog::columns(oid)` hides non-public (`Absent`/`DeleteOnly`/`WriteOnly`) F1 columns on both coordinator and non-home range shard `LocalGroupTxn` executors when `schema_version != 0`, preventing `SELECT *` and positional `INSERT` from observing half-added or dropping columns.
+- **Two-version statement & Raft-apply fencing — "no statement runs on two schemas" (`replication.rs`, `postgres/{remote,gather,execute}.rs`):**
+  - Every remote shard RPC (`Autocommit`, `BeginAndExec`, `BeginAndExecAt`, `Exec`, `Commit`, `ReadQuery`, `ReadQueryAt`, `StageIntent`), distributed gather plan (`gather.rs`), and Raft `Prepared` write (`WireRangeExtension::expected_schema_version: Option<u64>`, encoding `0` bytes when `None`) carries the coordinator's uniform `expected_schema_version` + `lease_expiry_hlc`.
+  - Each range group durably persists `RangeFenceOp::SetSchemaFence { schema_version, lease_horizon_hlc, prior_lease_horizon_hlc }` in lazy `__amphora_schema_fence` and mirrors it to lock-free atomics on `PublishedReadPoint`.
+  - Both the shard RPC boundary (`RemotePgHub::check_shard_schema_fence` / `validate_local_shard_schema_fence`) and Raft apply (`Machine::validate_expected_schema_version`) refuse mismatches, expired F1 leases (`lease_expiry_hlc <= now_latest_hlc`), or out-of-window versions (`|v_a - v_b| > 1`) fail-closed BEFORE executing or mutating any row (`RemotePgReply::StaleSchema` / PG SQLSTATE `40001` with `detail = "stale_schema"`).
+  - In `Executor`, when ANY shard in a scatter-gather or remote RPC refuses with `stale_schema`, ALL partial shard replies are discarded immediately (never mixing rows from two schemas). Autocommit statements wait event-driven (`PgDatabases::wait_catalog_until`) for the newer version and re-plan/re-execute uniformly; explicit transactions surface `40001` (`detail = "stale_schema"`) cleanly.
+- **Online 4-phase multi-range DDL & bounded resumable backfill (`postgres/{host,remote,execute}.rs`, `schema_f1/`):**
+  - `ALTER TABLE ADD/DROP COLUMN`, `CREATE [UNIQUE] INDEX [CONCURRENTLY]`, and `DROP INDEX [CONCURRENTLY]` are syntax-checked by PG 19's full Bison grammar (`gram::parse_tree`), validated against live catalog constraints (`42701`, `42703`, `42P07`, `42704`, `42939`, `2BP01`, `25001` inside `BEGIN`), and dispatched off the `hyper-rt` shard via `PgDatabases::spawn_online_ddl` -> `CommitState::DatabaseOp`.
+  - `PgCatalogSchemaStore` drives `SchemaCoordinator` through exact F1 single-step transitions (`Absent -> DeleteOnly -> WriteOnly -> Public`, reverse on drop or abort-revert). Each step:
+    1. Grants a bounded lease term derived from `databases.deadline()` and control voter count (`no-picked-constants`) and atomically advances `PgCatalog`.
+    2. Propagates `ApplySchemaPhase` (atomic shard DDL + `RangeFenceOp::SetSchemaFence` in one Raft entry, retrying transient foreground write conflicts) across `home` and every range shard.
+    3. Broadcasts `AdoptSchemaLease` to all live voters (advancing `HostLeaseClock` past `prior_lease_horizon_hlc` only when every live voter adopts, falling back to passive F1 clock expiry if any peer is partitioned).
+  - During `WriteOnly`, `MultiRangeBackfillTarget` runs bounded, paced (`BackfillPacer`), idempotent, resumable `BackfillBatch` chunks (capacity derived from `SNAPSHOT_CHUNK_TARGET_BYTES / size_of::<SnapshotRow>()`) across every range, persisting per-range `BackfillCursor` progress in `PgCatalog` while foreground single-group and cross-group traffic continues uninterrupted. Any failure (e.g. `23505` on `CREATE UNIQUE INDEX`) runs `abort_and_revert_schema_job` back to `Absent` across all shards leaving zero lingering `active_jobs` or half-built indexes.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Absent
+    Absent --> DeleteOnly: "v -> v+1 (SetSchemaFence + Lease)"
+    DeleteOnly --> WriteOnly: "v+1 -> v+2 (Atomic Shard DDL + SetSchemaFence)"
+    WriteOnly --> Public: "v+2 -> v+3 (Bounded Resumable Backfill Complete)"
+    Public --> WriteOnly: "Drop: v -> v+1"
+    WriteOnly --> DeleteOnly: "Drop/Revert: v+1 -> v+2"
+    DeleteOnly --> Absent: "Drop/Revert: v+2 -> v+3 (DROP COLUMN/INDEX + SetSchemaFence)"
+```
+
+```mermaid
+sequenceDiagram
+    participant C as Coordinator (Executor)
+    participant Cat as Control Group 1 (PgCatalog)
+    participant S1 as Range Shard 1
+    participant S2 as Range Shard 2
+    participant S3 as Range Shard 3
+    C->>Cat: Read live schema_version = v, lease_horizon
+    C->>S1: ReadQueryAt(expected_schema_version = v)
+    C->>S2: ReadQueryAt(expected_schema_version = v)
+    C->>S3: ReadQueryAt(expected_schema_version = v)
+    S1-->>C: Wire rows @ v
+    S2-->>C: Wire rows @ v
+    S3-->>C: StaleSchema(expected=v, found=v+1)
+    Note over C: Discard ALL partial rows from S1 & S2!
+    alt Explicit Transaction
+        C-->>C: Surface PG 40001 (detail = "stale_schema")
+    else Autocommit
+        C->>Cat: wait_catalog_until(schema_version >= v+1)
+        C->>S1: Re-plan & ReadQueryAt(expected = v+1)
+        C->>S2: Re-plan & ReadQueryAt(expected = v+1)
+        C->>S3: Re-plan & ReadQueryAt(expected = v+1)
+        S1-->>C: Wire rows @ v+1
+        S2-->>C: Wire rows @ v+1
+        S3-->>C: Wire rows @ v+1
+    end
+```
+
+**Evidence.** Verified by:
+- `tests/w49_schema_f1.rs::w49_5a_no_statement_runs_on_two_schemas` (3-node cluster, 3-range split table: remote RPC `ReadQueryAt`/`Autocommit`/`BeginAndExecAt`/`StageIntent` stale-schema refusals with zero row mutation, expired lease refusal, `|v_a - v_b| > 1` window refusal, direct Raft-apply `Machine::validate_expected_schema_version` refusal, explicit-txn scatter-gather `40001`/`stale_schema` fail-closed refusal, and autocommit zero-mixed-rows event-driven refresh & uniform retry).
+- `tests/w49_schema_f1.rs::w49_5a_online_alter_and_index_backfill_across_three_ranges` (3-node cluster, 3-range split table: online `ALTER TABLE ADD COLUMN ... DEFAULT ...` and `CREATE INDEX` under concurrent single-group & cross-group `INSERT`/`UPDATE`/`SELECT` across all 3 ranges with zero lost commits, 100% secondary-index scatter-gather vs full-scan parity, `42701`/`2BP01` error handling, `23505` failed `CREATE UNIQUE INDEX` safe rollback leaving zero `active_jobs`, node stop/restart durability recovery of `schema_version` + `__amphora_schema_fence`, and online `DROP INDEX` + `ALTER TABLE DROP COLUMN`).
+- Unit tests: `schema_f1::lease::tests::w49_5a_*`, `replication::tests::w49_5a_*` (`0` extra wire bytes when `expected_schema_version == None` + Raft apply refusal), `postgres::ranges::tests::w49_1_*` (exact `0` heap allocs on unsplit routing preserved), `postgres::gather::*`, `postgres::remote::*`, `db::allocs::*`, plus W49 regression tests (`w49_gather`, `w49_multirange_exec`, `w49_xgroup_pg`).
+
+**What would falsify it.** Any remote RPC or Raft write with a stale `expected_schema_version`, expired lease, or `|v_a - v_b| > 1` mutating state or returning rows instead of failing closed (`40001` / `stale_schema`); any scatter-gather read merging rows from two different schema versions; any lost foreground commit or missing default/index entry during online 4-phase DDL across 3 ranges; any failed/aborted online DDL leaving lingering `active_jobs` or half-built indexes on any shard; any restart losing `schema_version` or `__amphora_schema_fence`; or any unsplit `range_epoch == 0 && schema_version == 0` path allocating `> 0` heap bytes or encoding `> 0` extra wire bytes.
+
 ## Choices for Ada
 
 Ada answered all four on 2026-11-23. Her answers bind.

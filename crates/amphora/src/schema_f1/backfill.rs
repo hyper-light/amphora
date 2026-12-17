@@ -12,10 +12,12 @@
 
 use std::num::NonZeroUsize;
 
+use serde::{Deserialize, Serialize};
+
 use super::lease::SchemaRefusal;
 
 /// Where a backfill resumes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BackfillResume {
     Start,
     /// After this primary key.
@@ -24,7 +26,7 @@ pub enum BackfillResume {
 }
 
 /// A backfill's durable progress, saved after every batch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackfillCursor {
     pub snapshot_hlc: u64,
     pub resume: BackfillResume,
@@ -75,7 +77,7 @@ pub enum InstallOutcome {
 }
 
 /// The phases of one job's writes to an element's storage, in the order the job makes them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum StoragePhase {
     /// The snapshot and its installs, from just before the element goes `WriteOnly`.
     Backfill = 0,
@@ -90,7 +92,7 @@ pub enum StoragePhase {
 /// whose fence is below the largest it has taken, and takes the larger one otherwise: a delayed
 /// write of an ended job, or of a phase its own job has moved past, never lands, and a retry at
 /// the same fence does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct StorageFence {
     pub job_id: u64,
     pub phase: StoragePhase,

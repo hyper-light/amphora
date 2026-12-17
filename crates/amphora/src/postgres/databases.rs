@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
@@ -18,7 +19,7 @@ use std::time::{Duration, Instant};
 use crate::database::replicated::{SharedPgLog, SharedPgLogStats};
 use crate::postgres::catalog::{
     ADMIN_SHUTDOWN, CANNOT_CONNECT_NOW, CONFIGURATION_LIMIT_EXCEEDED, DatabaseRow, DatabaseState,
-    PgCatalog, RangeMap,
+    PgCatalog, RangeMap, SchemaF1State,
 };
 use crate::postgres::host::{
     DatabaseOpDone, ensure_local_holder_durable, run_create_database, run_drop_database,
@@ -26,8 +27,9 @@ use crate::postgres::host::{
 use crate::postgres::remote::RemotePgHub;
 use crate::postgres::runtime::{PgRuntime, ReplicatedPgOpen};
 use crate::postgres::wire::{PgError, SqlState};
-use crate::replication::ReplicaHandle;
+use crate::replication::{ReplicaHandle, SNAPSHOT_CHUNK_TARGET_BYTES, advance_hlc_ns};
 use crate::reshard::{GroupId, NodeId};
+use crate::schema_f1::{LeaseInstall, SchemaLease, SchemaLeaseCache, SchemaRefusal};
 
 #[derive(Default)]
 struct EvictWaiters {
@@ -107,9 +109,29 @@ pub struct LiveRanges {
     pub local_holders: BTreeSet<GroupId>,
 }
 
+/// Authoritative live F1 online schema snapshot for one open [`PgDatabase`] (`AC-T1.14.5`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveSchema {
+    pub version: u64,
+    pub state: SchemaF1State,
+    /// Node-local F1 schema lease expiry HLC (`0` when `version == 0`).
+    pub lease_expiry_hlc: u64,
+}
+
+/// Bounded lease cache slot count derived from `SNAPSHOT_CHUNK_TARGET_BYTES` (`no-picked-constants`).
+fn schema_lease_cache_capacity() -> NonZeroUsize {
+    let slot_bytes = std::mem::size_of::<SchemaLease>().max(1);
+    let cap = SNAPSHOT_CHUNK_TARGET_BYTES
+        .checked_div(slot_bytes)
+        .unwrap_or(1)
+        .max(1);
+    NonZeroUsize::new(cap).unwrap_or(NonZeroUsize::MIN)
+}
+
 /// One hosted PostgreSQL database on this node: its catalog row, its home [`PgRuntime`], live
-/// routing snapshot (`range_epoch` / `live_ranges`), and an exact atomic count of live client
-/// sessions bound to it (`R48 §4.2`, `AC-T1.14.2`).
+/// routing snapshot (`range_epoch` / `live_ranges`), live F1 schema snapshot (`schema_version` /
+/// `live_schema` / lazy `schema_leases`), and an exact atomic count of live client sessions bound
+/// to it (`R48 §4.2`, `AC-T1.14.2`, `AC-T1.14.5`).
 pub struct PgDatabase {
     pub row: Arc<DatabaseRow>,
     pub home: Arc<PgRuntime>,
@@ -119,6 +141,13 @@ pub struct PgDatabase {
     range_epoch: AtomicU64,
     /// Live `(epoch, RangeMap, local_holders)` synced atomically under `PgDatabases::catalog`.
     live_ranges: RwLock<Arc<LiveRanges>>,
+    /// Lock-free monotonic F1 schema version (`0` on unsplit / no-F1-DDL databases: `0` locks and
+    /// `0` heap allocations on the unsplit fast path, `AC-T1.14.5`).
+    schema_version: AtomicU64,
+    /// Live F1 schema state and lease expiry synced atomically under `PgDatabases::catalog`.
+    live_schema: RwLock<Arc<LiveSchema>>,
+    /// Lazily allocated lock-free per-table F1 lease table (`None` / `0` bytes on unsplit DBs).
+    schema_leases: OnceLock<SchemaLeaseCache>,
     /// Set when `DROP DATABASE ... WITH (FORCE)` or isolated group failure retires this runtime so
     /// already-bound sessions immediately terminate cleanly (`57P01` / `57P03`).
     evicted: AtomicBool,
@@ -137,10 +166,17 @@ impl PgDatabase {
     #[must_use]
     pub fn new(row: Arc<DatabaseRow>, home: PgRuntime) -> Arc<Self> {
         let initial_epoch = u64::from(!row.is_home_only());
+        let initial_schema_v = row.schema_version();
+        let initial_horizon = row.schema_f1().lease_horizon_hlc;
         let live = Arc::new(LiveRanges {
             epoch: initial_epoch,
             ranges: row.ranges.clone(),
             local_holders: row.local_holders.clone(),
+        });
+        let live_schema = Arc::new(LiveSchema {
+            version: initial_schema_v,
+            state: row.schema_f1().clone(),
+            lease_expiry_hlc: initial_horizon,
         });
         Arc::new(Self {
             row,
@@ -148,6 +184,9 @@ impl PgDatabase {
             sessions: AtomicUsize::new(0),
             range_epoch: AtomicU64::new(initial_epoch),
             live_ranges: RwLock::new(live),
+            schema_version: AtomicU64::new(initial_schema_v),
+            live_schema: RwLock::new(live_schema),
+            schema_leases: OnceLock::new(),
             evicted: AtomicBool::new(false),
             terminate_gen: AtomicU64::new(0),
             evict_waiters: Mutex::new(EvictWaiters::default()),
@@ -161,6 +200,13 @@ impl PgDatabase {
         self.range_epoch.load(Ordering::Acquire)
     }
 
+    /// Lock-free monotonic F1 online schema version (`0` on unsplit / no-F1-DDL DBs; `0` locks,
+    /// `0` heap allocations).
+    #[must_use]
+    pub fn schema_version(&self) -> u64 {
+        self.schema_version.load(Ordering::Acquire)
+    }
+
     /// Current live `(epoch, RangeMap, local_holders)` snapshot for this database.
     #[must_use]
     pub fn live_ranges(&self) -> Arc<LiveRanges> {
@@ -172,24 +218,138 @@ impl PgDatabase {
         )
     }
 
-    /// Synchronizes live `(range_epoch, RangeMap, local_holders)` from authoritative `row`.
-    /// Advances `range_epoch` monotonically whenever EITHER `row.ranges` OR `row.local_holders`
-    /// changed (`AC-T1.14.2`).
+    /// Current live F1 online schema snapshot for this database (`AC-T1.14.5`).
+    #[must_use]
+    pub fn live_schema(&self) -> Arc<LiveSchema> {
+        Arc::clone(
+            &self
+                .live_schema
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
+    /// Installs a granted F1 [`SchemaLease`] into this database's lock-free lease cache
+    /// (allocating the cache lazily on first F1 schema change so unsplit DBs pay `0` bytes).
+    pub fn install_schema_lease(&self, lease: SchemaLease) -> Result<LeaseInstall, SchemaRefusal> {
+        let cache = self
+            .schema_leases
+            .get_or_init(|| SchemaLeaseCache::new(schema_lease_cache_capacity()));
+        cache.install(lease)
+    }
+
+    /// Checks this node's held F1 [`SchemaLease`] for `table_id` (`0` for database-wide lease)
+    /// against `now_latest_hlc` (`AC-T1.14.5`).
+    pub fn check_schema_lease(
+        &self,
+        table_id: u64,
+        now_latest_hlc: u64,
+    ) -> Result<SchemaLease, SchemaRefusal> {
+        let Some(cache) = self.schema_leases.get() else {
+            return Err(SchemaRefusal::NoLease { table_id });
+        };
+        let lease = cache.lease(table_id)?;
+        lease.assert_valid(now_latest_hlc)?;
+        Ok(lease)
+    }
+
+    /// Adopts a coordinator-granted F1 schema lease on this node, updating both the lock-free
+    /// lease cache and `live_schema.lease_expiry_hlc`.
+    pub fn adopt_schema_lease(&self, version: u64, lease_expiry_hlc: u64) {
+        if version == 0 {
+            return;
+        }
+        let _ = self.install_schema_lease(SchemaLease {
+            table_id: 0,
+            version,
+            lease_expiry_hlc,
+        });
+        let mut guard = self
+            .live_schema
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if version > guard.version
+            || (version == guard.version && lease_expiry_hlc > guard.lease_expiry_hlc)
+        {
+            let mut next = (**guard).clone();
+            next.version = version;
+            next.lease_expiry_hlc = lease_expiry_hlc;
+            for &table_id in next.state.tables.keys() {
+                let _ = self.install_schema_lease(SchemaLease {
+                    table_id,
+                    version,
+                    lease_expiry_hlc,
+                });
+            }
+            *guard = Arc::new(next);
+            self.schema_version.fetch_max(version, Ordering::Release);
+        }
+    }
+
+    /// Synchronizes live `(range_epoch, RangeMap, local_holders)` AND live F1 `(schema_version,
+    /// SchemaF1State, SchemaLease)` from authoritative `row` (`AC-T1.14.2`, `AC-T1.14.5`).
     pub(crate) fn sync_row_routing(&self, row: &DatabaseRow) {
         let mut guard = self
             .live_ranges
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        if guard.ranges == row.ranges && guard.local_holders == row.local_holders {
-            return;
+        let routing_changed =
+            guard.ranges.tables != row.ranges.tables || guard.local_holders != row.local_holders;
+        if routing_changed || guard.ranges != row.ranges {
+            let next_epoch = if routing_changed {
+                guard.epoch.saturating_add(1).max(1)
+            } else {
+                guard.epoch
+            };
+            *guard = Arc::new(LiveRanges {
+                epoch: next_epoch,
+                ranges: row.ranges.clone(),
+                local_holders: row.local_holders.clone(),
+            });
+            if routing_changed {
+                self.range_epoch.store(next_epoch, Ordering::Release);
+            }
         }
-        let next_epoch = guard.epoch.saturating_add(1).max(1);
-        *guard = Arc::new(LiveRanges {
-            epoch: next_epoch,
-            ranges: row.ranges.clone(),
-            local_holders: row.local_holders.clone(),
-        });
-        self.range_epoch.store(next_epoch, Ordering::Release);
+        drop(guard);
+
+        let new_v = row.schema_version();
+        let new_f1 = row.schema_f1();
+        let mut sguard = self
+            .live_schema
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if sguard.version != new_v || sguard.state != *new_f1 {
+            let expiry = if new_v == 0 {
+                0
+            } else {
+                let carried = if new_v == sguard.version {
+                    sguard.lease_expiry_hlc
+                } else {
+                    0
+                };
+                new_f1.lease_horizon_hlc.max(carried)
+            };
+            if new_v > 0 && expiry > 0 {
+                let _ = self.install_schema_lease(SchemaLease {
+                    table_id: 0,
+                    version: new_v,
+                    lease_expiry_hlc: expiry,
+                });
+                for &table_id in new_f1.tables.keys() {
+                    let _ = self.install_schema_lease(SchemaLease {
+                        table_id,
+                        version: new_v,
+                        lease_expiry_hlc: expiry,
+                    });
+                }
+            }
+            *sguard = Arc::new(LiveSchema {
+                version: new_v,
+                state: new_f1.clone(),
+                lease_expiry_hlc: expiry,
+            });
+            self.schema_version.store(new_v, Ordering::Release);
+        }
     }
 
     fn wake_evict_waiters(&self) {
@@ -332,10 +492,23 @@ impl DatabaseTarget {
         self.db.range_epoch()
     }
 
+    /// Lock-free monotonic F1 schema version (`0` on unsplit / no-F1-DDL DBs; `0` locks, `0`
+    /// heap allocations).
+    #[must_use]
+    pub fn schema_version(&self) -> u64 {
+        self.db.schema_version()
+    }
+
     /// Authoritative live `(epoch, RangeMap, local_holders)` snapshot for this session's database.
     #[must_use]
     pub fn live_ranges(&self) -> Arc<LiveRanges> {
         self.db.live_ranges()
+    }
+
+    /// Authoritative live F1 online schema snapshot for this session's database (`AC-T1.14.5`).
+    #[must_use]
+    pub fn live_schema(&self) -> Arc<LiveSchema> {
+        self.db.live_schema()
     }
 }
 
@@ -1040,6 +1213,66 @@ impl PgDatabases {
             .unwrap_or_else(PoisonError::into_inner)
             .get(&group)
             .cloned()
+    }
+
+    /// Returns the open [`PgDatabase`] handle for `database` by name when currently hosted.
+    #[must_use]
+    pub fn open_database_by_name(&self, database: &str) -> Option<Arc<PgDatabase>> {
+        if database == self.control.row.name {
+            return Some(Arc::clone(&self.control));
+        }
+        let home = self.catalog().databases.get(database)?.home;
+        self.open_database(home)
+    }
+
+    /// Lock-free applied F1 `schema_version` on local group `group` (`0` if absent or standalone;
+    /// `AC-T1.14.5`).
+    #[must_use]
+    pub fn group_schema_version(&self, group: GroupId) -> u64 {
+        self.group_runtime(group)
+            .and_then(|rt| {
+                rt.replica
+                    .as_ref()
+                    .map(|r| r.published_read_point().schema_version())
+            })
+            .unwrap_or(0)
+    }
+
+    /// Current live F1 schema version for `database` (`0` if unsplit / no F1 DDL yet).
+    #[must_use]
+    pub fn database_schema_version(&self, database: &str) -> u64 {
+        if let Some(db) = self.open_database_by_name(database) {
+            return db.schema_version();
+        }
+        self.catalog()
+            .databases
+            .get(database)
+            .map_or(0, |r| r.schema_version())
+    }
+
+    /// Adopts a granted F1 schema lease on `database` on this node (`AC-T1.14.5`), returning
+    /// the current observed lease expiry HLC.
+    pub fn adopt_schema_lease(&self, database: &str, version: u64, lease_expiry_hlc: u64) {
+        if let Some(db) = self.open_database_by_name(database) {
+            db.adopt_schema_lease(version, lease_expiry_hlc);
+        }
+        self.notify_catalog_waiters();
+    }
+
+    /// Spawns a non-blocking online F1 DDL operation on the bounded `db_ops` worker pool so the
+    /// `hyper-rt` shard never stalls while phases propagate and backfill runs (`AC-T1.14.5`,
+    /// `event-driven`).
+    pub(crate) fn spawn_online_ddl<F>(&self, work: F) -> Result<DatabaseOpWaiter, PgError>
+    where
+        F: FnOnce() -> Result<DatabaseOpDone, PgError> + Send + 'static,
+    {
+        self.db_ops.spawn(work)
+    }
+
+    /// Current monotonic HLC nanoseconds observed by this node for F1 schema leases.
+    #[must_use]
+    pub fn now_schema_hlc_ns(&self) -> u64 {
+        advance_hlc_ns(0)
     }
 
     /// All open non-control database and range Raft replica handles (`GroupId(2+)`) for graceful
