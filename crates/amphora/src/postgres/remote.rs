@@ -4850,14 +4850,16 @@ impl RemotePgHub {
                 notice,
                 tag,
             }) => {
-                if let Some(ref seq_to_inv) = invalidate_seq {
-                    self.broadcast_invalidate_sequence_cache(
+                if let Some(ref seq_to_inv) = invalidate_seq
+                    && let Err(err) = self.broadcast_invalidate_sequence_cache(
                         database,
                         group,
                         Some(seq_to_inv.as_str()),
                         epoch,
                         until,
-                    );
+                    )
+                {
+                    return RemotePgReply::PgError(WirePgError::from_pg(&err));
                 }
                 RemotePgReply::SequenceControlResult {
                     value,
@@ -4883,7 +4885,9 @@ impl RemotePgHub {
 
     /// Broadcasts sequence block cache invalidation to all live peers (plus this node) so
     /// `setval`, `ALTER SEQUENCE ... RESTART`, and `DROP SEQUENCE` take effect cluster-wide
-    /// before returning to the client (`W49-5b`).
+    /// before returning to the client (`W49-5b`, `no-hidden-flow-control`).
+    ///
+    /// Returns an error if any peer fails to acknowledge dropping its cached sequence block.
     pub fn broadcast_invalidate_sequence_cache(
         self: &Arc<Self>,
         database: &str,
@@ -4891,12 +4895,13 @@ impl RemotePgHub {
         seq_name: Option<&str>,
         epoch: u64,
         until: Instant,
-    ) {
+    ) -> Result<(), PgError> {
         if let Some(dbs) = self.databases.upgrade() {
             dbs.invalidate_sequence_cache(database, seq_name, epoch);
         }
         let peers = self.peer_ids();
-        let mut waiters = Vec::new();
+        let mut waiters = Vec::with_capacity(peers.len());
+        let mut first_err: Option<PgError> = None;
         for peer in peers {
             if peer == self.node_id {
                 continue;
@@ -4915,13 +4920,45 @@ impl RemotePgHub {
                     epoch,
                 },
             };
-            if let Ok(w) = self.send_request(peer, req) {
-                waiters.push(w);
+            match self.send_request(peer, req) {
+                Ok(w) => waiters.push((peer, w)),
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
             }
         }
-        for waiter in waiters {
-            let _ = waiter.wait_until(until);
+        for (peer, waiter) in waiters {
+            match waiter.wait_until(until) {
+                Ok(RemotePgReply::Ok { .. }) => {}
+                Ok(RemotePgReply::PgError(err)) => {
+                    if first_err.is_none() {
+                        first_err = Some(err.into_pg());
+                    }
+                }
+                Ok(other) => {
+                    if first_err.is_none() {
+                        first_err = Some(PgError::error(
+                            SqlState::INTERNAL_ERROR,
+                            format!(
+                                "unexpected InvalidateSequenceCache reply from node {}: {other:?}",
+                                peer.0
+                            ),
+                        ));
+                    }
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
         }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Executes an autocommit [`UniqueKeyOp`] on `group`'s Raft leader (local fast path or peer RPC).

@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::num::NonZero;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -64,7 +64,8 @@ use super::coalesce::{
 };
 use super::copy::{CopyIn, SplitCopyCommitArgs, SplitCopyIn, Then, pg_text_to_sql_literal};
 use super::databases::{
-    DatabaseOpWaiter, DatabaseTarget, LiveRanges, PgDatabase, PgDatabases, TableSeqDefault,
+    DatabaseOpWaiter, DatabaseTarget, LiveRanges, PgDatabase, PgDatabases, SequenceBlockCache,
+    TableSeqDefault,
 };
 use super::extended::{FormatSpec, Message, Object, Paired, Values, text as pg_text};
 use super::gather::{
@@ -1482,6 +1483,776 @@ struct TablePresenceCache {
     present: bool,
 }
 
+/// Computes a strictly monotonic sequence invalidation epoch (`u64` stored as positive `i64`)
+/// so recreating a dropped sequence always receives an epoch strictly greater than its drop epoch.
+fn next_sequence_epoch(prev: i64) -> i64 {
+    let prev_u64 = u64::try_from(prev.max(0)).unwrap_or(0);
+    let hlc = crate::replication::advance_hlc_ns(prev_u64);
+    let max_i64_u64 = u64::try_from(i64::MAX).unwrap_or(u64::MAX);
+    let clamped = i64::try_from(hlc.min(max_i64_u64)).unwrap_or(i64::MAX);
+    clamped.max(prev.saturating_add(1)).max(1)
+}
+
+fn internal_table_exists_on_conn(
+    conn: &Arc<Connection>,
+    table_name: &str,
+) -> Result<bool, PgError> {
+    if let Some(storage) = conn.versioned_storage() {
+        if conn.schema_version() != storage.schema_cookie() {
+            conn.maybe_reparse_schema().map_err(engine)?;
+        }
+    } else {
+        conn.maybe_reparse_schema().map_err(engine)?;
+    }
+    Ok(conn.current_schema().get_table(table_name).is_some())
+}
+
+fn change_schema_on_conn(conn: &Arc<Connection>, sql: &str) -> Result<(), PgError> {
+    conn.validate_fully();
+    let result = conn.execute(sql).map_err(engine);
+    conn.clear_pending_validate_fully();
+    result
+}
+
+fn ensure_internal_sequences_table(conn: &Arc<Connection>) -> Result<bool, PgError> {
+    if internal_table_exists_on_conn(conn, "__amphora_pg_sequences")? {
+        return Ok(false);
+    }
+    change_schema_on_conn(
+        conn,
+        "CREATE TABLE IF NOT EXISTS \"__amphora_pg_sequences\" (\
+         seq_name TEXT PRIMARY KEY, \
+         last_value INTEGER NOT NULL, \
+         is_called INTEGER NOT NULL, \
+         increment_by INTEGER NOT NULL, \
+         min_value INTEGER NOT NULL, \
+         max_value INTEGER NOT NULL, \
+         start_value INTEGER NOT NULL, \
+         cache_size INTEGER NOT NULL, \
+         cycle INTEGER NOT NULL, \
+         epoch INTEGER NOT NULL)",
+    )?;
+    Ok(true)
+}
+
+fn ensure_internal_col_defaults_table(conn: &Arc<Connection>) -> Result<bool, PgError> {
+    if internal_table_exists_on_conn(conn, "__amphora_pg_column_defaults")? {
+        return Ok(false);
+    }
+    change_schema_on_conn(
+        conn,
+        "CREATE TABLE IF NOT EXISTS \"__amphora_pg_column_defaults\" (\
+         table_name TEXT NOT NULL, \
+         column_name TEXT NOT NULL, \
+         seq_name TEXT NOT NULL, \
+         always_identity INTEGER NOT NULL, \
+         PRIMARY KEY (table_name, column_name))",
+    )?;
+    Ok(true)
+}
+
+fn allocate_sequence_block_on_conn(
+    conn: &Arc<Connection>,
+    seq_name: &str,
+    requested_count: u64,
+) -> Result<(i64, i64, i64, u64), PgError> {
+    if !internal_table_exists_on_conn(conn, "__amphora_pg_sequences")? {
+        return Err(PgError::error(
+            SqlState::new("42P01"),
+            format!("relation \"{seq_name}\" does not exist"),
+        ));
+    }
+    let mut sel = conn
+        .prepare(
+            "SELECT last_value, is_called, increment_by, min_value, max_value, cache_size, cycle, epoch \
+             FROM \"__amphora_pg_sequences\" WHERE seq_name = ?1 LIMIT 1",
+        )
+        .map_err(engine)?;
+    sel.bind_at(
+        NonZero::<usize>::MIN,
+        Value::build_text(seq_name.to_owned()),
+    )
+    .map_err(engine)?;
+    let rows = sel.run_collect_rows().map_err(engine)?;
+    let Some(row) = rows.first() else {
+        return Err(PgError::error(
+            SqlState::new("42P01"),
+            format!("relation \"{seq_name}\" does not exist"),
+        ));
+    };
+    let int_col = |idx: usize| -> Result<i64, PgError> {
+        match row.get(idx) {
+            Some(Value::Numeric(amphora_engine::Numeric::Integer(v))) => Ok(*v),
+            _ => Err(internal("corrupt __amphora_pg_sequences integer column")),
+        }
+    };
+    let last_value = int_col(0)?;
+    let is_called = int_col(1)? != 0;
+    let inc = int_col(2)?;
+    let min_v = int_col(3)?;
+    let max_v = int_col(4)?;
+    let cache_size = int_col(5)?;
+    let cycle = int_col(6)? != 0;
+    let epoch_i64 = int_col(7)?;
+    let epoch = u64::try_from(epoch_i64.max(0)).unwrap_or(0);
+    if inc == 0 {
+        return Err(internal("sequence increment_by cannot be zero"));
+    }
+    let cache_u64 = u64::try_from(cache_size.max(1)).unwrap_or(1);
+    let count = requested_count.max(cache_u64).max(1);
+
+    let first = if !is_called {
+        last_value
+    } else {
+        let cand = i128::from(last_value).checked_add(i128::from(inc));
+        match cand {
+            Some(c) if c >= i128::from(min_v) && c <= i128::from(max_v) => {
+                i64::try_from(c).map_err(|_| internal("sequence value out of i64 range"))?
+            }
+            _ => {
+                if cycle {
+                    if inc > 0 { min_v } else { max_v }
+                } else if inc > 0 {
+                    return Err(PgError::error(
+                        SqlState::new("2200H"),
+                        format!(
+                            "nextval: reached maximum value of sequence \"{seq_name}\" ({max_v})"
+                        ),
+                    ));
+                } else {
+                    return Err(PgError::error(
+                        SqlState::new("2200H"),
+                        format!(
+                            "nextval: reached minimum value of sequence \"{seq_name}\" ({min_v})"
+                        ),
+                    ));
+                }
+            }
+        }
+    };
+
+    // Clamp block end to `[min_v, max_v]` without crossing a wrap boundary inside one block.
+    let steps_wanted = i128::from(count.saturating_sub(1));
+    let end = if steps_wanted == 0 {
+        first
+    } else if inc > 0 {
+        let room = i128::from(max_v).saturating_sub(i128::from(first));
+        let max_steps = room.checked_div(i128::from(inc)).unwrap_or(0).max(0);
+        let actual_steps = steps_wanted.min(max_steps);
+        let end_i128 =
+            i128::from(first).saturating_add(actual_steps.saturating_mul(i128::from(inc)));
+        i64::try_from(end_i128).unwrap_or(max_v)
+    } else {
+        let step_abs = i128::from(inc).saturating_neg();
+        let room = i128::from(first).saturating_sub(i128::from(min_v));
+        let max_steps = room.checked_div(step_abs).unwrap_or(0).max(0);
+        let actual_steps = steps_wanted.min(max_steps);
+        let end_i128 = i128::from(first).saturating_sub(actual_steps.saturating_mul(step_abs));
+        i64::try_from(end_i128).unwrap_or(min_v)
+    };
+
+    let mut upd = conn
+        .prepare(
+            "UPDATE \"__amphora_pg_sequences\" SET last_value = ?1, is_called = 1 WHERE seq_name = ?2",
+        )
+        .map_err(engine)?;
+    upd.bind_at(
+        NonZero::<usize>::MIN,
+        Value::Numeric(amphora_engine::Numeric::Integer(end)),
+    )
+    .map_err(engine)?;
+    upd.bind_at(
+        NonZero::new(2).unwrap_or(NonZero::<usize>::MIN),
+        Value::build_text(seq_name.to_owned()),
+    )
+    .map_err(engine)?;
+    let _ = upd.run_collect_rows().map_err(engine)?;
+    Ok((first, end, inc, epoch))
+}
+
+fn sequence_control_on_conn(
+    conn: &Arc<Connection>,
+    op: &SequenceControlOp,
+) -> Result<(SequenceControlOutcome, bool), PgError> {
+    match op {
+        SequenceControlOp::Create {
+            name,
+            if_not_exists,
+            start,
+            increment,
+            min_value,
+            max_value,
+            cache_size,
+            cycle,
+        } => {
+            if *increment == 0 {
+                return Err(PgError::error(
+                    SqlState::new("22023"),
+                    "INCREMENT must not be zero",
+                ));
+            }
+            if *min_value >= *max_value {
+                return Err(PgError::error(
+                    SqlState::new("22023"),
+                    format!("MINVALUE ({min_value}) must be less than MAXVALUE ({max_value})"),
+                ));
+            }
+            if *start < *min_value || *start > *max_value {
+                return Err(PgError::error(
+                    SqlState::new("22023"),
+                    format!("START value ({start}) cannot be outside [{min_value}, {max_value}]"),
+                ));
+            }
+            if *cache_size < 1 {
+                return Err(PgError::error(
+                    SqlState::new("22023"),
+                    format!("CACHE ({cache_size}) must be greater than zero"),
+                ));
+            }
+            let created = ensure_internal_sequences_table(conn)?;
+            let mut check = conn
+                .prepare("SELECT 1 FROM \"__amphora_pg_sequences\" WHERE seq_name = ?1 LIMIT 1")
+                .map_err(engine)?;
+            check
+                .bind_at(NonZero::<usize>::MIN, Value::build_text(name.clone()))
+                .map_err(engine)?;
+            if !check.run_collect_rows().map_err(engine)?.is_empty() {
+                if *if_not_exists {
+                    return Ok((
+                        SequenceControlOutcome::Done {
+                            value: None,
+                            epoch: 0,
+                            invalidate_seq: None,
+                            notice: Some(format!("relation \"{name}\" already exists, skipping")),
+                            tag: "CREATE SEQUENCE".to_owned(),
+                        },
+                        created,
+                    ));
+                }
+                return Err(PgError::error(
+                    SqlState::new("42P07"),
+                    format!("relation \"{name}\" already exists"),
+                ));
+            }
+            let init_epoch_i64 = next_sequence_epoch(0);
+            let mut ins = conn
+                .prepare(
+                    "INSERT INTO \"__amphora_pg_sequences\" \
+                     (seq_name, last_value, is_called, increment_by, min_value, max_value, \
+                      start_value, cache_size, cycle, epoch) \
+                     VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                )
+                .map_err(engine)?;
+            ins.bind_at(NonZero::<usize>::MIN, Value::build_text(name.clone()))
+                .map_err(engine)?;
+            let int_vals = [
+                *start,
+                *increment,
+                *min_value,
+                *max_value,
+                *start,
+                *cache_size,
+                i64::from(*cycle),
+                init_epoch_i64,
+            ];
+            for (i, v) in int_vals.iter().enumerate() {
+                let pos = i.saturating_add(2);
+                ins.bind_at(
+                    NonZero::new(pos).unwrap_or(NonZero::<usize>::MIN),
+                    Value::Numeric(amphora_engine::Numeric::Integer(*v)),
+                )
+                .map_err(engine)?;
+            }
+            let _ = ins.run_collect_rows().map_err(engine)?;
+            Ok((
+                SequenceControlOutcome::Done {
+                    value: None,
+                    epoch: u64::try_from(init_epoch_i64.max(1)).unwrap_or(1),
+                    invalidate_seq: None,
+                    notice: None,
+                    tag: "CREATE SEQUENCE".to_owned(),
+                },
+                created,
+            ))
+        }
+        SequenceControlOp::Alter {
+            name,
+            if_exists,
+            increment,
+            min_value,
+            max_value,
+            start,
+            restart,
+            cache_size,
+            cycle,
+        } => {
+            if !internal_table_exists_on_conn(conn, "__amphora_pg_sequences")? {
+                if *if_exists {
+                    return Ok((
+                        SequenceControlOutcome::Done {
+                            value: None,
+                            epoch: 0,
+                            invalidate_seq: None,
+                            notice: Some(format!("sequence \"{name}\" does not exist, skipping")),
+                            tag: "ALTER SEQUENCE".to_owned(),
+                        },
+                        false,
+                    ));
+                }
+                return Err(PgError::error(
+                    SqlState::new("42P01"),
+                    format!("relation \"{name}\" does not exist"),
+                ));
+            }
+            let mut sel = conn
+                .prepare(
+                    "SELECT last_value, is_called, increment_by, min_value, max_value, \
+                            start_value, cache_size, cycle, epoch \
+                     FROM \"__amphora_pg_sequences\" WHERE seq_name = ?1 LIMIT 1",
+                )
+                .map_err(engine)?;
+            sel.bind_at(NonZero::<usize>::MIN, Value::build_text(name.clone()))
+                .map_err(engine)?;
+            let rows = sel.run_collect_rows().map_err(engine)?;
+            let Some(row) = rows.first() else {
+                if *if_exists {
+                    return Ok((
+                        SequenceControlOutcome::Done {
+                            value: None,
+                            epoch: 0,
+                            invalidate_seq: None,
+                            notice: Some(format!("sequence \"{name}\" does not exist, skipping")),
+                            tag: "ALTER SEQUENCE".to_owned(),
+                        },
+                        false,
+                    ));
+                }
+                return Err(PgError::error(
+                    SqlState::new("42P01"),
+                    format!("relation \"{name}\" does not exist"),
+                ));
+            };
+            let int_col = |idx: usize| -> Result<i64, PgError> {
+                match row.get(idx) {
+                    Some(Value::Numeric(amphora_engine::Numeric::Integer(v))) => Ok(*v),
+                    _ => Err(internal("corrupt __amphora_pg_sequences integer column")),
+                }
+            };
+            let mut last_val = int_col(0)?;
+            let mut is_called = int_col(1)?;
+            let new_inc = increment.unwrap_or(int_col(2)?);
+            let new_min = min_value.unwrap_or(int_col(3)?);
+            let new_max = max_value.unwrap_or(int_col(4)?);
+            let new_start = start.unwrap_or(int_col(5)?);
+            let new_cache = cache_size.unwrap_or(int_col(6)?);
+            let new_cycle = cycle.map_or(int_col(7)?, i64::from);
+            let new_epoch_i64 = next_sequence_epoch(int_col(8)?);
+            if new_inc == 0 || new_min >= new_max || new_cache < 1 {
+                return Err(PgError::error(
+                    SqlState::new("22023"),
+                    "invalid ALTER SEQUENCE parameter",
+                ));
+            }
+            if let Some(restart_opt) = restart {
+                let target = restart_opt.unwrap_or(new_start);
+                if target < new_min || target > new_max {
+                    return Err(PgError::error(
+                        SqlState::new("22023"),
+                        format!(
+                            "RESTART value ({target}) cannot be outside [{new_min}, {new_max}]"
+                        ),
+                    ));
+                }
+                last_val = target;
+                is_called = 0;
+            }
+            let mut upd = conn
+                .prepare(
+                    "UPDATE \"__amphora_pg_sequences\" \
+                     SET last_value = ?1, is_called = ?2, increment_by = ?3, min_value = ?4, \
+                         max_value = ?5, start_value = ?6, cache_size = ?7, cycle = ?8, epoch = ?9 \
+                     WHERE seq_name = ?10",
+                )
+                .map_err(engine)?;
+            let vals = [
+                last_val,
+                is_called,
+                new_inc,
+                new_min,
+                new_max,
+                new_start,
+                new_cache,
+                new_cycle,
+                new_epoch_i64,
+            ];
+            for (i, v) in vals.iter().enumerate() {
+                let pos = i.saturating_add(1);
+                upd.bind_at(
+                    NonZero::new(pos).unwrap_or(NonZero::<usize>::MIN),
+                    Value::Numeric(amphora_engine::Numeric::Integer(*v)),
+                )
+                .map_err(engine)?;
+            }
+            upd.bind_at(
+                NonZero::new(10).unwrap_or(NonZero::<usize>::MIN),
+                Value::build_text(name.clone()),
+            )
+            .map_err(engine)?;
+            let _ = upd.run_collect_rows().map_err(engine)?;
+            Ok((
+                SequenceControlOutcome::Done {
+                    value: None,
+                    epoch: u64::try_from(new_epoch_i64.max(1)).unwrap_or(1),
+                    invalidate_seq: Some(name.clone()),
+                    notice: None,
+                    tag: "ALTER SEQUENCE".to_owned(),
+                },
+                false,
+            ))
+        }
+        SequenceControlOp::Drop { name, if_exists } => {
+            if !internal_table_exists_on_conn(conn, "__amphora_pg_sequences")? {
+                if *if_exists {
+                    return Ok((
+                        SequenceControlOutcome::Done {
+                            value: None,
+                            epoch: 0,
+                            invalidate_seq: None,
+                            notice: Some(format!("sequence \"{name}\" does not exist, skipping")),
+                            tag: "DROP SEQUENCE".to_owned(),
+                        },
+                        false,
+                    ));
+                }
+                return Err(PgError::error(
+                    SqlState::new("42P01"),
+                    format!("sequence \"{name}\" does not exist"),
+                ));
+            }
+            let mut sel = conn
+                .prepare("SELECT epoch FROM \"__amphora_pg_sequences\" WHERE seq_name = ?1 LIMIT 1")
+                .map_err(engine)?;
+            sel.bind_at(NonZero::<usize>::MIN, Value::build_text(name.clone()))
+                .map_err(engine)?;
+            let rows = sel.run_collect_rows().map_err(engine)?;
+            let Some(row) = rows.first() else {
+                if *if_exists {
+                    return Ok((
+                        SequenceControlOutcome::Done {
+                            value: None,
+                            epoch: 0,
+                            invalidate_seq: None,
+                            notice: Some(format!("sequence \"{name}\" does not exist, skipping")),
+                            tag: "DROP SEQUENCE".to_owned(),
+                        },
+                        false,
+                    ));
+                }
+                return Err(PgError::error(
+                    SqlState::new("42P01"),
+                    format!("sequence \"{name}\" does not exist"),
+                ));
+            };
+            let prev_epoch = match row.first() {
+                Some(Value::Numeric(amphora_engine::Numeric::Integer(v))) => *v,
+                _ => 0,
+            };
+            let cur_epoch = u64::try_from(next_sequence_epoch(prev_epoch).max(1)).unwrap_or(1);
+            let mut del = conn
+                .prepare("DELETE FROM \"__amphora_pg_sequences\" WHERE seq_name = ?1")
+                .map_err(engine)?;
+            del.bind_at(NonZero::<usize>::MIN, Value::build_text(name.clone()))
+                .map_err(engine)?;
+            let _ = del.run_collect_rows().map_err(engine)?;
+            Ok((
+                SequenceControlOutcome::Done {
+                    value: None,
+                    epoch: cur_epoch,
+                    invalidate_seq: Some(name.clone()),
+                    notice: None,
+                    tag: "DROP SEQUENCE".to_owned(),
+                },
+                false,
+            ))
+        }
+        SequenceControlOp::SetVal {
+            name,
+            value,
+            is_called,
+        } => {
+            if !internal_table_exists_on_conn(conn, "__amphora_pg_sequences")? {
+                return Err(PgError::error(
+                    SqlState::new("42P01"),
+                    format!("relation \"{name}\" does not exist"),
+                ));
+            }
+            let mut sel = conn
+                .prepare(
+                    "SELECT min_value, max_value, epoch FROM \"__amphora_pg_sequences\" \
+                     WHERE seq_name = ?1 LIMIT 1",
+                )
+                .map_err(engine)?;
+            sel.bind_at(NonZero::<usize>::MIN, Value::build_text(name.clone()))
+                .map_err(engine)?;
+            let rows = sel.run_collect_rows().map_err(engine)?;
+            let Some(row) = rows.first() else {
+                return Err(PgError::error(
+                    SqlState::new("42P01"),
+                    format!("relation \"{name}\" does not exist"),
+                ));
+            };
+            let int_col = |idx: usize| -> Result<i64, PgError> {
+                match row.get(idx) {
+                    Some(Value::Numeric(amphora_engine::Numeric::Integer(v))) => Ok(*v),
+                    _ => Err(internal("corrupt __amphora_pg_sequences integer column")),
+                }
+            };
+            let min_v = int_col(0)?;
+            let max_v = int_col(1)?;
+            let new_epoch_i64 = next_sequence_epoch(int_col(2)?);
+            if *value < min_v || *value > max_v {
+                return Err(PgError::error(
+                    SqlState::new("22003"),
+                    format!(
+                        "setval: value {value} is out of bounds for sequence \"{name}\" ({min_v}..{max_v})"
+                    ),
+                ));
+            }
+            let mut upd = conn
+                .prepare(
+                    "UPDATE \"__amphora_pg_sequences\" \
+                     SET last_value = ?1, is_called = ?2, epoch = ?3 WHERE seq_name = ?4",
+                )
+                .map_err(engine)?;
+            upd.bind_at(
+                NonZero::<usize>::MIN,
+                Value::Numeric(amphora_engine::Numeric::Integer(*value)),
+            )
+            .map_err(engine)?;
+            upd.bind_at(
+                NonZero::new(2).unwrap_or(NonZero::<usize>::MIN),
+                Value::Numeric(amphora_engine::Numeric::Integer(i64::from(*is_called))),
+            )
+            .map_err(engine)?;
+            upd.bind_at(
+                NonZero::new(3).unwrap_or(NonZero::<usize>::MIN),
+                Value::Numeric(amphora_engine::Numeric::Integer(new_epoch_i64)),
+            )
+            .map_err(engine)?;
+            upd.bind_at(
+                NonZero::new(4).unwrap_or(NonZero::<usize>::MIN),
+                Value::build_text(name.clone()),
+            )
+            .map_err(engine)?;
+            let _ = upd.run_collect_rows().map_err(engine)?;
+            Ok((
+                SequenceControlOutcome::Done {
+                    value: Some(*value),
+                    epoch: u64::try_from(new_epoch_i64.max(1)).unwrap_or(1),
+                    invalidate_seq: Some(name.clone()),
+                    notice: None,
+                    tag: "SELECT 1".to_owned(),
+                },
+                false,
+            ))
+        }
+        SequenceControlOp::RegisterTableDefaults {
+            table_name,
+            defaults,
+        } => {
+            if defaults.is_empty() {
+                return Ok((
+                    SequenceControlOutcome::Done {
+                        value: None,
+                        epoch: 0,
+                        invalidate_seq: None,
+                        notice: None,
+                        tag: "CREATE TABLE".to_owned(),
+                    },
+                    false,
+                ));
+            }
+            let created = ensure_internal_col_defaults_table(conn)?;
+            for def in defaults {
+                let mut ins = conn
+                    .prepare(
+                        "INSERT OR REPLACE INTO \"__amphora_pg_column_defaults\" \
+                         (table_name, column_name, seq_name, always_identity) \
+                         VALUES (?1, ?2, ?3, ?4)",
+                    )
+                    .map_err(engine)?;
+                ins.bind_at(NonZero::<usize>::MIN, Value::build_text(table_name.clone()))
+                    .map_err(engine)?;
+                ins.bind_at(
+                    NonZero::new(2).unwrap_or(NonZero::<usize>::MIN),
+                    Value::build_text(def.column_name.clone()),
+                )
+                .map_err(engine)?;
+                ins.bind_at(
+                    NonZero::new(3).unwrap_or(NonZero::<usize>::MIN),
+                    Value::build_text(def.seq_name.clone()),
+                )
+                .map_err(engine)?;
+                ins.bind_at(
+                    NonZero::new(4).unwrap_or(NonZero::<usize>::MIN),
+                    Value::Numeric(amphora_engine::Numeric::Integer(i64::from(
+                        def.always_identity,
+                    ))),
+                )
+                .map_err(engine)?;
+                let _ = ins.run_collect_rows().map_err(engine)?;
+            }
+            Ok((
+                SequenceControlOutcome::Done {
+                    value: None,
+                    epoch: 0,
+                    invalidate_seq: None,
+                    notice: None,
+                    tag: "CREATE TABLE".to_owned(),
+                },
+                created,
+            ))
+        }
+        SequenceControlOp::FetchTableDefaults { table_name } => {
+            if !internal_table_exists_on_conn(conn, "__amphora_pg_column_defaults")? {
+                return Ok((SequenceControlOutcome::TableDefaults(Vec::new()), false));
+            }
+            let mut sel = conn
+                .prepare(
+                    "SELECT column_name, seq_name, always_identity \
+                     FROM \"__amphora_pg_column_defaults\" WHERE table_name = ?1",
+                )
+                .map_err(engine)?;
+            sel.bind_at(NonZero::<usize>::MIN, Value::build_text(table_name.clone()))
+                .map_err(engine)?;
+            let rows = sel.run_collect_rows().map_err(engine)?;
+            let mut defs = Vec::with_capacity(rows.len());
+            for row in rows {
+                if let (Some(col), Some(seq)) = (text_of(row.first()), text_of(row.get(1))) {
+                    let always = matches!(
+                        row.get(2),
+                        Some(Value::Numeric(amphora_engine::Numeric::Integer(v))) if *v != 0
+                    );
+                    defs.push(TableSeqDefault {
+                        column_name: col,
+                        seq_name: seq,
+                        always_identity: always,
+                    });
+                }
+            }
+            Ok((SequenceControlOutcome::TableDefaults(defs), false))
+        }
+        SequenceControlOp::DropTableDefaults { table_name } => {
+            if internal_table_exists_on_conn(conn, "__amphora_pg_column_defaults")? {
+                let mut del = conn
+                    .prepare("DELETE FROM \"__amphora_pg_column_defaults\" WHERE table_name = ?1")
+                    .map_err(engine)?;
+                del.bind_at(NonZero::<usize>::MIN, Value::build_text(table_name.clone()))
+                    .map_err(engine)?;
+                let _ = del.run_collect_rows().map_err(engine)?;
+            }
+            Ok((
+                SequenceControlOutcome::Done {
+                    value: None,
+                    epoch: 0,
+                    invalidate_seq: None,
+                    notice: None,
+                    tag: "DROP TABLE".to_owned(),
+                },
+                false,
+            ))
+        }
+    }
+}
+
+/// Standalone per-[`Database`] serialized autocommit sequence allocator & fallback cache
+/// (`W49-5c`, `fail-safely`, `no-shared-writes`).
+///
+/// Allocates sequence blocks and runs non-transactional `setval` on a lazily opened dedicated
+/// autocommit connection behind a `Mutex` so:
+/// 1. Open caller `BEGIN` transactions NEVER hold row locks on `__amphora_pg_sequences`.
+/// 2. Concurrent autocommit sessions NEVER spin on row locks or issue duplicate IDs.
+/// 3. `ROLLBACK` NEVER undoes `nextval`/`setval` progression.
+/// 4. Databases with no sequences pay `0` connections and `0` cache heap bytes.
+struct StandaloneSequenceStore {
+    opener: DbOpener,
+    conn: Mutex<Option<Arc<Connection>>>,
+    cache: OnceLock<SequenceBlockCache>,
+}
+
+impl StandaloneSequenceStore {
+    fn new(opener: DbOpener) -> Self {
+        Self {
+            opener,
+            conn: Mutex::new(None),
+            cache: OnceLock::new(),
+        }
+    }
+
+    fn with_autocommit_conn<R>(
+        &self,
+        f: impl FnOnce(&Arc<Connection>) -> Result<R, PgError>,
+    ) -> Result<R, PgError> {
+        let mut guard = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        let conn = match guard.as_ref() {
+            Some(existing) if existing.get_auto_commit() => Arc::clone(existing),
+            _ => {
+                let opened = self.opener.connect().map_err(engine)?;
+                *guard = Some(Arc::clone(&opened));
+                opened
+            }
+        };
+        let res = f(&conn);
+        if !conn.get_auto_commit() {
+            *guard = None;
+        }
+        res
+    }
+
+    fn allocate_block(
+        &self,
+        seq_name: &str,
+        requested_count: u64,
+    ) -> Result<(i64, i64, i64, u64), PgError> {
+        self.with_autocommit_conn(|conn| {
+            allocate_sequence_block_on_conn(conn, seq_name, requested_count)
+        })
+    }
+
+    fn run_control(&self, op: &SequenceControlOp) -> Result<SequenceControlOutcome, PgError> {
+        self.with_autocommit_conn(|conn| sequence_control_on_conn(conn, op).map(|(out, _)| out))
+    }
+
+    fn take_cached(&self, seq_name: &str) -> Option<i64> {
+        self.cache.get().and_then(|c| c.take_cached(seq_name))
+    }
+
+    fn install_block(
+        &self,
+        seq_name: &str,
+        first: i64,
+        end: i64,
+        increment: i64,
+        epoch: u64,
+    ) -> i64 {
+        self.cache
+            .get_or_init(SequenceBlockCache::default)
+            .install_and_take_first(seq_name, first, end, increment, epoch)
+    }
+
+    fn invalidate(&self, seq_name: Option<&str>, new_epoch: u64) {
+        self.cache
+            .get_or_init(SequenceBlockCache::default)
+            .invalidate(seq_name, new_epoch);
+    }
+
+    fn drop_cached_block(&self, seq_name: &str) {
+        if let Some(cache) = self.cache.get() {
+            cache.drop_block(seq_name);
+        }
+    }
+}
+
 /// A database of the PostgreSQL dialect on the engine's versioned storage, where a transaction's writes
 /// are row versions of its own: one open across its client's round trips holds no writer (section 2).
 pub struct Database {
@@ -1490,6 +2261,7 @@ pub struct Database {
     waiting: Arc<Waiting>,
     replica: Option<PgReplica>,
     table_probe: Mutex<Option<TablePresenceCache>>,
+    standalone_seq: Arc<StandaloneSequenceStore>,
 }
 
 /// The sessions that wait for a row, each by the transaction that waits: what a deadlock's report names
@@ -1538,12 +2310,17 @@ impl Database {
                 .with_versioned_storage()
                 .with_memory(Arc::clone(&memory)),
         )?;
+        let opener = DbOpener {
+            engine: Arc::clone(&engine),
+            memory: Arc::clone(&memory),
+        };
         let database = Self {
             engine,
             memory,
             waiting: Arc::default(),
             replica: None,
             table_probe: Mutex::new(None),
+            standalone_seq: Arc::new(StandaloneSequenceStore::new(opener)),
         };
         // The connection that makes the storage: one it refuses is refused here, not at a login.
         let conn = database.connect()?;
@@ -1568,12 +2345,17 @@ impl Database {
             handle,
             deadline,
         };
+        let opener = DbOpener {
+            engine: Arc::clone(&engine),
+            memory: Arc::clone(&memory),
+        };
         let database = Self {
             engine,
             memory,
             waiting: Arc::default(),
             replica: Some(replica),
             table_probe: Mutex::new(None),
+            standalone_seq: Arc::new(StandaloneSequenceStore::new(opener)),
         };
         let conn = database.connect()?;
         database.seed_table_probe(&conn, before, CATALOG_TABLE_NAME);
@@ -1700,6 +2482,7 @@ impl Database {
         executor.process_id = process_id;
         executor.waiting = Arc::clone(&self.waiting);
         executor.superuser = role.superuser;
+        executor.standalone_seq = Some(Arc::clone(&self.standalone_seq));
         if let Some(replica) = &self.replica {
             executor.replicated_catalog_epoch = replica.catalog_epoch.load(AtomicOrdering::Acquire);
             executor.catalog.in_recovery = replica.handle.in_recovery();
@@ -3643,6 +4426,8 @@ pub struct Executor {
     remote_portals: BTreeMap<String, RemoteBoundPortal>,
     /// Lazy per-session `currval`/`lastval` state (`None` -> `0` heap allocs when unused, `W49-5b`).
     seq_state: Option<Box<SessionSequenceState>>,
+    /// Per-[`Database`] standalone sequence allocator/cache (`None` only in bare unit tests).
+    standalone_seq: Option<Arc<StandaloneSequenceStore>>,
     /// Global `UNIQUE` claims staged in the active multi-group txn (used to resolve concurrent
     /// `40001` races into exact PostgreSQL `23505`, empty `Vec` -> `0` heap allocs, `W49-5b`).
     pending_unique_claims: Vec<(GroupId, UniqueKeyOp)>,
@@ -3652,6 +4437,10 @@ pub struct Executor {
 struct SessionSequenceState {
     currval: BTreeMap<String, i64>,
     lastval: Option<i64>,
+    /// Sequences created/altered/dropped inside this session's uncommitted explicit transaction.
+    uncommitted_ddl_seqs: BTreeSet<String>,
+    /// Tables whose sequence defaults were modified inside this session's uncommitted explicit txn.
+    uncommitted_default_tables: BTreeSet<String>,
 }
 
 /// A Query's statements, the next one to run at `at`.
@@ -3871,6 +4660,7 @@ impl Executor {
             remote_prepared: BTreeMap::new(),
             remote_portals: BTreeMap::new(),
             seq_state: None,
+            standalone_seq: None,
             pending_unique_claims: Vec::new(),
         }
         .at_level(Level::ReadCommitted)
@@ -4287,6 +5077,7 @@ impl Executor {
         self.route_fences.clear();
         self.pending_intent_prepared = None;
         self.pending_unique_claims.clear();
+        self.clear_uncommitted_seq_txn_state();
         self.fresh.clear();
         self.change_settings(Transactional::rollback);
         if let Some(stopped) = self.stopped.take() {
@@ -5679,15 +6470,7 @@ impl Executor {
     }
 
     fn internal_table_exists(&self, table_name: &str) -> Result<bool, PgError> {
-        let conn = self.conn()?;
-        if let Some(storage) = conn.versioned_storage() {
-            if conn.schema_version() != storage.schema_cookie() {
-                conn.maybe_reparse_schema().map_err(engine)?;
-            }
-        } else {
-            conn.maybe_reparse_schema().map_err(engine)?;
-        }
-        Ok(conn.current_schema().get_table(table_name).is_some())
+        internal_table_exists_on_conn(self.conn()?, table_name)
     }
 
     fn ensure_internal_unique_keys_table_on_conn(&mut self) -> Result<bool, PgError> {
@@ -5705,39 +6488,31 @@ impl Executor {
         Ok(true)
     }
 
-    fn ensure_internal_sequences_table_on_conn(&mut self) -> Result<bool, PgError> {
-        if self.internal_table_exists("__amphora_pg_sequences")? {
-            return Ok(false);
+    fn clear_uncommitted_seq_txn_state(&mut self) {
+        let Some(st) = self.seq_state.as_mut() else {
+            return;
+        };
+        if !st.uncommitted_ddl_seqs.is_empty() {
+            let seqs = std::mem::take(&mut st.uncommitted_ddl_seqs);
+            for seq in seqs {
+                if let Some(target) = self.database_target.as_ref() {
+                    target.database().drop_cached_sequence_block(&seq);
+                }
+                if let Some(store) = self.standalone_seq.as_ref() {
+                    store.drop_cached_block(&seq);
+                }
+            }
         }
-        self.change_schema(
-            "CREATE TABLE IF NOT EXISTS \"__amphora_pg_sequences\" (\
-             seq_name TEXT PRIMARY KEY, \
-             last_value INTEGER NOT NULL, \
-             is_called INTEGER NOT NULL, \
-             increment_by INTEGER NOT NULL, \
-             min_value INTEGER NOT NULL, \
-             max_value INTEGER NOT NULL, \
-             start_value INTEGER NOT NULL, \
-             cache_size INTEGER NOT NULL, \
-             cycle INTEGER NOT NULL, \
-             epoch INTEGER NOT NULL)",
-        )?;
-        Ok(true)
-    }
-
-    fn ensure_internal_col_defaults_table_on_conn(&mut self) -> Result<bool, PgError> {
-        if self.internal_table_exists("__amphora_pg_column_defaults")? {
-            return Ok(false);
+        if !st.uncommitted_default_tables.is_empty() {
+            let tbls = std::mem::take(&mut st.uncommitted_default_tables);
+            if let Some(target) = self.database_target.as_ref() {
+                for tbl in tbls {
+                    target
+                        .database()
+                        .invalidate_table_seq_defaults(Some(tbl.as_str()));
+                }
+            }
         }
-        self.change_schema(
-            "CREATE TABLE IF NOT EXISTS \"__amphora_pg_column_defaults\" (\
-             table_name TEXT NOT NULL, \
-             column_name TEXT NOT NULL, \
-             seq_name TEXT NOT NULL, \
-             always_identity INTEGER NOT NULL, \
-             PRIMARY KEY (table_name, column_name))",
-        )?;
-        Ok(true)
     }
 
     /// Executes one or more typed [`UniqueKeyOp`]s inside the caller's already-open transaction
@@ -7295,114 +8070,7 @@ impl Executor {
         seq_name: &str,
         requested_count: u64,
     ) -> Result<(i64, i64, i64, u64), PgError> {
-        if !self.internal_table_exists("__amphora_pg_sequences")? {
-            return Err(PgError::error(
-                SqlState::new("42P01"),
-                format!("relation \"{seq_name}\" does not exist"),
-            ));
-        }
-        let mut sel = self.prepare(
-            "SELECT last_value, is_called, increment_by, min_value, max_value, cache_size, cycle, epoch \
-             FROM \"__amphora_pg_sequences\" WHERE seq_name = ?1 LIMIT 1",
-        )?;
-        sel.bind_at(
-            NonZero::<usize>::MIN,
-            Value::build_text(seq_name.to_owned()),
-        )
-        .map_err(engine)?;
-        let rows = sel.run_collect_rows().map_err(engine)?;
-        let Some(row) = rows.first() else {
-            return Err(PgError::error(
-                SqlState::new("42P01"),
-                format!("relation \"{seq_name}\" does not exist"),
-            ));
-        };
-        let int_col = |idx: usize| -> Result<i64, PgError> {
-            match row.get(idx) {
-                Some(Value::Numeric(amphora_engine::Numeric::Integer(v))) => Ok(*v),
-                _ => Err(internal("corrupt __amphora_pg_sequences integer column")),
-            }
-        };
-        let last_value = int_col(0)?;
-        let is_called = int_col(1)? != 0;
-        let inc = int_col(2)?;
-        let min_v = int_col(3)?;
-        let max_v = int_col(4)?;
-        let cache_size = int_col(5)?;
-        let cycle = int_col(6)? != 0;
-        let epoch_i64 = int_col(7)?;
-        let epoch = u64::try_from(epoch_i64.max(0)).unwrap_or(0);
-        if inc == 0 {
-            return Err(internal("sequence increment_by cannot be zero"));
-        }
-        let cache_u64 = u64::try_from(cache_size.max(1)).unwrap_or(1);
-        let count = requested_count.max(cache_u64).max(1);
-
-        let first = if !is_called {
-            last_value
-        } else {
-            let cand = i128::from(last_value).checked_add(i128::from(inc));
-            match cand {
-                Some(c) if c >= i128::from(min_v) && c <= i128::from(max_v) => {
-                    i64::try_from(c).map_err(|_| internal("sequence value out of i64 range"))?
-                }
-                _ => {
-                    if cycle {
-                        if inc > 0 { min_v } else { max_v }
-                    } else if inc > 0 {
-                        return Err(PgError::error(
-                            SqlState::new("55000"),
-                            format!(
-                                "nextval: reached maximum value of sequence \"{seq_name}\" ({max_v})"
-                            ),
-                        ));
-                    } else {
-                        return Err(PgError::error(
-                            SqlState::new("55000"),
-                            format!(
-                                "nextval: reached minimum value of sequence \"{seq_name}\" ({min_v})"
-                            ),
-                        ));
-                    }
-                }
-            }
-        };
-
-        // Clamp block end to `[min_v, max_v]` without crossing a wrap boundary inside one block.
-        let steps_wanted = i128::from(count.saturating_sub(1));
-        let end = if steps_wanted == 0 {
-            first
-        } else if inc > 0 {
-            let room = i128::from(max_v).saturating_sub(i128::from(first));
-            let max_steps = room.checked_div(i128::from(inc)).unwrap_or(0).max(0);
-            let actual_steps = steps_wanted.min(max_steps);
-            let end_i128 =
-                i128::from(first).saturating_add(actual_steps.saturating_mul(i128::from(inc)));
-            i64::try_from(end_i128).unwrap_or(max_v)
-        } else {
-            let step_abs = i128::from(inc).saturating_neg();
-            let room = i128::from(first).saturating_sub(i128::from(min_v));
-            let max_steps = room.checked_div(step_abs).unwrap_or(0).max(0);
-            let actual_steps = steps_wanted.min(max_steps);
-            let end_i128 = i128::from(first).saturating_sub(actual_steps.saturating_mul(step_abs));
-            i64::try_from(end_i128).unwrap_or(min_v)
-        };
-
-        let mut upd = self.prepare(
-            "UPDATE \"__amphora_pg_sequences\" SET last_value = ?1, is_called = 1 WHERE seq_name = ?2",
-        )?;
-        upd.bind_at(
-            NonZero::<usize>::MIN,
-            Value::Numeric(amphora_engine::Numeric::Integer(end)),
-        )
-        .map_err(engine)?;
-        upd.bind_at(
-            NonZero::new(2).unwrap_or(NonZero::<usize>::MIN),
-            Value::build_text(seq_name.to_owned()),
-        )
-        .map_err(engine)?;
-        let _ = upd.run_collect_rows().map_err(engine)?;
-        Ok((first, end, inc, epoch))
+        allocate_sequence_block_on_conn(self.conn()?, seq_name, requested_count)
     }
 
     /// Durably reserves a monotonic sequence block `[first..=end]` on the home group's Raft log
@@ -7483,469 +8151,11 @@ impl Executor {
         &mut self,
         op: &SequenceControlOp,
     ) -> Result<SequenceControlOutcome, PgError> {
-        match op {
-            SequenceControlOp::Create {
-                name,
-                if_not_exists,
-                start,
-                increment,
-                min_value,
-                max_value,
-                cache_size,
-                cycle,
-            } => {
-                if *increment == 0 {
-                    return Err(PgError::error(
-                        SqlState::new("22023"),
-                        "INCREMENT must not be zero",
-                    ));
-                }
-                if *min_value >= *max_value {
-                    return Err(PgError::error(
-                        SqlState::new("22023"),
-                        format!("MINVALUE ({min_value}) must be less than MAXVALUE ({max_value})"),
-                    ));
-                }
-                if *start < *min_value || *start > *max_value {
-                    return Err(PgError::error(
-                        SqlState::new("22023"),
-                        format!(
-                            "START value ({start}) cannot be outside [{min_value}, {max_value}]"
-                        ),
-                    ));
-                }
-                if *cache_size < 1 {
-                    return Err(PgError::error(
-                        SqlState::new("22023"),
-                        format!("CACHE ({cache_size}) must be greater than zero"),
-                    ));
-                }
-                let created = self.ensure_internal_sequences_table_on_conn()?;
-                if created && let Some(spec) = self.replicated_spec.as_mut() {
-                    spec.changed_catalog = true;
-                }
-                let mut check = self.prepare(
-                    "SELECT 1 FROM \"__amphora_pg_sequences\" WHERE seq_name = ?1 LIMIT 1",
-                )?;
-                check
-                    .bind_at(NonZero::<usize>::MIN, Value::build_text(name.clone()))
-                    .map_err(engine)?;
-                if !check.run_collect_rows().map_err(engine)?.is_empty() {
-                    if *if_not_exists {
-                        return Ok(SequenceControlOutcome::Done {
-                            value: None,
-                            epoch: 0,
-                            invalidate_seq: None,
-                            notice: Some(format!("relation \"{name}\" already exists, skipping")),
-                            tag: "CREATE SEQUENCE".to_owned(),
-                        });
-                    }
-                    return Err(PgError::error(
-                        SqlState::new("42P07"),
-                        format!("relation \"{name}\" already exists"),
-                    ));
-                }
-                let mut ins = self.prepare(
-                    "INSERT INTO \"__amphora_pg_sequences\" \
-                     (seq_name, last_value, is_called, increment_by, min_value, max_value, \
-                      start_value, cache_size, cycle, epoch) \
-                     VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6, ?7, ?8, 1)",
-                )?;
-                ins.bind_at(NonZero::<usize>::MIN, Value::build_text(name.clone()))
-                    .map_err(engine)?;
-                ins.bind_at(
-                    NonZero::new(2).unwrap_or(NonZero::<usize>::MIN),
-                    Value::Numeric(amphora_engine::Numeric::Integer(*start)),
-                )
-                .map_err(engine)?;
-                ins.bind_at(
-                    NonZero::new(3).unwrap_or(NonZero::<usize>::MIN),
-                    Value::Numeric(amphora_engine::Numeric::Integer(*increment)),
-                )
-                .map_err(engine)?;
-                ins.bind_at(
-                    NonZero::new(4).unwrap_or(NonZero::<usize>::MIN),
-                    Value::Numeric(amphora_engine::Numeric::Integer(*min_value)),
-                )
-                .map_err(engine)?;
-                ins.bind_at(
-                    NonZero::new(5).unwrap_or(NonZero::<usize>::MIN),
-                    Value::Numeric(amphora_engine::Numeric::Integer(*max_value)),
-                )
-                .map_err(engine)?;
-                ins.bind_at(
-                    NonZero::new(6).unwrap_or(NonZero::<usize>::MIN),
-                    Value::Numeric(amphora_engine::Numeric::Integer(*start)),
-                )
-                .map_err(engine)?;
-                ins.bind_at(
-                    NonZero::new(7).unwrap_or(NonZero::<usize>::MIN),
-                    Value::Numeric(amphora_engine::Numeric::Integer(*cache_size)),
-                )
-                .map_err(engine)?;
-                ins.bind_at(
-                    NonZero::new(8).unwrap_or(NonZero::<usize>::MIN),
-                    Value::Numeric(amphora_engine::Numeric::Integer(i64::from(*cycle))),
-                )
-                .map_err(engine)?;
-                let _ = ins.run_collect_rows().map_err(engine)?;
-                Ok(SequenceControlOutcome::Done {
-                    value: None,
-                    epoch: 1,
-                    invalidate_seq: Some(name.clone()),
-                    notice: None,
-                    tag: "CREATE SEQUENCE".to_owned(),
-                })
-            }
-            SequenceControlOp::Alter {
-                name,
-                if_exists,
-                increment,
-                min_value,
-                max_value,
-                start,
-                restart,
-                cache_size,
-                cycle,
-            } => {
-                if !self.internal_table_exists("__amphora_pg_sequences")? {
-                    if *if_exists {
-                        return Ok(SequenceControlOutcome::Done {
-                            value: None,
-                            epoch: 0,
-                            invalidate_seq: None,
-                            notice: Some(format!("sequence \"{name}\" does not exist, skipping")),
-                            tag: "ALTER SEQUENCE".to_owned(),
-                        });
-                    }
-                    return Err(PgError::error(
-                        SqlState::new("42P01"),
-                        format!("relation \"{name}\" does not exist"),
-                    ));
-                }
-                let mut sel = self.prepare(
-                    "SELECT last_value, is_called, increment_by, min_value, max_value, \
-                            start_value, cache_size, cycle, epoch \
-                     FROM \"__amphora_pg_sequences\" WHERE seq_name = ?1 LIMIT 1",
-                )?;
-                sel.bind_at(NonZero::<usize>::MIN, Value::build_text(name.clone()))
-                    .map_err(engine)?;
-                let rows = sel.run_collect_rows().map_err(engine)?;
-                let Some(row) = rows.first() else {
-                    if *if_exists {
-                        return Ok(SequenceControlOutcome::Done {
-                            value: None,
-                            epoch: 0,
-                            invalidate_seq: None,
-                            notice: Some(format!("sequence \"{name}\" does not exist, skipping")),
-                            tag: "ALTER SEQUENCE".to_owned(),
-                        });
-                    }
-                    return Err(PgError::error(
-                        SqlState::new("42P01"),
-                        format!("relation \"{name}\" does not exist"),
-                    ));
-                };
-                let int_col = |idx: usize| -> Result<i64, PgError> {
-                    match row.get(idx) {
-                        Some(Value::Numeric(amphora_engine::Numeric::Integer(v))) => Ok(*v),
-                        _ => Err(internal("corrupt __amphora_pg_sequences integer column")),
-                    }
-                };
-                let mut last_val = int_col(0)?;
-                let mut is_called = int_col(1)?;
-                let new_inc = increment.unwrap_or(int_col(2)?);
-                let new_min = min_value.unwrap_or(int_col(3)?);
-                let new_max = max_value.unwrap_or(int_col(4)?);
-                let new_start = start.unwrap_or(int_col(5)?);
-                let new_cache = cache_size.unwrap_or(int_col(6)?);
-                let new_cycle = cycle.map_or(int_col(7)?, i64::from);
-                let new_epoch_i64 = int_col(8)?.saturating_add(1);
-                if new_inc == 0 || new_min >= new_max || new_cache < 1 {
-                    return Err(PgError::error(
-                        SqlState::new("22023"),
-                        "invalid ALTER SEQUENCE parameter",
-                    ));
-                }
-                if let Some(restart_opt) = restart {
-                    let target = restart_opt.unwrap_or(new_start);
-                    if target < new_min || target > new_max {
-                        return Err(PgError::error(
-                            SqlState::new("22023"),
-                            format!(
-                                "RESTART value ({target}) cannot be outside [{new_min}, {new_max}]"
-                            ),
-                        ));
-                    }
-                    last_val = target;
-                    is_called = 0;
-                }
-                let mut upd = self.prepare(
-                    "UPDATE \"__amphora_pg_sequences\" \
-                     SET last_value = ?1, is_called = ?2, increment_by = ?3, min_value = ?4, \
-                         max_value = ?5, start_value = ?6, cache_size = ?7, cycle = ?8, epoch = ?9 \
-                     WHERE seq_name = ?10",
-                )?;
-                let vals = [
-                    last_val,
-                    is_called,
-                    new_inc,
-                    new_min,
-                    new_max,
-                    new_start,
-                    new_cache,
-                    new_cycle,
-                    new_epoch_i64,
-                ];
-                for (i, v) in vals.iter().enumerate() {
-                    let pos = i.saturating_add(1);
-                    upd.bind_at(
-                        NonZero::new(pos).unwrap_or(NonZero::<usize>::MIN),
-                        Value::Numeric(amphora_engine::Numeric::Integer(*v)),
-                    )
-                    .map_err(engine)?;
-                }
-                upd.bind_at(
-                    NonZero::new(10).unwrap_or(NonZero::<usize>::MIN),
-                    Value::build_text(name.clone()),
-                )
-                .map_err(engine)?;
-                let _ = upd.run_collect_rows().map_err(engine)?;
-                Ok(SequenceControlOutcome::Done {
-                    value: None,
-                    epoch: u64::try_from(new_epoch_i64.max(1)).unwrap_or(1),
-                    invalidate_seq: Some(name.clone()),
-                    notice: None,
-                    tag: "ALTER SEQUENCE".to_owned(),
-                })
-            }
-            SequenceControlOp::Drop { name, if_exists } => {
-                if !self.internal_table_exists("__amphora_pg_sequences")? {
-                    if *if_exists {
-                        return Ok(SequenceControlOutcome::Done {
-                            value: None,
-                            epoch: 0,
-                            invalidate_seq: None,
-                            notice: Some(format!("sequence \"{name}\" does not exist, skipping")),
-                            tag: "DROP SEQUENCE".to_owned(),
-                        });
-                    }
-                    return Err(PgError::error(
-                        SqlState::new("42P01"),
-                        format!("sequence \"{name}\" does not exist"),
-                    ));
-                }
-                let mut sel = self.prepare(
-                    "SELECT epoch FROM \"__amphora_pg_sequences\" WHERE seq_name = ?1 LIMIT 1",
-                )?;
-                sel.bind_at(NonZero::<usize>::MIN, Value::build_text(name.clone()))
-                    .map_err(engine)?;
-                let rows = sel.run_collect_rows().map_err(engine)?;
-                let Some(row) = rows.first() else {
-                    if *if_exists {
-                        return Ok(SequenceControlOutcome::Done {
-                            value: None,
-                            epoch: 0,
-                            invalidate_seq: None,
-                            notice: Some(format!("sequence \"{name}\" does not exist, skipping")),
-                            tag: "DROP SEQUENCE".to_owned(),
-                        });
-                    }
-                    return Err(PgError::error(
-                        SqlState::new("42P01"),
-                        format!("sequence \"{name}\" does not exist"),
-                    ));
-                };
-                let cur_epoch = match row.first() {
-                    Some(Value::Numeric(amphora_engine::Numeric::Integer(v))) => {
-                        u64::try_from(v.max(&0).saturating_add(1)).unwrap_or(1)
-                    }
-                    _ => 1,
-                };
-                let mut del =
-                    self.prepare("DELETE FROM \"__amphora_pg_sequences\" WHERE seq_name = ?1")?;
-                del.bind_at(NonZero::<usize>::MIN, Value::build_text(name.clone()))
-                    .map_err(engine)?;
-                let _ = del.run_collect_rows().map_err(engine)?;
-                Ok(SequenceControlOutcome::Done {
-                    value: None,
-                    epoch: cur_epoch,
-                    invalidate_seq: Some(name.clone()),
-                    notice: None,
-                    tag: "DROP SEQUENCE".to_owned(),
-                })
-            }
-            SequenceControlOp::SetVal {
-                name,
-                value,
-                is_called,
-            } => {
-                if !self.internal_table_exists("__amphora_pg_sequences")? {
-                    return Err(PgError::error(
-                        SqlState::new("42P01"),
-                        format!("relation \"{name}\" does not exist"),
-                    ));
-                }
-                let mut sel = self.prepare(
-                    "SELECT min_value, max_value, epoch FROM \"__amphora_pg_sequences\" \
-                     WHERE seq_name = ?1 LIMIT 1",
-                )?;
-                sel.bind_at(NonZero::<usize>::MIN, Value::build_text(name.clone()))
-                    .map_err(engine)?;
-                let rows = sel.run_collect_rows().map_err(engine)?;
-                let Some(row) = rows.first() else {
-                    return Err(PgError::error(
-                        SqlState::new("42P01"),
-                        format!("relation \"{name}\" does not exist"),
-                    ));
-                };
-                let int_col = |idx: usize| -> Result<i64, PgError> {
-                    match row.get(idx) {
-                        Some(Value::Numeric(amphora_engine::Numeric::Integer(v))) => Ok(*v),
-                        _ => Err(internal("corrupt __amphora_pg_sequences integer column")),
-                    }
-                };
-                let min_v = int_col(0)?;
-                let max_v = int_col(1)?;
-                let new_epoch_i64 = int_col(2)?.saturating_add(1);
-                if *value < min_v || *value > max_v {
-                    return Err(PgError::error(
-                        SqlState::new("22003"),
-                        format!(
-                            "setval: value {value} is out of bounds for sequence \"{name}\" ({min_v}..{max_v})"
-                        ),
-                    ));
-                }
-                let mut upd = self.prepare(
-                    "UPDATE \"__amphora_pg_sequences\" \
-                     SET last_value = ?1, is_called = ?2, epoch = ?3 WHERE seq_name = ?4",
-                )?;
-                upd.bind_at(
-                    NonZero::<usize>::MIN,
-                    Value::Numeric(amphora_engine::Numeric::Integer(*value)),
-                )
-                .map_err(engine)?;
-                upd.bind_at(
-                    NonZero::new(2).unwrap_or(NonZero::<usize>::MIN),
-                    Value::Numeric(amphora_engine::Numeric::Integer(i64::from(*is_called))),
-                )
-                .map_err(engine)?;
-                upd.bind_at(
-                    NonZero::new(3).unwrap_or(NonZero::<usize>::MIN),
-                    Value::Numeric(amphora_engine::Numeric::Integer(new_epoch_i64)),
-                )
-                .map_err(engine)?;
-                upd.bind_at(
-                    NonZero::new(4).unwrap_or(NonZero::<usize>::MIN),
-                    Value::build_text(name.clone()),
-                )
-                .map_err(engine)?;
-                let _ = upd.run_collect_rows().map_err(engine)?;
-                Ok(SequenceControlOutcome::Done {
-                    value: Some(*value),
-                    epoch: u64::try_from(new_epoch_i64.max(1)).unwrap_or(1),
-                    invalidate_seq: Some(name.clone()),
-                    notice: None,
-                    tag: "SELECT 1".to_owned(),
-                })
-            }
-            SequenceControlOp::RegisterTableDefaults {
-                table_name,
-                defaults,
-            } => {
-                if defaults.is_empty() {
-                    return Ok(SequenceControlOutcome::Done {
-                        value: None,
-                        epoch: 0,
-                        invalidate_seq: None,
-                        notice: None,
-                        tag: "CREATE TABLE".to_owned(),
-                    });
-                }
-                let created = self.ensure_internal_col_defaults_table_on_conn()?;
-                if created && let Some(spec) = self.replicated_spec.as_mut() {
-                    spec.changed_catalog = true;
-                }
-                for def in defaults {
-                    let mut ins = self.prepare(
-                        "INSERT OR REPLACE INTO \"__amphora_pg_column_defaults\" \
-                         (table_name, column_name, seq_name, always_identity) \
-                         VALUES (?1, ?2, ?3, ?4)",
-                    )?;
-                    ins.bind_at(NonZero::<usize>::MIN, Value::build_text(table_name.clone()))
-                        .map_err(engine)?;
-                    ins.bind_at(
-                        NonZero::new(2).unwrap_or(NonZero::<usize>::MIN),
-                        Value::build_text(def.column_name.clone()),
-                    )
-                    .map_err(engine)?;
-                    ins.bind_at(
-                        NonZero::new(3).unwrap_or(NonZero::<usize>::MIN),
-                        Value::build_text(def.seq_name.clone()),
-                    )
-                    .map_err(engine)?;
-                    ins.bind_at(
-                        NonZero::new(4).unwrap_or(NonZero::<usize>::MIN),
-                        Value::Numeric(amphora_engine::Numeric::Integer(i64::from(
-                            def.always_identity,
-                        ))),
-                    )
-                    .map_err(engine)?;
-                    let _ = ins.run_collect_rows().map_err(engine)?;
-                }
-                Ok(SequenceControlOutcome::Done {
-                    value: None,
-                    epoch: 0,
-                    invalidate_seq: None,
-                    notice: None,
-                    tag: "CREATE TABLE".to_owned(),
-                })
-            }
-            SequenceControlOp::FetchTableDefaults { table_name } => {
-                if !self.internal_table_exists("__amphora_pg_column_defaults")? {
-                    return Ok(SequenceControlOutcome::TableDefaults(Vec::new()));
-                }
-                let mut sel = self.prepare(
-                    "SELECT column_name, seq_name, always_identity \
-                     FROM \"__amphora_pg_column_defaults\" WHERE table_name = ?1",
-                )?;
-                sel.bind_at(NonZero::<usize>::MIN, Value::build_text(table_name.clone()))
-                    .map_err(engine)?;
-                let rows = sel.run_collect_rows().map_err(engine)?;
-                let mut defs = Vec::with_capacity(rows.len());
-                for row in rows {
-                    if let (Some(col), Some(seq)) = (text_of(row.first()), text_of(row.get(1))) {
-                        let always = matches!(
-                            row.get(2),
-                            Some(Value::Numeric(amphora_engine::Numeric::Integer(v))) if *v != 0
-                        );
-                        defs.push(TableSeqDefault {
-                            column_name: col,
-                            seq_name: seq,
-                            always_identity: always,
-                        });
-                    }
-                }
-                Ok(SequenceControlOutcome::TableDefaults(defs))
-            }
-            SequenceControlOp::DropTableDefaults { table_name } => {
-                if self.internal_table_exists("__amphora_pg_column_defaults")? {
-                    let mut del = self.prepare(
-                        "DELETE FROM \"__amphora_pg_column_defaults\" WHERE table_name = ?1",
-                    )?;
-                    del.bind_at(NonZero::<usize>::MIN, Value::build_text(table_name.clone()))
-                        .map_err(engine)?;
-                    let _ = del.run_collect_rows().map_err(engine)?;
-                }
-                Ok(SequenceControlOutcome::Done {
-                    value: None,
-                    epoch: 0,
-                    invalidate_seq: None,
-                    notice: None,
-                    tag: "DROP TABLE".to_owned(),
-                })
-            }
+        let (outcome, changed_catalog) = sequence_control_on_conn(self.conn()?, op)?;
+        if changed_catalog && let Some(spec) = self.replicated_spec.as_mut() {
+            spec.changed_catalog = true;
         }
+        Ok(outcome)
     }
 
     /// Executes an authoritative [`SequenceControlOp`] on the database's home group (`W49-5b`),
@@ -9978,6 +10188,7 @@ impl Executor {
         self.expected_schema_version = None;
         self.pending_intent_prepared = None;
         self.pending_unique_claims.clear();
+        self.clear_uncommitted_seq_txn_state();
         self.fresh.clear();
         self.replicated_rp = None;
         self.replicated_lone = None;
@@ -11361,31 +11572,58 @@ impl Executor {
             self.start_command()?;
         }
         if is_w49_5b_special_candidate(sql)
-            && let Some(flow) = self.try_handle_w49_5b_special_stmt(sql, out)?
+            && let Some(flow) = match self.try_handle_w49_5b_special_stmt(sql, out) {
+                Ok(flow) => flow,
+                Err(err) => {
+                    self.record_routed_error(&err, out)?;
+                    Some(Flow::Done)
+                }
+            }
         {
             return Ok(flow);
         }
-        let rewritten_owned = if leading_ascii_word(sql).eq_ignore_ascii_case("insert")
+        let rewritten_owned = if self.block != Block::Failed
+            && leading_ascii_word(sql).eq_ignore_ascii_case("insert")
             && (has_ascii_substr_ci(sql, "nextval") || self.may_have_seq_defaults())
         {
-            self.maybe_rewrite_insert_sequences(sql)?
+            match self.maybe_rewrite_insert_sequences(sql) {
+                Ok(rewritten) => rewritten,
+                Err(err) => {
+                    self.record_routed_error(&err, out)?;
+                    return Ok(Flow::Done);
+                }
+            }
         } else {
             None
         };
         let effective_sql = rewritten_owned.as_deref().unwrap_or(sql);
-        if has_ascii_substr_ci(effective_sql, "returning")
-            && let Some(flow) = self.try_exec_returning_dml(effective_sql, out)?
+        if self.block != Block::Failed
+            && has_ascii_substr_ci(effective_sql, "returning")
+            && let Some(flow) = match self.try_exec_returning_dml(effective_sql, out) {
+                Ok(flow) => flow,
+                Err(err) => {
+                    self.record_routed_error(&err, out)?;
+                    Some(Flow::Done)
+                }
+            }
         {
             return Ok(flow);
         }
-        if self.has_any_global_unique_indexes()
+        if self.block != Block::Failed
+            && self.has_any_global_unique_indexes()
             && is_dml_candidate(effective_sql)
             && let Some(target) = self.database_target.as_ref()
         {
             let live = target.live_ranges();
             let home = target.home_group();
             if let Some(flow) =
-                self.try_exec_unique_or_multirow_dml_raw(effective_sql, &live, home, out)?
+                match self.try_exec_unique_or_multirow_dml_raw(effective_sql, &live, home, out) {
+                    Ok(flow) => flow,
+                    Err(err) => {
+                        self.record_routed_error(&err, out)?;
+                        Some(Flow::Done)
+                    }
+                }
             {
                 return Ok(flow);
             }
@@ -11395,7 +11633,8 @@ impl Executor {
                 if statements.is_empty() {
                     wire::message(out, b'I', |_| {})?;
                 }
-                if statements.len() == 1
+                if self.block != Block::Failed
+                    && statements.len() == 1
                     && let Some(&raw_id) = statements.first()
                     && let Ok(Node::RawStmt {
                         stmt: Some(stmt_node),
@@ -11404,21 +11643,34 @@ impl Executor {
                     && let Ok(Node::CopyStmt { is_from, .. }) = tree.get(*stmt_node)
                 {
                     if !*is_from {
-                        return self.exec_copy_to_stdout(&tree, *stmt_node, effective_sql, out);
+                        return match self.exec_copy_to_stdout(&tree, *stmt_node, effective_sql, out)
+                        {
+                            Ok(flow) => Ok(flow),
+                            Err(err) => {
+                                self.record_routed_error(&err, out)?;
+                                Ok(Flow::Done)
+                            }
+                        };
                     }
                     if (self.may_have_seq_defaults() || self.has_any_global_unique_indexes())
                         && let Some(target) = self.database_target.as_ref()
                     {
                         let live = target.live_ranges();
                         let home = target.home_group();
-                        return self.split_copy_begin(
+                        return match self.split_copy_begin(
                             effective_sql,
                             &tree,
                             raw_id,
                             live,
                             home,
                             out,
-                        );
+                        ) {
+                            Ok(flow) => Ok(flow),
+                            Err(err) => {
+                                self.record_routed_error(&err, out)?;
+                                Ok(Flow::Done)
+                            }
+                        };
                     }
                 }
                 let query = Query {
@@ -11435,6 +11687,11 @@ impl Executor {
                 }
             }
             Ok(Parsed::Unported) => {
+                if self.block == Block::Failed {
+                    let err = aborted();
+                    wire::error_response(out, &err)?;
+                    return Ok(Flow::Done);
+                }
                 if let Some(flow) = self.try_dispatch_online_ddl(effective_sql, out)? {
                     return Ok(flow);
                 }
@@ -15540,9 +15797,14 @@ impl Executor {
         out: &mut Vec<u8>,
     ) -> Result<RoutedStepOutcome, PgError> {
         self.sync_live_schema_barrier();
-        if self.block != Block::Failed
-            && is_w49_5b_special_candidate(stmt_sql)
-            && let Some(flow) = self.try_handle_w49_5b_special_stmt(stmt_sql, out)?
+        if is_w49_5b_special_candidate(stmt_sql)
+            && let Some(flow) = match self.try_handle_w49_5b_special_stmt(stmt_sql, out) {
+                Ok(flow) => flow,
+                Err(err) => {
+                    self.record_routed_error(&err, out)?;
+                    Some(Flow::Done)
+                }
+            }
         {
             return Ok(RoutedStepOutcome::Done(flow));
         }
@@ -15562,13 +15824,25 @@ impl Executor {
         let stmt_sql = rewritten_owned.as_deref().unwrap_or(stmt_sql);
         if self.block != Block::Failed
             && has_ascii_substr_ci(stmt_sql, "returning")
-            && let Some(flow) = self.try_exec_returning_dml(stmt_sql, out)?
+            && let Some(flow) = match self.try_exec_returning_dml(stmt_sql, out) {
+                Ok(flow) => flow,
+                Err(err) => {
+                    self.record_routed_error(&err, out)?;
+                    Some(Flow::Done)
+                }
+            }
         {
             return Ok(RoutedStepOutcome::Done(flow));
         }
         let (tree, statements) = match gram::parse_tree(stmt_sql.as_bytes()) {
             Ok(Parsed::Tree { tree, statements }) => (tree, statements),
             Ok(Parsed::Unported) => {
+                if self.block == Block::Failed {
+                    let err = aborted();
+                    self.routed_remaining.clear();
+                    wire::error_response(out, &err)?;
+                    return Ok(RoutedStepOutcome::Done(Flow::Done));
+                }
                 if let Some(flow) = self.try_dispatch_online_ddl(stmt_sql, out)? {
                     return Ok(RoutedStepOutcome::Done(flow));
                 }
@@ -22497,6 +22771,18 @@ impl Executor {
         out
     }
 
+    fn in_open_standalone_txn(&self) -> bool {
+        self.replica.is_none() && matches!(self.block, Block::Explicit | Block::Implicit)
+    }
+
+    fn invalidate_local_sequence_cache(&self, seq_name: Option<&str>, epoch: u64) {
+        if let Some(target) = self.database_target.as_ref() {
+            target.database().invalidate_sequence_cache(seq_name, epoch);
+        } else if let Some(store) = self.standalone_seq.as_ref() {
+            store.invalidate(seq_name, epoch);
+        }
+    }
+
     fn run_sequence_control_op(
         &mut self,
         op: SequenceControlOp,
@@ -22509,17 +22795,74 @@ impl Executor {
                 return hub.sequence_control_on_home(&db_name, home, op, until);
             }
         }
+        if self.replica.is_none() {
+            let in_txn = self.in_open_standalone_txn();
+            let run_on_session_conn = match &op {
+                SequenceControlOp::SetVal { name, .. } => self
+                    .seq_state
+                    .as_ref()
+                    .is_some_and(|st| st.uncommitted_ddl_seqs.contains(name)),
+                SequenceControlOp::FetchTableDefaults { table_name } => self
+                    .seq_state
+                    .as_ref()
+                    .is_some_and(|st| st.uncommitted_default_tables.contains(table_name)),
+                SequenceControlOp::Create { .. }
+                | SequenceControlOp::Alter { .. }
+                | SequenceControlOp::Drop { .. }
+                | SequenceControlOp::RegisterTableDefaults { .. }
+                | SequenceControlOp::DropTableDefaults { .. } => in_txn,
+            };
+            if !run_on_session_conn && let Some(store) = self.standalone_seq.clone() {
+                let outcome = store.run_control(&op)?;
+                if let SequenceControlOutcome::Done {
+                    epoch,
+                    invalidate_seq: Some(ref seq),
+                    ..
+                } = outcome
+                {
+                    self.invalidate_local_sequence_cache(Some(seq.as_str()), epoch);
+                }
+                return Ok(outcome);
+            }
+            let outcome = self.run_sequence_control_on_conn(&op)?;
+            if in_txn {
+                match &op {
+                    SequenceControlOp::Create { name, .. }
+                    | SequenceControlOp::Alter { name, .. }
+                    | SequenceControlOp::Drop { name, .. } => {
+                        let st = self
+                            .seq_state
+                            .get_or_insert_with(|| Box::new(SessionSequenceState::default()));
+                        st.uncommitted_ddl_seqs.insert(name.clone());
+                    }
+                    SequenceControlOp::RegisterTableDefaults { table_name, .. }
+                    | SequenceControlOp::DropTableDefaults { table_name } => {
+                        let st = self
+                            .seq_state
+                            .get_or_insert_with(|| Box::new(SessionSequenceState::default()));
+                        st.uncommitted_default_tables.insert(table_name.clone());
+                    }
+                    SequenceControlOp::SetVal { .. }
+                    | SequenceControlOp::FetchTableDefaults { .. } => {}
+                }
+            } else if let SequenceControlOutcome::Done {
+                epoch,
+                invalidate_seq: Some(ref seq),
+                ..
+            } = outcome
+            {
+                self.invalidate_local_sequence_cache(Some(seq.as_str()), epoch);
+            }
+            return Ok(outcome);
+        }
         let outcome = self.exec_sequence_control_autocommit(&op, until)?;
         if let SequenceControlOutcome::Done {
             epoch,
             invalidate_seq: Some(ref seq),
             ..
         } = outcome
-            && let Some(target) = self.database_target.as_ref()
         {
-            target
-                .database()
-                .invalidate_sequence_cache(Some(seq.as_str()), epoch);
+            self.invalidate_local_sequence_cache(Some(seq.as_str()), epoch);
         }
         Ok(outcome)
     }
@@ -22528,7 +22871,15 @@ impl Executor {
     /// (`W49-5b`), updating session-local `currval`/`lastval`.
     pub(super) fn allocate_nextval(&mut self, seq_name: &str) -> Result<i64, PgError> {
         let normalized = normalize_seq_name_arg(seq_name);
-        let val = if let Some((db, home)) = self
+        let uncommitted_in_txn = self.replica.is_none()
+            && self
+                .seq_state
+                .as_ref()
+                .is_some_and(|st| st.uncommitted_ddl_seqs.contains(&normalized));
+        let val = if uncommitted_in_txn {
+            let (first, _, _, _) = self.run_allocate_sequence_block_on_conn(&normalized, 1)?;
+            first
+        } else if let Some((db, home)) = self
             .database_target
             .as_ref()
             .map(|t| (Arc::clone(t.database()), t.home_group()))
@@ -22551,10 +22902,21 @@ impl Executor {
                         requested,
                         until,
                     )?
-                } else {
+                } else if self.replica.is_some() {
                     self.exec_allocate_sequence_block_autocommit(&normalized, requested, until)?
+                } else if let Some(store) = self.standalone_seq.clone() {
+                    store.allocate_block(&normalized, requested)?
+                } else {
+                    self.run_allocate_sequence_block_on_conn(&normalized, requested)?
                 };
                 db.install_sequence_block(&normalized, first, end, inc, epoch)
+            }
+        } else if let Some(store) = self.standalone_seq.clone() {
+            if let Some(cached) = store.take_cached(&normalized) {
+                cached
+            } else {
+                let (first, end, inc, epoch) = store.allocate_block(&normalized, 1)?;
+                store.install_block(&normalized, first, end, inc, epoch)
             }
         } else {
             let until = self.effective_deadline();
@@ -22574,7 +22936,12 @@ impl Executor {
         &mut self,
         table_name: &str,
     ) -> Result<Vec<TableSeqDefault>, PgError> {
-        if let Some(target) = self.database_target.as_ref()
+        let uncommitted_tbl = self
+            .seq_state
+            .as_ref()
+            .is_some_and(|st| st.uncommitted_default_tables.contains(table_name));
+        if !uncommitted_tbl
+            && let Some(target) = self.database_target.as_ref()
             && let Some(cached) = target.database().cached_table_seq_defaults(table_name)
         {
             return Ok(cached);
@@ -22586,7 +22953,7 @@ impl Executor {
             SequenceControlOutcome::TableDefaults(d) => d,
             SequenceControlOutcome::Done { .. } => Vec::new(),
         };
-        if let Some(target) = self.database_target.as_ref() {
+        if !uncommitted_tbl && let Some(target) = self.database_target.as_ref() {
             target
                 .database()
                 .set_cached_table_seq_defaults(table_name, defs.clone());
@@ -22703,6 +23070,12 @@ impl Executor {
         sql: &str,
         out: &mut Vec<u8>,
     ) -> Result<Option<Flow>, PgError> {
+        if self.block == Block::Failed {
+            let err = aborted();
+            self.routed_remaining.clear();
+            wire::error_response(out, &err)?;
+            return Ok(Some(Flow::Done));
+        }
         // 1. Sequence DDL (`CREATE SEQUENCE`, `ALTER SEQUENCE`, `DROP SEQUENCE`)
         if let Some(seq_op) = parse_sequence_ddl(sql)? {
             self.writable("SEQUENCE DDL")?;
@@ -22816,11 +23189,15 @@ impl Executor {
                                 return Ok(Some(Flow::Done));
                             }
                         };
-                        let st = self
-                            .seq_state
-                            .get_or_insert_with(|| Box::new(SessionSequenceState::default()));
-                        st.currval.insert(seq, val);
-                        st.lastval = Some(val);
+                        // PostgreSQL 19 (`do_setval`, sequence.c): `setval(seq, val, false)` does
+                        // NOT change the session's `currval` or `lastval`.
+                        if is_called {
+                            let st = self
+                                .seq_state
+                                .get_or_insert_with(|| Box::new(SessionSequenceState::default()));
+                            st.currval.insert(seq, val);
+                            st.lastval = Some(val);
+                        }
                         col_descs.push(super::remote::WireColumnDesc {
                             name: alias,
                             table_oid: 0,
@@ -22980,7 +23357,9 @@ impl Executor {
                     self.record_routed_error(&err, out)?;
                     return Ok(Some(Flow::Done));
                 }
-                if let Some(target) = self.database_target.as_ref() {
+                if !self.in_open_standalone_txn()
+                    && let Some(target) = self.database_target.as_ref()
+                {
                     target
                         .database()
                         .set_cached_table_seq_defaults(&ct.table_name, all_defaults);

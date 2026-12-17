@@ -182,31 +182,47 @@ impl SequenceBlock {
     }
 }
 
-/// Lazily initialized node-local sequence block cache (`OnceLock` on [`PgDatabase`], `0` heap
-/// bytes when unused; `W49-5b`, `safe-to-rerun`).
 #[derive(Default)]
-struct SequenceBlockCache {
-    min_epoch: AtomicU64,
-    blocks: Mutex<BTreeMap<String, SequenceBlock>>,
+struct SequenceBlockCacheInner {
+    global_min_epoch: u64,
+    seq_min_epoch: BTreeMap<String, u64>,
+    blocks: BTreeMap<String, SequenceBlock>,
+}
+
+impl SequenceBlockCacheInner {
+    fn floor_for(&self, seq_name: &str) -> u64 {
+        self.seq_min_epoch
+            .get(seq_name)
+            .copied()
+            .unwrap_or(0)
+            .max(self.global_min_epoch)
+    }
+}
+
+/// Lazily initialized node-local sequence block cache (`OnceLock` on [`PgDatabase`] / [`Database`],
+/// `0` heap bytes when unused; `W49-5b`, `safe-to-rerun`).
+#[derive(Default)]
+pub(crate) struct SequenceBlockCache {
+    inner: Mutex<SequenceBlockCacheInner>,
 }
 
 impl SequenceBlockCache {
-    fn take_cached(&self, seq_name: &str) -> Option<i64> {
-        let floor = self.min_epoch.load(Ordering::Acquire);
-        let mut guard = self.blocks.lock().unwrap_or_else(PoisonError::into_inner);
-        let block = guard.get_mut(seq_name)?;
+    pub(crate) fn take_cached(&self, seq_name: &str) -> Option<i64> {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let floor = guard.floor_for(seq_name);
+        let block = guard.blocks.get_mut(seq_name)?;
         if block.epoch < floor {
-            guard.remove(seq_name);
+            guard.blocks.remove(seq_name);
             return None;
         }
         let val = block.take_one();
         if !block.has_remaining() {
-            guard.remove(seq_name);
+            guard.blocks.remove(seq_name);
         }
         val
     }
 
-    fn install_and_take_first(
+    pub(crate) fn install_and_take_first(
         &self,
         seq_name: &str,
         first: i64,
@@ -214,7 +230,6 @@ impl SequenceBlockCache {
         increment: i64,
         epoch: u64,
     ) -> i64 {
-        let floor = self.min_epoch.load(Ordering::Acquire);
         let mut block = SequenceBlock {
             next: first,
             end,
@@ -222,26 +237,39 @@ impl SequenceBlockCache {
             epoch,
         };
         let out = block.take_one().unwrap_or(first);
-        if block.has_remaining() && epoch >= floor {
-            let mut guard = self.blocks.lock().unwrap_or_else(PoisonError::into_inner);
-            if epoch >= self.min_epoch.load(Ordering::Acquire) {
-                guard.insert(seq_name.to_owned(), block);
+        if block.has_remaining() {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let floor = guard.floor_for(seq_name);
+            if epoch >= floor {
+                guard.blocks.insert(seq_name.to_owned(), block);
             }
         }
         out
     }
 
-    fn invalidate(&self, seq_name: Option<&str>, new_epoch: u64) {
-        self.min_epoch.fetch_max(new_epoch, Ordering::AcqRel);
-        let mut guard = self.blocks.lock().unwrap_or_else(PoisonError::into_inner);
+    pub(crate) fn invalidate(&self, seq_name: Option<&str>, new_epoch: u64) {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         match seq_name {
             Some(name) => {
-                guard.remove(name);
+                let entry = guard.seq_min_epoch.entry(name.to_owned()).or_insert(0);
+                if new_epoch > *entry {
+                    *entry = new_epoch;
+                }
+                guard.blocks.remove(name);
             }
             None => {
-                guard.clear();
+                if new_epoch > guard.global_min_epoch {
+                    guard.global_min_epoch = new_epoch;
+                }
+                guard.blocks.clear();
             }
         }
+    }
+
+    /// Drops any locally cached block tail for `seq_name` without advancing the invalidation floor.
+    pub(crate) fn drop_block(&self, seq_name: &str) {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.blocks.remove(seq_name);
     }
 }
 
@@ -610,6 +638,13 @@ impl PgDatabase {
     pub fn invalidate_sequence_cache(&self, seq_name: Option<&str>, new_epoch: u64) {
         let cache = self.sequence_cache.get_or_init(SequenceBlockCache::default);
         cache.invalidate(seq_name, new_epoch);
+    }
+
+    /// Drops any locally cached sequence block tail for `seq_name` without raising its epoch floor.
+    pub fn drop_cached_sequence_block(&self, seq_name: &str) {
+        if let Some(cache) = self.sequence_cache.get() {
+            cache.drop_block(seq_name);
+        }
     }
 
     /// Derives the requested sequence block size from the active session concurrency on this
