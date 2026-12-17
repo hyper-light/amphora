@@ -52,7 +52,7 @@ mod w49_xgroup_pg_tests {
     use amphora::postgres::ranges::signed_to_pos;
     use amphora::postgres::remote::{
         RemoteIsolation, RemotePgReply, RemotePgRequest, RemoteReqKind, RemoteStmt,
-        decode_wire_select_result,
+        ResolveIntentParams, decode_wire_select_result,
     };
     use amphora::postgres::scram;
     use amphora::replication::{
@@ -276,6 +276,19 @@ mod w49_xgroup_pg_tests {
         }
     }
 
+    struct StageIntentRequest<'a> {
+        gateway_idx: usize,
+        database: &'a str,
+        group: GroupId,
+        sql: &'a str,
+        route_fences: Vec<RouteFence>,
+        pg_txn: PgIntentTxnId,
+        anchor_group: GroupId,
+        priority: PgIntentPriority,
+        commit_ts: u64,
+        staging_participants: Option<Vec<GroupId>>,
+    }
+
     struct ThreeNodeCluster {
         _dir: tempfile::TempDir,
         secret: Vec<u8>,
@@ -497,20 +510,19 @@ mod w49_xgroup_pg_tests {
         /// Executes `BeginAndExec(sql)` + `StageIntent(...)` directly on `group`'s leader via
         /// `gateway_idx`, leaving the staged intent durable and invisible on disk without
         /// resolving it (so tests can inject pauses & crashes at exact step boundaries!).
-        #[allow(clippy::too_many_arguments)]
-        fn stage_intent_on_group(
-            &self,
-            gateway_idx: usize,
-            database: &str,
-            group: GroupId,
-            sql: &str,
-            route_fences: Vec<RouteFence>,
-            pg_txn: PgIntentTxnId,
-            anchor_group: GroupId,
-            priority: PgIntentPriority,
-            commit_ts: u64,
-            staging_participants: Option<Vec<GroupId>>,
-        ) -> RemotePgReply {
+        fn stage_intent_on_group(&self, req: StageIntentRequest<'_>) -> RemotePgReply {
+            let StageIntentRequest {
+                gateway_idx,
+                database,
+                group,
+                sql,
+                route_fences,
+                pg_txn,
+                anchor_group,
+                priority,
+                commit_ts,
+                staging_participants,
+            } = req;
             let leader_idx = self.wait_group_ready(group, None);
             let send_gw = if gateway_idx == leader_idx {
                 self.pick_live_gateway(leader_idx)
@@ -783,18 +795,18 @@ mod w49_xgroup_pg_tests {
             begin_hlc: commit_ts,
             txn: pg_txn,
         };
-        let staged = cluster.stage_intent_on_group(
-            gw_idx,
-            "pausedvote",
-            split_group,
-            "UPDATE pgbench_accounts SET abalance = 9999 WHERE aid = 75000",
-            fence_for(accounts_oid, &tr, split_group),
+        let staged = cluster.stage_intent_on_group(StageIntentRequest {
+            gateway_idx: gw_idx,
+            database: "pausedvote",
+            group: split_group,
+            sql: "UPDATE pgbench_accounts SET abalance = 9999 WHERE aid = 75000",
+            route_fences: fence_for(accounts_oid, &tr, split_group),
             pg_txn,
-            home,
+            anchor_group: home,
             priority,
             commit_ts,
-            None,
-        );
+            staging_participants: None,
+        });
         assert!(
             matches!(staged, RemotePgReply::IntentStaged { .. }),
             "StageIntent must durably stage the invisible vote, got: {staged:?}"
@@ -862,10 +874,12 @@ mod w49_xgroup_pg_tests {
             .resolve_intent_on_group(
                 "pausedvote",
                 split_group,
-                pg_txn,
-                PgIntentOutcome::Committed,
-                commit_ts,
-                false,
+                ResolveIntentParams {
+                    pg_txn,
+                    outcome: PgIntentOutcome::Committed,
+                    commit_ts,
+                    finalize_anchor: false,
+                },
                 until,
             )
             .unwrap();
@@ -878,21 +892,21 @@ mod w49_xgroup_pg_tests {
         // 4) Second paused vote resolved `Aborted` -> remains 9999 and records Done(Aborted)!
         let pg_txn2 = restarted_hub.next_pg_intent_txn_id();
         let ts2 = restarted_hub.next_commit_ts();
-        let staged2 = cluster.stage_intent_on_group(
-            restarted_gw,
-            "pausedvote",
-            split_group,
-            "UPDATE pgbench_accounts SET abalance = 1234 WHERE aid = 75000",
-            fence_for(accounts_oid, &tr, split_group),
-            pg_txn2,
-            home,
-            PgIntentPriority {
+        let staged2 = cluster.stage_intent_on_group(StageIntentRequest {
+            gateway_idx: restarted_gw,
+            database: "pausedvote",
+            group: split_group,
+            sql: "UPDATE pgbench_accounts SET abalance = 1234 WHERE aid = 75000",
+            route_fences: fence_for(accounts_oid, &tr, split_group),
+            pg_txn: pg_txn2,
+            anchor_group: home,
+            priority: PgIntentPriority {
                 begin_hlc: ts2,
                 txn: pg_txn2,
             },
-            ts2,
-            None,
-        );
+            commit_ts: ts2,
+            staging_participants: None,
+        });
         assert!(matches!(staged2, RemotePgReply::IntentStaged { .. }));
         assert_eq!(
             reader_after.query("SELECT abalance FROM pgbench_accounts WHERE aid = 75000"),
@@ -902,10 +916,12 @@ mod w49_xgroup_pg_tests {
             .resolve_intent_on_group(
                 "pausedvote",
                 split_group,
-                pg_txn2,
-                PgIntentOutcome::Aborted,
-                0,
-                false,
+                ResolveIntentParams {
+                    pg_txn: pg_txn2,
+                    outcome: PgIntentOutcome::Aborted,
+                    commit_ts: 0,
+                    finalize_anchor: false,
+                },
                 until,
             )
             .unwrap();
@@ -1325,18 +1341,18 @@ mod w49_xgroup_pg_tests {
             txn: tx_a,
         };
         assert!(matches!(
-            cluster.stage_intent_on_group(
-                home_leader_idx,
-                "tpcb3",
-                g1,
-                "UPDATE pgbench_accounts SET abalance = abalance + 50 WHERE aid = 50000",
-                fence_for(accounts_oid, &tr_acct, g1),
-                tx_a,
-                anchor,
-                prio_a,
-                ts_a,
-                None,
-            ),
+            cluster.stage_intent_on_group(StageIntentRequest {
+                gateway_idx: home_leader_idx,
+                database: "tpcb3",
+                group: g1,
+                sql: "UPDATE pgbench_accounts SET abalance = abalance + 50 WHERE aid = 50000",
+                route_fences: fence_for(accounts_oid, &tr_acct, g1),
+                pg_txn: tx_a,
+                anchor_group: anchor,
+                priority: prio_a,
+                commit_ts: ts_a,
+                staging_participants: None,
+            }),
             RemotePgReply::IntentStaged { .. }
         ));
         let out_a = hub
@@ -1368,33 +1384,33 @@ mod w49_xgroup_pg_tests {
             txn: tx_b,
         };
         assert!(matches!(
-            cluster.stage_intent_on_group(
-                home_leader_idx,
-                "tpcb3",
-                anchor,
-                "UPDATE pgbench_accounts SET abalance = abalance - 50 WHERE aid = 100",
-                fence_for(accounts_oid, &tr_acct, anchor),
-                tx_b,
-                anchor,
-                prio_b,
-                ts_b,
-                Some(groups.clone()),
-            ),
+            cluster.stage_intent_on_group(StageIntentRequest {
+                gateway_idx: home_leader_idx,
+                database: "tpcb3",
+                group: anchor,
+                sql: "UPDATE pgbench_accounts SET abalance = abalance - 50 WHERE aid = 100",
+                route_fences: fence_for(accounts_oid, &tr_acct, anchor),
+                pg_txn: tx_b,
+                anchor_group: anchor,
+                priority: prio_b,
+                commit_ts: ts_b,
+                staging_participants: Some(groups.clone()),
+            }),
             RemotePgReply::IntentStaged { .. }
         ));
         assert!(matches!(
-            cluster.stage_intent_on_group(
-                home_leader_idx,
-                "tpcb3",
-                g1,
-                "UPDATE pgbench_accounts SET abalance = abalance + 25 WHERE aid = 50000",
-                fence_for(accounts_oid, &tr_acct, g1),
-                tx_b,
-                anchor,
-                prio_b,
-                ts_b,
-                None,
-            ),
+            cluster.stage_intent_on_group(StageIntentRequest {
+                gateway_idx: home_leader_idx,
+                database: "tpcb3",
+                group: g1,
+                sql: "UPDATE pgbench_accounts SET abalance = abalance + 25 WHERE aid = 50000",
+                route_fences: fence_for(accounts_oid, &tr_acct, g1),
+                pg_txn: tx_b,
+                anchor_group: anchor,
+                priority: prio_b,
+                commit_ts: ts_b,
+                staging_participants: None,
+            }),
             RemotePgReply::IntentStaged { .. }
         ));
         let out_b = hub
@@ -1440,48 +1456,48 @@ mod w49_xgroup_pg_tests {
             txn: tx_c,
         };
         assert!(matches!(
-            cluster.stage_intent_on_group(
-                home_leader_idx,
-                "tpcb3",
-                anchor,
-                "UPDATE pgbench_accounts SET abalance = abalance - 50 WHERE aid = 100",
-                fence_for(accounts_oid, &tr_acct, anchor),
-                tx_c,
-                anchor,
-                prio_c,
-                ts_c,
-                Some(groups.clone()),
-            ),
+            cluster.stage_intent_on_group(StageIntentRequest {
+                gateway_idx: home_leader_idx,
+                database: "tpcb3",
+                group: anchor,
+                sql: "UPDATE pgbench_accounts SET abalance = abalance - 50 WHERE aid = 100",
+                route_fences: fence_for(accounts_oid, &tr_acct, anchor),
+                pg_txn: tx_c,
+                anchor_group: anchor,
+                priority: prio_c,
+                commit_ts: ts_c,
+                staging_participants: Some(groups.clone()),
+            }),
             RemotePgReply::IntentStaged { .. }
         ));
         assert!(matches!(
-            cluster.stage_intent_on_group(
-                home_leader_idx,
-                "tpcb3",
-                g1,
-                "UPDATE pgbench_accounts SET abalance = abalance + 25 WHERE aid = 50000",
-                fence_for(accounts_oid, &tr_acct, g1),
-                tx_c,
-                anchor,
-                prio_c,
-                ts_c,
-                None,
-            ),
+            cluster.stage_intent_on_group(StageIntentRequest {
+                gateway_idx: home_leader_idx,
+                database: "tpcb3",
+                group: g1,
+                sql: "UPDATE pgbench_accounts SET abalance = abalance + 25 WHERE aid = 50000",
+                route_fences: fence_for(accounts_oid, &tr_acct, g1),
+                pg_txn: tx_c,
+                anchor_group: anchor,
+                priority: prio_c,
+                commit_ts: ts_c,
+                staging_participants: None,
+            }),
             RemotePgReply::IntentStaged { .. }
         ));
         assert!(matches!(
-            cluster.stage_intent_on_group(
-                home_leader_idx,
-                "tpcb3",
-                g2,
-                "UPDATE pgbench_accounts SET abalance = abalance + 25 WHERE aid = 80000",
-                fence_for(accounts_oid, &tr_acct, g2),
-                tx_c,
-                anchor,
-                prio_c,
-                ts_c,
-                None,
-            ),
+            cluster.stage_intent_on_group(StageIntentRequest {
+                gateway_idx: home_leader_idx,
+                database: "tpcb3",
+                group: g2,
+                sql: "UPDATE pgbench_accounts SET abalance = abalance + 25 WHERE aid = 80000",
+                route_fences: fence_for(accounts_oid, &tr_acct, g2),
+                pg_txn: tx_c,
+                anchor_group: anchor,
+                priority: prio_c,
+                commit_ts: ts_c,
+                staging_participants: None,
+            }),
             RemotePgReply::IntentStaged { .. }
         ));
         let out_c = hub
@@ -1526,68 +1542,72 @@ mod w49_xgroup_pg_tests {
             txn: tx_d,
         };
         assert!(matches!(
-            cluster.stage_intent_on_group(
-                home_leader_idx,
-                "tpcb3",
-                anchor,
-                "UPDATE pgbench_accounts SET abalance = abalance - 40 WHERE aid = 100",
-                fence_for(accounts_oid, &tr_acct, anchor),
-                tx_d,
-                anchor,
-                prio_d,
-                ts_d,
-                Some(groups.clone()),
-            ),
+            cluster.stage_intent_on_group(StageIntentRequest {
+                gateway_idx: home_leader_idx,
+                database: "tpcb3",
+                group: anchor,
+                sql: "UPDATE pgbench_accounts SET abalance = abalance - 40 WHERE aid = 100",
+                route_fences: fence_for(accounts_oid, &tr_acct, anchor),
+                pg_txn: tx_d,
+                anchor_group: anchor,
+                priority: prio_d,
+                commit_ts: ts_d,
+                staging_participants: Some(groups.clone()),
+            }),
             RemotePgReply::IntentStaged { .. }
         ));
         assert!(matches!(
-            cluster.stage_intent_on_group(
-                home_leader_idx,
-                "tpcb3",
-                g1,
-                "UPDATE pgbench_accounts SET abalance = abalance + 20 WHERE aid = 50000",
-                fence_for(accounts_oid, &tr_acct, g1),
-                tx_d,
-                anchor,
-                prio_d,
-                ts_d,
-                None,
-            ),
+            cluster.stage_intent_on_group(StageIntentRequest {
+                gateway_idx: home_leader_idx,
+                database: "tpcb3",
+                group: g1,
+                sql: "UPDATE pgbench_accounts SET abalance = abalance + 20 WHERE aid = 50000",
+                route_fences: fence_for(accounts_oid, &tr_acct, g1),
+                pg_txn: tx_d,
+                anchor_group: anchor,
+                priority: prio_d,
+                commit_ts: ts_d,
+                staging_participants: None,
+            }),
             RemotePgReply::IntentStaged { .. }
         ));
         assert!(matches!(
-            cluster.stage_intent_on_group(
-                home_leader_idx,
-                "tpcb3",
-                g2,
-                "UPDATE pgbench_accounts SET abalance = abalance + 20 WHERE aid = 80000",
-                fence_for(accounts_oid, &tr_acct, g2),
-                tx_d,
-                anchor,
-                prio_d,
-                ts_d,
-                None,
-            ),
+            cluster.stage_intent_on_group(StageIntentRequest {
+                gateway_idx: home_leader_idx,
+                database: "tpcb3",
+                group: g2,
+                sql: "UPDATE pgbench_accounts SET abalance = abalance + 20 WHERE aid = 80000",
+                route_fences: fence_for(accounts_oid, &tr_acct, g2),
+                pg_txn: tx_d,
+                anchor_group: anchor,
+                priority: prio_d,
+                commit_ts: ts_d,
+                staging_participants: None,
+            }),
             RemotePgReply::IntentStaged { .. }
         ));
         // Resolve ONLY anchor & g1, simulating coordinator crash BEFORE resolving g2!
         hub.resolve_intent_on_group(
             "tpcb3",
             anchor,
-            tx_d,
-            PgIntentOutcome::Committed,
-            ts_d,
-            true,
+            ResolveIntentParams {
+                pg_txn: tx_d,
+                outcome: PgIntentOutcome::Committed,
+                commit_ts: ts_d,
+                finalize_anchor: true,
+            },
             until,
         )
         .unwrap();
         hub.resolve_intent_on_group(
             "tpcb3",
             g1,
-            tx_d,
-            PgIntentOutcome::Committed,
-            ts_d,
-            false,
+            ResolveIntentParams {
+                pg_txn: tx_d,
+                outcome: PgIntentOutcome::Committed,
+                commit_ts: ts_d,
+                finalize_anchor: false,
+            },
             until,
         )
         .unwrap();
@@ -1665,21 +1685,21 @@ mod w49_xgroup_pg_tests {
         let tx_partial = coord_hub.next_pg_intent_txn_id();
         let ts_partial = coord_hub.next_commit_ts();
         assert!(matches!(
-            cluster.stage_intent_on_group(
-                coord_idx,
-                "deadcoord",
-                anchor,
-                "UPDATE pgbench_accounts SET abalance = abalance - 100 WHERE aid = 100",
-                fence_for(accounts_oid, &tr, anchor),
-                tx_partial,
-                anchor,
-                PgIntentPriority {
+            cluster.stage_intent_on_group(StageIntentRequest {
+                gateway_idx: coord_idx,
+                database: "deadcoord",
+                group: anchor,
+                sql: "UPDATE pgbench_accounts SET abalance = abalance - 100 WHERE aid = 100",
+                route_fences: fence_for(accounts_oid, &tr, anchor),
+                pg_txn: tx_partial,
+                anchor_group: anchor,
+                priority: PgIntentPriority {
                     begin_hlc: ts_partial,
                     txn: tx_partial,
                 },
-                ts_partial,
-                Some(groups.clone()),
-            ),
+                commit_ts: ts_partial,
+                staging_participants: Some(groups.clone()),
+            }),
             RemotePgReply::IntentStaged { .. }
         ));
 
@@ -1692,34 +1712,34 @@ mod w49_xgroup_pg_tests {
             txn: tx_full,
         };
         assert!(matches!(
-            cluster.stage_intent_on_group(
-                coord_idx,
-                "deadcoord",
-                anchor,
-                "UPDATE pgbench_accounts SET abalance = abalance - 150 WHERE aid = 200",
-                fence_for(accounts_oid, &tr, anchor),
-                tx_full,
-                anchor,
-                prio_full,
-                ts_full,
-                Some(groups.clone()),
-            ),
+            cluster.stage_intent_on_group(StageIntentRequest {
+                gateway_idx: coord_idx,
+                database: "deadcoord",
+                group: anchor,
+                sql: "UPDATE pgbench_accounts SET abalance = abalance - 150 WHERE aid = 200",
+                route_fences: fence_for(accounts_oid, &tr, anchor),
+                pg_txn: tx_full,
+                anchor_group: anchor,
+                priority: prio_full,
+                commit_ts: ts_full,
+                staging_participants: Some(groups.clone()),
+            }),
             RemotePgReply::IntentStaged { .. }
         ));
         let other = if anchor == g0 { g1 } else { g0 };
         assert!(matches!(
-            cluster.stage_intent_on_group(
-                coord_idx,
-                "deadcoord",
-                other,
-                "UPDATE pgbench_accounts SET abalance = abalance + 150 WHERE aid = 75100",
-                fence_for(accounts_oid, &tr, other),
-                tx_full,
-                anchor,
-                prio_full,
-                ts_full,
-                None,
-            ),
+            cluster.stage_intent_on_group(StageIntentRequest {
+                gateway_idx: coord_idx,
+                database: "deadcoord",
+                group: other,
+                sql: "UPDATE pgbench_accounts SET abalance = abalance + 150 WHERE aid = 75100",
+                route_fences: fence_for(accounts_oid, &tr, other),
+                pg_txn: tx_full,
+                anchor_group: anchor,
+                priority: prio_full,
+                commit_ts: ts_full,
+                staging_participants: None,
+            }),
             RemotePgReply::IntentStaged { .. }
         ));
 

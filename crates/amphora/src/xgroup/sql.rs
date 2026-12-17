@@ -1069,6 +1069,13 @@ pub struct Options {
     pub answer_at: AnswerAt,
 }
 
+/// Physical group members keyed by 64-bit [`GroupId`] together with the coordinator's registry
+/// group (`AC-T1.14.4`).
+pub struct GroupMap {
+    pub groups: BTreeMap<GroupId, Member>,
+    pub registry: GroupId,
+}
+
 /// What a [`Cluster`] counts (AC-T1.10.6): refusals by kind, retries, steps and transactions held
 /// for a retry (now and at most), coordinator stops, and each answered transaction's time.
 #[derive(Default, Clone)]
@@ -1336,17 +1343,24 @@ impl Cluster {
         }
         let registry = map.keys().next().copied().unwrap_or(0);
         Self::open_with_map(
-            map, registry, route, id, protocol, in_flight, options, until,
+            GroupMap {
+                groups: map,
+                registry,
+            },
+            route,
+            id,
+            protocol,
+            in_flight,
+            options,
+            until,
         )
     }
 
     /// Opens coordinator `id` over arbitrary physical 64-bit [`GroupId`]s (including sparse sets
-    /// like `{2, 9}` and above-`u32` IDs like `4_294_967_297`), using `registry` as the registry
-    /// group (`AC-T1.14.4`).
-    #[allow(clippy::too_many_arguments)]
+    /// like `{2, 9}` and above-`u32` IDs like `4_294_967_297`), using `members.registry` as the
+    /// registry group (`AC-T1.14.4`).
     pub fn open_with_map(
-        groups: BTreeMap<GroupId, Member>,
-        registry: GroupId,
+        members: GroupMap,
         route: Route,
         id: u64,
         protocol: Protocol,
@@ -1354,6 +1368,7 @@ impl Cluster {
         options: Options,
         until: Instant,
     ) -> Result<Self, Refusal> {
+        let GroupMap { groups, registry } = members;
         let group_ids: Vec<GroupId> = groups.keys().copied().collect();
         let config = Config {
             id,

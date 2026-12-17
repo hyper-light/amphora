@@ -3149,13 +3149,13 @@ fn table_exists(db: &Db, name: &str) -> anyhow::Result<bool> {
     Ok(exists)
 }
 
-fn load_pg_intent_state(
-    db: &Db,
-) -> anyhow::Result<(
-    BTreeMap<PgIntentTxnId, StoredPgIntent>,
-    BTreeMap<PgIntentTxnId, PgAnchorStatus>,
-    BTreeMap<PgIntentTxnId, (PgIntentOutcome, u64)>,
-)> {
+struct LoadedPgIntentState {
+    active: BTreeMap<PgIntentTxnId, StoredPgIntent>,
+    anchors: BTreeMap<PgIntentTxnId, PgAnchorStatus>,
+    done: BTreeMap<PgIntentTxnId, (PgIntentOutcome, u64)>,
+}
+
+fn load_pg_intent_state(db: &Db) -> anyhow::Result<LoadedPgIntentState> {
     let mut active = BTreeMap::new();
     let mut anchors = BTreeMap::new();
     let mut done = BTreeMap::new();
@@ -3220,7 +3220,11 @@ fn load_pg_intent_state(
             },
         )?;
     }
-    Ok((active, anchors, done))
+    Ok(LoadedPgIntentState {
+        active,
+        anchors,
+        done,
+    })
 }
 
 enum PgIntentPersistPlan {
@@ -4293,8 +4297,11 @@ impl Machine {
         };
         let applied_fences = load_applied_fences(&db).map_err(unavailable)?;
         let fenced_trees = build_fenced_trees(&db, dialect, &applied_fences);
-        let (active_pg_intents, pg_intent_anchors, pg_intent_done) =
-            load_pg_intent_state(&db).map_err(unavailable)?;
+        let LoadedPgIntentState {
+            active: active_pg_intents,
+            anchors: pg_intent_anchors,
+            done: pg_intent_done,
+        } = load_pg_intent_state(&db).map_err(unavailable)?;
         published.sync_pg_intents(&active_pg_intents, &pg_intent_anchors, &pg_intent_done);
         Ok(Self {
             db,
@@ -4921,8 +4928,11 @@ impl Machine {
         self.last_installed_meta = Some(restored);
         self.take_configuration(configuration);
         self.applied_fences = load_applied_fences(&self.db).map_err(failed)?;
-        let (active_intents, intent_anchors, intent_done) =
-            load_pg_intent_state(&self.db).map_err(failed)?;
+        let LoadedPgIntentState {
+            active: active_intents,
+            anchors: intent_anchors,
+            done: intent_done,
+        } = load_pg_intent_state(&self.db).map_err(failed)?;
         self.active_pg_intents = active_intents;
         self.pg_intent_anchors = intent_anchors;
         self.pg_intent_done = intent_done;
@@ -6523,8 +6533,11 @@ impl Machine {
                 self.pitr_state = closed::pitr_load_state(&self.db).map_err(failed)?;
                 self.pitr_history = closed::pitr_load_history(&self.db).map_err(failed)?;
                 self.applied_fences = load_applied_fences(&self.db).map_err(failed)?;
-                let (active_intents, intent_anchors, intent_done) =
-                    load_pg_intent_state(&self.db).map_err(failed)?;
+                let LoadedPgIntentState {
+                    active: active_intents,
+                    anchors: intent_anchors,
+                    done: intent_done,
+                } = load_pg_intent_state(&self.db).map_err(failed)?;
                 self.active_pg_intents = active_intents;
                 self.pg_intent_anchors = intent_anchors;
                 self.pg_intent_done = intent_done;

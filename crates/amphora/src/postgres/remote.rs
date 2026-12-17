@@ -964,6 +964,15 @@ pub struct AsyncResolveJob {
     pub finalize_anchor: bool,
 }
 
+/// Decision metadata for resolving a staged invisible PG intent on a target group (`AC-T1.14.4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolveIntentParams {
+    pub pg_txn: PgIntentTxnId,
+    pub outcome: PgIntentOutcome,
+    pub commit_ts: u64,
+    pub finalize_anchor: bool,
+}
+
 /// Cross-group PG Parallel Commits and anchor-recovery telemetry counters (`AC-T1.14.4`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct XGroupPgMetrics {
@@ -1584,10 +1593,12 @@ impl RemotePgHub {
                     let _ = self.resolve_intent_on_group(
                         &job.database,
                         job.group,
-                        job.pg_txn,
-                        job.outcome,
-                        job.commit_ts,
-                        job.finalize_anchor,
+                        ResolveIntentParams {
+                            pg_txn: job.pg_txn,
+                            outcome: job.outcome,
+                            commit_ts: job.commit_ts,
+                            finalize_anchor: job.finalize_anchor,
+                        },
                         until,
                     );
                 }
@@ -2526,20 +2537,17 @@ impl RemotePgHub {
         self: &Arc<Self>,
         database: &str,
         group: GroupId,
-        pg_txn: PgIntentTxnId,
-        outcome: PgIntentOutcome,
-        commit_ts: u64,
-        finalize_anchor: bool,
+        params: ResolveIntentParams,
         until: Instant,
     ) -> Result<(), PgError> {
         match self.send_control_to_group(
             database,
             group,
             RemoteReqKind::ResolveIntent {
-                pg_txn,
-                outcome,
-                commit_ts,
-                finalize_anchor,
+                pg_txn: params.pg_txn,
+                outcome: params.outcome,
+                commit_ts: params.commit_ts,
+                finalize_anchor: params.finalize_anchor,
             },
             until,
         )? {
@@ -2572,10 +2580,12 @@ impl RemotePgHub {
                 self.resolve_intent_on_group(
                     database,
                     conflict_group,
-                    pg_txn,
-                    PgIntentOutcome::Committed,
-                    commit_ts,
-                    conflict_group == anchor_group,
+                    ResolveIntentParams {
+                        pg_txn,
+                        outcome: PgIntentOutcome::Committed,
+                        commit_ts,
+                        finalize_anchor: conflict_group == anchor_group,
+                    },
                     until,
                 )?;
                 self.record_anchor_recovery();
@@ -2585,10 +2595,12 @@ impl RemotePgHub {
                 self.resolve_intent_on_group(
                     database,
                     conflict_group,
-                    pg_txn,
-                    PgIntentOutcome::Aborted,
-                    0,
-                    conflict_group == anchor_group,
+                    ResolveIntentParams {
+                        pg_txn,
+                        outcome: PgIntentOutcome::Aborted,
+                        commit_ts: 0,
+                        finalize_anchor: conflict_group == anchor_group,
+                    },
                     until,
                 )?;
                 self.record_anchor_recovery();
@@ -2644,10 +2656,12 @@ impl RemotePgHub {
                     let _ = self.resolve_intent_on_group(
                         database,
                         part,
-                        pg_txn,
-                        final_outcome,
-                        final_ts,
-                        part == anchor_group,
+                        ResolveIntentParams {
+                            pg_txn,
+                            outcome: final_outcome,
+                            commit_ts: final_ts,
+                            finalize_anchor: part == anchor_group,
+                        },
                         until,
                     );
                 }
@@ -2655,10 +2669,12 @@ impl RemotePgHub {
                     self.resolve_intent_on_group(
                         database,
                         conflict_group,
-                        pg_txn,
-                        final_outcome,
-                        final_ts,
-                        conflict_group == anchor_group,
+                        ResolveIntentParams {
+                            pg_txn,
+                            outcome: final_outcome,
+                            commit_ts: final_ts,
+                            finalize_anchor: conflict_group == anchor_group,
+                        },
                         until,
                     )?;
                 }
@@ -2683,20 +2699,24 @@ impl RemotePgHub {
                 self.resolve_intent_on_group(
                     database,
                     conflict_group,
-                    pg_txn,
-                    final_outcome,
-                    final_ts,
-                    conflict_group == anchor_group,
+                    ResolveIntentParams {
+                        pg_txn,
+                        outcome: final_outcome,
+                        commit_ts: final_ts,
+                        finalize_anchor: conflict_group == anchor_group,
+                    },
                     until,
                 )?;
                 if conflict_group != anchor_group {
                     let _ = self.resolve_intent_on_group(
                         database,
                         anchor_group,
-                        pg_txn,
-                        final_outcome,
-                        final_ts,
-                        true,
+                        ResolveIntentParams {
+                            pg_txn,
+                            outcome: final_outcome,
+                            commit_ts: final_ts,
+                            finalize_anchor: true,
+                        },
                         until,
                     );
                 }
@@ -2747,10 +2767,12 @@ impl RemotePgHub {
                     let _ = self.resolve_intent_on_group(
                         database,
                         group,
-                        summary.txn,
-                        PgIntentOutcome::Committed,
-                        commit_ts,
-                        group == anchor_group,
+                        ResolveIntentParams {
+                            pg_txn: summary.txn,
+                            outcome: PgIntentOutcome::Committed,
+                            commit_ts,
+                            finalize_anchor: group == anchor_group,
+                        },
                         until,
                     );
                 }
@@ -2758,10 +2780,12 @@ impl RemotePgHub {
                     let _ = self.resolve_intent_on_group(
                         database,
                         group,
-                        summary.txn,
-                        PgIntentOutcome::Aborted,
-                        0,
-                        group == anchor_group,
+                        ResolveIntentParams {
+                            pg_txn: summary.txn,
+                            outcome: PgIntentOutcome::Aborted,
+                            commit_ts: 0,
+                            finalize_anchor: group == anchor_group,
+                        },
                         until,
                     );
                 }
@@ -2806,10 +2830,12 @@ impl RemotePgHub {
                             let _ = self.resolve_intent_on_group(
                                 database,
                                 group,
-                                summary.txn,
-                                PgIntentOutcome::Committed,
-                                ts,
-                                group == anchor_group,
+                                ResolveIntentParams {
+                                    pg_txn: summary.txn,
+                                    outcome: PgIntentOutcome::Committed,
+                                    commit_ts: ts,
+                                    finalize_anchor: group == anchor_group,
+                                },
                                 until,
                             );
                         }
@@ -2817,10 +2843,12 @@ impl RemotePgHub {
                         let _ = self.resolve_intent_on_group(
                             database,
                             group,
-                            summary.txn,
-                            PgIntentOutcome::Aborted,
-                            0,
-                            group == anchor_group,
+                            ResolveIntentParams {
+                                pg_txn: summary.txn,
+                                outcome: PgIntentOutcome::Aborted,
+                                commit_ts: 0,
+                                finalize_anchor: group == anchor_group,
+                            },
                             until,
                         );
                     }

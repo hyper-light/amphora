@@ -73,7 +73,7 @@ use super::ranges::{
 };
 use super::remote::{
     AsyncResolveJob, LocalGroupTxn, RemoteIsolation, RemotePgHub, RemotePgReply, RemotePgRequest,
-    RemoteReqKind, RemoteRpcWaiter, RemoteStmt, RemoteTxnId, WireColumnDesc,
+    RemoteReqKind, RemoteRpcWaiter, RemoteStmt, RemoteTxnId, ResolveIntentParams, WireColumnDesc,
     decode_pg_intent_conflict_pg_error, decode_wire_select_result, encode_wire_select_result,
     extract_wire_error,
 };
@@ -2972,6 +2972,16 @@ struct MultiGroupTxn {
     priority: PgIntentPriority,
     /// Deterministic ordered participant set; first key is the Parallel Commits anchor group.
     participants: BTreeMap<GroupId, MultiGroupParticipant>,
+}
+
+/// Borrowed coordination context passed to [`Executor::abort_failed_multi_group`].
+struct MultiGroupAbortContext<'a> {
+    participant_groups: &'a [GroupId],
+    staged_groups: &'a BTreeSet<GroupId>,
+    anchor_group: GroupId,
+    db_name: &'a str,
+    hub: Option<&'a Arc<RemotePgHub>>,
+    until: Instant,
 }
 
 /// Explicit transaction group affinity on a split / multi-range database (`AC-T1.14.3–4`,
@@ -13454,12 +13464,14 @@ impl Executor {
         if let Some(err) = failure {
             self.abort_failed_multi_group(
                 mg,
-                &participant_groups,
-                &staged_groups,
-                anchor_group,
-                &db_name,
-                hub_opt.as_ref(),
-                until,
+                MultiGroupAbortContext {
+                    participant_groups: &participant_groups,
+                    staged_groups: &staged_groups,
+                    anchor_group,
+                    db_name: &db_name,
+                    hub: hub_opt.as_ref(),
+                    until,
+                },
             );
             self.end();
             self.routed_remaining.clear();
@@ -13513,45 +13525,37 @@ impl Executor {
         Ok(Flow::Done)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn abort_failed_multi_group(
-        &mut self,
-        mg: MultiGroupTxn,
-        participant_groups: &[GroupId],
-        staged_groups: &BTreeSet<GroupId>,
-        anchor_group: GroupId,
-        db_name: &str,
-        hub_opt: Option<&Arc<RemotePgHub>>,
-        until: Instant,
-    ) {
-        if let Some(hub) = hub_opt {
+    fn abort_failed_multi_group(&mut self, mg: MultiGroupTxn, ctx: MultiGroupAbortContext<'_>) {
+        if let Some(hub) = ctx.hub {
             let _ = hub.prevent_anchor_on_group(
-                db_name,
-                anchor_group,
+                ctx.db_name,
+                ctx.anchor_group,
                 mg.pg_txn,
                 PgIntentOutcome::Aborted,
                 0,
-                until,
+                ctx.until,
             );
-            for &g in participant_groups {
-                if staged_groups.contains(&g) || g == anchor_group {
+            for &g in ctx.participant_groups {
+                if ctx.staged_groups.contains(&g) || g == ctx.anchor_group {
                     let _ = hub.resolve_intent_on_group(
-                        db_name,
+                        ctx.db_name,
                         g,
-                        mg.pg_txn,
-                        PgIntentOutcome::Aborted,
-                        0,
-                        g == anchor_group,
-                        until,
+                        ResolveIntentParams {
+                            pg_txn: mg.pg_txn,
+                            outcome: PgIntentOutcome::Aborted,
+                            commit_ts: 0,
+                            finalize_anchor: g == ctx.anchor_group,
+                        },
+                        ctx.until,
                     );
                 }
             }
         } else if let Some(databases) = &self.databases {
-            for &g in participant_groups {
-                if (staged_groups.contains(&g) || g == anchor_group)
+            for &g in ctx.participant_groups {
+                if (ctx.staged_groups.contains(&g) || g == ctx.anchor_group)
                     && let Some(rt) = databases.group_runtime(g)
                     && let Some(rep) = rt.replica.as_ref()
-                    && let Ok(rp) = rep.read_index_pg(until)
+                    && let Ok(rp) = rep.read_index_pg(ctx.until)
                 {
                     let prepared = ReplicatedPrepared::pg_intent_control(
                         Point {
@@ -13560,15 +13564,15 @@ impl Executor {
                         },
                         PgIntentOp::Abort {
                             txn: mg.pg_txn,
-                            finalize_anchor: g == anchor_group,
+                            finalize_anchor: g == ctx.anchor_group,
                         },
                     );
-                    let _ = rep.propose_pg_prepared_sync(prepared, 0, until);
+                    let _ = rep.propose_pg_prepared_sync(prepared, 0, ctx.until);
                 }
             }
         }
         for (g, part) in mg.participants {
-            if staged_groups.contains(&g) {
+            if ctx.staged_groups.contains(&g) {
                 continue;
             }
             match part {
@@ -13576,7 +13580,7 @@ impl Executor {
                     let _ = self.abort_replicated_speculative();
                 }
                 MultiGroupParticipant::Local { txn } => {
-                    let _ = txn.rollback(until);
+                    let _ = txn.rollback(ctx.until);
                 }
                 MultiGroupParticipant::Remote {
                     peer,
@@ -13584,10 +13588,10 @@ impl Executor {
                     next_req_id,
                     ..
                 } => {
-                    if let Some(hub) = hub_opt {
+                    if let Some(hub) = ctx.hub {
                         hub.send_abort_best_effort(
                             peer,
-                            db_name.to_owned(),
+                            ctx.db_name.to_owned(),
                             g,
                             txn_id,
                             next_req_id,

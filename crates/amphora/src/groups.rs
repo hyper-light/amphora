@@ -48,9 +48,9 @@ use crate::store::{Config, Engine, Refused, Store, Ticket};
 use crate::striped::Striped;
 use crate::xgroup::coordinator::Protocol as XGroupProtocol;
 use crate::xgroup::sql::{
-    AnswerAt as XGroupAnswerAt, Cluster as XGroupCluster, Member as XGroupMember,
-    OnRefused as XGroupOnRefused, Options as XGroupOptions, Route as XGroupRoute,
-    prepare as prepare_xgroup,
+    AnswerAt as XGroupAnswerAt, Cluster as XGroupCluster, GroupMap as XGroupMap,
+    Member as XGroupMember, OnRefused as XGroupOnRefused, Options as XGroupOptions,
+    Route as XGroupRoute, prepare as prepare_xgroup,
 };
 
 /// A group: its store, what it holds, what the copy path's work has cost its writer, and what was
@@ -3503,8 +3503,10 @@ impl ReplicatedGroups {
             answer_at: XGroupAnswerAt::Resolved,
         };
         XGroupCluster::open_with_map(
-            members,
-            registry,
+            XGroupMap {
+                groups: members,
+                registry,
+            },
             route,
             coordinator_id,
             protocol,
