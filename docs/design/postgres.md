@@ -2551,7 +2551,12 @@ sequenceDiagram
 ```
 
 **Per-Hop Remote CPU Budget (`relentless-ceiling`, `R48 §5.8` budget `<= 49.26 us/hop` on `--release`):**
-- Debug unoptimized 3-node 4-range measurement (`w49_2_stock_simple_update_across_two_and_four_populated_ranges_conserves_balances`, `300` remote txns / `1,200` hops, `1,277` samples, `2026-12-17`): `hops/remote_txn = 4.00`, `gateway_work_us/hop = 17.93` (`p50 = 16.42 us`, `p99 = 51.33 us`), `queue_wait_us/hop = 18.96` (`p50 = 7.92 us`, `p99 = 74.54 us`), `leader_work_us/hop = 2,414.22` (unoptimized debug SQL execution; `rtt p50 = 8,589.58 us`). Release (`--release`) per-hop CPU measurement is collected by the landing run via `cargo test -p amphora --test w49_multirange_exec --release --locked -- w49_2_stock_simple_update_across_two_and_four_populated_ranges_conserves_balances --nocapture`.
+- Release (`--release`, `w49_2_stock_simple_update_across_two_and_four_populated_ranges_conserves_balances`, 3-node 4-range, `300` remote txns / `1,200` hops, `1,277` samples, `2026-12-17`):
+  - `hops/remote_txn = 4.00` (`BeginAndExec(UPDATE)`, `Exec(SELECT)`, `Exec(INSERT)`, `Commit`)
+  - `gateway_work_us/hop = 4.19` (`p50 = 3.62 us`, `p99 = 15.50 us`) — **11.7× under** R48's `49.26 us/hop` transport/routing ceiling.
+  - `queue_wait_us/hop = 6.61` (`p50 = 4.75 us`, `p99 = 38.92 us`) — combined gateway + queue overhead `10.80 us/hop` (`8.37 us` p50), **4.5× under** `49.26 us/hop`.
+  - `leader_work_us/hop = 334.75` (`p50 = 303.08 us`, `p99 = 62,453.71 us`; `rtt p50 = 1,248.75 us`) — includes full SQL parse/compile/execute on `LocalGroupTxn` plus synchronous Raft commit/fsync wait on the `Commit` hop (1 of 4 hops); `W49-8` (`256 groups/node + local multi-range scaling proof`) targets leader-side prepared-statement caching and pipelined `RemoteStmt::Extended` to pull leader-side SQL CPU toward the ceiling.
+- Unoptimized debug reference (same workload, `2026-12-17`): `gateway_work_us/hop = 17.93` (`p50 = 16.42 us`), `queue_wait_us/hop = 18.96` (`p50 = 7.92 us`), `leader_work_us/hop = 2,414.22` (`rtt p50 = 8,589.58 us`).
 
 **Evidence.** Verified by:
 - `tests/w49_multirange_exec.rs::w49_2_a_one_group_transaction_sends_no_hold` (exact 1 Raft entry on target group, 0 on untouched group, 0 on Group 1 across Simple + Extended local/remote `simple-update`; `0A000` on cross-group txns/writes).
