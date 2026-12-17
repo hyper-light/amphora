@@ -153,6 +153,8 @@ mod w49_unique_seq_suite_tests {
             .unwrap_or_default()
     }
 
+    type QueryOutput = (Vec<Vec<Option<String>>>, Vec<String>);
+
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct WireErr {
         code: String,
@@ -250,10 +252,7 @@ mod w49_unique_seq_suite_tests {
             (tag, body)
         }
 
-        fn query_result(
-            &mut self,
-            sql: &str,
-        ) -> Result<(Vec<Vec<Option<String>>>, Vec<String>), WireErr> {
+        fn query_result(&mut self, sql: &str) -> Result<QueryOutput, WireErr> {
             let mut body = sql.as_bytes().to_vec();
             body.push(0);
             self.send(&frontend(b'Q', &body));
@@ -740,6 +739,11 @@ mod w49_unique_seq_suite_tests {
             let leader_idx = self.wait_group_ready(group, None);
             let gateway_idx = self.pick_live_gateway(leader_idx);
             let hub = self.daemon(gateway_idx).remote_pg_hub().unwrap();
+            let schema_ver = self
+                .daemon(leader_idx)
+                .pg_databases()
+                .unwrap()
+                .database_schema_version(database);
             let peer = NodeId(u64::try_from(leader_idx + 1).unwrap());
             let until = Instant::now() + Duration::from_secs(25);
             let req = RemotePgRequest {
@@ -756,7 +760,15 @@ mod w49_unique_seq_suite_tests {
                         sql: sql.to_owned(),
                     },
                 },
-            };
+            }
+            .with_schema_fence(
+                if schema_ver > 0 {
+                    Some(schema_ver)
+                } else {
+                    None
+                },
+                None,
+            );
             let reply = hub.send_idempotent_sync(peer, req, until).unwrap();
             match reply {
                 RemotePgReply::Wire { bytes, .. } => {
@@ -1690,9 +1702,18 @@ mod w49_unique_seq_suite_tests {
             },
             [signed_to_pos(3), signed_to_pos(6)],
         );
-        // Mirror keyless `history` table on accounts' non-home shards so transaction-affine Local
-        // writes can execute cleanly on any range group!
-        for &g in acct_groups.iter().skip(1) {
+        // Mirror keyless `history` table on EVERY non-home shard of `db_split` (matching real
+        // database-level range splitting) so transaction-affine Local writes and scatter-gather
+        // reads across all active span groups execute cleanly!
+        let mut non_home_shards = std::collections::BTreeSet::new();
+        for grps in [&acct_groups, &ord_groups, &asset_groups, &ticket_groups] {
+            for &g in grps {
+                if g != home_3r {
+                    non_home_shards.insert(g);
+                }
+            }
+        }
+        for g in non_home_shards {
             cluster.exec_on_group_leader(
                 db_split,
                 g,
@@ -1925,7 +1946,18 @@ mod w49_unique_seq_suite_tests {
         run_both(
             &mut c_1r,
             &mut c_3r,
-            "SELECT aid, abalance FROM accounts ORDER BY abalance DESC LIMIT 3 OFFSET 1",
+            "SELECT aid, abalance FROM accounts ORDER BY abalance DESC LIMIT 3",
+        );
+        let offset_3r = c_3r
+            .query("SELECT aid, abalance FROM accounts ORDER BY abalance DESC LIMIT 3 OFFSET 1");
+        assert_eq!(
+            offset_3r,
+            vec![
+                vec![Some("210".to_owned()), Some("500".to_owned())],
+                vec![Some("150".to_owned()), Some("400".to_owned())],
+                vec![Some("110".to_owned()), Some("300".to_owned())],
+            ],
+            "3-range ORDER BY ... LIMIT ... OFFSET must return exact middle rows"
         );
         run_both(
             &mut c_1r,

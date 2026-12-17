@@ -1115,11 +1115,15 @@ fn build_phase_ddl_sql(
             },
         ) => {
             let uniq = if *unique { "UNIQUE " } else { "" };
+            let cols = columns_sql
+                .iter()
+                .map(|c| quote_ddl_ident(c))
+                .collect::<Vec<_>>()
+                .join(", ");
             Some(format!(
-                "CREATE {uniq}INDEX IF NOT EXISTS {} ON {}({})",
+                "CREATE {uniq}INDEX IF NOT EXISTS {} ON {}({cols})",
                 quote_ddl_ident(index_name),
                 quote_ddl_ident(table_name),
-                columns_sql.join(", "),
             ))
         }
         (
@@ -1468,11 +1472,26 @@ struct MultiRangeBackfillTarget<'a> {
     per_group_rows: BTreeMap<GroupId, u64>,
     progress_seq: u64,
     last_batch_elapsed_ns: u64,
-    last_error: Option<PgError>,
+    last_error: Mutex<Option<PgError>>,
     pending_unique_rows: Mutex<Vec<(String, Vec<Option<String>>)>>,
 }
 
 impl MultiRangeBackfillTarget<'_> {
+    fn record_error(&self, err: PgError) {
+        let mut slot = self
+            .last_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *slot = Some(err);
+    }
+
+    fn take_last_error(&self) -> Option<PgError> {
+        self.last_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
     fn admit_fence(&mut self, incoming: StorageFence) -> Result<(), SchemaRefusal> {
         if let Some(current) = self.fence
             && incoming < current
@@ -1568,7 +1587,10 @@ impl BackfillTarget for MultiRangeBackfillTarget<'_> {
                 },
                 self.until,
             )
-            .map_err(|_| SchemaRefusal::StoreUnavailable)?;
+            .map_err(|err| {
+                self.record_error(err);
+                SchemaRefusal::StoreUnavailable
+            })?;
         if !outcome.unique_rows.is_empty() {
             let mut pending = self
                 .pending_unique_rows
@@ -1718,11 +1740,11 @@ impl BackfillTarget for MultiRangeBackfillTarget<'_> {
             match hub.unique_key_control_on_group(&self.database, owner_group, op, self.until) {
                 Ok(_) => {}
                 Err(err) if err.code == SqlState::new("23505") => {
-                    self.last_error = Some(err);
+                    self.record_error(err);
                     return Ok(InstallOutcome::Violates);
                 }
                 Err(err) => {
-                    self.last_error = Some(err);
+                    self.record_error(err);
                     return Err(SchemaRefusal::StoreUnavailable);
                 }
             }
@@ -1745,7 +1767,9 @@ impl BackfillTarget for MultiRangeBackfillTarget<'_> {
             && let Some(hub) = self.hub.as_ref()
         {
             let idx_key = unique_index_key(table_name, index_name);
-            for &g in &self.target_groups {
+            let mut drop_groups: BTreeSet<GroupId> = self.target_groups.iter().copied().collect();
+            drop_groups.extend(self.unique_owner_groups.iter().copied());
+            for g in drop_groups {
                 let _ = hub.unique_key_control_on_group(
                     &self.database,
                     g,
@@ -2060,7 +2084,7 @@ fn drive_schema_job_to_completion(
         per_group_rows: BTreeMap::new(),
         progress_seq: 0,
         last_batch_elapsed_ns: 1,
-        last_error: None,
+        last_error: Mutex::new(None),
         pending_unique_rows: Mutex::new(Vec::new()),
     };
 
@@ -2148,13 +2172,22 @@ fn drive_schema_job_to_completion(
                         && current_goal == JobGoal::Add
                     {
                         if let Some(ref hub) = hub {
+                            let mut ensure_err: Option<PgError> = None;
                             for &g in &target.unique_owner_groups {
-                                let _ = hub.unique_key_control_on_group(
+                                if let Err(err) = hub.unique_key_control_on_group(
                                     &args.database,
                                     g,
                                     UniqueKeyOp::EnsureTable,
                                     args.until,
-                                );
+                                ) {
+                                    ensure_err = Some(err);
+                                    break;
+                                }
+                            }
+                            if let Some(err) = ensure_err {
+                                revert_error = Some(err);
+                                let _ = coordinator.cancel(args.table_id, args.element_id);
+                                continue;
                             }
                         }
                         let typed_cols: Vec<(String, u32)> = columns_sql
@@ -2176,11 +2209,15 @@ fn drive_schema_job_to_completion(
                             nulls_not_distinct: *nulls_not_distinct,
                         };
                         let db_for_cat = args.database.clone();
-                        let _ = commit_catalog_update(databases, args.until, move |cat| {
+                        if let Err(err) = commit_catalog_update(databases, args.until, move |cat| {
                             let next =
                                 cat.register_unique_index(&db_for_cat, unique_spec.clone())?;
                             Ok(Some((next, ())))
-                        });
+                        }) {
+                            revert_error = Some(err);
+                            let _ = coordinator.cancel(args.table_id, args.element_id);
+                            continue;
+                        }
                     }
                 }
                 let now_hlc = advance_hlc_ns(0);
@@ -2267,7 +2304,7 @@ fn drive_schema_job_to_completion(
                 last_idle_ns = lease_term_ns.max(1);
             }
             Ok(StepOutcome::Reverting { primary_key }) => {
-                revert_error = Some(target.last_error.take().unwrap_or_else(|| {
+                revert_error = Some(target.take_last_error().unwrap_or_else(|| {
                     PgError::error(
                         SqlState::new("23505"),
                         format!(
@@ -2291,7 +2328,10 @@ fn drive_schema_job_to_completion(
                 {
                     if let Some(ref hub) = hub {
                         let idx_key = unique_index_key(table_name, index_name);
-                        for &g in &args.target_groups {
+                        let mut drop_groups: BTreeSet<GroupId> =
+                            args.target_groups.iter().copied().collect();
+                        drop_groups.extend(target.unique_owner_groups.iter().copied());
+                        for g in drop_groups {
                             let _ = hub.unique_key_control_on_group(
                                 &args.database,
                                 g,
@@ -2332,6 +2372,9 @@ fn drive_schema_job_to_completion(
                 });
             }
             Err(err) => {
+                if let Some(pg_err) = target.take_last_error() {
+                    return Err(pg_err);
+                }
                 return Err(PgError::error(
                     SqlState::new("40001"),
                     format!("online schema coordinator refused step: {err}"),

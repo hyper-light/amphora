@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::memory::Budget;
 use crate::postgres::catalog::{ADMIN_SHUTDOWN, CONFIGURATION_LIMIT_EXCEEDED};
 use crate::postgres::databases::{PgDatabases, TableSeqDefault};
-use crate::postgres::execute::{Executor, SessionRole, StageIntentOutcome};
+use crate::postgres::execute::{Executor, IndexBackfillScanArgs, SessionRole, StageIntentOutcome};
 use crate::postgres::extended::Message;
 use crate::postgres::runtime::PgRuntime;
 use crate::postgres::session::{Flow, Statements};
@@ -3901,6 +3901,76 @@ impl RemotePgHub {
             return stale;
         }
         let max_rows = args.max_rows.max(1);
+        if let BackfillBatchAction::VerifyIndexRange {
+            columns,
+            unique,
+            pk_columns,
+            ..
+        } = &args.action
+        {
+            let mut exec = match runtime
+                .db
+                .session(
+                    SessionRole {
+                        name: "postgres",
+                        superuser: true,
+                    },
+                    "UTC",
+                    0,
+                )
+                .map(|e| e.charged_to(Arc::clone(&self.budget)))
+            {
+                Ok(mut e) => {
+                    if let Some(commits) = runtime.commits.clone() {
+                        e = e.with_committer(commits);
+                    }
+                    if let Some(coalescer) = runtime.coalescer.clone() {
+                        e = e.with_coalescer(coalescer);
+                    }
+                    e
+                }
+                Err(err) => return RemotePgReply::PgError(WirePgError::from_pg(&err)),
+            };
+            let res = match exec.scan_index_backfill_batch(IndexBackfillScanArgs {
+                group,
+                table_name: &args.table_name,
+                pk_columns,
+                index_columns: columns,
+                unique: *unique,
+                after_rowid: args.after_pk,
+                max_rows,
+                expected_schema_version: args.expected_schema_version,
+                until,
+            }) {
+                Ok(r) => r,
+                Err(err) => {
+                    if is_stale_schema_pg_error(&err) {
+                        return RemotePgReply::StaleSchema {
+                            expected: args.expected_schema_version,
+                            found: self.shard_schema_version(group),
+                            message: err.message,
+                        };
+                    }
+                    if is_not_leader_pg_error(&err) {
+                        return RemotePgReply::NotLeader {
+                            leader: self.current_leader_hint(group),
+                        };
+                    }
+                    return RemotePgReply::PgError(WirePgError::from_pg(&err));
+                }
+            };
+            self.backfill_rows_scanned_total
+                .fetch_add(res.rows_scanned, Ordering::Relaxed);
+            return RemotePgReply::BackfillBatchResult {
+                last_pk: res.last_rowid,
+                rows_scanned: res.rows_scanned,
+                rows_updated: 0,
+                exhausted: res.exhausted,
+                elapsed_ns: duration_ns(t0.elapsed()).max(1),
+                waiting_ops: u64::try_from(self.active_remote_txns()).unwrap_or(0),
+                unique_rows: res.unique_rows,
+            };
+        }
         let probe_limit = max_rows.saturating_add(1);
         let q_tbl = quote_pg_ident(&args.table_name);
         let q_pk = quote_pg_ident(&args.pk_column);
@@ -3913,28 +3983,6 @@ impl RemotePgHub {
                 let q_col = quote_pg_ident(column_name);
                 format!(
                     "SELECT {q_pk}, {q_col} FROM {q_tbl}{where_clause} ORDER BY {q_pk} ASC LIMIT {probe_limit}"
-                )
-            }
-            BackfillBatchAction::VerifyIndexRange {
-                columns,
-                unique: true,
-                pk_columns,
-                ..
-            } => {
-                let rowid_where = match args.after_pk {
-                    Some(prev) => format!(" WHERE rowid > {prev}"),
-                    None => String::new(),
-                };
-                let mut select_list = vec!["rowid".to_owned()];
-                for pk_col in pk_columns {
-                    select_list.push(quote_pg_ident(pk_col));
-                }
-                for col in columns {
-                    select_list.push(quote_pg_ident(col));
-                }
-                format!(
-                    "SELECT {} FROM {q_tbl}{rowid_where} ORDER BY rowid ASC LIMIT {probe_limit}",
-                    select_list.join(", ")
                 )
             }
             BackfillBatchAction::VerifyIndexRange { .. } => {
@@ -3999,7 +4047,6 @@ impl RemotePgHub {
         let batch = decoded.rows.get(..batch_len).unwrap_or_default();
         let mut last_pk = args.after_pk;
         let mut null_pks: Vec<i64> = Vec::new();
-        let mut unique_rows: Vec<(String, Vec<Option<String>>)> = Vec::new();
         for row in batch {
             if let Some(Some(pk_str)) = row.first()
                 && let Ok(pk_val) = pk_str.parse::<i64>()
@@ -4014,29 +4061,6 @@ impl RemotePgHub {
                 ) && row.get(1).is_none_or(Option::is_none)
                 {
                     null_pks.push(pk_val);
-                }
-                if let BackfillBatchAction::VerifyIndexRange {
-                    unique: true,
-                    pk_columns,
-                    columns,
-                    ..
-                } = &args.action
-                {
-                    let pk_end = 1usize.saturating_add(pk_columns.len());
-                    let owner_pk = if pk_columns.is_empty() {
-                        format!("g{}:{pk_val}", group.0)
-                    } else {
-                        let pk_parts: Vec<String> = row
-                            .get(1..pk_end)
-                            .unwrap_or_default()
-                            .iter()
-                            .map(|cell| cell.clone().unwrap_or_default())
-                            .collect();
-                        pk_parts.join("\0")
-                    };
-                    let idx_end = pk_end.saturating_add(columns.len());
-                    let vals = row.get(pk_end..idx_end).unwrap_or_default().to_vec();
-                    unique_rows.push((owner_pk, vals));
                 }
             }
         }
@@ -4116,7 +4140,7 @@ impl RemotePgHub {
             exhausted,
             elapsed_ns: duration_ns(t0.elapsed()).max(1),
             waiting_ops: u64::try_from(self.active_remote_txns()).unwrap_or(0),
-            unique_rows,
+            unique_rows: Vec::new(),
         }
     }
 

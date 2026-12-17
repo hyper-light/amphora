@@ -5624,15 +5624,15 @@ impl Executor {
     }
 
     fn internal_table_exists(&self, table_name: &str) -> Result<bool, PgError> {
-        let mut stmt =
-            self.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1 LIMIT 1")?;
-        stmt.bind_at(
-            NonZero::<usize>::MIN,
-            Value::build_text(table_name.to_owned()),
-        )
-        .map_err(engine)?;
-        let rows = stmt.run_collect_rows().map_err(engine)?;
-        Ok(!rows.is_empty())
+        let conn = self.conn()?;
+        if let Some(storage) = conn.versioned_storage() {
+            if conn.schema_version() != storage.schema_cookie() {
+                conn.maybe_reparse_schema().map_err(engine)?;
+            }
+        } else {
+            conn.maybe_reparse_schema().map_err(engine)?;
+        }
+        Ok(conn.current_schema().get_table(table_name).is_some())
     }
 
     fn ensure_internal_unique_keys_table_on_conn(&mut self) -> Result<bool, PgError> {
@@ -5935,7 +5935,11 @@ impl Executor {
                 return found;
             }
             let applied_schema = rep.published.schema_version();
-            self.set_expected_schema_version((applied_schema > 0).then_some(applied_schema));
+            self.set_expected_schema_version(if applied_schema > 0 {
+                Some(applied_schema)
+            } else {
+                None
+            });
             if let Err(err) = self.ensure_replicated_speculative() {
                 self.replicated_rp = None;
                 return Err(err);
@@ -5979,6 +5983,173 @@ impl Executor {
                 }
             }
         }
+    }
+
+    /// Scans one bounded, `rowid`-resumable batch on a shard leader for online `CREATE [UNIQUE]
+    /// INDEX` backfill/verification (`W49-5b`), returning PostgreSQL 19 text-encoded PK and
+    /// indexed column values for any PK layout (`INT`, `TEXT`, `UUID`, composite, or keyless).
+    pub(crate) fn scan_index_backfill_batch(
+        &mut self,
+        args: IndexBackfillScanArgs<'_>,
+    ) -> Result<IndexBackfillScanResult, PgError> {
+        if let Some(rep) = self.replica.clone() {
+            let rp = rep
+                .handle
+                .read_index_pg(args.until)
+                .map_err(refusal_to_pg_error)?;
+            let applied_schema = rep.published.schema_version();
+            if applied_schema < args.expected_schema_version {
+                return Err(stale_schema_pg_error(format!(
+                    "shard schema version {applied_schema} behind expected {}",
+                    args.expected_schema_version
+                )));
+            }
+            self.replicated_rp = Some(rp);
+            self.sync_replicated_catalog();
+        }
+        let scan_res = self.scan_index_backfill_batch_inner(&args);
+        self.replicated_rp = None;
+        scan_res
+    }
+
+    fn scan_index_backfill_batch_inner(
+        &self,
+        args: &IndexBackfillScanArgs<'_>,
+    ) -> Result<IndexBackfillScanResult, PgError> {
+        let Some(public_ns) = self.catalog.namespace("public") else {
+            return Err(PgError::error(
+                SqlState::new("42P01"),
+                format!("relation \"{}\" does not exist", args.table_name),
+            ));
+        };
+        let Some(table_oid) = self.catalog.relation(public_ns, args.table_name) else {
+            return Err(PgError::error(
+                SqlState::new("42P01"),
+                format!("relation \"{}\" does not exist", args.table_name),
+            ));
+        };
+        let table_cols = self.catalog.columns(table_oid);
+        let rowid_alias = if !table_cols
+            .iter()
+            .any(|c| c.name.eq_ignore_ascii_case("rowid"))
+        {
+            "rowid"
+        } else if !table_cols
+            .iter()
+            .any(|c| c.name.eq_ignore_ascii_case("_rowid_"))
+        {
+            "_rowid_"
+        } else {
+            "oid"
+        };
+        let mut select_list = vec![rowid_alias.to_owned()];
+        let mut fields: Vec<Field> = Vec::new();
+        if args.unique {
+            for col_name in args.pk_columns.iter().chain(args.index_columns.iter()) {
+                let Some((idx, col)) = table_cols
+                    .iter()
+                    .enumerate()
+                    .find(|(_, c)| c.name.eq_ignore_ascii_case(col_name))
+                else {
+                    return Err(PgError::error(
+                        SqlState::new("42703"),
+                        format!(
+                            "column \"{col_name}\" of relation \"{}\" does not exist",
+                            args.table_name
+                        ),
+                    ));
+                };
+                select_list.push(quote_sql_ident(&col.name));
+                fields.push(Field {
+                    name: col.name.clone(),
+                    table: table_oid,
+                    attnum: idx.saturating_add(1),
+                    type_oid: col.type_oid,
+                    typmod: col.typmod,
+                });
+            }
+        }
+        let max_rows = args.max_rows.max(1);
+        let probe_limit = i64::try_from(max_rows.saturating_add(1)).unwrap_or(i64::MAX);
+        let q_tbl = quote_sql_ident(args.table_name);
+        let sql = if args.after_rowid.is_some() {
+            format!(
+                "SELECT {} FROM {q_tbl} WHERE {rowid_alias} > ?1 ORDER BY {rowid_alias} ASC LIMIT ?2",
+                select_list.join(", ")
+            )
+        } else {
+            format!(
+                "SELECT {} FROM {q_tbl} ORDER BY {rowid_alias} ASC LIMIT ?1",
+                select_list.join(", ")
+            )
+        };
+        let mut stmt = self.prepare(&sql)?;
+        if let Some(prev) = args.after_rowid {
+            stmt.bind_at(
+                NonZero::<usize>::MIN,
+                Value::Numeric(amphora_engine::Numeric::Integer(prev)),
+            )
+            .map_err(engine)?;
+            stmt.bind_at(
+                NonZero::new(2).unwrap_or(NonZero::<usize>::MIN),
+                Value::Numeric(amphora_engine::Numeric::Integer(probe_limit)),
+            )
+            .map_err(engine)?;
+        } else {
+            stmt.bind_at(
+                NonZero::<usize>::MIN,
+                Value::Numeric(amphora_engine::Numeric::Integer(probe_limit)),
+            )
+            .map_err(engine)?;
+        }
+        let rows = stmt.run_collect_rows().map_err(engine)?;
+        let exhausted = rows.len() <= max_rows;
+        let batch_len = rows.len().min(max_rows);
+        let batch = rows.get(..batch_len).unwrap_or_default();
+        let mut last_rowid = args.after_rowid;
+        let mut unique_rows: Vec<(String, Vec<Option<String>>)> = Vec::new();
+        let session = self.analysis(None);
+        let pk_len = args.pk_columns.len();
+        for row in batch {
+            let rowid = match row.first() {
+                Some(Value::Numeric(amphora_engine::Numeric::Integer(id))) => *id,
+                _ => continue,
+            };
+            last_rowid = Some(rowid);
+            if args.unique {
+                let mut decoded_cells: Vec<Option<String>> = Vec::with_capacity(fields.len());
+                for (i, field) in fields.iter().enumerate() {
+                    let stored = row.get(i.saturating_add(1)).unwrap_or(&Value::Null);
+                    let text = match self.column(field, 0, stored, &session)? {
+                        None => None,
+                        Some(bytes) => Some(String::from_utf8(bytes).map_err(|_| {
+                            internal("non-UTF8 PostgreSQL text output during unique backfill")
+                        })?),
+                    };
+                    decoded_cells.push(text);
+                }
+                let owner_pk = if pk_len == 0 {
+                    format!("g{}:{rowid}", args.group.0)
+                } else {
+                    decoded_cells
+                        .get(..pk_len)
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|cell| cell.clone().unwrap_or_default())
+                        .collect::<Vec<_>>()
+                        .join("\0")
+                };
+                let vals = decoded_cells.get(pk_len..).unwrap_or_default().to_vec();
+                unique_rows.push((owner_pk, vals));
+            }
+        }
+        let rows_scanned = u64::try_from(batch.len()).unwrap_or(u64::MAX);
+        Ok(IndexBackfillScanResult {
+            last_rowid,
+            rows_scanned,
+            exhausted,
+            unique_rows,
+        })
     }
 
     fn run_allocate_sequence_block_on_conn(
@@ -6121,7 +6292,11 @@ impl Executor {
             self.replicated_rp = Some(rp);
             self.sync_replicated_catalog();
             let applied_schema = rep.published.schema_version();
-            self.set_expected_schema_version((applied_schema > 0).then_some(applied_schema));
+            self.set_expected_schema_version(if applied_schema > 0 {
+                Some(applied_schema)
+            } else {
+                None
+            });
             if let Err(err) = self.ensure_replicated_speculative() {
                 self.replicated_rp = None;
                 return Err(err);
@@ -6665,7 +6840,11 @@ impl Executor {
                 return res;
             }
             let applied_schema = rep.published.schema_version();
-            self.set_expected_schema_version((applied_schema > 0).then_some(applied_schema));
+            self.set_expected_schema_version(if applied_schema > 0 {
+                Some(applied_schema)
+            } else {
+                None
+            });
             if let Err(err) = self.ensure_replicated_speculative() {
                 self.replicated_rp = None;
                 return Err(err);
@@ -10048,7 +10227,9 @@ impl Executor {
         {
             return Ok(flow);
         }
-        let rewritten_owned = if is_insert_sequence_candidate(sql, self.may_have_seq_defaults()) {
+        let rewritten_owned = if leading_ascii_word(sql).eq_ignore_ascii_case("insert")
+            && (has_ascii_substr_ci(sql, "nextval") || self.may_have_seq_defaults())
+        {
             self.maybe_rewrite_insert_sequences(sql)?
         } else {
             None
@@ -14175,18 +14356,19 @@ impl Executor {
         {
             return Ok(RoutedStepOutcome::Done(flow));
         }
-        let rewritten_owned =
-            if self.block != Block::Failed && is_insert_sequence_candidate(stmt_sql, true) {
-                match self.maybe_rewrite_insert_sequences(stmt_sql) {
-                    Ok(rewritten) => rewritten,
-                    Err(err) => {
-                        self.record_routed_error(&err, out)?;
-                        return Ok(RoutedStepOutcome::Done(Flow::Done));
-                    }
+        let rewritten_owned = if self.block != Block::Failed
+            && leading_ascii_word(stmt_sql).eq_ignore_ascii_case("insert")
+        {
+            match self.maybe_rewrite_insert_sequences(stmt_sql) {
+                Ok(rewritten) => rewritten,
+                Err(err) => {
+                    self.record_routed_error(&err, out)?;
+                    return Ok(RoutedStepOutcome::Done(Flow::Done));
                 }
-            } else {
-                None
-            };
+            }
+        } else {
+            None
+        };
         let stmt_sql = rewritten_owned.as_deref().unwrap_or(stmt_sql);
         if self.block != Block::Failed
             && has_ascii_substr_ci(stmt_sql, "returning")
@@ -19514,13 +19696,6 @@ fn is_w49_5b_special_candidate(sql: &str) -> bool {
     false
 }
 
-fn is_insert_sequence_candidate(sql: &str, check_defaults: bool) -> bool {
-    if !leading_ascii_word(sql).eq_ignore_ascii_case("insert") {
-        return false;
-    }
-    check_defaults || has_ascii_substr_ci(sql, "nextval")
-}
-
 fn is_dml_candidate(sql: &str) -> bool {
     let w = leading_ascii_word(sql);
     w.eq_ignore_ascii_case("insert")
@@ -19961,18 +20136,18 @@ fn parse_sequence_ddl(sql: &str) -> Result<Option<SequenceControlOp>, PgError> {
 }
 
 enum SeqSelectExpr {
-    NextVal {
+    Next {
         seq: String,
         alias: String,
     },
-    CurrVal {
+    Curr {
         seq: String,
         alias: String,
     },
-    LastVal {
+    Last {
         alias: String,
     },
-    SetVal {
+    Set {
         seq: String,
         value: i64,
         is_called: bool,
@@ -20026,7 +20201,7 @@ fn parse_sequence_select(sql: &str) -> Result<Option<Vec<SeqSelectExpr>>, PgErro
                 }
                 pos = pos.saturating_add(1);
                 (
-                    SeqSelectExpr::NextVal {
+                    SeqSelectExpr::Next {
                         seq: normalize_seq_name_arg(&seq_raw),
                         alias: String::new(),
                     },
@@ -20049,7 +20224,7 @@ fn parse_sequence_select(sql: &str) -> Result<Option<Vec<SeqSelectExpr>>, PgErro
                 }
                 pos = pos.saturating_add(1);
                 (
-                    SeqSelectExpr::CurrVal {
+                    SeqSelectExpr::Curr {
                         seq: normalize_seq_name_arg(&seq_raw),
                         alias: String::new(),
                     },
@@ -20062,7 +20237,7 @@ fn parse_sequence_select(sql: &str) -> Result<Option<Vec<SeqSelectExpr>>, PgErro
                 }
                 pos = pos.saturating_add(1);
                 (
-                    SeqSelectExpr::LastVal {
+                    SeqSelectExpr::Last {
                         alias: String::new(),
                     },
                     "lastval",
@@ -20108,7 +20283,7 @@ fn parse_sequence_select(sql: &str) -> Result<Option<Vec<SeqSelectExpr>>, PgErro
                 }
                 pos = pos.saturating_add(1);
                 (
-                    SeqSelectExpr::SetVal {
+                    SeqSelectExpr::Set {
                         seq: normalize_seq_name_arg(&seq_raw),
                         value: val,
                         is_called,
@@ -20135,15 +20310,15 @@ fn parse_sequence_select(sql: &str) -> Result<Option<Vec<SeqSelectExpr>>, PgErro
             default_alias.to_owned()
         };
         let expr = match kind {
-            SeqSelectExpr::NextVal { seq, .. } => SeqSelectExpr::NextVal { seq, alias },
-            SeqSelectExpr::CurrVal { seq, .. } => SeqSelectExpr::CurrVal { seq, alias },
-            SeqSelectExpr::LastVal { .. } => SeqSelectExpr::LastVal { alias },
-            SeqSelectExpr::SetVal {
+            SeqSelectExpr::Next { seq, .. } => SeqSelectExpr::Next { seq, alias },
+            SeqSelectExpr::Curr { seq, .. } => SeqSelectExpr::Curr { seq, alias },
+            SeqSelectExpr::Last { .. } => SeqSelectExpr::Last { alias },
+            SeqSelectExpr::Set {
                 seq,
                 value,
                 is_called,
                 ..
-            } => SeqSelectExpr::SetVal {
+            } => SeqSelectExpr::Set {
                 seq,
                 value,
                 is_called,
@@ -20330,15 +20505,13 @@ fn parse_extended_create_table(sql: &str) -> Result<Option<ParsedExtendedCreateT
         };
         let first_type_lower = first_type_word.to_ascii_lowercase();
         cpos = cpos.saturating_add(1);
-        // Handle multi-word PG types (`double precision`, `character varying`, `timestamp with time zone`).
-        if first_type_lower == "double"
+        // Handle multi-word PG types (`double precision`, `character varying`).
+        if (first_type_lower == "double"
             && toks
                 .get(cpos)
-                .is_some_and(|t| pg_token_is_kw(t, "precision"))
-        {
-            cpos = cpos.saturating_add(1);
-        } else if first_type_lower == "character"
-            && toks.get(cpos).is_some_and(|t| pg_token_is_kw(t, "varying"))
+                .is_some_and(|t| pg_token_is_kw(t, "precision")))
+            || (first_type_lower == "character"
+                && toks.get(cpos).is_some_and(|t| pg_token_is_kw(t, "varying")))
         {
             cpos = cpos.saturating_add(1);
         }
@@ -20919,7 +21092,11 @@ impl Executor {
             self.replicated_rp = Some(rp);
             self.sync_replicated_catalog();
             let applied_schema = rep.published.schema_version();
-            self.set_expected_schema_version((applied_schema > 0).then_some(applied_schema));
+            self.set_expected_schema_version(if applied_schema > 0 {
+                Some(applied_schema)
+            } else {
+                None
+            });
             if let Err(err) = self.ensure_replicated_speculative() {
                 self.replicated_rp = None;
                 return Err(err);
@@ -21030,7 +21207,7 @@ impl Executor {
             let mut row_cells = Vec::with_capacity(exprs.len());
             for expr in exprs {
                 match expr {
-                    SeqSelectExpr::NextVal { seq, alias } => {
+                    SeqSelectExpr::Next { seq, alias } => {
                         let val = match self.allocate_nextval(&seq) {
                             Ok(v) => v,
                             Err(err) => {
@@ -21049,7 +21226,7 @@ impl Executor {
                         });
                         row_cells.push(Some(val.to_string()));
                     }
-                    SeqSelectExpr::CurrVal { seq, alias } => {
+                    SeqSelectExpr::Curr { seq, alias } => {
                         let got = self
                             .seq_state
                             .as_ref()
@@ -21075,7 +21252,7 @@ impl Executor {
                         });
                         row_cells.push(Some(val.to_string()));
                     }
-                    SeqSelectExpr::LastVal { alias } => {
+                    SeqSelectExpr::Last { alias } => {
                         let got = self.seq_state.as_ref().and_then(|st| st.lastval);
                         let Some(val) = got else {
                             let err = PgError::error(
@@ -21096,7 +21273,7 @@ impl Executor {
                         });
                         row_cells.push(Some(val.to_string()));
                     }
-                    SeqSelectExpr::SetVal {
+                    SeqSelectExpr::Set {
                         seq,
                         value,
                         is_called,
@@ -21551,13 +21728,12 @@ impl Executor {
             }
         }
 
-        // 5. `DROP TABLE [IF EXISTS] <table>`: clean up global unique keys & sequence defaults,
-        //    then return `Ok(None)` so standard `DROP TABLE` finishes cleanly.
-        if leading_ascii_word(sql).eq_ignore_ascii_case("drop")
-            && has_ascii_substr_ci(sql, "table")
-            && (self.has_any_global_unique_indexes() || self.may_have_seq_defaults())
+        // 5. `DROP TABLE [IF EXISTS] <table>`: clean up global unique keys, sequence defaults,
+        //    and non-home shards, and handle bare `DROP TABLE <table>` cleanly (`W49-5b`).
+        if leading_ascii_word(sql).eq_ignore_ascii_case("drop") && has_ascii_substr_ci(sql, "table")
         {
-            let mut lex = PgLexer::new(sql.as_bytes());
+            let trimmed = sql.trim().trim_end_matches(';').trim();
+            let mut lex = PgLexer::new(trimmed.as_bytes());
             let mut toks = Vec::new();
             while let Ok(Some(tok)) = lex.next_token() {
                 toks.push(tok);
@@ -21566,65 +21742,182 @@ impl Executor {
                 && toks.get(1).is_some_and(|t| pg_token_is_kw(t, "table"))
             {
                 let mut pos = 2usize;
+                let mut if_exists = false;
                 if toks.get(pos).is_some_and(|t| pg_token_is_kw(t, "if"))
                     && toks
                         .get(pos.saturating_add(1))
                         .is_some_and(|t| pg_token_is_kw(t, "exists"))
                 {
+                    if_exists = true;
                     pos = pos.saturating_add(2);
                 }
-                if let Some(table) = parse_optional_public_ident(&toks, &mut pos) {
-                    let until = self.effective_deadline();
+                if let Some(table) = parse_optional_public_ident(&toks, &mut pos)
+                    && pos == toks.len()
+                {
+                    let table_oid = self
+                        .catalog
+                        .namespace("public")
+                        .and_then(|ns| self.catalog.relation(ns, &table));
+                    if !if_exists && table_oid.is_none() {
+                        let err = PgError::error(
+                            SqlState::new("42P01"),
+                            format!("table \"{table}\" does not exist"),
+                        );
+                        self.record_routed_error(&err, out)?;
+                        return Ok(Some(Flow::Done));
+                    }
                     let mut groups = BTreeSet::new();
+                    let home_opt = self
+                        .database_target
+                        .as_ref()
+                        .map(DatabaseTarget::home_group);
                     if let Some(target) = self.database_target.as_ref() {
                         groups.insert(target.home_group());
                         let live = target.live_ranges();
-                        if let Some(ns) = self.catalog.namespace("public")
-                            && let Some(oid) = self.catalog.relation(ns, &table)
+                        if let Some(oid) = table_oid
                             && let Some(tr) = live.ranges.tables.get(&oid)
                         {
                             groups.extend(tr.all_groups());
                         }
-                        target
-                            .database()
-                            .invalidate_table_seq_defaults(Some(&table));
                     }
-                    let prefix = format!("{table}:");
-                    if let Some(hub) = self
-                        .databases
-                        .as_ref()
-                        .and_then(|dbs| dbs.remote_hub().cloned())
-                    {
+                    let has_w49_state = self.has_any_global_unique_indexes()
+                        || self.may_have_seq_defaults()
+                        || groups.len() > 1;
+                    if has_w49_state || !if_exists {
+                        let until = self.effective_deadline();
+                        let q_tbl = quote_sql_ident(&table);
+                        let drop_sql = format!("DROP TABLE IF EXISTS {q_tbl}");
+                        let home_local = self.is_home_local_leader();
+                        let hub_opt = self
+                            .databases
+                            .as_ref()
+                            .and_then(|dbs| dbs.remote_hub().cloned());
                         let db_name = self.session_database_name().to_owned();
-                        for g in groups {
-                            let _ = hub.unique_key_control_on_group(
-                                &db_name,
-                                g,
-                                UniqueKeyOp::DropTable {
-                                    table_prefix: prefix.clone(),
-                                },
+                        if !if_exists {
+                            let drop_home_res = if groups.len() <= 1 && home_local {
+                                match self.exec_local_pg_sql(&drop_sql, out) {
+                                    Ok(flow) => {
+                                        if let Some(target) = self.database_target.as_ref() {
+                                            target
+                                                .database()
+                                                .invalidate_table_seq_defaults(Some(&table));
+                                        }
+                                        if self.has_any_global_unique_indexes() {
+                                            let prefix = format!("{table}:");
+                                            let _ = self.exec_unique_ops_autocommit(
+                                                &[UniqueKeyOp::DropTable {
+                                                    table_prefix: prefix,
+                                                }],
+                                                until,
+                                            );
+                                            if let Some(dbs) = self.databases.clone() {
+                                                let db_c = db_name.clone();
+                                                let tbl_c = table.clone();
+                                                let _ = commit_catalog_update(
+                                                    &dbs,
+                                                    until,
+                                                    move |cat| {
+                                                        let next = cat
+                                                            .unregister_table_unique_indexes(
+                                                                &db_c, &tbl_c,
+                                                            )?;
+                                                        Ok(Some((next, ())))
+                                                    },
+                                                );
+                                            }
+                                        }
+                                        if self.may_have_seq_defaults() {
+                                            let _ = self.run_sequence_control_op(
+                                                SequenceControlOp::DropTableDefaults {
+                                                    table_name: table,
+                                                },
+                                            );
+                                        }
+                                        return Ok(Some(flow));
+                                    }
+                                    Err(err) => Err(err),
+                                }
+                            } else if let Some(ref hub) = hub_opt
+                                && let Some(home) = home_opt
+                            {
+                                hub.exec_home_ddl_on_group(&db_name, home, drop_sql.clone(), until)
+                            } else {
+                                self.exec_home_engine_ddl_autocommit(&drop_sql)
+                            };
+                            if let Err(err) = drop_home_res {
+                                self.record_routed_error(&err, out)?;
+                                return Ok(Some(Flow::Done));
+                            }
+                            if let Some(ref hub) = hub_opt {
+                                for &g in &groups {
+                                    if Some(g) != home_opt {
+                                        let _ = hub.exec_home_ddl_on_group(
+                                            &db_name,
+                                            g,
+                                            drop_sql.clone(),
+                                            until,
+                                        );
+                                    }
+                                }
+                            }
+                        } else if let Some(ref hub) = hub_opt
+                            && table_oid.is_some()
+                        {
+                            for &g in &groups {
+                                if Some(g) != home_opt {
+                                    let _ = hub.exec_home_ddl_on_group(
+                                        &db_name,
+                                        g,
+                                        drop_sql.clone(),
+                                        until,
+                                    );
+                                }
+                            }
+                        }
+                        if let Some(target) = self.database_target.as_ref() {
+                            target
+                                .database()
+                                .invalidate_table_seq_defaults(Some(&table));
+                        }
+                        let prefix = format!("{table}:");
+                        if let Some(ref hub) = hub_opt {
+                            for &g in &groups {
+                                let _ = hub.unique_key_control_on_group(
+                                    &db_name,
+                                    g,
+                                    UniqueKeyOp::DropTable {
+                                        table_prefix: prefix.clone(),
+                                    },
+                                    until,
+                                );
+                            }
+                        } else if self.has_any_global_unique_indexes() {
+                            let _ = self.exec_unique_ops_autocommit(
+                                &[UniqueKeyOp::DropTable {
+                                    table_prefix: prefix,
+                                }],
                                 until,
                             );
                         }
-                    } else {
-                        let _ = self.exec_unique_ops_autocommit(
-                            &[UniqueKeyOp::DropTable {
-                                table_prefix: prefix,
-                            }],
-                            until,
-                        );
+                        if let Some(dbs) = self.databases.clone() {
+                            let db_c = db_name.clone();
+                            let tbl_c = table.clone();
+                            let _ = commit_catalog_update(&dbs, until, move |cat| {
+                                let next = cat.unregister_table_unique_indexes(&db_c, &tbl_c)?;
+                                Ok(Some((next, ())))
+                            });
+                        }
+                        if self.may_have_seq_defaults() {
+                            let _ = self.run_sequence_control_op(
+                                SequenceControlOp::DropTableDefaults { table_name: table },
+                            );
+                        }
+                        if !if_exists {
+                            self.catalog.invalidate();
+                            complete(out, "DROP TABLE")?;
+                            return Ok(Some(Flow::Done));
+                        }
                     }
-                    if let Some(dbs) = self.databases.clone() {
-                        let db_name = self.session_database_name().to_owned();
-                        let tbl_c = table.clone();
-                        let _ = commit_catalog_update(&dbs, until, move |cat| {
-                            let next = cat.unregister_table_unique_indexes(&db_name, &tbl_c)?;
-                            Ok(Some((next, ())))
-                        });
-                    }
-                    let _ = self.run_sequence_control_op(SequenceControlOp::DropTableDefaults {
-                        table_name: table,
-                    });
                 }
             }
         }
@@ -22995,82 +23288,101 @@ impl Executor {
         };
 
         let table_ranges = live.ranges.tables.get(&table_oid);
+        let until = self.effective_deadline();
         let was_autocommit = self.block == Block::None;
         let fences = Self::fences_for_table_on_group(live, table_oid, target_group);
         let mut del_wire = Vec::new();
 
-        let run_result: Result<(), PgError> = (|| {
-            let pre_wire = self.exec_in_multi_group_participant(
-                target_group,
-                home,
-                live,
-                fences.clone(),
-                RemoteStmt::Simple { sql: pre_sql },
-            )?;
-            let pre_dec = decode_wire_select_result(&pre_wire)?;
-            del_wire = self.exec_in_multi_group_participant(
-                target_group,
-                home,
-                live,
-                fences.clone(),
-                RemoteStmt::Simple {
-                    sql: stmt_sql.to_owned(),
-                },
-            )?;
-            let mut releases: BTreeMap<GroupId, Vec<UniqueKeyOp>> = BTreeMap::new();
-            for pre_row in &pre_dec.rows {
-                for idx_spec in unique_indexes {
-                    if let Some(old_bytes) =
-                        extract_row_unique_key(pre_row, pk_cols.len(), &unique_col_list, idx_spec)?
-                    {
-                        let idx_key = unique_index_key(&idx_spec.table_name, &idx_spec.index_name);
-                        let idx_id = unique_index_id(&idx_spec.table_name, &idx_spec.index_name);
-                        let g_old = match table_ranges {
-                            Some(tr) => {
-                                unique_key_owner_group(tr, idx_id, &old_bytes).unwrap_or(home)
-                            }
-                            None => home,
-                        };
-                        releases
-                            .entry(g_old)
-                            .or_default()
-                            .push(UniqueKeyOp::Release {
-                                index_key: idx_key,
-                                ukey_hex: hex_encode_lower(&old_bytes),
-                            });
-                    }
-                }
-            }
-            for (&g_old, ops) in &releases {
-                let gf = Self::fences_for_table_on_group(live, table_oid, g_old);
-                let _ = self.exec_in_multi_group_participant(
-                    g_old,
+        loop {
+            del_wire.clear();
+            let run_result: Result<(), PgError> = (|| {
+                let pre_wire = self.exec_in_multi_group_participant(
+                    target_group,
                     home,
                     live,
-                    gf,
-                    RemoteStmt::UniqueOps { ops: ops.clone() },
+                    fences.clone(),
+                    RemoteStmt::Simple {
+                        sql: pre_sql.clone(),
+                    },
                 )?;
-            }
-            Ok(())
-        })();
+                let pre_dec = decode_wire_select_result(&pre_wire)?;
+                del_wire = self.exec_in_multi_group_participant(
+                    target_group,
+                    home,
+                    live,
+                    fences.clone(),
+                    RemoteStmt::Simple {
+                        sql: stmt_sql.to_owned(),
+                    },
+                )?;
+                let mut releases: BTreeMap<GroupId, Vec<UniqueKeyOp>> = BTreeMap::new();
+                for pre_row in &pre_dec.rows {
+                    for idx_spec in unique_indexes {
+                        if let Some(old_bytes) = extract_row_unique_key(
+                            pre_row,
+                            pk_cols.len(),
+                            &unique_col_list,
+                            idx_spec,
+                        )? {
+                            let idx_key =
+                                unique_index_key(&idx_spec.table_name, &idx_spec.index_name);
+                            let idx_id =
+                                unique_index_id(&idx_spec.table_name, &idx_spec.index_name);
+                            let g_old = match table_ranges {
+                                Some(tr) => {
+                                    unique_key_owner_group(tr, idx_id, &old_bytes).unwrap_or(home)
+                                }
+                                None => home,
+                            };
+                            releases
+                                .entry(g_old)
+                                .or_default()
+                                .push(UniqueKeyOp::Release {
+                                    index_key: idx_key,
+                                    ukey_hex: hex_encode_lower(&old_bytes),
+                                });
+                        }
+                    }
+                }
+                for (&g_old, ops) in &releases {
+                    let gf = Self::fences_for_table_on_group(live, table_oid, g_old);
+                    let _ = self.exec_in_multi_group_participant(
+                        g_old,
+                        home,
+                        live,
+                        gf,
+                        RemoteStmt::UniqueOps { ops: ops.clone() },
+                    )?;
+                }
+                Ok(())
+            })();
 
-        if let Err(err) = run_result {
+            if let Err(err) = run_result {
+                if was_autocommit {
+                    self.pending_unique_claims.clear();
+                    self.abort_active_group_txn_best_effort();
+                    self.end();
+                    if err.code == SqlState::new("40001") && Instant::now() < until {
+                        continue;
+                    }
+                    wire::error_response(out, &err)?;
+                } else {
+                    self.record_routed_error(&err, out)?;
+                }
+                return Ok(Flow::Done);
+            }
             if was_autocommit {
-                self.abort_active_group_txn_best_effort();
-                self.end();
-                wire::error_response(out, &err)?;
-            } else {
-                self.record_routed_error(&err, out)?;
+                let mut commit_scratch = Vec::new();
+                let flow = self.commit_active_multi_or_single(&mut commit_scratch)?;
+                if let Some(err) = extract_wire_error(&commit_scratch) {
+                    if err.code == SqlState::new("40001") && Instant::now() < until {
+                        continue;
+                    }
+                    wire::error_response(out, &err)?;
+                    return Ok(flow);
+                }
             }
-            return Ok(Flow::Done);
-        }
-        if was_autocommit {
-            let mut commit_scratch = Vec::new();
-            let flow = self.commit_active_multi_or_single(&mut commit_scratch)?;
-            if let Some(err) = extract_wire_error(&commit_scratch) {
-                wire::error_response(out, &err)?;
-                return Ok(flow);
-            }
+            break;
         }
         out.extend_from_slice(&del_wire);
         Ok(Flow::Done)
@@ -23254,63 +23566,77 @@ impl Executor {
             .collect::<Vec<_>>()
             .join(", ");
 
-        let run_res: Result<(), PgError> = (|| {
-            for (&g_data, rows) in &args.rows_by_group {
-                let fences = Self::fences_for_table_on_group(&args.live, args.table_oid, g_data);
-                for (line_no, tuple_sql) in rows {
-                    let ins_sql = format!("INSERT INTO {q_tbl} ({q_cols}) VALUES {tuple_sql}");
-                    if let Err(err) = self.exec_in_multi_group_participant(
-                        g_data,
-                        args.home,
-                        &args.live,
-                        fences.clone(),
-                        RemoteStmt::Simple { sql: ins_sql },
-                    ) {
-                        return Err(
-                            err.with_context(format!("COPY {}, line {line_no}", args.table_name))
-                        );
+        loop {
+            let run_res: Result<(), PgError> = (|| {
+                for (&g_data, rows) in &args.rows_by_group {
+                    let fences =
+                        Self::fences_for_table_on_group(&args.live, args.table_oid, g_data);
+                    for (line_no, tuple_sql) in rows {
+                        let ins_sql = format!("INSERT INTO {q_tbl} ({q_cols}) VALUES {tuple_sql}");
+                        if let Err(err) = self.exec_in_multi_group_participant(
+                            g_data,
+                            args.home,
+                            &args.live,
+                            fences.clone(),
+                            RemoteStmt::Simple { sql: ins_sql },
+                        ) {
+                            return Err(err.with_context(format!(
+                                "COPY {}, line {line_no}",
+                                args.table_name
+                            )));
+                        }
                     }
                 }
-            }
-            for (&g_uniq, ops) in &args.unique_ops_by_group {
-                let fences = Self::fences_for_table_on_group(&args.live, args.table_oid, g_uniq);
-                for (line_no, op) in ops {
-                    self.pending_unique_claims.push((g_uniq, op.clone()));
-                    if let Err(err) = self.exec_in_multi_group_participant(
-                        g_uniq,
-                        args.home,
-                        &args.live,
-                        fences.clone(),
-                        RemoteStmt::UniqueOps {
-                            ops: vec![op.clone()],
-                        },
-                    ) {
-                        return Err(
-                            err.with_context(format!("COPY {}, line {line_no}", args.table_name))
-                        );
+                for (&g_uniq, ops) in &args.unique_ops_by_group {
+                    let fences =
+                        Self::fences_for_table_on_group(&args.live, args.table_oid, g_uniq);
+                    for (line_no, op) in ops {
+                        self.pending_unique_claims.push((g_uniq, op.clone()));
+                        if let Err(err) = self.exec_in_multi_group_participant(
+                            g_uniq,
+                            args.home,
+                            &args.live,
+                            fences.clone(),
+                            RemoteStmt::UniqueOps {
+                                ops: vec![op.clone()],
+                            },
+                        ) {
+                            return Err(err.with_context(format!(
+                                "COPY {}, line {line_no}",
+                                args.table_name
+                            )));
+                        }
                     }
                 }
-            }
-            Ok(())
-        })();
+                Ok(())
+            })();
 
-        if let Err(err) = run_res {
+            if let Err(err) = run_res {
+                if args.own {
+                    self.pending_unique_claims.clear();
+                    self.abort_active_group_txn_best_effort();
+                    self.end();
+                    if err.code == SqlState::new("40001") && Instant::now() < until {
+                        continue;
+                    }
+                    wire::error_response(out, &err)?;
+                } else {
+                    self.record_routed_error(&err, out)?;
+                }
+                return Ok(Flow::Done);
+            }
             if args.own {
-                self.abort_active_group_txn_best_effort();
-                self.end();
-                wire::error_response(out, &err)?;
-            } else {
-                self.record_routed_error(&err, out)?;
+                let mut commit_scratch = Vec::new();
+                let flow = self.commit_active_multi_or_single(&mut commit_scratch)?;
+                if let Some(err) = extract_wire_error(&commit_scratch) {
+                    if err.code == SqlState::new("40001") && Instant::now() < until {
+                        continue;
+                    }
+                    wire::error_response(out, &err)?;
+                    return Ok(flow);
+                }
             }
-            return Ok(Flow::Done);
-        }
-        if args.own {
-            let mut commit_scratch = Vec::new();
-            let flow = self.commit_active_multi_or_single(&mut commit_scratch)?;
-            if let Some(err) = extract_wire_error(&commit_scratch) {
-                wire::error_response(out, &err)?;
-                return Ok(flow);
-            }
+            break;
         }
         complete(out, &format!("COPY {}", args.copied))?;
         Ok(Flow::Done)
@@ -23322,7 +23648,7 @@ impl Executor {
         &mut self,
         select_sql: &str,
         table_oid: Option<u32>,
-    ) -> Result<(Vec<String>, Vec<Vec<Option<String>>>), PgError> {
+    ) -> Result<CopyOutRows, PgError> {
         let Some(target) = self.database_target.as_ref() else {
             return self.collect_rows_local_select(select_sql);
         };
@@ -23436,10 +23762,7 @@ impl Executor {
         Ok((col_names, all_rows))
     }
 
-    fn collect_rows_local_select(
-        &mut self,
-        select_sql: &str,
-    ) -> Result<(Vec<String>, Vec<Vec<Option<String>>>), PgError> {
+    fn collect_rows_local_select(&mut self, select_sql: &str) -> Result<CopyOutRows, PgError> {
         let mut wire_buf = Vec::new();
         let (tree, stmts) = gram::parse(select_sql.as_bytes()).map_err(unparsed)?;
         let query = Query {
@@ -23457,6 +23780,27 @@ impl Executor {
         let cols = dec.columns.into_iter().map(|c| c.name).collect();
         Ok((cols, dec.rows))
     }
+}
+
+pub(super) type CopyOutRows = (Vec<String>, Vec<Vec<Option<String>>>);
+
+pub(crate) struct IndexBackfillScanArgs<'a> {
+    pub(crate) group: GroupId,
+    pub(crate) table_name: &'a str,
+    pub(crate) pk_columns: &'a [String],
+    pub(crate) index_columns: &'a [String],
+    pub(crate) unique: bool,
+    pub(crate) after_rowid: Option<i64>,
+    pub(crate) max_rows: usize,
+    pub(crate) expected_schema_version: u64,
+    pub(crate) until: Instant,
+}
+
+pub(crate) struct IndexBackfillScanResult {
+    pub(crate) last_rowid: Option<i64>,
+    pub(crate) rows_scanned: u64,
+    pub(crate) exhausted: bool,
+    pub(crate) unique_rows: Vec<(String, Vec<Option<String>>)>,
 }
 
 struct UniqueDmlArgs<'a> {
