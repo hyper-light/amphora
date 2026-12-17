@@ -33,7 +33,9 @@ mod w49_multirange_exec_tests {
     use std::time::{Duration, Instant};
 
     use amphora::daemon::{ClusterMode, Daemon, PgLocal, PgTlsMode, ServerSpec};
-    use amphora::postgres::catalog::{KeyMap, KeyType, TableRangeEpoch, TableRanges};
+    use amphora::postgres::catalog::{
+        DatabaseState, KeyMap, KeyType, TableRangeEpoch, TableRanges,
+    };
     use amphora::postgres::host::{commit_catalog_update, install_range_fence_sync};
     use amphora::postgres::listener::StoredRoles;
     use amphora::postgres::ranges::signed_to_pos;
@@ -478,6 +480,36 @@ mod w49_multirange_exec_tests {
             panic!("no live nodes");
         }
 
+        fn wait_db_ready(&self, db_name: &str) {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for database `{db_name}` to reach DatabaseState::Ready on all live nodes"
+                );
+                let mut all_ready = true;
+                for idx in 0..3 {
+                    let Some(d) = &self.daemons[idx] else {
+                        continue;
+                    };
+                    let dbs = d.pg_databases().unwrap();
+                    let catalog = dbs.catalog();
+                    let Some(row) = catalog.databases.get(db_name) else {
+                        all_ready = false;
+                        break;
+                    };
+                    if !matches!(row.state, DatabaseState::Ready) || !dbs.is_group_open(row.home) {
+                        all_ready = false;
+                        break;
+                    }
+                }
+                if all_ready {
+                    return;
+                }
+                std::thread::park_timeout(Duration::from_millis(25));
+            }
+        }
+
         /// Waits until `group` is open on all live nodes and has elected `expected_leader` (or any
         /// leader when `expected_leader` is `None`), returning the leader node index `0..3`.
         fn wait_group_ready(&self, group: GroupId, expected_leader: Option<NodeId>) -> usize {
@@ -788,6 +820,7 @@ mod w49_multirange_exec_tests {
         let mut admin = PgTcpClient::connect(cluster.pg_port(ctrl_idx), "postgres").unwrap();
         admin.query("CREATE DATABASE onegroup");
         drop(admin);
+        cluster.wait_db_ready("onegroup");
 
         let home_group = cluster
             .daemon(ctrl_idx)
@@ -1004,6 +1037,7 @@ mod w49_multirange_exec_tests {
         let mut admin = PgTcpClient::connect(cluster.pg_port(ctrl_idx), "postgres").unwrap();
         admin.query("CREATE DATABASE fenced");
         drop(admin);
+        cluster.wait_db_ready("fenced");
 
         let home = cluster
             .daemon(ctrl_idx)
@@ -1378,6 +1412,8 @@ mod w49_multirange_exec_tests {
         admin.query("CREATE DATABASE bench2");
         admin.query("CREATE DATABASE bench4");
         drop(admin);
+        cluster.wait_db_ready("bench2");
+        cluster.wait_db_ready("bench4");
 
         // Deterministic xorshift64 for reproducible aid / delta draws.
         let mut rng_state: u64 = 0x5EED_4902_A1B2_C3D4;
@@ -1678,6 +1714,7 @@ mod w49_multirange_exec_tests {
         let restart_idx = (home4_leader + 2) % 3;
         cluster.stop_node(restart_idx);
         cluster.start_node(restart_idx);
+        cluster.wait_db_ready("bench4");
         for &g in &groups4 {
             let _ = cluster.wait_group_ready(g, None);
         }
@@ -1732,6 +1769,7 @@ mod w49_multirange_exec_tests {
         let mut admin = PgTcpClient::connect(cluster.pg_port(ctrl_idx), "postgres").unwrap();
         admin.query("CREATE DATABASE cleanupdb");
         drop(admin);
+        cluster.wait_db_ready("cleanupdb");
 
         let home = cluster
             .daemon(ctrl_idx)
