@@ -55,7 +55,10 @@ mod w49_gather_tests {
         RemoteStmt, decode_wire_select_result,
     };
     use amphora::postgres::scram;
-    use amphora::replication::{PgIntentPriority, PgIntentTxnId, RangeFenceOp, RouteFence};
+    use amphora::replication::{
+        PgAnchorStatus, PgIntentOutcome, PgIntentParticipantState, PgIntentPriority, PgIntentTxnId,
+        RangeFenceOp, RouteFence,
+    };
     use amphora::reshard::directory::{Change, Directory, Proposal};
     use amphora::reshard::{GroupId, NodeId};
     use amphora::serve;
@@ -1548,5 +1551,209 @@ mod w49_gather_tests {
             vec![vec![Some("8077".to_owned()), Some("7777".to_owned())]],
             "paused W49-3 staged intent MUST stay invisible to distributed gather reads"
         );
+    }
+
+    /// B2 + UNPROVEN #2 (`AC-T1.14.5`): a `REPEATABLE READ` / `SERIALIZABLE` snapshot at `t0`
+    /// encountering an undecided cross-group intent with `commit_ts <= t0` across 2 ranges NEVER
+    /// fractures (either prevents it below `t0`, materializes uniformly across both ranges, or
+    /// refuses `40001`), AND consecutive multi-shard gather reads inside one `REPEATABLE READ` /
+    /// `SERIALIZABLE` transaction stay pinned to `t0`.
+    #[test]
+    fn w49_4b_repeatable_read_snapshot_never_fractures_on_undecided_intent_below_t0() {
+        let cluster = ThreeNodeCluster::start();
+        let ctrl_idx = cluster.wait_control_leader();
+        let mut admin = PgTcpClient::connect(cluster.pg_port(ctrl_idx), "postgres").unwrap();
+        admin.query("CREATE DATABASE b2snap");
+        cluster.wait_db_ready("b2snap");
+
+        let home = cluster
+            .daemon(ctrl_idx)
+            .pg_databases()
+            .unwrap()
+            .catalog()
+            .databases
+            .get("b2snap")
+            .unwrap()
+            .home;
+        let home_leader = cluster.wait_group_ready(home, None);
+        let mut setup = PgTcpClient::connect(cluster.pg_port(home_leader), "b2snap").unwrap();
+        setup.query(ACCOUNTS_DDL);
+        let accounts_oid = table_oid(&mut setup, "pgbench_accounts");
+
+        let home_node = NodeId(u64::try_from(home_leader + 1).unwrap());
+        let split_lead = [NodeId(1), NodeId(2), NodeId(3)]
+            .into_iter()
+            .find(|&n| n != home_node)
+            .unwrap();
+        let (_home, tr, groups) =
+            install_ordered_splits(&cluster, "b2snap", accounts_oid, &[(50_001, split_lead)]);
+        let g0 = groups[0];
+        let g1 = groups[1];
+        cluster.exec_on_group_leader("b2snap", g1, ACCOUNTS_DDL);
+        install_table_fences(&cluster, accounts_oid, &tr, &groups);
+
+        let gw = cluster.pick_live_gateway(home_leader);
+        let mut s1 = PgTcpClient::connect(cluster.pg_port(gw), "b2snap").unwrap();
+        let mut s2 = PgTcpClient::connect(cluster.pg_port(home_leader), "b2snap").unwrap();
+        s1.query(
+            "INSERT INTO pgbench_accounts (aid, bid, abalance, filler) VALUES (100, 1, 1000, 'a')",
+        );
+        s1.query(
+            "INSERT INTO pgbench_accounts (aid, bid, abalance, filler) VALUES (75000, 2, 2000, 'b')",
+        );
+
+        // Stage ONLY the anchor leg on `g0` (`Staging { [g0, g1], commit_ts }`) BEFORE the
+        // `REPEATABLE READ` reader starts, so `commit_ts < t0` while `g1` is still unstaged.
+        let hub = cluster.daemon(gw).remote_pg_hub().unwrap().clone();
+        let pg_txn = hub.next_pg_intent_txn_id();
+        let commit_ts = hub.next_commit_ts();
+        let priority = PgIntentPriority {
+            begin_hlc: commit_ts,
+            txn: pg_txn,
+        };
+        let stage_leg = |group: GroupId, sql: &str, participants: Option<Vec<GroupId>>| {
+            let leader_idx = cluster.wait_group_ready(group, None);
+            let send_gw = cluster.pick_live_gateway(leader_idx);
+            let send_hub = cluster.daemon(send_gw).remote_pg_hub().unwrap();
+            let peer = NodeId(u64::try_from(leader_idx + 1).unwrap());
+            let until = Instant::now() + Duration::from_secs(20);
+            let txn_id = send_hub.next_txn_id();
+            let fence = vec![RouteFence {
+                table_id: accounts_oid,
+                span: tr.directory.span_of(group).unwrap(),
+                epoch: tr.epoch,
+            }];
+            let begin_req = RemotePgRequest {
+                txn_id,
+                req_id: 1,
+                database: "b2snap".to_owned(),
+                group,
+                role: PG_USER.to_owned(),
+                superuser: true,
+                time_zone: "UTC".to_owned(),
+                route_fences: fence.clone(),
+                kind: RemoteReqKind::BeginAndExec {
+                    stmt: RemoteStmt::Simple {
+                        sql: sql.to_owned(),
+                    },
+                    isolation: RemoteIsolation::ReadCommitted,
+                    read_only: false,
+                },
+            };
+            let begin_reply = send_hub
+                .send_idempotent_sync(peer, begin_req, until)
+                .unwrap();
+            assert!(
+                matches!(begin_reply, RemotePgReply::Wire { ref bytes, .. } if decode_wire_select_result(bytes).is_ok()),
+                "BeginAndExec failed: {begin_reply:?}"
+            );
+            let stage_req = RemotePgRequest {
+                txn_id,
+                req_id: 2,
+                database: "b2snap".to_owned(),
+                group,
+                role: PG_USER.to_owned(),
+                superuser: true,
+                time_zone: "UTC".to_owned(),
+                route_fences: fence,
+                kind: RemoteReqKind::StageIntent {
+                    pg_txn,
+                    anchor_group: g0,
+                    priority,
+                    commit_ts,
+                    staging_participants: participants,
+                    validate_reads: false,
+                },
+            };
+            send_hub
+                .send_idempotent_sync(peer, stage_req, until)
+                .unwrap()
+        };
+
+        let staged_g0 = stage_leg(
+            g0,
+            "UPDATE pgbench_accounts SET abalance = 500 WHERE aid = 100",
+            Some(vec![g0, g1]),
+        );
+        assert!(matches!(staged_g0, RemotePgReply::IntentStaged { .. }));
+
+        // Reader begins `REPEATABLE READ` at `t0 > commit_ts` and reads `g0`:
+        // Because `commit_ts <= t0`, the snapshot barrier MUST either prevent `g1` and abort the
+        // anchor (so the writer can NEVER commit at `<= t0`), OR refuse the reader with `40001`.
+        s1.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+        let r0 = s1.query_result("SELECT abalance FROM pgbench_accounts WHERE aid = 100");
+        match r0 {
+            Ok((rows, _)) => {
+                assert_eq!(rows, vec![vec![Some("1000".to_owned())]]);
+                // The undecided writer at `commit_ts <= t0` MUST now be prevented on `g1` AND
+                // aborted on anchor `g0` so it can NEVER commit below `t0`!
+                let until = Instant::now() + Duration::from_secs(15);
+                let g1_state = hub
+                    .query_intent_state_on_group("b2snap", g1, pg_txn, false, until)
+                    .unwrap();
+                assert_eq!(
+                    g1_state,
+                    PgIntentParticipantState::Done(PgIntentOutcome::Aborted),
+                    "REPEATABLE READ barrier at t0 >= commit_ts must prevent unstaged participant g1, got {g1_state:?}"
+                );
+                let anchor_status = hub
+                    .query_anchor_on_group("b2snap", g0, pg_txn, until)
+                    .unwrap();
+                assert_eq!(
+                    anchor_status,
+                    Some(PgAnchorStatus::Aborted),
+                    "anchor must be durably Aborted so writer cannot commit below t0, got {anchor_status:?}"
+                );
+                // Late writer attempting to stage `g1` MUST be rejected!
+                let late_g1 = stage_leg(
+                    g1,
+                    "UPDATE pgbench_accounts SET abalance = 2500 WHERE aid = 75000",
+                    None,
+                );
+                assert!(
+                    !matches!(late_g1, RemotePgReply::IntentStaged { .. }),
+                    "late StageIntent on prevented g1 must be refused, got {late_g1:?}"
+                );
+                // Reader reads `g1` in the same snapshot and sees consistent `2000` (sum `3000`).
+                assert_eq!(
+                    s1.query("SELECT abalance FROM pgbench_accounts WHERE aid = 75000"),
+                    vec![vec![Some("2000".to_owned())]]
+                );
+                s1.query("COMMIT");
+            }
+            Err((code, msg)) => {
+                assert_eq!(
+                    code, "40001",
+                    "snapshot barrier failure must be 40001, got {code}: {msg}"
+                );
+                s1.query("ROLLBACK");
+            }
+        }
+
+        // UNPROVEN #2: consecutive multi-shard gather reads in one `REPEATABLE READ` transaction
+        // (with no open write txn) stay pinned to `t0`: stable when idle, `40001` after concurrent
+        // commit on any shard (never serving non-repeatable post-`t0` rows!).
+        for iso in ["REPEATABLE READ", "SERIALIZABLE"] {
+            s1.query(&format!("BEGIN ISOLATION LEVEL {iso}"));
+            assert_eq!(
+                s1.query("SELECT SUM(abalance) FROM pgbench_accounts"),
+                vec![vec![Some("3000".to_owned())]]
+            );
+            assert_eq!(
+                s1.query("SELECT SUM(abalance) FROM pgbench_accounts"),
+                vec![vec![Some("3000".to_owned())]],
+                "second consecutive gather read under {iso} with no concurrent write must stay stable"
+            );
+            s2.query("UPDATE pgbench_accounts SET abalance = abalance + 100 WHERE aid = 75000");
+            let err = s1
+                .query_result("SELECT SUM(abalance) FROM pgbench_accounts")
+                .expect_err("consecutive gather read after concurrent commit must refuse 40001");
+            assert_eq!(
+                err.0, "40001",
+                "consecutive gather read under {iso} after concurrent write must refuse 40001, got {err:?}"
+            );
+            s1.query("ROLLBACK");
+            s2.query("UPDATE pgbench_accounts SET abalance = abalance - 100 WHERE aid = 75000");
+        }
     }
 }

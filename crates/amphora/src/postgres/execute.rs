@@ -81,11 +81,13 @@ use super::ranges::{
     route_statement_with_inputs,
 };
 use super::remote::{
-    AsyncResolveJob, LocalGroupTxn, RemoteIsolation, RemotePgHub, RemotePgReply, RemotePgRequest,
-    RemoteReqKind, RemoteRpcWaiter, RemoteStmt, RemoteTxnId, ResolveIntentParams,
-    check_local_read_snapshot_ts, decode_pg_intent_conflict_pg_error, decode_wire_select_result,
-    encode_wire_row_description, encode_wire_select_result, extract_wire_error,
-    is_stale_schema_pg_error, stale_schema_pg_error, validate_local_shard_schema_fence,
+    AsyncResolveJob, FailedMultiGroupAbortArgs, LocalGroupOpenAtArgs, LocalGroupTxn,
+    MultiGroupAbortOutcome, RemoteIsolation, RemotePgHub, RemotePgReply, RemotePgRequest,
+    RemoteReqKind, RemoteRpcWaiter, RemoteStmt, RemoteTxnId, check_local_read_snapshot_ts,
+    check_local_read_snapshot_ts_post, decode_pg_intent_conflict_pg_error,
+    decode_wire_select_result, encode_wire_row_description, encode_wire_select_result,
+    extract_wire_error, is_stale_schema_pg_error, stale_schema_pg_error,
+    unknown_txn_outcome_pg_error, validate_local_shard_schema_fence,
 };
 use super::session::{Copy, Flow, Statements, TxStatus, WaitLimits};
 use super::settings::{Settings, Transactional, level_name, level_named};
@@ -94,10 +96,11 @@ use crate::database::replicated::ReplicaWaiter;
 use crate::memory::{Budget, Charge, Lease, Use};
 use crate::replication::readsets::LogicalReadSet;
 use crate::replication::{
-    AppliedReadPoint, PG_INTENT_CONFLICT_WHAT, PgIntentConflict, PgIntentOp, PgIntentOutcome,
-    PgIntentPriority, PgIntentTxnId, Prepared as ReplicatedPrepared, PublishedReadPoint,
-    RangeFenceOp, ReplicaHandle, RouteFence, STALE_RANGE_WHAT, STALE_SCHEMA_WHAT, Written,
-    advance_hlc_ns, decode_pg_intent_conflict, is_stale_range_refusal,
+    AppliedReadPoint, PG_INTENT_CONFLICT_WHAT, PG_INTENT_DECISION_MISMATCH_WHAT, PgAnchorStatus,
+    PgIntentConflict, PgIntentOp, PgIntentOutcome, PgIntentPriority, PgIntentTxnId,
+    Prepared as ReplicatedPrepared, PublishedReadPoint, RangeFenceOp, ReplicaHandle, RouteFence,
+    STALE_RANGE_WHAT, STALE_SCHEMA_WHAT, Written, advance_hlc_ns, decode_pg_intent_conflict,
+    is_stale_range_refusal,
 };
 use crate::reshard::{GroupId, NodeId as ReshardNodeId};
 use crate::schema_f1::JobGoal;
@@ -3043,7 +3046,26 @@ struct MultiGroupAbortContext<'a> {
     anchor_group: GroupId,
     db_name: &'a str,
     hub: Option<&'a Arc<RemotePgHub>>,
-    until: Instant,
+    cause: &'a PgError,
+}
+
+/// Queued statement in a routed Simple Query batch carrying its iterative schema-retry count
+/// (`CLAUDE.md §11`, zero runtime recursion).
+struct PendingRoutedStmt {
+    sql: String,
+    schema_retries: u32,
+}
+
+/// Explicit outcome of one routed statement dispatch step so `stale_schema` retries loop
+/// iteratively at [`Executor::run_routed_simple_queue`] with zero direct or mutual recursion
+/// (`CLAUDE.md §11`, `no-implicit-states`).
+enum RoutedStepOutcome {
+    Done(Flow),
+    RetrySchema {
+        sql: String,
+        target_ver: u64,
+        next_retries: u32,
+    },
 }
 
 /// Explicit transaction group affinity on a split / multi-range database (`AC-T1.14.3–4`,
@@ -3594,7 +3616,7 @@ pub struct Executor {
     /// Always `None` on unsplit DBs (`range_epoch == 0`, zero overhead).
     txn_read_ts: Option<u64>,
     /// Remaining statements in a multi-statement routed Simple Query waiting behind an async step.
-    routed_remaining: VecDeque<String>,
+    routed_remaining: VecDeque<PendingRoutedStmt>,
     /// Prepared statement sources retained for range-routed Extended Query forwarding.
     remote_prepared: BTreeMap<String, RemotePreparedSource>,
     /// Bound Extended Query portals routed on split databases (`now_range_epoch != 0`).
@@ -10684,12 +10706,14 @@ impl Statements for Executor {
                     .database_target
                     .as_ref()
                     .map(DatabaseTarget::home_group)
-            {
-                let _ = hub.ensure_read_visibility_barrier(
+                && let Err(err) = hub.ensure_read_visibility_barrier(
                     self.session_database_name(),
                     home,
+                    self.txn_read_ts,
                     self.effective_deadline(),
-                );
+                )
+            {
+                return self.refuse_or_replicate_oid(&err, Flow::Done, out);
             }
             self.sync_replicated_catalog();
             if self.block != Block::Failed
@@ -10803,12 +10827,14 @@ impl Statements for Executor {
                     .database_target
                     .as_ref()
                     .map(DatabaseTarget::home_group)
-            {
-                let _ = hub.ensure_read_visibility_barrier(
+                && let Err(err) = hub.ensure_read_visibility_barrier(
                     self.session_database_name(),
                     home,
+                    self.txn_read_ts,
                     self.effective_deadline(),
-                );
+                )
+            {
+                return self.refuse_or_replicate_oid(&err, Flow::Refused, out);
             }
             self.sync_replicated_catalog();
             self.replicated_lone = None;
@@ -12393,6 +12419,19 @@ impl Executor {
         }
     }
 
+    /// Fresh bounded cleanup deadline derived from the database/hub RPC deadline (never reusing a
+    /// potentially expired statement deadline, `no-picked-constants`).
+    fn cleanup_deadline(&self, hub: Option<&Arc<RemotePgHub>>) -> Instant {
+        let base = hub
+            .map(|h| h.deadline())
+            .or_else(|| self.databases.as_ref().map(|dbs| dbs.deadline()))
+            .or_else(|| self.replica.as_ref().map(|r| r.deadline));
+        match base {
+            Some(d) => Instant::now().checked_add(d).unwrap_or_else(Instant::now),
+            None => self.effective_deadline(),
+        }
+    }
+
     fn effective_budget(&self) -> Arc<Budget> {
         self.budget.clone().unwrap_or_else(crate::memory::process)
     }
@@ -12510,7 +12549,10 @@ impl Executor {
                     return Ok(Flow::Done);
                 }
                 for part in parts {
-                    self.routed_remaining.push_back(part);
+                    self.routed_remaining.push_back(PendingRoutedStmt {
+                        sql: part,
+                        schema_retries: 0,
+                    });
                 }
                 return self.run_routed_simple_queue(out);
             }
@@ -12531,7 +12573,10 @@ impl Executor {
             {
                 let slice = slice_raw_stmt(sql, *stmt_location, *stmt_len);
                 if !slice.is_empty() {
-                    self.routed_remaining.push_back(slice.to_owned());
+                    self.routed_remaining.push_back(PendingRoutedStmt {
+                        sql: slice.to_owned(),
+                        schema_retries: 0,
+                    });
                 }
             }
         }
@@ -12543,8 +12588,27 @@ impl Executor {
     }
 
     fn run_routed_simple_queue(&mut self, out: &mut Vec<u8>) -> Result<Flow, PgError> {
-        while let Some(stmt_sql) = self.routed_remaining.pop_front() {
-            let flow = self.run_one_routed_simple_stmt_with_retry(&stmt_sql, 0, out)?;
+        while let Some(mut next_stmt) = self.routed_remaining.pop_front() {
+            let flow = loop {
+                match self.run_one_routed_simple_stmt_step(
+                    &next_stmt.sql,
+                    next_stmt.schema_retries,
+                    out,
+                )? {
+                    RoutedStepOutcome::Done(flow) => break flow,
+                    RoutedStepOutcome::RetrySchema {
+                        sql,
+                        target_ver,
+                        next_retries,
+                    } => {
+                        let _ = self.wait_for_schema_refresh(target_ver);
+                        next_stmt = PendingRoutedStmt {
+                            sql,
+                            schema_retries: next_retries,
+                        };
+                    }
+                }
+            };
             if flow != Flow::Done {
                 return Ok(flow);
             }
@@ -12890,35 +12954,35 @@ impl Executor {
         Ok(Some(Flow::Committing))
     }
 
-    fn run_one_routed_simple_stmt_with_retry(
+    fn run_one_routed_simple_stmt_step(
         &mut self,
         stmt_sql: &str,
         schema_retries: u32,
         out: &mut Vec<u8>,
-    ) -> Result<Flow, PgError> {
+    ) -> Result<RoutedStepOutcome, PgError> {
         self.sync_live_schema_barrier();
         let (tree, statements) = match gram::parse_tree(stmt_sql.as_bytes()) {
             Ok(Parsed::Tree { tree, statements }) => (tree, statements),
             Ok(Parsed::Unported) => {
                 if let Some(flow) = self.try_dispatch_online_ddl(stmt_sql, out)? {
-                    return Ok(flow);
+                    return Ok(RoutedStepOutcome::Done(flow));
                 }
                 let err = PgError::error(
                     SqlState::FEATURE_NOT_SUPPORTED,
                     "a rule this statement needs has no ported action yet",
                 );
                 self.record_routed_error(&err, out)?;
-                return Ok(Flow::Done);
+                return Ok(RoutedStepOutcome::Done(Flow::Done));
             }
             Err(refused) => {
                 let err = unparsed(refused);
                 self.record_routed_error(&err, out)?;
-                return Ok(Flow::Done);
+                return Ok(RoutedStepOutcome::Done(Flow::Done));
             }
         };
         let Some(&raw_id) = statements.first() else {
             wire::message(out, b'I', |_| {})?;
-            return Ok(Flow::Done);
+            return Ok(RoutedStepOutcome::Done(Flow::Done));
         };
         let Ok(Node::RawStmt {
             stmt: Some(stmt_node),
@@ -12926,12 +12990,12 @@ impl Executor {
         }) = tree.get(raw_id)
         else {
             wire::message(out, b'I', |_| {})?;
-            return Ok(Flow::Done);
+            return Ok(RoutedStepOutcome::Done(Flow::Done));
         };
         let Ok(top) = tree.get(*stmt_node) else {
             let err = internal("parse tree node missing");
             self.record_routed_error(&err, out)?;
-            return Ok(Flow::Done);
+            return Ok(RoutedStepOutcome::Done(Flow::Done));
         };
 
         // 1. Transaction control (`BEGIN` / `START TRANSACTION` / `COMMIT` / `END` / `ROLLBACK`).
@@ -12947,35 +13011,32 @@ impl Executor {
             if *chain {
                 let err = unsupported("this transaction command");
                 self.record_routed_error(&err, out)?;
-                return Ok(Flow::Done);
+                return Ok(RoutedStepOutcome::Done(Flow::Done));
             }
             let modes = match transaction_modes(&tree, options) {
                 Ok(m) => m,
                 Err(err) => {
                     self.record_routed_error(&err, out)?;
-                    return Ok(Flow::Done);
+                    return Ok(RoutedStepOutcome::Done(Flow::Done));
                 }
             };
-            return self.handle_routed_transaction_stmt(
-                *kind,
-                &modes,
-                RemoteRpcOrigin::Simple,
-                out,
-            );
+            return self
+                .handle_routed_transaction_stmt(*kind, &modes, RemoteRpcOrigin::Simple, out)
+                .map(RoutedStepOutcome::Done);
         }
 
         if self.block == Block::Failed {
             let err = aborted();
             self.routed_remaining.clear();
             wire::error_response(out, &err)?;
-            return Ok(Flow::Done);
+            return Ok(RoutedStepOutcome::Done(Flow::Done));
         }
 
         // 2. Session-local GUCs, `CREATE DATABASE`, `DROP DATABASE`, `COPY`, and Utility DDL.
         if matches!(top, Node::IndexStmt(_))
             && let Some(flow) = self.try_dispatch_online_ddl(stmt_sql, out)?
         {
-            return Ok(flow);
+            return Ok(RoutedStepOutcome::Done(flow));
         }
         if matches!(
             top,
@@ -12986,7 +13047,9 @@ impl Executor {
                 | Node::CopyStmt { .. }
                 | Node::VacuumStmt { .. }
         ) {
-            return self.run_home_local_simple_stmt(stmt_sql, Vec::new(), out);
+            return self
+                .run_home_local_simple_stmt(stmt_sql, Vec::new(), out)
+                .map(RoutedStepOutcome::Done);
         }
         let now = if self.block == Block::None {
             (self.clock)()
@@ -13001,12 +13064,14 @@ impl Executor {
                 Err(e) => {
                     let err = refusal(e, stmt_sql);
                     self.record_routed_error(&err, out)?;
-                    return Ok(Flow::Done);
+                    return Ok(RoutedStepOutcome::Done(Flow::Done));
                 }
             }
         };
         if is_utility {
-            return self.run_home_local_simple_stmt(stmt_sql, Vec::new(), out);
+            return self
+                .run_home_local_simple_stmt(stmt_sql, Vec::new(), out)
+                .map(RoutedStepOutcome::Done);
         }
 
         // 2b. Distributed `SELECT` shapes using `AVG(...)` or `OFFSET` bypass `pg-analysis` and
@@ -13047,22 +13112,24 @@ impl Executor {
                 Err(e) => {
                     let err = refusal(e, stmt_sql);
                     self.record_routed_error(&err, out)?;
-                    return Ok(Flow::Done);
+                    return Ok(RoutedStepOutcome::Done(Flow::Done));
                 }
             }
         };
         if let Err(err) = self.may_run(&query) {
             self.record_routed_error(&err, out)?;
-            return Ok(Flow::Done);
+            return Ok(RoutedStepOutcome::Done(Flow::Done));
         }
         if !query.params.is_empty() {
             let err = PgError::error(SqlState::new("42P02"), "there is no parameter $1");
             self.record_routed_error(&err, out)?;
-            return Ok(Flow::Done);
+            return Ok(RoutedStepOutcome::Done(Flow::Done));
         }
         let range_plan = StatementKeyExtractor::extract(&query, &self.catalog);
         let Some(target) = self.database_target.as_ref() else {
-            return self.run_home_local_simple_stmt(stmt_sql, Vec::new(), out);
+            return self
+                .run_home_local_simple_stmt(stmt_sql, Vec::new(), out)
+                .map(RoutedStepOutcome::Done);
         };
         let live = target.live_ranges();
         let home = target.home_group();
@@ -13087,11 +13154,11 @@ impl Executor {
                     format!("{reason} is not supported yet"),
                 );
                 self.record_routed_error(&err, out)?;
-                Ok(Flow::Done)
+                Ok(RoutedStepOutcome::Done(Flow::Done))
             }
             RouteDecision::Empty => {
                 self.emit_empty_route_result(&query, stmt_sql, true, out)?;
-                Ok(Flow::Done)
+                Ok(RoutedStepOutcome::Done(Flow::Done))
             }
             RouteDecision::Home(group) | RouteDecision::SingleGroup { group, .. } => {
                 let fences = route_fences_for_plan(&live, &range_plan, group);
@@ -13125,7 +13192,7 @@ impl Executor {
                         ),
                     );
                     self.record_routed_error(&err, out)?;
-                    return Ok(Flow::Done);
+                    return Ok(RoutedStepOutcome::Done(Flow::Done));
                 }
                 self.dispatch_multi_group_select(
                     MultiGroupSelectCall {
@@ -13528,12 +13595,15 @@ impl Executor {
                     .database_target
                     .as_ref()
                     .map(DatabaseTarget::home_group)
-            {
-                let _ = hub.ensure_read_visibility_barrier(
+                && let Err(err) = hub.ensure_read_visibility_barrier(
                     self.session_database_name(),
                     home,
+                    self.txn_read_ts,
                     self.effective_deadline(),
-                );
+                )
+            {
+                self.record_routed_error(&err, out)?;
+                return Ok(Flow::Done);
             }
             self.sync_replicated_catalog();
             if self.block != Block::Failed
@@ -13652,7 +13722,7 @@ impl Executor {
         &mut self,
         call: SingleGroupCall<'_>,
         out: &mut Vec<u8>,
-    ) -> Result<Flow, PgError> {
+    ) -> Result<RoutedStepOutcome, PgError> {
         let SingleGroupCall {
             group,
             home,
@@ -13672,7 +13742,7 @@ impl Executor {
         };
         let (expected_schema_version, lease_expiry_hlc) = self.current_schema_fence();
         let prior_read_ts = self.txn_read_ts;
-        let _ = self.ensure_txn_read_ts();
+        let read_ts = self.ensure_txn_read_ts();
         // Promote explicit transactions touching >= 2 distinct groups into Parallel Commits
         // (`Protocol::Parallel`, `AC-T1.14.4`). Single-group transactions remain on the exact
         // zero-2PC fast path below!
@@ -13680,32 +13750,36 @@ impl Executor {
             && (matches!(self.group_txn, ActiveGroupTxn::MultiGroup(_))
                 || self.group_txn.group().is_some_and(|pinned| pinned != group))
         {
-            return self.dispatch_multi_group_stmt(
-                SingleGroupCall {
-                    group,
-                    home,
-                    live,
-                    fences,
-                    local_write,
-                    stmt,
-                    origin,
-                    retry_sql,
-                    schema_retries,
-                },
-                out,
-            );
+            return self
+                .dispatch_multi_group_stmt(
+                    SingleGroupCall {
+                        group,
+                        home,
+                        live,
+                        fences,
+                        local_write,
+                        stmt,
+                        origin,
+                        retry_sql,
+                        schema_retries,
+                    },
+                    out,
+                )
+                .map(RoutedStepOutcome::Done);
         }
 
         let Some(databases) = self.databases.clone() else {
             return match stmt {
-                RemoteStmt::Simple { sql } => self.run_home_local_simple_stmt(&sql, fences, out),
+                RemoteStmt::Simple { sql } => self
+                    .run_home_local_simple_stmt(&sql, fences, out)
+                    .map(RoutedStepOutcome::Done),
                 RemoteStmt::Extended { .. } => {
                     let err = PgError::error(
                         SqlState::FEATURE_NOT_SUPPORTED,
                         "range routing requires a bound database registry",
                     );
                     self.record_routed_error(&err, out)?;
-                    Ok(refused_flow)
+                    Ok(RoutedStepOutcome::Done(refused_flow))
                 }
             };
         };
@@ -13718,7 +13792,7 @@ impl Executor {
             && let Err(err) = databases.ensure_local_holder(self.session_database_name(), group)
         {
             self.record_routed_error(&err, out)?;
-            return Ok(refused_flow);
+            return Ok(RoutedStepOutcome::Done(refused_flow));
         }
 
         // Case 1: Already pinned to an open explicit transaction (`HomeLocal`, `LocalRange`, `Remote`).
@@ -13727,7 +13801,9 @@ impl Executor {
         match &mut self.group_txn {
             ActiveGroupTxn::HomeLocal { .. } => {
                 self.group_txn.merge_fences(&fences);
-                return self.exec_home_local_stmt(stmt, fences, origin, out);
+                return self
+                    .exec_home_local_stmt(stmt, fences, origin, out)
+                    .map(RoutedStepOutcome::Done);
             }
             ActiveGroupTxn::LocalRange { group: g, txn } => {
                 let active_g = *g;
@@ -13743,7 +13819,7 @@ impl Executor {
                         lease_expiry_hlc,
                     ) {
                         self.record_routed_error(&err, out)?;
-                        return Ok(refused_flow);
+                        return Ok(RoutedStepOutcome::Done(refused_flow));
                     }
                 }
                 txn.set_expected_schema_version(expected_schema_version);
@@ -13759,11 +13835,15 @@ impl Executor {
                         if is_extended && !has_err {
                             self.pipelining = true;
                         }
-                        Ok(if has_err { refused_flow } else { Flow::Done })
+                        Ok(RoutedStepOutcome::Done(if has_err {
+                            refused_flow
+                        } else {
+                            Flow::Done
+                        }))
                     }
                     Err(err) => {
                         self.record_routed_error(&err, out)?;
-                        Ok(refused_flow)
+                        Ok(RoutedStepOutcome::Done(refused_flow))
                     }
                 };
             }
@@ -13786,10 +13866,17 @@ impl Executor {
                 let Some(hub) = databases.remote_hub().cloned() else {
                     let err = internal("remote PG hub missing for active remote transaction");
                     self.record_routed_error(&err, out)?;
-                    return Ok(refused_flow);
+                    return Ok(RoutedStepOutcome::Done(refused_flow));
                 };
                 let kind = if started {
                     RemoteReqKind::Exec { stmt }
+                } else if read_ts.is_some() {
+                    RemoteReqKind::BeginAndExecAt {
+                        stmt,
+                        isolation: self.remote_isolation(),
+                        read_only: self.read_only,
+                        read_ts,
+                    }
                 } else {
                     RemoteReqKind::BeginAndExec {
                         stmt,
@@ -13817,20 +13904,22 @@ impl Executor {
                         fences: all_fences,
                     }
                 };
-                return self.launch_remote_rpc(
-                    &hub,
-                    RemoteRpcLaunch {
-                        peer: p,
-                        candidates: vec![p],
-                        attempts_left: 1,
-                        request,
-                        op,
-                        origin,
-                        retry_sql: None,
-                        schema_retries: 0,
-                    },
-                    out,
-                );
+                return self
+                    .launch_remote_rpc(
+                        &hub,
+                        RemoteRpcLaunch {
+                            peer: p,
+                            candidates: vec![p],
+                            attempts_left: 1,
+                            request,
+                            op,
+                            origin,
+                            retry_sql: None,
+                            schema_retries: 0,
+                        },
+                        out,
+                    )
+                    .map(RoutedStepOutcome::Done);
             }
             ActiveGroupTxn::None | ActiveGroupTxn::MultiGroup(_) => {}
         }
@@ -13840,22 +13929,30 @@ impl Executor {
         let local_leader = is_group_local_leader(&databases, group);
         if group == home && (local_leader || !has_hub) {
             if self.block == Block::Explicit
-                && prior_read_ts.is_some()
+                && read_ts.is_some()
                 && let Some(rt) = databases.group_runtime(group)
             {
-                if let Some(hub) = databases.remote_hub().cloned() {
-                    let _ = hub.ensure_read_visibility_barrier(
+                if let Some(hub) = databases.remote_hub().cloned()
+                    && let Err(err) = hub.ensure_read_visibility_barrier(
                         self.session_database_name(),
                         group,
+                        read_ts,
                         until,
-                    );
-                }
-                if let Err(err) = check_local_read_snapshot_ts(&rt, group, prior_read_ts, until) {
+                    )
+                {
                     self.record_routed_error(&err, out)?;
-                    return Ok(refused_flow);
+                    return Ok(RoutedStepOutcome::Done(refused_flow));
+                }
+                if prior_read_ts.is_some()
+                    && let Err(err) = check_local_read_snapshot_ts(&rt, group, prior_read_ts, until)
+                {
+                    self.record_routed_error(&err, out)?;
+                    return Ok(RoutedStepOutcome::Done(refused_flow));
                 }
             }
-            return self.exec_home_local_stmt(stmt, fences, origin, out);
+            return self
+                .exec_home_local_stmt(stmt, fences, origin, out)
+                .map(RoutedStepOutcome::Done);
         }
         if group != home
             && local_leader
@@ -13864,16 +13961,28 @@ impl Executor {
             let budget = self.effective_budget();
             let tz = self.time_zone_name();
             let until = self.effective_deadline();
-            if let Some(hub) = databases.remote_hub().cloned() {
-                let _ =
-                    hub.ensure_read_visibility_barrier(self.session_database_name(), group, until);
+            let barrier_read_ts = if self.block == Block::Explicit {
+                read_ts
+            } else {
+                None
+            };
+            if let Some(hub) = databases.remote_hub().cloned()
+                && let Err(err) = hub.ensure_read_visibility_barrier(
+                    self.session_database_name(),
+                    group,
+                    barrier_read_ts,
+                    until,
+                )
+            {
+                self.record_routed_error(&err, out)?;
+                return Ok(RoutedStepOutcome::Done(refused_flow));
             }
             if self.block == Block::Explicit {
                 if prior_read_ts.is_some()
                     && let Err(err) = check_local_read_snapshot_ts(&rt, group, prior_read_ts, until)
                 {
                     self.record_routed_error(&err, out)?;
-                    return Ok(refused_flow);
+                    return Ok(RoutedStepOutcome::Done(refused_flow));
                 }
                 let db_opt = databases.open_database_by_name(self.session_database_name());
                 if let Err(err) = Self::check_local_shard_schema_fence(
@@ -13884,7 +13993,7 @@ impl Executor {
                     lease_expiry_hlc,
                 ) {
                     self.record_routed_error(&err, out)?;
-                    return Ok(refused_flow);
+                    return Ok(RoutedStepOutcome::Done(refused_flow));
                 }
                 let mut txn = match LocalGroupTxn::open(
                     group,
@@ -13906,13 +14015,18 @@ impl Executor {
                     }
                     Err(err) => {
                         self.record_routed_error(&err, out)?;
-                        return Ok(refused_flow);
+                        return Ok(RoutedStepOutcome::Done(refused_flow));
                     }
                 };
                 if let Err(err) = txn.begin_explicit(self.remote_isolation(), self.read_only, until)
                 {
                     self.record_routed_error(&err, out)?;
-                    return Ok(refused_flow);
+                    return Ok(RoutedStepOutcome::Done(refused_flow));
+                }
+                if let Err(err) = check_local_read_snapshot_ts_post(&rt, group, prior_read_ts) {
+                    let _ = txn.rollback(until);
+                    self.record_routed_error(&err, out)?;
+                    return Ok(RoutedStepOutcome::Done(refused_flow));
                 }
                 match txn.exec_stmt(&stmt, until) {
                     Ok((bytes, _)) => {
@@ -13929,12 +14043,16 @@ impl Executor {
                         if is_extended && !has_err {
                             self.pipelining = true;
                         }
-                        return Ok(if has_err { refused_flow } else { Flow::Done });
+                        return Ok(RoutedStepOutcome::Done(if has_err {
+                            refused_flow
+                        } else {
+                            Flow::Done
+                        }));
                     }
                     Err(err) => {
                         let _ = txn.rollback(until);
                         self.record_routed_error(&err, out)?;
-                        return Ok(refused_flow);
+                        return Ok(RoutedStepOutcome::Done(refused_flow));
                     }
                 }
             }
@@ -13958,22 +14076,21 @@ impl Executor {
                     && self.group_txn.is_none()
                     && is_stale_schema_pg_error(&err)
                     && schema_retries < max_schema_retries
-                    && let Some(sql) = retry_sql.as_deref()
+                    && let Some(sql) = retry_sql
                 {
                     let target_ver = rt
                         .replica
                         .as_ref()
                         .map_or(0, |r| r.published_read_point().schema_version())
                         .max(expected_schema_version.unwrap_or(0).saturating_add(1));
-                    let _ = self.wait_for_schema_refresh(target_ver);
-                    return self.run_one_routed_simple_stmt_with_retry(
+                    return Ok(RoutedStepOutcome::RetrySchema {
                         sql,
-                        schema_retries.saturating_add(1),
-                        out,
-                    );
+                        target_ver,
+                        next_retries: schema_retries.saturating_add(1),
+                    });
                 }
                 self.record_routed_error(&err, out)?;
-                return Ok(refused_flow);
+                return Ok(RoutedStepOutcome::Done(refused_flow));
             }
             let max_attempts = hub_opt
                 .as_ref()
@@ -14002,7 +14119,7 @@ impl Executor {
                     }
                     Err(err) => {
                         self.record_routed_error(&err, out)?;
-                        return Ok(refused_flow);
+                        return Ok(RoutedStepOutcome::Done(refused_flow));
                     }
                 };
                 match txn.exec_stmt(&stmt, until) {
@@ -14014,19 +14131,18 @@ impl Executor {
                                 && self.group_txn.is_none()
                                 && schema_retries
                                     < u32::try_from(max_attempts.saturating_add(2)).unwrap_or(6)
-                                && let Some(sql) = retry_sql.as_deref()
+                                && let Some(sql) = retry_sql
                             {
                                 let target_ver = rt
                                     .replica
                                     .as_ref()
                                     .map_or(0, |r| r.published_read_point().schema_version())
                                     .max(expected_schema_version.unwrap_or(0).saturating_add(1));
-                                let _ = self.wait_for_schema_refresh(target_ver);
-                                return self.run_one_routed_simple_stmt_with_retry(
+                                return Ok(RoutedStepOutcome::RetrySchema {
                                     sql,
-                                    schema_retries.saturating_add(1),
-                                    out,
-                                );
+                                    target_ver,
+                                    next_retries: schema_retries.saturating_add(1),
+                                });
                             }
                             if let Some(conflict) = decode_pg_intent_conflict_pg_error(&err)
                                 && let Some(hub) = &hub_opt
@@ -14049,7 +14165,11 @@ impl Executor {
                         if is_extended && !has_err {
                             self.pipelining = true;
                         }
-                        return Ok(if has_err { refused_flow } else { Flow::Done });
+                        return Ok(RoutedStepOutcome::Done(if has_err {
+                            refused_flow
+                        } else {
+                            Flow::Done
+                        }));
                     }
                     Err(err) => {
                         if is_stale_schema_pg_error(&err)
@@ -14058,19 +14178,18 @@ impl Executor {
                             && self.group_txn.is_none()
                             && schema_retries
                                 < u32::try_from(max_attempts.saturating_add(2)).unwrap_or(6)
-                            && let Some(sql) = retry_sql.as_deref()
+                            && let Some(sql) = retry_sql
                         {
                             let target_ver = rt
                                 .replica
                                 .as_ref()
                                 .map_or(0, |r| r.published_read_point().schema_version())
                                 .max(expected_schema_version.unwrap_or(0).saturating_add(1));
-                            let _ = self.wait_for_schema_refresh(target_ver);
-                            return self.run_one_routed_simple_stmt_with_retry(
+                            return Ok(RoutedStepOutcome::RetrySchema {
                                 sql,
-                                schema_retries.saturating_add(1),
-                                out,
-                            );
+                                target_ver,
+                                next_retries: schema_retries.saturating_add(1),
+                            });
                         }
                         if let Some(conflict) = decode_pg_intent_conflict_pg_error(&err)
                             && let Some(hub) = &hub_opt
@@ -14088,7 +14207,7 @@ impl Executor {
                             continue;
                         }
                         self.record_routed_error(&err, out)?;
-                        return Ok(refused_flow);
+                        return Ok(RoutedStepOutcome::Done(refused_flow));
                     }
                 }
             }
@@ -14102,17 +14221,17 @@ impl Executor {
                     format!("no peer leader reachable for range group {}", group.0),
                 );
                 self.record_routed_error(&err, out)?;
-                return Ok(refused_flow);
+                return Ok(RoutedStepOutcome::Done(refused_flow));
             };
             let txn_id = hub.next_txn_id();
             let attempts = candidates.len().saturating_add(1);
             let (kind, op) = if self.block == Block::Explicit {
-                let begin_kind = if prior_read_ts.is_some() {
+                let begin_kind = if read_ts.is_some() {
                     RemoteReqKind::BeginAndExecAt {
                         stmt,
                         isolation: self.remote_isolation(),
                         read_only: self.read_only,
-                        read_ts: prior_read_ts,
+                        read_ts,
                     }
                 } else {
                     RemoteReqKind::BeginAndExec {
@@ -14143,20 +14262,22 @@ impl Executor {
                 kind,
             }
             .with_schema_fence(expected_schema_version, lease_expiry_hlc);
-            return self.launch_remote_rpc(
-                &hub,
-                RemoteRpcLaunch {
-                    peer: first_peer,
-                    candidates,
-                    attempts_left: attempts,
-                    request,
-                    op,
-                    origin,
-                    retry_sql,
-                    schema_retries,
-                },
-                out,
-            );
+            return self
+                .launch_remote_rpc(
+                    &hub,
+                    RemoteRpcLaunch {
+                        peer: first_peer,
+                        candidates,
+                        attempts_left: attempts,
+                        request,
+                        op,
+                        origin,
+                        retry_sql,
+                        schema_retries,
+                    },
+                    out,
+                )
+                .map(RoutedStepOutcome::Done);
         }
 
         // Standalone mode without local range runtime or remote hub (preserves W49-1 `0A000`
@@ -14169,7 +14290,7 @@ impl Executor {
             ),
         );
         self.record_routed_error(&err, out)?;
-        Ok(refused_flow)
+        Ok(RoutedStepOutcome::Done(refused_flow))
     }
 
     /// Promotes an open explicit single-group transaction into `ActiveGroupTxn::MultiGroup` and
@@ -14318,15 +14439,18 @@ impl Executor {
                 };
             }
             let db_name = self.session_database_name().to_owned();
+            let txn_read_ts = self.txn_read_ts;
             let local_outcome = if let ActiveGroupTxn::MultiGroup(mg) = &mut self.group_txn
                 && let Some(MultiGroupParticipant::Local { txn }) = mg.participants.get_mut(&group)
             {
                 txn.set_expected_schema_version(expected_schema_version);
                 txn.merge_fences(&fences);
-                if let Some(hub) = &hub_opt {
-                    let _ = hub.ensure_read_visibility_barrier(&db_name, group, until);
-                }
-                Some(txn.exec_stmt(&stmt, until))
+                let barrier_res = if let Some(hub) = &hub_opt {
+                    hub.ensure_read_visibility_barrier(&db_name, group, txn_read_ts, until)
+                } else {
+                    Ok(())
+                };
+                Some(barrier_res.and_then(|()| txn.exec_stmt(&stmt, until)))
             } else {
                 None
             };
@@ -14435,12 +14559,16 @@ impl Executor {
             && matches!(stmt, RemoteStmt::Simple { .. })
         {
             if let Some(rt) = databases.group_runtime(group) {
-                if let Some(hub) = &hub_opt {
-                    let _ = hub.ensure_read_visibility_barrier(
+                if let Some(hub) = &hub_opt
+                    && let Err(err) = hub.ensure_read_visibility_barrier(
                         self.session_database_name(),
                         group,
+                        read_ts,
                         until,
-                    );
+                    )
+                {
+                    self.record_routed_error(&err, out)?;
+                    return Ok(refused_flow);
                 }
                 if let Err(err) = check_local_read_snapshot_ts(&rt, group, read_ts, until) {
                     self.record_routed_error(&err, out)?;
@@ -14463,14 +14591,6 @@ impl Executor {
         if (local_leader || hub_opt.is_none())
             && let Some(rt) = databases.group_runtime(group)
         {
-            if let Some(hub) = &hub_opt {
-                let _ =
-                    hub.ensure_read_visibility_barrier(self.session_database_name(), group, until);
-            }
-            if let Err(err) = check_local_read_snapshot_ts(&rt, group, read_ts, until) {
-                self.record_routed_error(&err, out)?;
-                return Ok(refused_flow);
-            }
             let db_opt = databases.open_database_by_name(self.session_database_name());
             if let Err(err) = Self::check_local_shard_schema_fence(
                 db_opt.as_deref(),
@@ -14484,15 +14604,19 @@ impl Executor {
             }
             let budget = self.effective_budget();
             let tz = self.time_zone_name();
-            let mut txn = match LocalGroupTxn::open(
+            let mut txn = match LocalGroupTxn::open_at(LocalGroupOpenAtArgs {
+                database: self.session_database_name(),
                 group,
-                &rt,
-                &budget,
-                &self.role,
-                self.superuser,
-                &tz,
-                fences,
-            ) {
+                runtime: &rt,
+                hub: hub_opt.as_ref(),
+                budget: &budget,
+                role: &self.role,
+                superuser: self.superuser,
+                time_zone: &tz,
+                route_fences: fences,
+                read_ts,
+                until,
+            }) {
                 Ok(mut t) => {
                     t.set_expected_schema_version(expected_schema_version);
                     if expected_schema_version.is_some()
@@ -14508,6 +14632,11 @@ impl Executor {
                 }
             };
             if let Err(err) = txn.begin_explicit(self.remote_isolation(), self.read_only, until) {
+                self.record_routed_error(&err, out)?;
+                return Ok(refused_flow);
+            }
+            if let Err(err) = check_local_read_snapshot_ts_post(&rt, group, read_ts) {
+                let _ = txn.rollback(until);
                 self.record_routed_error(&err, out)?;
                 return Ok(refused_flow);
             }
@@ -14918,7 +15047,7 @@ impl Executor {
         }
 
         if let Some(err) = failure {
-            self.abort_failed_multi_group(
+            let outcome = self.abort_failed_multi_group(
                 mg,
                 MultiGroupAbortContext {
                     participant_groups: &participant_groups,
@@ -14926,13 +15055,35 @@ impl Executor {
                     anchor_group,
                     db_name: &db_name,
                     hub: hub_opt.as_ref(),
-                    until,
+                    cause: &err,
                 },
             );
-            self.end();
-            self.routed_remaining.clear();
-            wire::error_response(out, &err)?;
-            return Ok(refused_flow);
+            match outcome {
+                MultiGroupAbortOutcome::Committed { .. } => {
+                    if let Some(hub) = &hub_opt {
+                        hub.record_parallel_commit(1);
+                    }
+                    self.change_settings(Transactional::commit);
+                    self.end();
+                    complete(out, "COMMIT")?;
+                    if is_extended {
+                        self.pipelining = true;
+                    }
+                    return Ok(Flow::Done);
+                }
+                MultiGroupAbortOutcome::Aborted => {
+                    self.end();
+                    self.routed_remaining.clear();
+                    wire::error_response(out, &err)?;
+                    return Ok(refused_flow);
+                }
+                MultiGroupAbortOutcome::OutcomeUnknown(unknown_err) => {
+                    self.end();
+                    self.routed_remaining.clear();
+                    wire::error_response(out, &unknown_err)?;
+                    return Ok(refused_flow);
+                }
+            }
         }
 
         // ALL participants staged durably (and anchor holds `Staging { participants, commit_ts }`):
@@ -14981,52 +15132,130 @@ impl Executor {
         Ok(Flow::Done)
     }
 
-    fn abort_failed_multi_group(&mut self, mg: MultiGroupTxn, ctx: MultiGroupAbortContext<'_>) {
-        if let Some(hub) = ctx.hub {
-            let _ = hub.prevent_anchor_on_group(
-                ctx.db_name,
-                ctx.anchor_group,
-                mg.pg_txn,
-                PgIntentOutcome::Aborted,
-                0,
-                ctx.until,
-            );
-            for &g in ctx.participant_groups {
-                if ctx.staged_groups.contains(&g) || g == ctx.anchor_group {
-                    let _ = hub.resolve_intent_on_group(
-                        ctx.db_name,
-                        g,
-                        ResolveIntentParams {
-                            pg_txn: mg.pg_txn,
-                            outcome: PgIntentOutcome::Aborted,
-                            commit_ts: 0,
-                            finalize_anchor: g == ctx.anchor_group,
-                        },
-                        ctx.until,
-                    );
-                }
-            }
+    fn abort_failed_multi_group(
+        &mut self,
+        mg: MultiGroupTxn,
+        ctx: MultiGroupAbortContext<'_>,
+    ) -> MultiGroupAbortOutcome {
+        let cleanup_until = self.cleanup_deadline(ctx.hub);
+        let outcome = if let Some(hub) = ctx.hub {
+            hub.resolve_failed_multi_group_commit(FailedMultiGroupAbortArgs {
+                database: ctx.db_name,
+                anchor_group: ctx.anchor_group,
+                participant_groups: ctx.participant_groups,
+                staged_groups: ctx.staged_groups,
+                pg_txn: mg.pg_txn,
+                cause: ctx.cause,
+            })
         } else if let Some(databases) = &self.databases {
-            for &g in ctx.participant_groups {
-                if (ctx.staged_groups.contains(&g) || g == ctx.anchor_group)
-                    && let Some(rt) = databases.group_runtime(g)
-                    && let Some(rep) = rt.replica.as_ref()
-                    && let Ok(rp) = rep.read_index_pg(ctx.until)
-                {
-                    let prepared = ReplicatedPrepared::pg_intent_control(
-                        Point {
-                            index: rp.applied_index,
-                            term: rp.applied_term,
-                        },
-                        PgIntentOp::Abort {
-                            txn: mg.pg_txn,
-                            finalize_anchor: g == ctx.anchor_group,
-                        },
-                    );
-                    let _ = rep.propose_pg_prepared_sync(prepared, 0, ctx.until);
+            // Standalone local multi-group fallback: apply the exact same anchor-first rule
+            // with a fresh bounded cleanup deadline (never abort non-anchor participants unless
+            // the anchor durably confirmed `PgAnchorStatus::Aborted`).
+            let anchor_decision = (|| -> Result<Option<PgAnchorStatus>, PgError> {
+                let rt = databases.group_runtime(ctx.anchor_group).ok_or_else(|| {
+                    PgError::error(
+                        SqlState::new("25006"),
+                        format!("anchor group {} runtime unavailable", ctx.anchor_group.0),
+                    )
+                })?;
+                let rep = rt.replica.as_ref().ok_or_else(|| {
+                    PgError::error(
+                        SqlState::new("25006"),
+                        format!("anchor group {} replica unavailable", ctx.anchor_group.0),
+                    )
+                })?;
+                let rp = rep
+                    .read_index_pg(cleanup_until)
+                    .map_err(refusal_to_pg_error)?;
+                let prepared = ReplicatedPrepared::pg_intent_control(
+                    Point {
+                        index: rp.applied_index,
+                        term: rp.applied_term,
+                    },
+                    PgIntentOp::DecideAnchor {
+                        txn: mg.pg_txn,
+                        outcome: PgIntentOutcome::Aborted,
+                        commit_ts: 0,
+                    },
+                );
+                match rep.propose_pg_prepared_sync(prepared, 0, cleanup_until) {
+                    Ok(_) => {}
+                    Err(amphora_api::Refusal::Serialization { ref what, .. })
+                        if what == PG_INTENT_DECISION_MISMATCH_WHAT =>
+                    {
+                        rep.read_index_pg(cleanup_until)
+                            .map_err(refusal_to_pg_error)?;
+                    }
+                    Err(refusal) => return Err(refusal_to_pg_error(refusal)),
+                }
+                Ok(rep.published_read_point().pg_anchor_status(mg.pg_txn))
+            })();
+            match anchor_decision {
+                Ok(Some(PgAnchorStatus::Committed { commit_ts })) => {
+                    for &g in ctx.participant_groups {
+                        if let Some(rt) = databases.group_runtime(g)
+                            && let Some(rep) = rt.replica.as_ref()
+                            && let Ok(rp) = rep.read_index_pg(cleanup_until)
+                        {
+                            let prepared = ReplicatedPrepared::pg_intent_control(
+                                Point {
+                                    index: rp.applied_index,
+                                    term: rp.applied_term,
+                                },
+                                PgIntentOp::Commit {
+                                    txn: mg.pg_txn,
+                                    commit_ts,
+                                    finalize_anchor: g == ctx.anchor_group,
+                                },
+                            );
+                            let _ = rep.propose_pg_prepared_sync(prepared, 0, cleanup_until);
+                        }
+                    }
+                    MultiGroupAbortOutcome::Committed { commit_ts }
+                }
+                Ok(Some(PgAnchorStatus::Aborted)) => {
+                    for &g in ctx.participant_groups {
+                        if (ctx.staged_groups.contains(&g) || g == ctx.anchor_group)
+                            && let Some(rt) = databases.group_runtime(g)
+                            && let Some(rep) = rt.replica.as_ref()
+                            && let Ok(rp) = rep.read_index_pg(cleanup_until)
+                        {
+                            let prepared = ReplicatedPrepared::pg_intent_control(
+                                Point {
+                                    index: rp.applied_index,
+                                    term: rp.applied_term,
+                                },
+                                PgIntentOp::Abort {
+                                    txn: mg.pg_txn,
+                                    finalize_anchor: g == ctx.anchor_group,
+                                },
+                            );
+                            let _ = rep.propose_pg_prepared_sync(prepared, 0, cleanup_until);
+                        }
+                    }
+                    MultiGroupAbortOutcome::Aborted
+                }
+                Ok(other) => MultiGroupAbortOutcome::OutcomeUnknown(unknown_txn_outcome_pg_error(
+                    ctx.cause,
+                    &format!("undecided ({other:?})"),
+                )),
+                Err(anchor_err) => {
+                    MultiGroupAbortOutcome::OutcomeUnknown(unknown_txn_outcome_pg_error(
+                        ctx.cause,
+                        &format!("{} ({})", anchor_err.message, anchor_err.code.code()),
+                    ))
                 }
             }
-        }
+        } else {
+            MultiGroupAbortOutcome::OutcomeUnknown(unknown_txn_outcome_pg_error(
+                ctx.cause,
+                "no database registry or remote hub available to confirm anchor",
+            ))
+        };
+
+        // Clean up local/remote un-staged speculative sessions cleanly (note: `HomeSelf` speculative
+        // cleanup and `RemoteReqKind::Rollback` only discard in-memory un-staged overlays and NEVER
+        // propose a Raft `PgIntentOp::Abort`!).
         for (g, part) in mg.participants {
             if ctx.staged_groups.contains(&g) {
                 continue;
@@ -15036,7 +15265,7 @@ impl Executor {
                     let _ = self.abort_replicated_speculative();
                 }
                 MultiGroupParticipant::Local { txn } => {
-                    let _ = txn.rollback(ctx.until);
+                    let _ = txn.rollback(cleanup_until);
                 }
                 MultiGroupParticipant::Remote {
                     peer,
@@ -15056,6 +15285,7 @@ impl Executor {
                 }
             }
         }
+        outcome
     }
 
     fn rollback_multi_group_txn(
@@ -15394,7 +15624,7 @@ impl Executor {
                         return Ok(refused_flow);
                     }
                 };
-                let flow = self.dispatch_single_group_stmt(
+                match self.dispatch_single_group_stmt(
                     SingleGroupCall {
                         group,
                         home,
@@ -15407,11 +15637,26 @@ impl Executor {
                         schema_retries: ctx.schema_retries,
                     },
                     out,
-                )?;
-                if flow == Flow::Done && !is_extended && !self.routed_remaining.is_empty() {
-                    return self.run_routed_simple_queue(out);
+                )? {
+                    RoutedStepOutcome::Done(flow) => {
+                        if flow == Flow::Done && !is_extended && !self.routed_remaining.is_empty() {
+                            return self.run_routed_simple_queue(out);
+                        }
+                        return Ok(flow);
+                    }
+                    RoutedStepOutcome::RetrySchema {
+                        sql,
+                        target_ver,
+                        next_retries,
+                    } => {
+                        let _ = self.wait_for_schema_refresh(target_ver);
+                        self.routed_remaining.push_front(PendingRoutedStmt {
+                            sql,
+                            schema_retries: next_retries,
+                        });
+                        return self.run_routed_simple_queue(out);
+                    }
                 }
-                return Ok(flow);
             }
             let next_peer = leader
                 .map(ReshardNodeId)
@@ -15560,19 +15805,15 @@ impl Executor {
                     && self.block == Block::None
                     && self.group_txn.is_none()
                     && ctx.schema_retries < max_schema_retries
-                    && let Some(sql) = ctx.retry_sql.as_deref()
+                    && let Some(sql) = ctx.retry_sql
                 {
                     let target_ver = found.max(expected.saturating_add(1));
                     let _ = self.wait_for_schema_refresh(target_ver);
-                    let flow = self.run_one_routed_simple_stmt_with_retry(
+                    self.routed_remaining.push_front(PendingRoutedStmt {
                         sql,
-                        ctx.schema_retries.saturating_add(1),
-                        out,
-                    )?;
-                    if flow == Flow::Done && !self.routed_remaining.is_empty() {
-                        return self.run_routed_simple_queue(out);
-                    }
-                    return Ok(flow);
+                        schema_retries: ctx.schema_retries.saturating_add(1),
+                    });
+                    return self.run_routed_simple_queue(out);
                 }
                 let err = stale_schema_pg_error(message);
                 match ctx.op {
@@ -15659,7 +15900,7 @@ impl Executor {
         &mut self,
         call: MultiGroupSelectCall<'_>,
         out: &mut Vec<u8>,
-    ) -> Result<Flow, PgError> {
+    ) -> Result<RoutedStepOutcome, PgError> {
         let MultiGroupSelectCall {
             tree,
             stmt_node,
@@ -15689,7 +15930,7 @@ impl Executor {
                 "distributed SELECT requires a bound database registry",
             );
             self.record_routed_error(&err, out)?;
-            return Ok(refused_flow);
+            return Ok(RoutedStepOutcome::Done(refused_flow));
         };
         let hub_opt = databases.remote_hub().cloned();
         let read_ts = self.ensure_txn_read_ts();
@@ -15711,7 +15952,7 @@ impl Executor {
             Ok(p) => p,
             Err(err) => {
                 self.record_routed_error(&err, out)?;
-                return Ok(refused_flow);
+                return Ok(RoutedStepOutcome::Done(refused_flow));
             }
         };
 
@@ -15755,16 +15996,18 @@ impl Executor {
                     );
                 }
                 match join_res {
-                    Ok(result) => self.finish_gathered_result(
-                        FinishGatherArgs {
-                            result,
-                            include_row_description,
-                            portal_name,
-                            max_rows,
-                            is_extended,
-                        },
-                        out,
-                    ),
+                    Ok(result) => self
+                        .finish_gathered_result(
+                            FinishGatherArgs {
+                                result,
+                                include_row_description,
+                                portal_name,
+                                max_rows,
+                                is_extended,
+                            },
+                            out,
+                        )
+                        .map(RoutedStepOutcome::Done),
                     Err(err) => {
                         let max_schema_retries =
                             u32::try_from(total_shards.saturating_add(4)).unwrap_or(8);
@@ -15773,18 +16016,17 @@ impl Executor {
                             && self.group_txn.is_none()
                             && is_stale_schema_pg_error(&err)
                             && schema_retries < max_schema_retries
-                            && let Some(sql) = retry_sql.as_deref()
+                            && let Some(sql) = retry_sql
                         {
                             let target_ver = expected_schema_version.unwrap_or(0).saturating_add(1);
-                            let _ = self.wait_for_schema_refresh(target_ver);
-                            return self.run_one_routed_simple_stmt_with_retry(
+                            return Ok(RoutedStepOutcome::RetrySchema {
                                 sql,
-                                schema_retries.saturating_add(1),
-                                out,
-                            );
+                                target_ver,
+                                next_retries: schema_retries.saturating_add(1),
+                            });
                         }
                         self.record_routed_error(&err, out)?;
-                        Ok(refused_flow)
+                        Ok(RoutedStepOutcome::Done(refused_flow))
                     }
                 }
             }
@@ -15801,7 +16043,7 @@ impl Executor {
                             ),
                         );
                         self.record_routed_error(&err, out)?;
-                        return Ok(refused_flow);
+                        return Ok(RoutedStepOutcome::Done(refused_flow));
                     }
                 }
                 if let Some(hub) = &hub_opt {
@@ -15813,19 +16055,21 @@ impl Executor {
                 }
                 if fanout_plan.groups.is_empty() {
                     return match merge_shard_fanout(&fanout_plan, &[], &budget) {
-                        Ok(result) => self.finish_gathered_result(
-                            FinishGatherArgs {
-                                result,
-                                include_row_description,
-                                portal_name,
-                                max_rows,
-                                is_extended,
-                            },
-                            out,
-                        ),
+                        Ok(result) => self
+                            .finish_gathered_result(
+                                FinishGatherArgs {
+                                    result,
+                                    include_row_description,
+                                    portal_name,
+                                    max_rows,
+                                    is_extended,
+                                },
+                                out,
+                            )
+                            .map(RoutedStepOutcome::Done),
                         Err(err) => {
                             self.record_routed_error(&err, out)?;
-                            Ok(refused_flow)
+                            Ok(RoutedStepOutcome::Done(refused_flow))
                         }
                     };
                 }
@@ -15854,13 +16098,6 @@ impl Executor {
                     if (local_leader || hub_opt.is_none())
                         && let Some(rt) = databases.group_runtime(group)
                     {
-                        if let Some(hub) = &hub_opt {
-                            let _ = hub.ensure_read_visibility_barrier(
-                                self.session_database_name(),
-                                group,
-                                until,
-                            );
-                        }
                         if let Err(err) = Self::check_local_shard_schema_fence(
                             db_opt.as_deref(),
                             &rt,
@@ -15871,19 +16108,19 @@ impl Executor {
                             shards.push(GatherShardSlot::Done(Err(err)));
                             continue;
                         }
-                        if let Err(err) = check_local_read_snapshot_ts(&rt, group, read_ts, until) {
-                            shards.push(GatherShardSlot::Done(Err(err)));
-                            continue;
-                        }
-                        let res = LocalGroupTxn::open(
+                        let res = LocalGroupTxn::open_at(LocalGroupOpenAtArgs {
+                            database: self.session_database_name(),
                             group,
-                            &rt,
-                            &budget,
-                            &self.role,
-                            self.superuser,
-                            &tz,
-                            Vec::new(),
-                        )
+                            runtime: &rt,
+                            hub: hub_opt.as_ref(),
+                            budget: &budget,
+                            role: &self.role,
+                            superuser: self.superuser,
+                            time_zone: &tz,
+                            route_fences: Vec::new(),
+                            read_ts,
+                            until,
+                        })
                         .and_then(|mut txn| {
                             txn.set_expected_schema_version(expected_schema_version);
                             if expected_schema_version.is_some()
@@ -15891,8 +16128,9 @@ impl Executor {
                             {
                                 txn.set_schema_source(Arc::clone(db));
                             }
-                            txn.exec_stmt(&fanout_plan.shard_stmt, until)
-                                .map(|(bytes, _)| bytes)
+                            let (bytes, _) = txn.exec_stmt(&fanout_plan.shard_stmt, until)?;
+                            check_local_read_snapshot_ts_post(&rt, group, read_ts)?;
+                            Ok(bytes)
                         });
                         shards.push(GatherShardSlot::Done(res));
                     } else if let Some(hub) = &hub_opt {
@@ -15904,7 +16142,7 @@ impl Executor {
                                 format!("no peer leader reachable for range group {}", group.0),
                             );
                             self.record_routed_error(&err, out)?;
-                            return Ok(refused_flow);
+                            return Ok(RoutedStepOutcome::Done(refused_flow));
                         };
                         let kind = if read_ts.is_some() {
                             RemoteReqKind::ReadQueryAt {
@@ -15966,9 +16204,9 @@ impl Executor {
                         state: CommitState::RemoteGather,
                         then: AfterCommit::RemoteGather(Box::new(ctx)),
                     }));
-                    Ok(Flow::Committing)
+                    Ok(RoutedStepOutcome::Done(Flow::Committing))
                 } else {
-                    self.settle_remote_gather(ctx, out)
+                    self.settle_remote_gather_step(ctx, out)
                 }
             }
         }
@@ -16008,8 +16246,11 @@ impl Executor {
                 }
             }
             ActiveGroupTxn::LocalRange { group: g, txn } if *g == group => {
-                if let Some(hub) = hub_opt {
-                    let _ = hub.ensure_read_visibility_barrier(&db_name, group, until);
+                if let Some(hub) = hub_opt
+                    && let Err(err) =
+                        hub.ensure_read_visibility_barrier(&db_name, group, self.txn_read_ts, until)
+                {
+                    return Ok(Some(GatherShardSlot::Done(Err(err))));
                 }
                 txn.set_expected_schema_version(expected_schema_version);
                 let res = txn.exec_stmt(stmt, until).map(|(bytes, _)| bytes);
@@ -16072,8 +16313,15 @@ impl Executor {
                     }
                 }
                 Some(MultiGroupParticipant::Local { txn }) => {
-                    if let Some(hub) = hub_opt {
-                        let _ = hub.ensure_read_visibility_barrier(&db_name, group, until);
+                    if let Some(hub) = hub_opt
+                        && let Err(err) = hub.ensure_read_visibility_barrier(
+                            &db_name,
+                            group,
+                            self.txn_read_ts,
+                            until,
+                        )
+                    {
+                        return Ok(Some(GatherShardSlot::Done(Err(err))));
                     }
                     txn.set_expected_schema_version(expected_schema_version);
                     let res = txn.exec_stmt(stmt, until).map(|(bytes, _)| bytes);
@@ -16181,10 +16429,6 @@ impl Executor {
         if (local_leader || hub_opt.is_none())
             && let Some(rt) = databases.group_runtime(group)
         {
-            if let Some(hub) = hub_opt {
-                let _ =
-                    hub.ensure_read_visibility_barrier(self.session_database_name(), group, until);
-            }
             Self::check_local_shard_schema_fence(
                 db_opt.as_deref(),
                 &rt,
@@ -16192,23 +16436,28 @@ impl Executor {
                 expected_schema_version,
                 lease_expiry_hlc,
             )?;
-            check_local_read_snapshot_ts(&rt, group, read_ts, until)?;
-            let mut txn = LocalGroupTxn::open(
+            let mut txn = LocalGroupTxn::open_at(LocalGroupOpenAtArgs {
+                database: self.session_database_name(),
                 group,
-                &rt,
+                runtime: &rt,
+                hub: hub_opt,
                 budget,
-                &self.role,
-                self.superuser,
-                tz,
-                Vec::new(),
-            )?;
+                role: &self.role,
+                superuser: self.superuser,
+                time_zone: tz,
+                route_fences: Vec::new(),
+                read_ts,
+                until,
+            })?;
             txn.set_expected_schema_version(expected_schema_version);
             if expected_schema_version.is_some()
                 && let Some(db) = db_opt.as_ref()
             {
                 txn.set_schema_source(Arc::clone(db));
             }
-            return txn.exec_stmt(stmt, until).map(|(bytes, _)| bytes);
+            let (bytes, _) = txn.exec_stmt(stmt, until)?;
+            check_local_read_snapshot_ts_post(&rt, group, read_ts)?;
+            return Ok(bytes);
         }
 
         let Some(hub) = hub_opt else {
@@ -16267,11 +16516,6 @@ impl Executor {
                     if leader == Some(hub.node_id().0)
                         && let Some(rt) = databases.group_runtime(group)
                     {
-                        let _ = hub.ensure_read_visibility_barrier(
-                            self.session_database_name(),
-                            group,
-                            until,
-                        );
                         Self::check_local_shard_schema_fence(
                             db_opt.as_deref(),
                             &rt,
@@ -16279,23 +16523,28 @@ impl Executor {
                             expected_schema_version,
                             lease_expiry_hlc,
                         )?;
-                        check_local_read_snapshot_ts(&rt, group, read_ts, until)?;
-                        let mut txn = LocalGroupTxn::open(
+                        let mut txn = LocalGroupTxn::open_at(LocalGroupOpenAtArgs {
+                            database: self.session_database_name(),
                             group,
-                            &rt,
+                            runtime: &rt,
+                            hub: Some(hub),
                             budget,
-                            &self.role,
-                            self.superuser,
-                            tz,
-                            Vec::new(),
-                        )?;
+                            role: &self.role,
+                            superuser: self.superuser,
+                            time_zone: tz,
+                            route_fences: Vec::new(),
+                            read_ts,
+                            until,
+                        })?;
                         txn.set_expected_schema_version(expected_schema_version);
                         if expected_schema_version.is_some()
                             && let Some(db) = db_opt.as_ref()
                         {
                             txn.set_schema_source(Arc::clone(db));
                         }
-                        return txn.exec_stmt(stmt, until).map(|(bytes, _)| bytes);
+                        let (bytes, _) = txn.exec_stmt(stmt, until)?;
+                        check_local_read_snapshot_ts_post(&rt, group, read_ts)?;
+                        return Ok(bytes);
                     }
                     let next_peer = leader
                         .map(ReshardNodeId)
@@ -16344,9 +16593,6 @@ impl Executor {
         } = args;
         if include_row_description {
             encode_wire_select_result(&result.columns, &result.rows, true, out)?;
-            if !self.routed_remaining.is_empty() {
-                return self.run_routed_simple_queue(out);
-            }
             return Ok(Flow::Done);
         }
 
@@ -16372,11 +16618,42 @@ impl Executor {
         Ok(Flow::Done)
     }
 
+    /// Async completion entry point called ONLY from `finish_commit` (after `Flow::Committing`
+    /// unwound the stack). Drives any `stale_schema` retry or remaining Simple Query statements
+    /// iteratively through `run_routed_simple_queue` with zero recursion (`CLAUDE.md §11`).
     fn settle_remote_gather(
+        &mut self,
+        ctx: RemoteGatherCtx,
+        out: &mut Vec<u8>,
+    ) -> Result<Flow, PgError> {
+        let is_extended = !matches!(ctx.origin, RemoteRpcOrigin::Simple);
+        match self.settle_remote_gather_step(ctx, out)? {
+            RoutedStepOutcome::Done(flow) => {
+                if flow == Flow::Done && !is_extended && !self.routed_remaining.is_empty() {
+                    return self.run_routed_simple_queue(out);
+                }
+                Ok(flow)
+            }
+            RoutedStepOutcome::RetrySchema {
+                sql,
+                target_ver,
+                next_retries,
+            } => {
+                let _ = self.wait_for_schema_refresh(target_ver);
+                self.routed_remaining.push_front(PendingRoutedStmt {
+                    sql,
+                    schema_retries: next_retries,
+                });
+                self.run_routed_simple_queue(out)
+            }
+        }
+    }
+
+    fn settle_remote_gather_step(
         &mut self,
         mut ctx: RemoteGatherCtx,
         out: &mut Vec<u8>,
-    ) -> Result<Flow, PgError> {
+    ) -> Result<RoutedStepOutcome, PgError> {
         let is_extended = !matches!(ctx.origin, RemoteRpcOrigin::Simple);
         let refused_flow = if is_extended {
             Flow::Refused
@@ -16465,26 +16742,19 @@ impl Executor {
                                     next_shards.push(GatherShardSlot::Done(Err(err)));
                                     continue;
                                 }
-                                let _ = hub.ensure_read_visibility_barrier(
-                                    self.session_database_name(),
+                                let local_res = LocalGroupTxn::open_at(LocalGroupOpenAtArgs {
+                                    database: self.session_database_name(),
                                     group,
+                                    runtime: &rt,
+                                    hub: Some(hub),
+                                    budget: &budget,
+                                    role: &self.role,
+                                    superuser: self.superuser,
+                                    time_zone: &tz,
+                                    route_fences: Vec::new(),
+                                    read_ts,
                                     until,
-                                );
-                                if let Err(err) =
-                                    check_local_read_snapshot_ts(&rt, group, read_ts, until)
-                                {
-                                    next_shards.push(GatherShardSlot::Done(Err(err)));
-                                    continue;
-                                }
-                                let local_res = LocalGroupTxn::open(
-                                    group,
-                                    &rt,
-                                    &budget,
-                                    &self.role,
-                                    self.superuser,
-                                    &tz,
-                                    Vec::new(),
-                                )
+                                })
                                 .and_then(|mut txn| {
                                     txn.set_expected_schema_version(exp_ver);
                                     if exp_ver.is_some()
@@ -16492,7 +16762,9 @@ impl Executor {
                                     {
                                         txn.set_schema_source(Arc::clone(db));
                                     }
-                                    txn.exec_stmt(stmt, until).map(|(b, _)| b)
+                                    let (b, _) = txn.exec_stmt(stmt, until)?;
+                                    check_local_read_snapshot_ts_post(&rt, group, read_ts)?;
+                                    Ok(b)
                                 });
                                 next_shards.push(GatherShardSlot::Done(local_res));
                             } else if let Some(hub) = &hub_opt {
@@ -16585,7 +16857,7 @@ impl Executor {
                 state: CommitState::RemoteGather,
                 then: AfterCommit::RemoteGather(Box::new(ctx)),
             }));
-            return Ok(Flow::Committing);
+            return Ok(RoutedStepOutcome::Done(Flow::Committing));
         }
 
         let mut shard_wires = Vec::with_capacity(ctx.shards.len());
@@ -16619,8 +16891,8 @@ impl Executor {
             }
         }
         // Fail-closed: if ANY shard refused with `stale_schema`, discard ALL partial shard rows
-        // (never mixing rows from two schema versions). In autocommit, refresh the live schema
-        // and re-plan/re-execute the whole statement uniformly; in explicit txns, surface `40001`.
+        // (never mixing rows from two schema versions). In autocommit, signal iterative retry at
+        // the top-level queue loop; in explicit txns, surface `40001`.
         if let Some(err) = first_err {
             drop(shard_wires);
             let max_schema_retries =
@@ -16630,41 +16902,38 @@ impl Executor {
                 && self.block == Block::None
                 && self.group_txn.is_none()
                 && ctx.schema_retries < max_schema_retries
-                && let Some(sql) = ctx.retry_sql.as_deref()
+                && let Some(sql) = ctx.retry_sql
             {
                 let target_ver = ctx
                     .plan
                     .expected_schema_version
                     .unwrap_or(0)
                     .saturating_add(1);
-                let _ = self.wait_for_schema_refresh(target_ver);
-                let flow = self.run_one_routed_simple_stmt_with_retry(
+                return Ok(RoutedStepOutcome::RetrySchema {
                     sql,
-                    ctx.schema_retries.saturating_add(1),
-                    out,
-                )?;
-                if flow == Flow::Done && !self.routed_remaining.is_empty() {
-                    return self.run_routed_simple_queue(out);
-                }
-                return Ok(flow);
+                    target_ver,
+                    next_retries: ctx.schema_retries.saturating_add(1),
+                });
             }
             self.record_routed_error(&err, out)?;
-            return Ok(refused_flow);
+            return Ok(RoutedStepOutcome::Done(refused_flow));
         }
         match merge_shard_fanout(&ctx.plan, &shard_wires, &budget) {
-            Ok(result) => self.finish_gathered_result(
-                FinishGatherArgs {
-                    result,
-                    include_row_description: ctx.include_row_description,
-                    portal_name: ctx.portal_name,
-                    max_rows: ctx.max_rows,
-                    is_extended,
-                },
-                out,
-            ),
+            Ok(result) => self
+                .finish_gathered_result(
+                    FinishGatherArgs {
+                        result,
+                        include_row_description: ctx.include_row_description,
+                        portal_name: ctx.portal_name,
+                        max_rows: ctx.max_rows,
+                        is_extended,
+                    },
+                    out,
+                )
+                .map(RoutedStepOutcome::Done),
             Err(err) => {
                 self.record_routed_error(&err, out)?;
-                Ok(refused_flow)
+                Ok(RoutedStepOutcome::Done(refused_flow))
             }
         }
     }
@@ -17110,7 +17379,7 @@ impl Executor {
         let home = target.home_group();
 
         if matches!(top, Node::SelectStmt(_)) && needs_gather_rewrite(&tree, *stmt_node) {
-            return self.dispatch_multi_group_select(
+            return match self.dispatch_multi_group_select(
                 MultiGroupSelectCall {
                     tree: &tree,
                     stmt_node: *stmt_node,
@@ -17129,7 +17398,10 @@ impl Executor {
                     schema_retries: 0,
                 },
                 out,
-            );
+            )? {
+                RoutedStepOutcome::Done(flow) => Ok(flow),
+                RoutedStepOutcome::RetrySchema { .. } => Ok(Flow::Refused),
+            };
         }
 
         let now = if self.block == Block::None {
@@ -17224,7 +17496,7 @@ impl Executor {
                     && validate_gather_supported(&tree, *stmt_node).is_ok()
                 {
                     let one = [group];
-                    return self.dispatch_multi_group_select(
+                    return match self.dispatch_multi_group_select(
                         MultiGroupSelectCall {
                             tree: &tree,
                             stmt_node: *stmt_node,
@@ -17243,11 +17515,14 @@ impl Executor {
                             schema_retries: 0,
                         },
                         out,
-                    );
+                    )? {
+                        RoutedStepOutcome::Done(flow) => Ok(flow),
+                        RoutedStepOutcome::RetrySchema { .. } => Ok(Flow::Refused),
+                    };
                 }
                 let fences = route_fences_for_plan(&live, &range_plan, group);
                 let local_write = is_local_table_write(&range_plan, &live);
-                self.dispatch_single_group_stmt(
+                match self.dispatch_single_group_stmt(
                     SingleGroupCall {
                         group,
                         home,
@@ -17260,7 +17535,10 @@ impl Executor {
                         schema_retries: 0,
                     },
                     out,
-                )
+                )? {
+                    RoutedStepOutcome::Done(flow) => Ok(flow),
+                    RoutedStepOutcome::RetrySchema { .. } => Ok(Flow::Refused),
+                }
             }
             RouteDecision::MultiGroup { groups }
             | RouteDecision::SpanScan { groups, .. }
@@ -17276,7 +17554,7 @@ impl Executor {
                     self.record_routed_error(&err, out)?;
                     return Ok(Flow::Refused);
                 }
-                self.dispatch_multi_group_select(
+                match self.dispatch_multi_group_select(
                     MultiGroupSelectCall {
                         tree: &tree,
                         stmt_node: *stmt_node,
@@ -17295,7 +17573,10 @@ impl Executor {
                         schema_retries: 0,
                     },
                     out,
-                )
+                )? {
+                    RoutedStepOutcome::Done(flow) => Ok(flow),
+                    RoutedStepOutcome::RetrySchema { .. } => Ok(Flow::Refused),
+                }
             }
         }
     }

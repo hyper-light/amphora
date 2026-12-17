@@ -8,7 +8,7 @@
 //! `no-picked-constants`), spawns zero idle threads until the first remote hop arrives, and wakes
 //! client sessions event-driven (`Waker`, zero polling).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::task::{Context, Poll, Wake, Waker};
@@ -590,6 +590,22 @@ pub(crate) struct LocalGroupTxn {
     in_explicit_block: bool,
 }
 
+/// Parameters for [`LocalGroupTxn::open_at`], bundling visibility-barrier and snapshot-timestamp
+/// enforcement with local shard executor open (`AC-T1.14.5`, `no-bolt-ons`).
+pub(crate) struct LocalGroupOpenAtArgs<'a> {
+    pub(crate) database: &'a str,
+    pub(crate) group: GroupId,
+    pub(crate) runtime: &'a PgRuntime,
+    pub(crate) hub: Option<&'a Arc<RemotePgHub>>,
+    pub(crate) budget: &'a Arc<Budget>,
+    pub(crate) role: &'a str,
+    pub(crate) superuser: bool,
+    pub(crate) time_zone: &'a str,
+    pub(crate) route_fences: Vec<RouteFence>,
+    pub(crate) read_ts: Option<u64>,
+    pub(crate) until: Instant,
+}
+
 impl LocalGroupTxn {
     /// Opens an [`Executor`] directly on `runtime` for `group` with session metadata and fences.
     pub(crate) fn open(
@@ -625,6 +641,29 @@ impl LocalGroupTxn {
             active_fences: route_fences,
             in_explicit_block: false,
         })
+    }
+
+    /// Runs the fail-closed visibility barrier and optional `REPEATABLE READ`/`SERIALIZABLE`
+    /// snapshot-timestamp check at `read_ts`, then opens a [`LocalGroupTxn`] on `group`.
+    pub(crate) fn open_at(args: LocalGroupOpenAtArgs<'_>) -> Result<Self, PgError> {
+        if let Some(hub) = args.hub {
+            hub.ensure_read_visibility_barrier(
+                args.database,
+                args.group,
+                args.read_ts,
+                args.until,
+            )?;
+        }
+        check_local_read_snapshot_ts(args.runtime, args.group, args.read_ts, args.until)?;
+        Self::open(
+            args.group,
+            args.runtime,
+            args.budget,
+            args.role,
+            args.superuser,
+            args.time_zone,
+            args.route_fences,
+        )
     }
 
     pub(crate) fn merge_fences(&mut self, fences: &[RouteFence]) {
@@ -1038,6 +1077,7 @@ struct PendingEntry {
 
 struct ActiveRemoteSession {
     txn: Option<LocalGroupTxn>,
+    read_ts: Option<u64>,
     expires_at: Instant,
 }
 
@@ -1113,6 +1153,48 @@ pub struct XGroupPgMetrics {
     pub parallel_commit_rounds_total: u64,
     pub anchor_recoveries_total: u64,
     pub async_resolves_dispatched: u64,
+    pub async_resolves_sync_fallback: u64,
+}
+
+/// Explicit outcome of coordinating cleanup after a failed cross-group Parallel Commit
+/// (`AC-T1.14.4`, `no-implicit-states`).
+#[derive(Debug)]
+pub enum MultiGroupAbortOutcome {
+    /// Anchor durably decided `Committed { commit_ts }`: all participants are resolved `Committed`
+    /// and the transaction MUST complete `COMMIT` cleanly (never torn, never reported failed).
+    Committed { commit_ts: u64 },
+    /// Anchor durably confirmed `Aborted`: staged non-anchor participants were cleanly aborted
+    /// and the original failure error may be surfaced to the client.
+    Aborted,
+    /// Anchor outcome could not be durably confirmed (`Err`, `None`, or `Staging`): ZERO
+    /// `PgIntentOp::Abort` messages were sent to staged non-anchor participants, and the client
+    /// MUST receive PostgreSQL SQLSTATE `08007` (`transaction_resolution_unknown`).
+    OutcomeUnknown(PgError),
+}
+
+/// Parameters for [`RemotePgHub::resolve_failed_multi_group_commit`].
+pub struct FailedMultiGroupAbortArgs<'a> {
+    pub database: &'a str,
+    pub anchor_group: GroupId,
+    pub participant_groups: &'a [GroupId],
+    pub staged_groups: &'a BTreeSet<GroupId>,
+    pub pg_txn: PgIntentTxnId,
+    pub cause: &'a PgError,
+}
+
+/// Builds a PostgreSQL `08007` (`transaction_resolution_unknown`) error preserving the original
+/// failure cause and anchor status reason (`AC-T1.14.4`, `fail-safely`).
+#[must_use]
+pub(crate) fn unknown_txn_outcome_pg_error(cause: &PgError, anchor_reason: &str) -> PgError {
+    PgError::error(
+        SqlState::new("08007"),
+        "cross-group transaction outcome unknown: anchor decision could not be confirmed",
+    )
+    .with_detail(format!(
+        "original error ({}): {}; anchor status: {anchor_reason}",
+        cause.code.code(),
+        cause.message
+    ))
 }
 
 /// Distributed read (`postgres/gather.rs`) shard-pruning and join telemetry (`AC-T1.14.5`).
@@ -1301,6 +1383,31 @@ pub(crate) fn check_local_read_snapshot_ts(
     Ok(())
 }
 
+/// Wait-free post-read snapshot guard closing the TOCTOU window between
+/// [`check_local_read_snapshot_ts`] and statement execution (`0` Raft hops, `0` allocs).
+pub(crate) fn check_local_read_snapshot_ts_post(
+    runtime: &PgRuntime,
+    group: GroupId,
+    read_ts: Option<u64>,
+) -> Result<(), PgError> {
+    let Some(t0) = read_ts else {
+        return Ok(());
+    };
+    let Some(replica) = runtime.replica.as_ref() else {
+        return Ok(());
+    };
+    if replica.published_read_point().last_data_commit_ts() > t0 {
+        return Err(PgError::error(
+            SqlState::new("40001"),
+            format!(
+                "could not serialize access due to concurrent write on range group {} after snapshot timestamp",
+                group.0
+            ),
+        ));
+    }
+    Ok(())
+}
+
 struct InboundJob {
     from: u64,
     wire_id: u64,
@@ -1308,13 +1415,17 @@ struct InboundJob {
     enqueued_at: Instant,
 }
 
-enum WorkerTask {
-    Inbound(Box<InboundJob>),
-    AsyncResolve(AsyncResolveJob),
+struct WorkerPoolState {
+    queue: VecDeque<Box<InboundJob>>,
+    stopped: bool,
+    spawned: usize,
+    max_workers: usize,
+    max_queue: usize,
+    threads: Vec<std::thread::JoinHandle<()>>,
 }
 
-struct WorkerPoolState {
-    queue: VecDeque<WorkerTask>,
+struct ResolveWorkerPoolState {
+    queue: VecDeque<AsyncResolveJob>,
     stopped: bool,
     spawned: usize,
     max_workers: usize,
@@ -1326,8 +1437,9 @@ struct WorkerPoolState {
 ///
 /// - **Zero idle overhead**: spawns `0` worker threads and `0` sockets at startup until the first
 ///   remote hop actually executes.
-/// - **Bounded everywhere**: in-flight RPCs, active remote sessions, idempotency cache, and worker
-///   queue are all bounded by `session_limit` (`CLAUDE.md §2`, `no-picked-constants`).
+/// - **Bounded everywhere**: in-flight RPCs, active remote sessions, idempotency cache, inbound
+///   worker queue, and dedicated async-resolve queue are all bounded by `session_limit`
+///   (`CLAUDE.md §2`, `no-picked-constants`).
 pub struct RemotePgHub {
     node_id: NodeId,
     node_epoch: u64,
@@ -1345,12 +1457,15 @@ pub struct RemotePgHub {
     completed: Mutex<CompletedCache>,
     workers: Mutex<WorkerPoolState>,
     worker_cv: Condvar,
+    resolve_workers: Mutex<ResolveWorkerPoolState>,
+    resolve_cv: Condvar,
     stopped: AtomicBool,
     metrics: HopMetrics,
     parallel_commits_total: AtomicU64,
     parallel_commit_rounds_total: AtomicU64,
     anchor_recoveries_total: AtomicU64,
     async_resolves_dispatched: AtomicU64,
+    async_resolves_sync_fallback: AtomicU64,
     gather_queries_total: AtomicU64,
     gather_shards_queried_total: AtomicU64,
     gather_last_shard_count: AtomicU64,
@@ -1410,12 +1525,22 @@ impl RemotePgHub {
                 threads: Vec::new(),
             }),
             worker_cv: Condvar::new(),
+            resolve_workers: Mutex::new(ResolveWorkerPoolState {
+                queue: VecDeque::new(),
+                stopped: false,
+                spawned: 0,
+                max_workers,
+                max_queue: max_sessions,
+                threads: Vec::new(),
+            }),
+            resolve_cv: Condvar::new(),
             stopped: AtomicBool::new(false),
             metrics: HopMetrics::new(),
             parallel_commits_total: AtomicU64::new(0),
             parallel_commit_rounds_total: AtomicU64::new(0),
             anchor_recoveries_total: AtomicU64::new(0),
             async_resolves_dispatched: AtomicU64::new(0),
+            async_resolves_sync_fallback: AtomicU64::new(0),
             gather_queries_total: AtomicU64::new(0),
             gather_shards_queried_total: AtomicU64::new(0),
             gather_last_shard_count: AtomicU64::new(0),
@@ -1449,6 +1574,12 @@ impl RemotePgHub {
     #[must_use]
     pub fn node_id(&self) -> NodeId {
         self.node_id
+    }
+
+    /// Configured bounded RPC / cleanup deadline for this hub (`no-picked-constants`).
+    #[must_use]
+    pub fn deadline(&self) -> Duration {
+        self.deadline
     }
 
     /// Configured remote peer node IDs reachable over `MUX_PG_REMOTE`.
@@ -1550,25 +1681,74 @@ impl RemotePgHub {
             parallel_commit_rounds_total: self.parallel_commit_rounds_total.load(Ordering::Relaxed),
             anchor_recoveries_total: self.anchor_recoveries_total.load(Ordering::Relaxed),
             async_resolves_dispatched: self.async_resolves_dispatched.load(Ordering::Relaxed),
+            async_resolves_sync_fallback: self.async_resolves_sync_fallback.load(Ordering::Relaxed),
         }
     }
 
-    /// Enqueues an asynchronous post-ack intent resolution job onto the bounded lazy worker pool.
-    /// Safe to drop under backpressure: Parallel Commits readers and writers recover any
-    /// unresolved staged intent linearly via its anchor record (`safe-to-rerun`).
+    /// Enqueues an asynchronous post-ack intent resolution job onto the dedicated bounded resolve
+    /// pool (`CLAUDE.md §2–3`). Never competes with inbound SQL RPC backpressure and never drops
+    /// silently: if even the dedicated resolve queue is full, falls back to a bounded synchronous
+    /// resolution and increments `async_resolves_sync_fallback`.
     pub fn enqueue_async_resolve(self: &Arc<Self>, job: AsyncResolveJob) {
         if self.stopped.load(Ordering::Acquire) {
             return;
         }
-        let mut guard = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.stopped || guard.queue.len() >= guard.max_queue {
-            return;
+        let fallback_job = {
+            let mut guard = self
+                .resolve_workers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if guard.stopped {
+                return;
+            }
+            if guard.queue.len() >= guard.max_queue {
+                Some(job)
+            } else {
+                guard.queue.push_back(job);
+                if self.ensure_resolve_worker_locked(&mut guard) {
+                    self.async_resolves_dispatched
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.resolve_cv.notify_one();
+                    None
+                } else {
+                    guard.queue.pop_back()
+                }
+            }
+        };
+        if let Some(job) = fallback_job {
+            self.async_resolves_dispatched
+                .fetch_add(1, Ordering::Relaxed);
+            self.async_resolves_sync_fallback
+                .fetch_add(1, Ordering::Relaxed);
+            self.execute_async_resolve(job);
         }
-        guard.queue.push_back(WorkerTask::AsyncResolve(job));
-        self.async_resolves_dispatched
-            .fetch_add(1, Ordering::Relaxed);
-        self.ensure_worker_locked(&mut guard);
-        self.worker_cv.notify_one();
+    }
+
+    fn execute_async_resolve(self: &Arc<Self>, job: AsyncResolveJob) {
+        let until = Instant::now()
+            .checked_add(self.deadline)
+            .unwrap_or_else(Instant::now);
+        if let Err(err) = self.resolve_intent_on_group(
+            &job.database,
+            job.group,
+            ResolveIntentParams {
+                pg_txn: job.pg_txn,
+                outcome: job.outcome,
+                commit_ts: job.commit_ts,
+                finalize_anchor: job.finalize_anchor,
+            },
+            until,
+        ) {
+            tracing::warn!(
+                target: TARGET,
+                event = "async_resolve_failed",
+                database = %job.database,
+                group = job.group.0,
+                sqlstate = %err.code.code(),
+                error = %err.message,
+                "post-ack intent resolution deferred to reader/writer anchor barrier"
+            );
+        }
     }
 
     /// Exact count of currently open stateful remote transactions hosted by this node.
@@ -1905,11 +2085,11 @@ impl RemotePgHub {
             );
             return;
         }
-        guard.queue.push_back(WorkerTask::Inbound(Box::new(job)));
+        guard.queue.push_back(Box::new(job));
         if !self.ensure_worker_locked(&mut guard) {
             let dropped = guard.queue.pop_back();
             drop(guard);
-            if let Some(WorkerTask::Inbound(job)) = dropped {
+            if let Some(job) = dropped {
                 self.send_reply(
                     job.from,
                     job.request.group,
@@ -1954,9 +2134,38 @@ impl RemotePgHub {
         guard.spawned > 0
     }
 
+    fn ensure_resolve_worker_locked(self: &Arc<Self>, guard: &mut ResolveWorkerPoolState) -> bool {
+        if guard.spawned < guard.max_workers
+            && (guard.spawned == 0 || guard.queue.len() > guard.spawned)
+        {
+            let hub = Arc::clone(self);
+            let idx = guard.spawned;
+            match std::thread::Builder::new()
+                .name(format!("amphora.pg-resolve-{idx}"))
+                .spawn(move || hub.resolve_worker_loop())
+            {
+                Ok(handle) => {
+                    guard.spawned = guard.spawned.saturating_add(1);
+                    guard.threads.push(handle);
+                    return true;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        target: TARGET,
+                        event = "resolve_worker_spawn_failed",
+                        error = %err,
+                        "failed spawning bounded PG async-resolve worker"
+                    );
+                    return guard.spawned > 0;
+                }
+            }
+        }
+        guard.spawned > 0
+    }
+
     fn worker_loop(self: Arc<Self>) {
         loop {
-            let task = {
+            let job = {
                 let mut guard = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
                 while guard.queue.is_empty() && !guard.stopped {
                     guard = self
@@ -1969,35 +2178,40 @@ impl RemotePgHub {
                 }
                 guard.queue.pop_front()
             };
-            let Some(task) = task else {
+            let Some(job) = job else {
                 continue;
             };
-            match task {
-                WorkerTask::Inbound(job) => {
-                    let job = *job;
-                    let queue_wait_ns = duration_ns(job.enqueued_at.elapsed());
-                    let group = job.request.group;
-                    let reply = self.handle_request(job.request, queue_wait_ns);
-                    self.metrics.record_server_hop();
-                    self.send_reply(job.from, group, job.wire_id, reply);
+            let job = *job;
+            let queue_wait_ns = duration_ns(job.enqueued_at.elapsed());
+            let group = job.request.group;
+            let reply = self.handle_request(job.request, queue_wait_ns);
+            self.metrics.record_server_hop();
+            self.send_reply(job.from, group, job.wire_id, reply);
+        }
+    }
+
+    fn resolve_worker_loop(self: Arc<Self>) {
+        loop {
+            let job = {
+                let mut guard = self
+                    .resolve_workers
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                while guard.queue.is_empty() && !guard.stopped {
+                    guard = self
+                        .resolve_cv
+                        .wait(guard)
+                        .unwrap_or_else(PoisonError::into_inner);
                 }
-                WorkerTask::AsyncResolve(job) => {
-                    let until = Instant::now()
-                        .checked_add(self.deadline)
-                        .unwrap_or_else(Instant::now);
-                    let _ = self.resolve_intent_on_group(
-                        &job.database,
-                        job.group,
-                        ResolveIntentParams {
-                            pg_txn: job.pg_txn,
-                            outcome: job.outcome,
-                            commit_ts: job.commit_ts,
-                            finalize_anchor: job.finalize_anchor,
-                        },
-                        until,
-                    );
+                if guard.stopped && guard.queue.is_empty() {
+                    return;
                 }
-            }
+                guard.queue.pop_front()
+            };
+            let Some(job) = job else {
+                continue;
+            };
+            self.execute_async_resolve(job);
         }
     }
 
@@ -2216,6 +2430,7 @@ impl RemotePgHub {
                 };
                 let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
                 guard.expires_at = until;
+                let session_read_ts = guard.read_ts;
                 let Some(txn) = guard.txn.as_mut() else {
                     return RemotePgReply::PgError(WirePgError::from_pg(&PgError::error(
                         SqlState::new("25000"),
@@ -2246,7 +2461,14 @@ impl RemotePgHub {
                 if expected_schema_version.is_some() {
                     txn.set_expected_schema_version(expected_schema_version);
                 }
-                let _ = self.ensure_read_visibility_barrier(&req.database, req.group, until);
+                if let Err(err) = self.ensure_read_visibility_barrier(
+                    &req.database,
+                    req.group,
+                    session_read_ts,
+                    until,
+                ) {
+                    return self.barrier_error_to_remote_reply(req.group, err);
+                }
                 match txn.exec_stmt(&stmt, until) {
                     Ok((bytes, exec_work_ns)) => {
                         if let Some(err) = extract_wire_error(&bytes)
@@ -2292,7 +2514,11 @@ impl RemotePgHub {
                 ) {
                     return stale;
                 }
-                let _ = self.ensure_read_visibility_barrier(&req.database, req.group, until);
+                if let Err(err) =
+                    self.ensure_read_visibility_barrier(&req.database, req.group, None, until)
+                {
+                    return self.barrier_error_to_remote_reply(req.group, err);
+                }
                 let max_attempts = self
                     .max_sessions
                     .min(self.peer_hub.peer_ids().len().saturating_add(2))
@@ -2746,34 +2972,29 @@ impl RemotePgHub {
         if let Some(ts) = read_ts {
             self.observe_ts(ts);
         }
-        let _ = self.ensure_read_visibility_barrier(&database, group, until);
-        if let Err(err) = check_local_read_snapshot_ts(&runtime, group, read_ts, until) {
-            if is_not_leader_pg_error(&err) {
-                return RemotePgReply::NotLeader {
-                    leader: self.current_leader_hint(group),
-                };
-            }
-            return RemotePgReply::PgError(WirePgError::from_pg(&err));
-        }
-        if let Err(stale) = self.check_shard_schema_fence(
-            &database,
+        let mut txn = match LocalGroupTxn::open_at(LocalGroupOpenAtArgs {
+            database: &database,
             group,
-            &runtime,
-            expected_schema_version,
-            lease_expiry_hlc,
-        ) {
-            return stale;
-        }
-        let mut txn = match LocalGroupTxn::open(
-            group,
-            &runtime,
-            &self.budget,
-            &role,
+            runtime: &runtime,
+            hub: Some(self),
+            budget: &self.budget,
+            role: &role,
             superuser,
-            &time_zone,
-            Vec::new(),
-        ) {
+            time_zone: &time_zone,
+            route_fences: Vec::new(),
+            read_ts,
+            until,
+        }) {
             Ok(mut txn) => {
+                if let Err(stale) = self.check_shard_schema_fence(
+                    &database,
+                    group,
+                    &runtime,
+                    expected_schema_version,
+                    lease_expiry_hlc,
+                ) {
+                    return stale;
+                }
                 txn.set_expected_schema_version(expected_schema_version);
                 if expected_schema_version.is_some()
                     && let Some(db) = self
@@ -2785,7 +3006,7 @@ impl RemotePgHub {
                 }
                 txn
             }
-            Err(err) => return RemotePgReply::PgError(WirePgError::from_pg(&err)),
+            Err(err) => return self.barrier_error_to_remote_reply(group, err),
         };
         match txn.exec_stmt(&stmt, until) {
             Ok((bytes, exec_work_ns)) => {
@@ -2804,6 +3025,9 @@ impl RemotePgHub {
                             leader: self.current_leader_hint(group),
                         };
                     }
+                } else if let Err(err) = check_local_read_snapshot_ts_post(&runtime, group, read_ts)
+                {
+                    return RemotePgReply::PgError(WirePgError::from_pg(&err));
                 }
                 RemotePgReply::Wire {
                     bytes,
@@ -2865,34 +3089,29 @@ impl RemotePgHub {
         if let Some(ts) = read_ts {
             self.observe_ts(ts);
         }
-        let _ = self.ensure_read_visibility_barrier(&database, group, until);
-        if let Err(err) = check_local_read_snapshot_ts(&runtime, group, read_ts, until) {
-            if is_not_leader_pg_error(&err) {
-                return RemotePgReply::NotLeader {
-                    leader: self.current_leader_hint(group),
-                };
-            }
-            return RemotePgReply::PgError(WirePgError::from_pg(&err));
-        }
-        if let Err(stale) = self.check_shard_schema_fence(
-            &database,
+        let mut txn = match LocalGroupTxn::open_at(LocalGroupOpenAtArgs {
+            database: &database,
             group,
-            &runtime,
-            expected_schema_version,
-            lease_expiry_hlc,
-        ) {
-            return stale;
-        }
-        let mut txn = match LocalGroupTxn::open(
-            group,
-            &runtime,
-            &self.budget,
-            &role,
+            runtime: &runtime,
+            hub: Some(self),
+            budget: &self.budget,
+            role: &role,
             superuser,
-            &time_zone,
+            time_zone: &time_zone,
             route_fences,
-        ) {
+            read_ts,
+            until,
+        }) {
             Ok(mut txn) => {
+                if let Err(stale) = self.check_shard_schema_fence(
+                    &database,
+                    group,
+                    &runtime,
+                    expected_schema_version,
+                    lease_expiry_hlc,
+                ) {
+                    return stale;
+                }
                 txn.set_expected_schema_version(expected_schema_version);
                 if expected_schema_version.is_some()
                     && let Some(db) = self
@@ -2904,7 +3123,7 @@ impl RemotePgHub {
                 }
                 txn
             }
-            Err(err) => return RemotePgReply::PgError(WirePgError::from_pg(&err)),
+            Err(err) => return self.barrier_error_to_remote_reply(group, err),
         };
         let begin_work = match txn.begin_explicit(isolation, read_only, until) {
             Ok(w) => w,
@@ -2917,6 +3136,10 @@ impl RemotePgHub {
                 return RemotePgReply::PgError(WirePgError::from_pg(&err));
             }
         };
+        if let Err(err) = check_local_read_snapshot_ts_post(&runtime, group, read_ts) {
+            let _ = txn.rollback(until);
+            return RemotePgReply::PgError(WirePgError::from_pg(&err));
+        }
         let (bytes, exec_work) = match txn.exec_stmt(&stmt, until) {
             Ok(pair) => pair,
             Err(err) => {
@@ -2969,6 +3192,7 @@ impl RemotePgHub {
         }
         let slot = Arc::new(Mutex::new(ActiveRemoteSession {
             txn: Some(txn),
+            read_ts,
             expires_at: until,
         }));
         {
@@ -3050,7 +3274,9 @@ impl RemotePgHub {
             Err(amphora_api::Refusal::Serialization { ref what, .. })
                 if what == PG_INTENT_DECISION_MISMATCH_WHAT =>
             {
-                let _ = replica.read_index_pg(until);
+                replica
+                    .read_index_pg(until)
+                    .map_err(|r| self.refusal_to_remote_reply(group, r))?;
             }
             Err(refusal) => return Err(self.refusal_to_remote_reply(group, refusal)),
         }
@@ -3860,6 +4086,83 @@ impl RemotePgHub {
         }
     }
 
+    fn barrier_error_to_remote_reply(&self, group: GroupId, err: PgError) -> RemotePgReply {
+        if is_not_leader_pg_error(&err) {
+            RemotePgReply::NotLeader {
+                leader: self.current_leader_hint(group),
+            }
+        } else {
+            RemotePgReply::PgError(WirePgError::from_pg(&err))
+        }
+    }
+
+    /// Coordinates anchor-first cleanup after a cross-group Parallel Commit fails (`AC-T1.14.4`).
+    ///
+    /// Allocates a fresh bounded cleanup deadline from `self.deadline` (never reusing a potentially
+    /// expired statement deadline) and strictly obeys the anchor's durable decision:
+    /// - `Committed { commit_ts }`: resolves every participant `Committed` (zero aborts).
+    /// - `Aborted`: ONLY THEN aborts staged participants + anchor.
+    /// - Unreachable / error / `None` / `Staging`: sends ZERO `PgIntentOp::Abort` to staged
+    ///   non-anchor participants and returns `OutcomeUnknown(08007)`.
+    pub fn resolve_failed_multi_group_commit(
+        self: &Arc<Self>,
+        args: FailedMultiGroupAbortArgs<'_>,
+    ) -> MultiGroupAbortOutcome {
+        let cleanup_until = Instant::now()
+            .checked_add(self.deadline)
+            .unwrap_or_else(Instant::now);
+        match self.prevent_anchor_on_group(
+            args.database,
+            args.anchor_group,
+            args.pg_txn,
+            PgIntentOutcome::Aborted,
+            0,
+            cleanup_until,
+        ) {
+            Ok(Some(PgAnchorStatus::Committed { commit_ts })) => {
+                for &g in args.participant_groups {
+                    self.enqueue_async_resolve(AsyncResolveJob {
+                        database: args.database.to_owned(),
+                        group: g,
+                        pg_txn: args.pg_txn,
+                        outcome: PgIntentOutcome::Committed,
+                        commit_ts,
+                        finalize_anchor: g == args.anchor_group,
+                    });
+                }
+                MultiGroupAbortOutcome::Committed { commit_ts }
+            }
+            Ok(Some(PgAnchorStatus::Aborted)) => {
+                for &g in args.participant_groups {
+                    if args.staged_groups.contains(&g) || g == args.anchor_group {
+                        let _ = self.resolve_intent_on_group(
+                            args.database,
+                            g,
+                            ResolveIntentParams {
+                                pg_txn: args.pg_txn,
+                                outcome: PgIntentOutcome::Aborted,
+                                commit_ts: 0,
+                                finalize_anchor: g == args.anchor_group,
+                            },
+                            cleanup_until,
+                        );
+                    }
+                }
+                MultiGroupAbortOutcome::Aborted
+            }
+            Ok(other) => MultiGroupAbortOutcome::OutcomeUnknown(unknown_txn_outcome_pg_error(
+                args.cause,
+                &format!("undecided ({other:?})"),
+            )),
+            Err(anchor_err) => {
+                MultiGroupAbortOutcome::OutcomeUnknown(unknown_txn_outcome_pg_error(
+                    args.cause,
+                    &format!("{} ({})", anchor_err.message, anchor_err.code.code()),
+                ))
+            }
+        }
+    }
+
     /// Resolves a conflicting or dead-coordinator invisible PG intent through its durable anchor
     /// record WITHOUT requiring the original coordinator to be alive or restarted (`AC-T1.14.4`).
     pub fn resolve_pg_intent_via_anchor(
@@ -3938,19 +4241,11 @@ impl RemotePgHub {
                     commit_ts,
                     until,
                 )?;
-                let (final_outcome, final_ts) = match standing {
-                    Some(PgAnchorStatus::Committed { commit_ts: ts }) => {
-                        (PgIntentOutcome::Committed, ts)
-                    }
-                    _ => (PgIntentOutcome::Aborted, 0),
-                };
+                let (final_outcome, final_ts) = decided_anchor_outcome(standing, pg_txn)?;
                 let mut resolved_conflict_group = false;
                 for &part_raw in &participants {
                     let part = GroupId(part_raw);
-                    if part == conflict_group {
-                        resolved_conflict_group = true;
-                    }
-                    let _ = self.resolve_intent_on_group(
+                    let res = self.resolve_intent_on_group(
                         database,
                         part,
                         ResolveIntentParams {
@@ -3961,6 +4256,10 @@ impl RemotePgHub {
                         },
                         until,
                     );
+                    if part == conflict_group {
+                        res?;
+                        resolved_conflict_group = true;
+                    }
                 }
                 if !resolved_conflict_group {
                     self.resolve_intent_on_group(
@@ -3987,12 +4286,7 @@ impl RemotePgHub {
                     0,
                     until,
                 )?;
-                let (final_outcome, final_ts) = match standing {
-                    Some(PgAnchorStatus::Committed { commit_ts: ts }) => {
-                        (PgIntentOutcome::Committed, ts)
-                    }
-                    _ => (PgIntentOutcome::Aborted, 0),
-                };
+                let (final_outcome, final_ts) = decided_anchor_outcome(standing, pg_txn)?;
                 self.resolve_intent_on_group(
                     database,
                     conflict_group,
@@ -4023,16 +4317,19 @@ impl RemotePgHub {
         }
     }
 
-    /// Linearizable read visibility barrier for 1-round Parallel Commits (`AC-T1.14.4`).
+    /// Linearizable read visibility barrier for 1-round Parallel Commits (`AC-T1.14.4–5`).
     ///
     /// Fast path: 1 wait-free `AtomicUsize::load` (`has_active_pg_intents()`); zero overhead when
-    /// no PG intents are staged on `group`. When staged write intents exist, materializes any
-    /// intent whose anchor is `Committed` or whose `Staging` anchor has ALL participants staged,
-    /// while leaving paused/incomplete uncommitted votes strictly invisible and untouched!
+    /// no PG intents are staged on `group`. Fail-closed: propagates any anchor/participant query
+    /// or resolution failure instead of serving stale pre-commit rows. Under a pinned snapshot
+    /// (`read_ts == Some(t0)`), deterministically decides (`prevent_if_absent = true`) any
+    /// undecided write intent with `commit_ts <= t0` so `REPEATABLE READ`/`SERIALIZABLE` snapshots
+    /// never fracture across shards.
     pub fn ensure_read_visibility_barrier(
         self: &Arc<Self>,
         database: &str,
         group: GroupId,
+        read_ts: Option<u64>,
         until: Instant,
     ) -> Result<(), PgError> {
         let Some(dbs) = self.databases.upgrade() else {
@@ -4054,14 +4351,12 @@ impl RemotePgHub {
                 continue;
             }
             let anchor_group = GroupId(summary.anchor_group);
-            let Ok(anchor_status) =
-                self.query_anchor_on_group(database, anchor_group, summary.txn, until)
-            else {
-                continue;
-            };
+            let anchor_status = self
+                .query_anchor_on_group(database, anchor_group, summary.txn, until)
+                .map_err(|err| map_snapshot_barrier_err(read_ts, err))?;
             match anchor_status {
                 Some(PgAnchorStatus::Committed { commit_ts }) => {
-                    let _ = self.resolve_intent_on_group(
+                    self.resolve_intent_on_group(
                         database,
                         group,
                         ResolveIntentParams {
@@ -4071,10 +4366,11 @@ impl RemotePgHub {
                             finalize_anchor: group == anchor_group,
                         },
                         until,
-                    );
+                    )
+                    .map_err(|err| map_snapshot_barrier_err(read_ts, err))?;
                 }
                 Some(PgAnchorStatus::Aborted) => {
-                    let _ = self.resolve_intent_on_group(
+                    self.resolve_intent_on_group(
                         database,
                         group,
                         ResolveIntentParams {
@@ -4084,37 +4380,41 @@ impl RemotePgHub {
                             finalize_anchor: group == anchor_group,
                         },
                         until,
-                    );
+                    )
+                    .map_err(|err| map_snapshot_barrier_err(read_ts, err))?;
                 }
                 Some(PgAnchorStatus::Staging {
                     participants,
                     commit_ts,
                 }) => {
+                    let must_decide =
+                        read_ts.is_some_and(|t0| commit_ts <= t0 || summary.commit_ts <= t0);
                     let mut all_staged = !participants.is_empty();
                     let mut any_aborted = false;
                     for &part_raw in &participants {
-                        match self.query_intent_state_on_group(
-                            database,
-                            GroupId(part_raw),
-                            summary.txn,
-                            false,
-                            until,
-                        ) {
-                            Ok(
-                                PgIntentParticipantState::Staged { .. }
-                                | PgIntentParticipantState::Done(PgIntentOutcome::Committed),
-                            ) => {}
-                            Ok(PgIntentParticipantState::Done(PgIntentOutcome::Aborted)) => {
+                        let state = self
+                            .query_intent_state_on_group(
+                                database,
+                                GroupId(part_raw),
+                                summary.txn,
+                                must_decide,
+                                until,
+                            )
+                            .map_err(|err| map_snapshot_barrier_err(read_ts, err))?;
+                        match state {
+                            PgIntentParticipantState::Staged { .. }
+                            | PgIntentParticipantState::Done(PgIntentOutcome::Committed) => {}
+                            PgIntentParticipantState::Done(PgIntentOutcome::Aborted) => {
                                 all_staged = false;
                                 any_aborted = true;
                             }
-                            Ok(PgIntentParticipantState::Absent) | Err(_) => {
+                            PgIntentParticipantState::Absent => {
                                 all_staged = false;
                             }
                         }
                     }
                     if all_staged {
-                        if let Ok(Some(PgAnchorStatus::Committed { commit_ts: ts })) = self
+                        let standing = self
                             .prevent_anchor_on_group(
                                 database,
                                 anchor_group,
@@ -4123,34 +4423,76 @@ impl RemotePgHub {
                                 commit_ts,
                                 until,
                             )
-                        {
-                            let _ = self.resolve_intent_on_group(
-                                database,
-                                group,
-                                ResolveIntentParams {
-                                    pg_txn: summary.txn,
-                                    outcome: PgIntentOutcome::Committed,
-                                    commit_ts: ts,
-                                    finalize_anchor: group == anchor_group,
-                                },
-                                until,
-                            );
-                        }
-                    } else if any_aborted {
-                        let _ = self.resolve_intent_on_group(
+                            .map_err(|err| map_snapshot_barrier_err(read_ts, err))?;
+                        let (final_outcome, final_ts) =
+                            decided_anchor_outcome(standing, summary.txn)?;
+                        self.resolve_intent_on_group(
                             database,
                             group,
                             ResolveIntentParams {
                                 pg_txn: summary.txn,
-                                outcome: PgIntentOutcome::Aborted,
-                                commit_ts: 0,
+                                outcome: final_outcome,
+                                commit_ts: final_ts,
                                 finalize_anchor: group == anchor_group,
                             },
                             until,
-                        );
+                        )
+                        .map_err(|err| map_snapshot_barrier_err(read_ts, err))?;
+                    } else if any_aborted || must_decide {
+                        let standing = self
+                            .prevent_anchor_on_group(
+                                database,
+                                anchor_group,
+                                summary.txn,
+                                PgIntentOutcome::Aborted,
+                                0,
+                                until,
+                            )
+                            .map_err(|err| map_snapshot_barrier_err(read_ts, err))?;
+                        let (final_outcome, final_ts) =
+                            decided_anchor_outcome(standing, summary.txn)?;
+                        self.resolve_intent_on_group(
+                            database,
+                            group,
+                            ResolveIntentParams {
+                                pg_txn: summary.txn,
+                                outcome: final_outcome,
+                                commit_ts: final_ts,
+                                finalize_anchor: group == anchor_group,
+                            },
+                            until,
+                        )
+                        .map_err(|err| map_snapshot_barrier_err(read_ts, err))?;
                     }
                 }
-                None => {}
+                None => {
+                    if read_ts.is_some_and(|t0| summary.commit_ts <= t0) {
+                        let standing = self
+                            .prevent_anchor_on_group(
+                                database,
+                                anchor_group,
+                                summary.txn,
+                                PgIntentOutcome::Aborted,
+                                0,
+                                until,
+                            )
+                            .map_err(|err| map_snapshot_barrier_err(read_ts, err))?;
+                        let (final_outcome, final_ts) =
+                            decided_anchor_outcome(standing, summary.txn)?;
+                        self.resolve_intent_on_group(
+                            database,
+                            group,
+                            ResolveIntentParams {
+                                pg_txn: summary.txn,
+                                outcome: final_outcome,
+                                commit_ts: final_ts,
+                                finalize_anchor: group == anchor_group,
+                            },
+                            until,
+                        )
+                        .map_err(|err| map_snapshot_barrier_err(read_ts, err))?;
+                    }
+                }
             }
         }
         Ok(())
@@ -4212,6 +4554,19 @@ impl RemotePgHub {
         for handle in threads {
             let _ = handle.join();
         }
+        let resolve_threads = {
+            let mut guard = self
+                .resolve_workers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.stopped = true;
+            guard.queue.clear();
+            self.resolve_cv.notify_all();
+            std::mem::take(&mut guard.threads)
+        };
+        for handle in resolve_threads {
+            let _ = handle.join();
+        }
         let pending_slots: Vec<Arc<Mutex<RpcSlot>>> = {
             let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
             std::mem::take(&mut *pending)
@@ -4246,6 +4601,41 @@ impl RemotePgHub {
 impl Drop for RemotePgHub {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+/// Extracts an authoritative decided outcome from an anchor query/prevention result.
+/// NEVER collapses `None` or `Some(PgAnchorStatus::Staging { .. })` into `Aborted`
+/// (`no-implicit-states`, `fail-safely`).
+fn decided_anchor_outcome(
+    status: Option<PgAnchorStatus>,
+    pg_txn: PgIntentTxnId,
+) -> Result<(PgIntentOutcome, u64), PgError> {
+    match status {
+        Some(PgAnchorStatus::Committed { commit_ts }) => {
+            Ok((PgIntentOutcome::Committed, commit_ts))
+        }
+        Some(PgAnchorStatus::Aborted) => Ok((PgIntentOutcome::Aborted, 0)),
+        None | Some(PgAnchorStatus::Staging { .. }) => Err(PgError::error(
+            SqlState::new("40001"),
+            format!(
+                "could not serialize access: anchor decision for transaction {pg_txn:?} remained undecided"
+            ),
+        )),
+    }
+}
+
+fn map_snapshot_barrier_err(read_ts: Option<u64>, err: PgError) -> PgError {
+    if read_ts.is_some() && err.code.code() == "57014" {
+        PgError::error(
+            SqlState::new("40001"),
+            format!(
+                "could not serialize access: snapshot visibility barrier timed out ({})",
+                err.message
+            ),
+        )
+    } else {
+        err
     }
 }
 
@@ -4694,5 +5084,120 @@ mod tests {
         assert_eq!(decoded.columns[0].name, "aid");
         assert_eq!(decoded.columns[1].name, "abalance");
         assert_eq!(decoded.rows, rows);
+    }
+
+    #[test]
+    fn w49_4b_full_inbound_queue_never_drops_async_resolve() {
+        let peer_hub = MuxPeerHub::start(
+            1,
+            &[],
+            &crate::serve::Keys::plain(vec![0u8; 32]),
+            Duration::from_secs(5),
+            "w49-4b-unit",
+            crate::serve::MuxHubPolicy {
+                cut: None,
+                log_target: TARGET,
+                on_shed: None,
+            },
+        )
+        .unwrap();
+        let hub = RemotePgHub::new(
+            NodeId(1),
+            Duration::from_secs(5),
+            2,
+            crate::memory::process(),
+            Weak::new(),
+            peer_hub,
+        );
+        // Saturate the inbound worker queue to its exact `max_queue` bound (2) without spawning
+        // inbound workers, simulating inbound SQL RPC backpressure saturation.
+        {
+            let mut guard = hub.workers.lock().unwrap();
+            for seq in 0..guard.max_queue {
+                guard.queue.push_back(Box::new(InboundJob {
+                    from: 2,
+                    wire_id: u64::try_from(seq + 1).unwrap(),
+                    request: RemotePgRequest {
+                        txn_id: RemoteTxnId {
+                            origin: 2,
+                            seq: u64::try_from(seq + 1).unwrap(),
+                        },
+                        req_id: 1,
+                        database: "app".to_owned(),
+                        group: GroupId(2),
+                        role: "postgres".to_owned(),
+                        superuser: true,
+                        time_zone: "UTC".to_owned(),
+                        route_fences: Vec::new(),
+                        kind: RemoteReqKind::Rollback,
+                    },
+                    enqueued_at: Instant::now(),
+                }));
+            }
+            assert_eq!(guard.queue.len(), guard.max_queue);
+        }
+        // Enqueueing an async resolve MUST NOT silently drop when the inbound queue is full.
+        let sample_job = |seq: u64| AsyncResolveJob {
+            database: "app".to_owned(),
+            group: GroupId(2),
+            pg_txn: PgIntentTxnId {
+                coordinator: 1,
+                epoch: 1,
+                seq,
+            },
+            outcome: PgIntentOutcome::Committed,
+            commit_ts: 42,
+            finalize_anchor: true,
+        };
+        hub.enqueue_async_resolve(sample_job(1));
+        assert_eq!(
+            hub.xgroup_metrics().async_resolves_dispatched,
+            1,
+            "full inbound SQL worker queue must never silently drop enqueue_async_resolve jobs"
+        );
+
+        // Even when the dedicated resolve queue itself is saturated at `max_queue`,
+        // `enqueue_async_resolve` must execute the bounded synchronous fallback instead of dropping.
+        {
+            let mut guard = hub.resolve_workers.lock().unwrap();
+            while guard.queue.len() < guard.max_queue {
+                guard.queue.push_back(sample_job(100));
+            }
+            assert_eq!(guard.queue.len(), guard.max_queue);
+        }
+        hub.enqueue_async_resolve(sample_job(2));
+        let metrics = hub.xgroup_metrics();
+        assert_eq!(metrics.async_resolves_dispatched, 2);
+        assert_eq!(
+            metrics.async_resolves_sync_fallback, 1,
+            "saturated resolve queue must use bounded synchronous fallback, never drop silently"
+        );
+
+        // UNPROVEN #1: `decided_anchor_outcome` NEVER collapses `None` or `Staging` into `Aborted`.
+        let txn = PgIntentTxnId {
+            coordinator: 1,
+            epoch: 1,
+            seq: 9,
+        };
+        assert!(decided_anchor_outcome(None, txn).is_err());
+        assert!(
+            decided_anchor_outcome(
+                Some(PgAnchorStatus::Staging {
+                    participants: vec![2, 3],
+                    commit_ts: 99,
+                }),
+                txn,
+            )
+            .is_err()
+        );
+        assert_eq!(
+            decided_anchor_outcome(Some(PgAnchorStatus::Committed { commit_ts: 99 }), txn).unwrap(),
+            (PgIntentOutcome::Committed, 99)
+        );
+        assert_eq!(
+            decided_anchor_outcome(Some(PgAnchorStatus::Aborted), txn).unwrap(),
+            (PgIntentOutcome::Aborted, 0)
+        );
+        hub.shutdown();
     }
 }

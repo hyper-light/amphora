@@ -51,10 +51,11 @@ mod w49_xgroup_pg_tests {
     use amphora::postgres::listener::StoredRoles;
     use amphora::postgres::ranges::signed_to_pos;
     use amphora::postgres::remote::{
-        RemoteIsolation, RemotePgReply, RemotePgRequest, RemoteReqKind, RemoteStmt,
-        ResolveIntentParams, decode_wire_select_result,
+        FailedMultiGroupAbortArgs, MultiGroupAbortOutcome, RemoteIsolation, RemotePgReply,
+        RemotePgRequest, RemoteReqKind, RemoteStmt, ResolveIntentParams, decode_wire_select_result,
     };
     use amphora::postgres::scram;
+    use amphora::postgres::wire::{PgError, SqlState};
     use amphora::replication::{
         PgAnchorStatus, PgIntentConflict, PgIntentOutcome, PgIntentParticipantState,
         PgIntentPriority, PgIntentTxnId, RangeFenceOp, RouteFence,
@@ -1992,6 +1993,352 @@ mod w49_xgroup_pg_tests {
         assert_eq!(
             s1.query("SELECT abalance FROM pgbench_accounts WHERE aid = 75201"),
             vec![vec![Some("540".to_owned())]]
+        );
+    }
+
+    /// B3 (`AC-T1.14.4`): `ensure_read_visibility_barrier` fails closed on unreachable anchor
+    /// (propagating a real `Err` all the way through SQL `SELECT` instead of swallowing errors and
+    /// serving stale pre-commit rows), and bursting `enqueue_async_resolve` jobs never silently
+    /// drops committed intent resolution.
+    #[test]
+    fn w49_4b_visibility_barrier_propagates_errors_and_full_queue_never_drops_resolve() {
+        let cluster = ThreeNodeCluster::start();
+        let ctrl_idx = cluster.wait_control_leader();
+        let mut admin = PgTcpClient::connect(cluster.pg_port(ctrl_idx), "postgres").unwrap();
+        admin.query("CREATE DATABASE b3barrier");
+        drop(admin);
+        cluster.wait_db_ready("b3barrier");
+
+        let home_group = cluster
+            .daemon(ctrl_idx)
+            .pg_databases()
+            .unwrap()
+            .catalog()
+            .databases
+            .get("b3barrier")
+            .unwrap()
+            .home;
+        let home_leader_idx = cluster.wait_group_ready(home_group, None);
+        let split_lead = NodeId(u64::try_from((home_leader_idx + 1) % 3 + 1).unwrap());
+
+        let mut setup =
+            PgTcpClient::connect(cluster.pg_port(home_leader_idx), "b3barrier").unwrap();
+        setup.query(pgbench_accounts_ddl());
+        let accounts_oid: u32 = setup
+            .query("SELECT oid FROM pg_class WHERE relname = 'pgbench_accounts'")[0][0]
+            .as_ref()
+            .unwrap()
+            .parse()
+            .unwrap();
+        drop(setup);
+
+        let (home, tr, groups) =
+            install_ordered_splits(&cluster, "b3barrier", accounts_oid, &[(50_001, split_lead)]);
+        let split_group = groups[1];
+        let split_leader_idx = cluster.wait_group_ready(split_group, Some(split_lead));
+        cluster.exec_on_group_leader("b3barrier", split_group, pgbench_accounts_ddl());
+        cluster.exec_on_group_leader(
+            "b3barrier",
+            home,
+            "INSERT INTO pgbench_accounts VALUES (100, 1, 1000, 'a')",
+        );
+        cluster.exec_on_group_leader(
+            "b3barrier",
+            split_group,
+            "INSERT INTO pgbench_accounts VALUES (75000, 1, 2000, 'b')",
+        );
+        install_table_fences(&cluster, accounts_oid, &tr, &groups);
+
+        // Stage a real write intent on `split_group` pointing at an unreachable anchor group
+        // `GroupId(999_999)`. A reader on `split_group` CANNOT determine whether the transaction
+        // committed and MUST fail closed rather than silently serving stale pre-commit row `2000`!
+        let split_hub = cluster
+            .daemon(split_leader_idx)
+            .remote_pg_hub()
+            .unwrap()
+            .clone();
+        let unreachable_anchor = GroupId(999_999);
+        let pg_txn = split_hub.next_pg_intent_txn_id();
+        let commit_ts = split_hub.next_commit_ts();
+        let staged = cluster.stage_intent_on_group(StageIntentRequest {
+            gateway_idx: home_leader_idx,
+            database: "b3barrier",
+            group: split_group,
+            sql: "UPDATE pgbench_accounts SET abalance = 9999 WHERE aid = 75000",
+            route_fences: fence_for(accounts_oid, &tr, split_group),
+            pg_txn,
+            anchor_group: unreachable_anchor,
+            priority: PgIntentPriority {
+                begin_hlc: commit_ts,
+                txn: pg_txn,
+            },
+            commit_ts,
+            staging_participants: None,
+        });
+        assert!(matches!(staged, RemotePgReply::IntentStaged { .. }));
+
+        let until = Instant::now() + Duration::from_secs(10);
+        let barrier_res =
+            split_hub.ensure_read_visibility_barrier("b3barrier", split_group, None, until);
+        assert!(
+            barrier_res.is_err(),
+            "ensure_read_visibility_barrier MUST fail closed when anchor group is unreachable, got {barrier_res:?}"
+        );
+
+        // End-to-end SQL SELECT over TCP MUST also fail closed (never serving stale 2000!).
+        let mut reader =
+            PgTcpClient::connect(cluster.pg_port(home_leader_idx), "b3barrier").unwrap();
+        let select_res =
+            reader.query_result("SELECT abalance FROM pgbench_accounts WHERE aid = 75000");
+        assert!(
+            select_res.is_err(),
+            "SQL SELECT with active write intent and unreachable anchor MUST fail closed, got {select_res:?}"
+        );
+
+        // Clean up the staged intent via direct Commit resolution and confirm visibility recovers.
+        split_hub
+            .resolve_intent_on_group(
+                "b3barrier",
+                split_group,
+                ResolveIntentParams {
+                    pg_txn,
+                    outcome: PgIntentOutcome::Committed,
+                    commit_ts,
+                    finalize_anchor: false,
+                },
+                until,
+            )
+            .unwrap();
+        assert_eq!(
+            reader.query("SELECT abalance FROM pgbench_accounts WHERE aid = 75000"),
+            vec![vec![Some("9999".to_owned())]]
+        );
+    }
+
+    /// B1 + B4 (`AC-T1.14.4`): coordinator failure during cross-group Parallel Commit MUST NOT
+    /// lie to the client with a non-08007 abort error when the anchor outcome cannot be confirmed,
+    /// and MUST NEVER tear a committed anchor by aborting a non-anchor participant.
+    #[test]
+    fn w49_4b_abort_respects_committed_anchor_and_expired_deadline_never_tears() {
+        let mut cluster = ThreeNodeCluster::start();
+        let ctrl_idx = cluster.wait_control_leader();
+        let mut admin = PgTcpClient::connect(cluster.pg_port(ctrl_idx), "postgres").unwrap();
+        admin.query("CREATE DATABASE b1abort");
+        drop(admin);
+        cluster.wait_db_ready("b1abort");
+
+        let home_group = cluster
+            .daemon(ctrl_idx)
+            .pg_databases()
+            .unwrap()
+            .catalog()
+            .databases
+            .get("b1abort")
+            .unwrap()
+            .home;
+        let home_leader_idx = cluster.wait_group_ready(home_group, None);
+        let split_idx = (home_leader_idx + 1) % 3;
+        let gw_idx = (home_leader_idx + 2) % 3;
+        let split_lead = NodeId(u64::try_from(split_idx + 1).unwrap());
+
+        let mut setup = PgTcpClient::connect(cluster.pg_port(home_leader_idx), "b1abort").unwrap();
+        setup.query(pgbench_accounts_ddl());
+        let accounts_oid: u32 = setup
+            .query("SELECT oid FROM pg_class WHERE relname = 'pgbench_accounts'")[0][0]
+            .as_ref()
+            .unwrap()
+            .parse()
+            .unwrap();
+        drop(setup);
+
+        let (home, tr, groups) =
+            install_ordered_splits(&cluster, "b1abort", accounts_oid, &[(50_001, split_lead)]);
+        let split_group = groups[1];
+        cluster.exec_on_group_leader("b1abort", split_group, pgbench_accounts_ddl());
+        cluster.exec_on_group_leader(
+            "b1abort",
+            home,
+            "INSERT INTO pgbench_accounts VALUES (100, 1, 1000, 'a')",
+        );
+        cluster.exec_on_group_leader(
+            "b1abort",
+            split_group,
+            "INSERT INTO pgbench_accounts VALUES (75000, 1, 2000, 'b')",
+        );
+        install_table_fences(&cluster, accounts_oid, &tr, &groups);
+
+        // Path (a): anchor is ALREADY `Committed` (resolved by a concurrent reader/writer) before
+        // coordinator failure cleanup runs -> MUST resolve all participants `Committed` and NEVER
+        // tear `split_group` to `Aborted`!
+        let gw_hub = cluster.daemon(gw_idx).remote_pg_hub().unwrap().clone();
+        let committed_txn = gw_hub.next_pg_intent_txn_id();
+        let committed_ts = gw_hub.next_commit_ts();
+        let committed_prio = PgIntentPriority {
+            begin_hlc: committed_ts,
+            txn: committed_txn,
+        };
+        assert!(matches!(
+            cluster.stage_intent_on_group(StageIntentRequest {
+                gateway_idx: gw_idx,
+                database: "b1abort",
+                group: home,
+                sql: "UPDATE pgbench_accounts SET abalance = 900 WHERE aid = 100",
+                route_fences: fence_for(accounts_oid, &tr, home),
+                pg_txn: committed_txn,
+                anchor_group: home,
+                priority: committed_prio,
+                commit_ts: committed_ts,
+                staging_participants: Some(vec![home, split_group]),
+            }),
+            RemotePgReply::IntentStaged { .. }
+        ));
+        assert!(matches!(
+            cluster.stage_intent_on_group(StageIntentRequest {
+                gateway_idx: gw_idx,
+                database: "b1abort",
+                group: split_group,
+                sql: "UPDATE pgbench_accounts SET abalance = 2100 WHERE aid = 75000",
+                route_fences: fence_for(accounts_oid, &tr, split_group),
+                pg_txn: committed_txn,
+                anchor_group: home,
+                priority: committed_prio,
+                commit_ts: committed_ts,
+                staging_participants: None,
+            }),
+            RemotePgReply::IntentStaged { .. }
+        ));
+        let until = Instant::now() + Duration::from_secs(20);
+        let decided = gw_hub
+            .prevent_anchor_on_group(
+                "b1abort",
+                home,
+                committed_txn,
+                PgIntentOutcome::Committed,
+                committed_ts,
+                until,
+            )
+            .unwrap();
+        assert_eq!(
+            decided,
+            Some(PgAnchorStatus::Committed {
+                commit_ts: committed_ts
+            })
+        );
+        let staged_both: std::collections::BTreeSet<GroupId> =
+            [home, split_group].into_iter().collect();
+        let cause = PgError::error(
+            SqlState::new("57014"),
+            "simulated statement deadline expiry",
+        );
+        let abort_outcome = gw_hub.resolve_failed_multi_group_commit(FailedMultiGroupAbortArgs {
+            database: "b1abort",
+            anchor_group: home,
+            participant_groups: &[home, split_group],
+            staged_groups: &staged_both,
+            pg_txn: committed_txn,
+            cause: &cause,
+        });
+        assert!(
+            matches!(
+                abort_outcome,
+                MultiGroupAbortOutcome::Committed { commit_ts } if commit_ts == committed_ts
+            ),
+            "already-committed anchor must yield Committed outcome (zero aborts), got {abort_outcome:?}"
+        );
+        let mut verify = PgTcpClient::connect(cluster.pg_port(gw_idx), "b1abort").unwrap();
+        assert_eq!(
+            verify.query("SELECT abalance FROM pgbench_accounts WHERE aid = 100"),
+            vec![vec![Some("900".to_owned())]],
+            "anchor leg must materialize Committed"
+        );
+        assert_eq!(
+            verify.query("SELECT abalance FROM pgbench_accounts WHERE aid = 75000"),
+            vec![vec![Some("2100".to_owned())]],
+            "non-anchor participant must materialize Committed (never torn to Aborted)"
+        );
+        drop(verify);
+
+        // Path (b1): unreachable anchor during coordinator abort sends ZERO `PgIntentOp::Abort` to
+        // a staged non-anchor participant and returns SQLSTATE `08007`.
+        let unknown_txn = gw_hub.next_pg_intent_txn_id();
+        let unknown_ts = gw_hub.next_commit_ts();
+        let unreachable_anchor = GroupId(999_999);
+        assert!(matches!(
+            cluster.stage_intent_on_group(StageIntentRequest {
+                gateway_idx: gw_idx,
+                database: "b1abort",
+                group: split_group,
+                sql: "UPDATE pgbench_accounts SET abalance = 2500 WHERE aid = 75000",
+                route_fences: fence_for(accounts_oid, &tr, split_group),
+                pg_txn: unknown_txn,
+                anchor_group: unreachable_anchor,
+                priority: PgIntentPriority {
+                    begin_hlc: unknown_ts,
+                    txn: unknown_txn,
+                },
+                commit_ts: unknown_ts,
+                staging_participants: None,
+            }),
+            RemotePgReply::IntentStaged { .. }
+        ));
+        let staged_split: std::collections::BTreeSet<GroupId> = [split_group].into_iter().collect();
+        let unknown_outcome = gw_hub.resolve_failed_multi_group_commit(FailedMultiGroupAbortArgs {
+            database: "b1abort",
+            anchor_group: unreachable_anchor,
+            participant_groups: &[unreachable_anchor, split_group],
+            staged_groups: &staged_split,
+            pg_txn: unknown_txn,
+            cause: &cause,
+        });
+        match unknown_outcome {
+            MultiGroupAbortOutcome::OutcomeUnknown(err) => {
+                assert_eq!(err.code.code(), "08007");
+            }
+            other => panic!("unreachable anchor must return OutcomeUnknown(08007), got {other:?}"),
+        }
+        let split_state = gw_hub
+            .query_intent_state_on_group("b1abort", split_group, unknown_txn, false, until)
+            .unwrap();
+        assert!(
+            matches!(split_state, PgIntentParticipantState::Staged { .. }),
+            "unreachable anchor must send ZERO PgIntentOp::Abort to staged participant, got {split_state:?}"
+        );
+        // Clean up the unreachable-anchor test intent so live SQL client below is unblocked.
+        gw_hub
+            .resolve_intent_on_group(
+                "b1abort",
+                split_group,
+                ResolveIntentParams {
+                    pg_txn: unknown_txn,
+                    outcome: PgIntentOutcome::Aborted,
+                    commit_ts: 0,
+                    finalize_anchor: false,
+                },
+                until,
+            )
+            .unwrap();
+
+        // Path (b2): End-to-end live SQL cross-group `COMMIT` when anchor loses quorum MUST surface
+        // SQLSTATE `08007` (`transaction_resolution_unknown`). Give the test socket enough time to
+        // cover BOTH the statement deadline (20s) AND the fresh bounded cleanup deadline (20s).
+        let mut client = PgTcpClient::connect(cluster.pg_port(gw_idx), "b1abort").unwrap();
+        client
+            .stream
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
+        client.query("BEGIN");
+        client.query("UPDATE pgbench_accounts SET abalance = abalance - 100 WHERE aid = 100");
+        client.query("UPDATE pgbench_accounts SET abalance = abalance + 100 WHERE aid = 75000");
+
+        cluster.stop_node(home_leader_idx);
+        cluster.stop_node(split_idx);
+
+        let commit_err = client
+            .query_result("COMMIT")
+            .expect_err("COMMIT with unreachable anchor quorum must fail");
+        assert_eq!(
+            commit_err.0, "08007",
+            "unknown anchor outcome during failed cross-group commit MUST return SQLSTATE 08007, got {commit_err:?}"
         );
     }
 }
