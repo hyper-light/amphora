@@ -15,7 +15,9 @@ use amphora_pg_catalog::data::type_oid;
 use amphora_pg_catalog::{FIRST_NORMAL_OBJECT_ID, Proc};
 use amphora_pg_parser::tree::BoolOp;
 
-use crate::postgres::catalog::{HashedColumn, KeyMap, KeyType, RangeMap, TableRangeEpoch};
+use crate::postgres::catalog::{
+    HashedColumn, KeyMap, KeyType, RangeMap, TableRangeEpoch, TableRanges,
+};
 use crate::reshard::directory::Directory;
 use crate::reshard::{GroupId, Pos, Span, position_of};
 
@@ -841,6 +843,263 @@ pub fn encode_key_pos(key_map: &KeyMap, values: &[KeyValue]) -> Result<Pos, KeyE
             Ok(position_of(&buf))
         }
     }
+}
+
+/// Parses a PostgreSQL wire text representation of a non-NULL column cell into a typed
+/// [`KeyValue`] for global `UNIQUE` index normalization and multi-range key routing (`W49-5b`).
+pub fn key_value_from_pg_text(type_oid: u32, text: &str) -> Result<KeyValue, KeyEncodeError> {
+    match type_oid {
+        type_oid::BOOL => match text {
+            "t" | "true" | "TRUE" | "1" | "y" | "yes" | "on" => Ok(KeyValue::Bool(true)),
+            "f" | "false" | "FALSE" | "0" | "n" | "no" | "off" => Ok(KeyValue::Bool(false)),
+            _ => Err(KeyEncodeError::TypeMismatch {
+                expected_oid: type_oid,
+            }),
+        },
+        type_oid::CHAR => Ok(KeyValue::Char(
+            text.as_bytes().first().copied().unwrap_or(0),
+        )),
+        type_oid::INT2 => {
+            let v = text
+                .trim()
+                .parse::<i16>()
+                .map_err(|_| KeyEncodeError::OutOfRange {
+                    expected_oid: type_oid,
+                })?;
+            Ok(KeyValue::Int2(v))
+        }
+        type_oid::INT4 => {
+            let v = text
+                .trim()
+                .parse::<i32>()
+                .map_err(|_| KeyEncodeError::OutOfRange {
+                    expected_oid: type_oid,
+                })?;
+            Ok(KeyValue::Int4(v))
+        }
+        type_oid::INT8 => {
+            let v = text
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| KeyEncodeError::OutOfRange {
+                    expected_oid: type_oid,
+                })?;
+            Ok(KeyValue::Int8(v))
+        }
+        type_oid::OID => {
+            let v = text
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| KeyEncodeError::OutOfRange {
+                    expected_oid: type_oid,
+                })?;
+            Ok(KeyValue::Oid(v))
+        }
+        type_oid::FLOAT4 => {
+            let v = text
+                .trim()
+                .parse::<f32>()
+                .map_err(|_| KeyEncodeError::TypeMismatch {
+                    expected_oid: type_oid,
+                })?;
+            Ok(KeyValue::Float4(v))
+        }
+        type_oid::FLOAT8 => {
+            let v = text
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| KeyEncodeError::TypeMismatch {
+                    expected_oid: type_oid,
+                })?;
+            Ok(KeyValue::Float8(v))
+        }
+        type_oid::NUMERIC => {
+            let _ = normalize_numeric(text)?;
+            Ok(KeyValue::Numeric(text.to_owned()))
+        }
+        type_oid::UUID => Ok(KeyValue::Uuid(parse_uuid_str(text)?)),
+        type_oid::BPCHAR => Ok(KeyValue::Bpchar(text.to_owned())),
+        type_oid::VARCHAR => Ok(KeyValue::Varchar(text.to_owned())),
+        type_oid::NAME => Ok(KeyValue::Name(text.to_owned())),
+        type_oid::BYTEA => {
+            if let Some(hex_str) = text
+                .strip_prefix("\\x")
+                .or_else(|| text.strip_prefix("\\X"))
+            {
+                let bytes = hex_decode(hex_str).ok_or(KeyEncodeError::TypeMismatch {
+                    expected_oid: type_oid,
+                })?;
+                Ok(KeyValue::Bytea(bytes))
+            } else {
+                Ok(KeyValue::Bytea(text.as_bytes().to_vec()))
+            }
+        }
+        type_oid::DATE => {
+            if let Ok(days) = text.trim().parse::<i32>() {
+                Ok(KeyValue::Date(days))
+            } else {
+                Ok(KeyValue::Text(text.to_owned()))
+            }
+        }
+        type_oid::TIMESTAMP => {
+            if let Ok(us) = text.trim().parse::<i64>() {
+                Ok(KeyValue::Timestamp(us))
+            } else {
+                Ok(KeyValue::Text(text.to_owned()))
+            }
+        }
+        type_oid::TIMESTAMPTZ => {
+            if let Ok(us) = text.trim().parse::<i64>() {
+                Ok(KeyValue::Timestamptz(us))
+            } else {
+                Ok(KeyValue::Text(text.to_owned()))
+            }
+        }
+        _ => Ok(KeyValue::Text(text.to_owned())),
+    }
+}
+
+/// Encodes a non-PK `UNIQUE` secondary index key under PostgreSQL 19 btree-equality normalization
+/// (`W49-5b`, `AC-T1.14.5`).
+///
+/// - When `nulls_not_distinct == false` (PostgreSQL default `NULLS DISTINCT`), any `None` (`NULL`)
+///   component yields `Ok(None)`, meaning the row never conflicts with any other row.
+/// - When `nulls_not_distinct == true`, `NULL` components are tagged with `0x00` and non-`NULL`
+///   components with `0x01` followed by their canonical PG19 btree-normalized bytes so duplicate
+///   `NULL`s (full or partial composite keys) deterministically produce identical bytes.
+pub fn encode_unique_key(
+    columns: &[(u32, Option<&KeyValue>)],
+    nulls_not_distinct: bool,
+) -> Result<Option<Vec<u8>>, KeyEncodeError> {
+    if !nulls_not_distinct && columns.iter().any(|(_, val)| val.is_none()) {
+        return Ok(None);
+    }
+    let mut buf = Vec::with_capacity(columns.len().saturating_mul(16));
+    for &(oid, val) in columns {
+        match val {
+            None => buf.push(0x00u8),
+            Some(v) => {
+                buf.push(0x01u8);
+                match (oid, v) {
+                    (
+                        type_oid::DATE | type_oid::TIMESTAMP | type_oid::TIMESTAMPTZ,
+                        KeyValue::Text(s),
+                    ) => {
+                        push_component(&mut buf, b'S', s.as_bytes())?;
+                    }
+                    _ => append_hashed_component(&mut buf, oid, v)?,
+                }
+            }
+        }
+    }
+    Ok(Some(buf))
+}
+
+/// Lowercase hexadecimal encoding without external crate dependency (`W49-5b`).
+#[must_use]
+pub fn hex_encode_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    for &b in bytes {
+        let hi = usize::from(b >> 4);
+        let lo = usize::from(b & 0x0f);
+        if let (Some(&h), Some(&l)) = (HEX.get(hi), HEX.get(lo)) {
+            out.push(char::from(h));
+            out.push(char::from(l));
+        }
+    }
+    out
+}
+
+/// Decodes a hexadecimal string into raw bytes, returning `None` on odd length or invalid digits.
+#[must_use]
+pub fn hex_decode(input: &str) -> Option<Vec<u8>> {
+    let raw = input.as_bytes();
+    if !raw.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(raw.len().checked_div(2)?);
+    let mut i = 0usize;
+    while let (Some(&hi), Some(&lo)) = (raw.get(i), raw.get(i.saturating_add(1))) {
+        let h = match hi {
+            b'0'..=b'9' => hi.wrapping_sub(b'0'),
+            b'a'..=b'f' => hi.wrapping_sub(b'a').wrapping_add(10),
+            b'A'..=b'F' => hi.wrapping_sub(b'A').wrapping_add(10),
+            _ => return None,
+        };
+        let l = match lo {
+            b'0'..=b'9' => lo.wrapping_sub(b'0'),
+            b'a'..=b'f' => lo.wrapping_sub(b'a').wrapping_add(10),
+            b'A'..=b'F' => lo.wrapping_sub(b'A').wrapping_add(10),
+            _ => return None,
+        };
+        out.push(h.wrapping_shl(4) | l);
+        i = i.saturating_add(2);
+    }
+    Some(out)
+}
+
+/// Canonical index registry key `"{table_name}:{index_name}"` stored in `__amphora_pg_unique_keys`.
+#[must_use]
+pub fn unique_index_key(table_name: &str, index_name: &str) -> String {
+    format!("{table_name}:{index_name}")
+}
+
+/// Deterministic 64-bit index identifier for hashing `(index_id, normalized_key)` to a range group.
+#[must_use]
+pub fn unique_index_id(table_name: &str, index_name: &str) -> u64 {
+    position_of(unique_index_key(table_name, index_name).as_bytes())
+}
+
+/// Deterministic `INTEGER PRIMARY KEY` rowid slot for `(index_key, ukey_hex)` inside
+/// `__amphora_pg_unique_keys` so identical unique keys always collide on the exact same B-tree
+/// key during concurrent `StageIntent` while distinct keys stay conflict-free.
+#[must_use]
+pub fn unique_key_slot(index_key: &str, ukey_hex: &str) -> i64 {
+    let mut buf = Vec::with_capacity(
+        index_key
+            .len()
+            .saturating_add(ukey_hex.len())
+            .saturating_add(1),
+    );
+    buf.extend_from_slice(index_key.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(ukey_hex.as_bytes());
+    let pos = position_of(&buf);
+    i64::from_le_bytes(pos.to_le_bytes())
+}
+
+/// Deterministically maps `(index_id, normalized_key)` into `groups` (which must be sorted and
+/// deduplicated, e.g., `table_ranges.active_span_groups()`), spreading keys uniformly across all
+/// active range groups of both `Ordered` and `Hashed` split tables.
+#[must_use]
+pub fn unique_key_owner_group_from_groups(
+    groups: &[GroupId],
+    index_id: u64,
+    normalized_key: &[u8],
+) -> Option<GroupId> {
+    if groups.is_empty() {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(8usize.saturating_add(normalized_key.len()));
+    buf.extend_from_slice(&index_id.to_be_bytes());
+    buf.extend_from_slice(normalized_key);
+    let pos = position_of(&buf);
+    let count = u64::try_from(groups.len()).ok()?;
+    let idx = usize::try_from(pos.checked_rem(count)?).ok()?;
+    groups.get(idx).copied()
+}
+
+/// Deterministically maps `(index_id, normalized_key)` to its owning active range group for
+/// `table_ranges`.
+#[must_use]
+pub fn unique_key_owner_group(
+    table_ranges: &TableRanges,
+    index_id: u64,
+    normalized_key: &[u8],
+) -> Option<GroupId> {
+    let groups: Vec<GroupId> = table_ranges.active_span_groups().into_iter().collect();
+    unique_key_owner_group_from_groups(&groups, index_id, normalized_key)
 }
 
 /// Btree comparison operator in the key's operator family.
@@ -4156,6 +4415,190 @@ mod tests {
         assert_eq!(
             exec_allocs, 0,
             "warm unsplit bind_execute must allocate exact 0 heap bytes, got {exec_allocs}"
+        );
+    }
+
+    #[test]
+    fn unique_key_pg19_normalization_and_owner_distribution() {
+        // NUMERIC: 1.0 == 1.00 == +01.000, -0.0 == 0.0, distinct from 1.01
+        let n1 = encode_unique_key(
+            &[(
+                type_oid::NUMERIC,
+                Some(&key_value_from_pg_text(type_oid::NUMERIC, "1.0").unwrap()),
+            )],
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        let n2 = encode_unique_key(
+            &[(
+                type_oid::NUMERIC,
+                Some(&key_value_from_pg_text(type_oid::NUMERIC, "1.00").unwrap()),
+            )],
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        let n3 = encode_unique_key(
+            &[(
+                type_oid::NUMERIC,
+                Some(&key_value_from_pg_text(type_oid::NUMERIC, "+01.000").unwrap()),
+            )],
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        let n4 = encode_unique_key(
+            &[(
+                type_oid::NUMERIC,
+                Some(&key_value_from_pg_text(type_oid::NUMERIC, "1.01").unwrap()),
+            )],
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(n1, n2);
+        assert_eq!(n1, n3);
+        assert_ne!(n1, n4);
+
+        let nz1 = encode_unique_key(
+            &[(
+                type_oid::NUMERIC,
+                Some(&key_value_from_pg_text(type_oid::NUMERIC, "-0.00").unwrap()),
+            )],
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        let nz2 = encode_unique_key(
+            &[(
+                type_oid::NUMERIC,
+                Some(&key_value_from_pg_text(type_oid::NUMERIC, "0").unwrap()),
+            )],
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(nz1, nz2);
+
+        // FLOAT8: -0.0 == 0.0
+        let f1 = encode_unique_key(
+            &[(
+                type_oid::FLOAT8,
+                Some(&key_value_from_pg_text(type_oid::FLOAT8, "-0.0").unwrap()),
+            )],
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        let f2 = encode_unique_key(
+            &[(
+                type_oid::FLOAT8,
+                Some(&key_value_from_pg_text(type_oid::FLOAT8, "0.0").unwrap()),
+            )],
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(f1, f2);
+
+        // BPCHAR: trailing ASCII spaces ignored ('ab' == 'ab  ')
+        let b1 = encode_unique_key(
+            &[(type_oid::BPCHAR, Some(&KeyValue::Text("ab".to_owned())))],
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        let b2 = encode_unique_key(
+            &[(type_oid::BPCHAR, Some(&KeyValue::Text("ab  ".to_owned())))],
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(b1, b2);
+
+        // NULLS DISTINCT returns None when any column is NULL; NULLS NOT DISTINCT returns Some!
+        assert_eq!(
+            encode_unique_key(&[(type_oid::TEXT, None)], false).unwrap(),
+            None
+        );
+        let nd1 = encode_unique_key(&[(type_oid::TEXT, None)], true)
+            .unwrap()
+            .unwrap();
+        let nd2 = encode_unique_key(&[(type_oid::TEXT, None)], true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(nd1, nd2);
+
+        // Composite keys: (1, 'a') != (1, 'b'), and NULL in composite respects nulls_not_distinct.
+        let c1 = encode_unique_key(
+            &[
+                (type_oid::INT4, Some(&KeyValue::Int4(1))),
+                (type_oid::TEXT, Some(&KeyValue::Text("a".to_owned()))),
+            ],
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        let c2 = encode_unique_key(
+            &[
+                (type_oid::INT4, Some(&KeyValue::Int4(1))),
+                (type_oid::TEXT, Some(&KeyValue::Text("b".to_owned()))),
+            ],
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_ne!(c1, c2);
+        assert_eq!(
+            encode_unique_key(
+                &[
+                    (type_oid::INT4, Some(&KeyValue::Int4(1))),
+                    (type_oid::TEXT, None)
+                ],
+                false,
+            )
+            .unwrap(),
+            None
+        );
+        assert!(
+            encode_unique_key(
+                &[
+                    (type_oid::INT4, Some(&KeyValue::Int4(1))),
+                    (type_oid::TEXT, None)
+                ],
+                true,
+            )
+            .unwrap()
+            .is_some()
+        );
+
+        // Deterministic distribution across 3 owning range groups.
+        let groups = [GroupId(2), GroupId(3), GroupId(4)];
+        let idx_id = unique_index_id("users", "users_email_key");
+        let mut counts = [0usize; 3];
+        for i in 0..90 {
+            let norm = encode_unique_key(
+                &[(
+                    type_oid::TEXT,
+                    Some(&KeyValue::Text(format!("u{i}@ex.com"))),
+                )],
+                false,
+            )
+            .unwrap()
+            .unwrap();
+            let owner = unique_key_owner_group_from_groups(&groups, idx_id, &norm).unwrap();
+            let pos = groups.iter().position(|&g| g == owner).unwrap();
+            counts[pos] += 1;
+            // Determinism: second call returns identical owner.
+            assert_eq!(
+                unique_key_owner_group_from_groups(&groups, idx_id, &norm).unwrap(),
+                owner
+            );
+        }
+        assert!(
+            counts.iter().all(|&c| c > 0),
+            "keys must spread across all 3 ranges: {counts:?}"
         );
     }
 }

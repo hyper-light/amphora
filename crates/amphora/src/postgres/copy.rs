@@ -4,6 +4,7 @@
 //! and finish on CopyDone or CopyFail.
 
 use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZero;
 use std::sync::Arc;
 
@@ -27,12 +28,20 @@ use amphora_pg_analysis::copy::{
     CopyFormat, CopyIn as Spec, Event, HeaderMode, Reader, Refused, copy_in,
 };
 use amphora_pg_catalog::data::type_oid;
-use amphora_pg_parser::tree::{NodeId, Tree};
+use amphora_pg_parser::tree::{Node, NodeId, Tree, Val};
 
-use super::execute::{Block, Executor, Ran, Stop, complete, engine, refusal};
+use super::catalog::{GlobalUniqueIndexSpec, KeyMap, TableRanges};
+use super::databases::{LiveRanges, TableSeqDefault};
+use super::execute::{Block, Executor, HeldBytes, Ran, Stop, complete, engine, refusal};
+use super::ranges::{
+    KeyValue, encode_key_pos, encode_unique_key, hex_encode_lower, key_value_from_pg_text,
+    unique_index_id, unique_index_key, unique_key_owner_group, unique_key_slot,
+};
+use super::remote::UniqueKeyOp;
 use super::session::{Copy, Flow};
 use super::wire::{self, PgError, SqlState};
 use crate::memory::Charge;
+use crate::reshard::GroupId;
 
 /// One decoded and engine-converted COPY row waiting in the current wave.
 struct BufferedRow {
@@ -1419,6 +1428,9 @@ impl Executor {
         message: Copy<'_>,
         out: &mut Vec<u8>,
     ) -> Result<Flow, PgError> {
+        if let Some(split_copy) = self.split_copying.take() {
+            return self.split_copy_message(split_copy, message, out);
+        }
         let Some((mut copy, then)) = self.copying.take() else {
             return Ok(Flow::Done);
         };
@@ -2371,6 +2383,796 @@ impl Executor {
             self.conn_commit()?;
         }
         complete(out, &format!("COPY {}", copy.copied))
+    }
+
+    /// Starts a cross-range / sequence-default / global-unique-aware `COPY FROM STDIN` (`W49-5b`).
+    /// Emits `CopyInResponse` (`'G'`) and installs [`SplitCopyIn`] on `self.split_copying`.
+    pub(super) fn split_copy_begin(
+        &mut self,
+        sql: &str,
+        tree: &Tree,
+        id: NodeId,
+        live: Arc<LiveRanges>,
+        home: GroupId,
+        out: &mut Vec<u8>,
+    ) -> Result<Flow, PgError> {
+        self.writable("COPY FROM")?;
+        let mut spec = {
+            let session = self.analysis(Some(self.began));
+            copy_in(tree, id, &session)
+                .map_err(|e| refusal(e, sql))?
+                .ok_or_else(|| PgError::error(SqlState::INTERNAL_ERROR, "not a COPY"))?
+        };
+        let table_name = spec.relname.clone();
+        let table_oid = spec.relation;
+        let all_seq_defaults = self.fetch_table_seq_defaults(&table_name)?;
+        // Mark omitted columns that have sequence defaults as nullable during PG19 row parsing so
+        // `Reader` accepts omitted SERIAL/IDENTITY columns before we evaluate them below.
+        let mut omitted_seq_defaults: Vec<(usize, TableSeqDefault)> = Vec::new();
+        for def in &all_seq_defaults {
+            if let Some(col_idx) = spec
+                .columns
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case(&def.column_name))
+                && !spec.fields.contains(&col_idx)
+            {
+                if let Some(col) = spec.columns.get_mut(col_idx) {
+                    col.not_null = false;
+                }
+                omitted_seq_defaults.push((col_idx, def.clone()));
+            }
+        }
+        // Also defer NOT NULL checks for omitted columns that have SQL defaults in `pg_attribute`.
+        let _ = self.allow_omitted_defaults(&mut spec);
+
+        let table_ranges = live.ranges.tables.get(&table_oid).cloned();
+        let pk_attnums = self.catalog_primary_key_attnums(table_oid);
+        let mut pk_indices = Vec::with_capacity(pk_attnums.len());
+        for attnum in pk_attnums {
+            if let Some(idx) = attnum.checked_sub(1)
+                && let Some(col) = spec.columns.get(idx)
+            {
+                pk_indices.push((idx, col.type_oid));
+            }
+        }
+        let unique_indexes = self.resolve_table_global_unique_indexes(table_oid, &table_name);
+        let mut all_target_col_names =
+            Vec::with_capacity(spec.fields.len().saturating_add(omitted_seq_defaults.len()));
+        for &at in &spec.fields {
+            if let Some(col) = spec.columns.get(at) {
+                all_target_col_names.push(col.name.clone());
+            }
+        }
+        for (_, def) in &omitted_seq_defaults {
+            all_target_col_names.push(def.column_name.clone());
+        }
+
+        let format_code: u8 = match spec.format {
+            CopyFormat::Text { .. } | CopyFormat::Csv { .. } => 0,
+            CopyFormat::Binary => 1,
+        };
+        let col_count = u16::try_from(spec.fields.len())
+            .map_err(|_| PgError::error(SqlState::INTERNAL_ERROR, "too many COPY columns"))?;
+        wire::message(out, b'G', |body| {
+            body.push(format_code);
+            body.extend_from_slice(&col_count.to_be_bytes());
+            let col_fmt = u16::from(format_code).to_be_bytes();
+            for _ in 0..col_count {
+                body.extend_from_slice(&col_fmt);
+            }
+        })?;
+        let own = self.block == Block::None;
+        let reader = spec.reader();
+        self.split_copying = Some(Box::new(SplitCopyIn {
+            spec,
+            reader,
+            live,
+            home,
+            table_ranges,
+            pk_indices,
+            unique_indexes,
+            omitted_seq_defaults,
+            all_target_col_names,
+            rows_by_group: BTreeMap::new(),
+            unique_ops_by_group: BTreeMap::new(),
+            seen_pks: BTreeSet::new(),
+            seen_unique_keys: BTreeSet::new(),
+            eof_seen: false,
+            copied: 0,
+            own,
+            held: Vec::new(),
+        }));
+        Ok(Flow::CopyIn)
+    }
+
+    fn split_copy_message(
+        &mut self,
+        mut copy: Box<SplitCopyIn>,
+        message: Copy<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<Flow, PgError> {
+        let ended: Result<Option<Flow>, PgError> = match message {
+            Copy::Data(data) => {
+                if !copy.eof_seen {
+                    let charge = self.lease_charge(data.len())?;
+                    copy.held.push(charge);
+                    copy.reader.push(data);
+                    if let Err(err) = self.split_copy_drain(&mut copy, false) {
+                        Err(err)
+                    } else {
+                        self.split_copying = Some(copy);
+                        return Ok(Flow::CopyIn);
+                    }
+                } else {
+                    self.split_copying = Some(copy);
+                    return Ok(Flow::CopyIn);
+                }
+            }
+            Copy::Fail(reason) => {
+                let line = copy.reader.number().saturating_add(1);
+                let ctx = copy.spec.at_line(line);
+                Err(PgError::error(
+                    SqlState::new("57014"),
+                    format!("COPY from stdin failed: {reason}"),
+                )
+                .with_context(ctx))
+            }
+            Copy::Done => {
+                if !copy.eof_seen {
+                    if let Err(err) = self.split_copy_drain(&mut copy, true) {
+                        Err(err)
+                    } else {
+                        self.finish_split_copy(*copy, out).map(Some)
+                    }
+                } else {
+                    self.finish_split_copy(*copy, out).map(Some)
+                }
+            }
+        };
+        match ended {
+            Ok(Some(flow)) => Ok(flow),
+            Ok(None) => Ok(Flow::Done),
+            Err(err) => {
+                self.record_routed_error_pub(&err, out)?;
+                Ok(Flow::Done)
+            }
+        }
+    }
+
+    fn split_copy_drain(&mut self, copy: &mut SplitCopyIn, eof: bool) -> Result<(), PgError> {
+        loop {
+            let next = {
+                let session = self.analysis(Some(self.began));
+                copy.reader.next_row(&copy.spec, &session, eof)
+            };
+            match next {
+                Ok(Event::More) => return Ok(()),
+                Ok(Event::End) => {
+                    copy.eof_seen = true;
+                    return Ok(());
+                }
+                Ok(Event::Row { number, values, .. }) => {
+                    let ctx = copy.spec.at_line(number);
+                    self.stage_split_copy_row(copy, number, values)
+                        .map_err(|err| {
+                            if err.context.is_some() {
+                                err
+                            } else {
+                                err.with_context(ctx)
+                            }
+                        })?;
+                }
+                Err(Refused { error, context }) => {
+                    return Err(refusal(error, "").with_context(context));
+                }
+            }
+        }
+    }
+
+    fn stage_split_copy_row(
+        &mut self,
+        copy: &mut SplitCopyIn,
+        line_number: u64,
+        values: Vec<Option<Value>>,
+    ) -> Result<(), PgError> {
+        let mut full_row_text: Vec<Option<String>> = vec![None; copy.spec.columns.len()];
+        let mut tuple_literals: Vec<String> = Vec::with_capacity(copy.all_target_col_names.len());
+        {
+            let session = self.analysis(Some(self.began));
+            for (field_pos, &col_idx) in copy.spec.fields.iter().enumerate() {
+                let col = copy.spec.columns.get(col_idx).ok_or_else(|| {
+                    PgError::error(SqlState::INTERNAL_ERROR, "COPY column out of bounds")
+                })?;
+                let val_opt = values.get(field_pos).and_then(Option::as_ref);
+                match val_opt {
+                    None => {
+                        tuple_literals.push("NULL".to_owned());
+                    }
+                    Some(v) => {
+                        let rendered = amphora_pg_analysis::func::output(col.type_oid, v, &session)
+                            .map_err(|e| refusal(e, ""))?;
+                        if let Some(slot) = full_row_text.get_mut(col_idx) {
+                            *slot = Some(rendered.clone());
+                        }
+                        tuple_literals.push(pg_text_to_sql_literal(col.type_oid, &rendered));
+                    }
+                }
+            }
+        }
+        // Evaluate omitted SERIAL / IDENTITY / sequence defaults BEFORE routing (`W49-5b`).
+        for &(col_idx, ref def) in &copy.omitted_seq_defaults {
+            let seq_val = self.allocate_nextval(&def.seq_name)?;
+            let text = seq_val.to_string();
+            if let Some(slot) = full_row_text.get_mut(col_idx) {
+                *slot = Some(text.clone());
+            }
+            tuple_literals.push(text);
+        }
+
+        // Compute owning range group and canonical PK bytes.
+        let mut pk_kvals: Vec<KeyValue> = Vec::with_capacity(copy.pk_indices.len());
+        let mut pk_text_parts: Vec<String> = Vec::with_capacity(copy.pk_indices.len());
+        for &(col_idx, type_oid) in &copy.pk_indices {
+            let Some(text) = full_row_text.get(col_idx).and_then(Option::as_deref) else {
+                return Err(PgError::error(
+                    SqlState::new("23502"),
+                    format!(
+                        "null value in column \"{}\" violates not-null constraint",
+                        copy.spec
+                            .columns
+                            .get(col_idx)
+                            .map_or("pk", |c| c.name.as_str())
+                    ),
+                ));
+            };
+            let kv = key_value_from_pg_text(type_oid, text).map_err(|_| {
+                PgError::error(
+                    SqlState::new("22P02"),
+                    format!("invalid primary key value \"{text}\" in COPY"),
+                )
+            })?;
+            pk_kvals.push(kv);
+            pk_text_parts.push(text.to_owned());
+        }
+        let owner_pk = if pk_text_parts.is_empty() {
+            format!("copy:{line_number}")
+        } else {
+            pk_text_parts.join("\0")
+        };
+
+        // Detect intra-COPY duplicate PKs with exact line attribution.
+        if !pk_kvals.is_empty() {
+            let pk_refs: Vec<(u32, Option<&KeyValue>)> = copy
+                .pk_indices
+                .iter()
+                .zip(pk_kvals.iter())
+                .map(|(&(_, oid), kv)| (oid, Some(kv)))
+                .collect();
+            if let Ok(Some(pk_bytes)) = encode_unique_key(&pk_refs, true)
+                && !copy.seen_pks.insert(pk_bytes)
+            {
+                return Err(PgError::error(
+                    SqlState::new("23505"),
+                    format!(
+                        "duplicate key value violates unique constraint \"{}_pkey\"",
+                        copy.spec.relname
+                    ),
+                ));
+            }
+        }
+
+        let data_group = match copy.table_ranges.as_ref() {
+            None => copy.home,
+            Some(tr) => match &tr.key {
+                KeyMap::Local => self.active_group_txn_group().unwrap_or(copy.home),
+                KeyMap::Ordered { .. } | KeyMap::Hashed { .. } => {
+                    let pos = encode_key_pos(&tr.key, &pk_kvals).map_err(|_| {
+                        PgError::error(
+                            SqlState::new("22003"),
+                            "primary key value out of range for partitioned table",
+                        )
+                    })?;
+                    tr.directory.owner(pos).unwrap_or(copy.home)
+                }
+            },
+        };
+
+        // Compute global UNIQUE secondary index claims.
+        for idx_spec in &copy.unique_indexes {
+            let mut parsed_vals: Vec<Option<KeyValue>> = Vec::with_capacity(idx_spec.columns.len());
+            for (col_name, col_oid) in &idx_spec.columns {
+                let col_idx = copy
+                    .spec
+                    .columns
+                    .iter()
+                    .position(|c| c.name.eq_ignore_ascii_case(col_name));
+                let cell = col_idx
+                    .and_then(|i| full_row_text.get(i))
+                    .and_then(Option::as_deref);
+                match cell {
+                    None => parsed_vals.push(None),
+                    Some(text) => {
+                        let kv = key_value_from_pg_text(*col_oid, text)
+                            .unwrap_or_else(|_| KeyValue::Text(text.to_owned()));
+                        parsed_vals.push(Some(kv));
+                    }
+                }
+            }
+            let typed_refs: Vec<(u32, Option<&KeyValue>)> = idx_spec
+                .columns
+                .iter()
+                .zip(parsed_vals.iter())
+                .map(|((_, oid), opt)| (*oid, opt.as_ref()))
+                .collect();
+            let Some(norm_key) = encode_unique_key(&typed_refs, idx_spec.nulls_not_distinct)
+                .map_err(|_| {
+                    PgError::error(SqlState::INTERNAL_ERROR, "failed to normalize unique key")
+                })?
+            else {
+                continue;
+            };
+            let idx_key = unique_index_key(&idx_spec.table_name, &idx_spec.index_name);
+            let ukey_hex = hex_encode_lower(&norm_key);
+            if !copy
+                .seen_unique_keys
+                .insert((idx_key.clone(), ukey_hex.clone()))
+            {
+                return Err(PgError::error(
+                    SqlState::new("23505"),
+                    format!(
+                        "duplicate key value violates unique constraint \"{}\"",
+                        idx_spec.index_name
+                    ),
+                ));
+            }
+            let idx_id = unique_index_id(&idx_spec.table_name, &idx_spec.index_name);
+            let uniq_group = match copy.table_ranges.as_ref() {
+                Some(tr) => unique_key_owner_group(tr, idx_id, &norm_key).unwrap_or(copy.home),
+                None => copy.home,
+            };
+            let key_slot = unique_key_slot(&idx_key, &ukey_hex);
+            copy.unique_ops_by_group
+                .entry(uniq_group)
+                .or_default()
+                .push((
+                    line_number,
+                    UniqueKeyOp::Claim {
+                        index_key: idx_key,
+                        constraint_name: idx_spec.index_name.clone(),
+                        ukey_hex,
+                        key_slot,
+                        owner_pk: owner_pk.clone(),
+                    },
+                ));
+        }
+
+        let tuple_sql = format!("({})", tuple_literals.join(", "));
+        let charge = self.lease_charge(tuple_sql.len())?;
+        copy.held.push(charge);
+        copy.rows_by_group
+            .entry(data_group)
+            .or_default()
+            .push((line_number, tuple_sql));
+        copy.copied = copy.copied.saturating_add(1);
+        Ok(())
+    }
+
+    fn finish_split_copy(&mut self, copy: SplitCopyIn, out: &mut Vec<u8>) -> Result<Flow, PgError> {
+        let SplitCopyIn {
+            spec,
+            live,
+            home,
+            table_ranges,
+            all_target_col_names,
+            rows_by_group,
+            unique_ops_by_group,
+            copied,
+            own,
+            held,
+            ..
+        } = copy;
+        for c in held {
+            self.refund_charge(c);
+        }
+        self.exec_split_copy_commit(
+            SplitCopyCommitArgs {
+                table_oid: spec.relation,
+                table_name: spec.relname,
+                column_names: all_target_col_names,
+                live,
+                home,
+                is_local_table: table_ranges
+                    .as_ref()
+                    .is_some_and(|tr| matches!(tr.key, KeyMap::Local)),
+                rows_by_group,
+                unique_ops_by_group,
+                copied,
+                own,
+            },
+            out,
+        )
+    }
+
+    /// Executes `COPY <table> [(cols)] TO STDOUT [WITH (...)]` on unsplit or split tables
+    /// (`W49-5b`), emitting PG v3 `CopyOutResponse`, `CopyData`, `CopyDone`, and `COPY <N>`.
+    pub(super) fn exec_copy_to_stdout(
+        &mut self,
+        tree: &Tree,
+        stmt_node: NodeId,
+        sql: &str,
+        out: &mut Vec<u8>,
+    ) -> Result<Flow, PgError> {
+        let Node::CopyStmt {
+            relation,
+            query,
+            attlist,
+            is_from: false,
+            is_program,
+            filename,
+            options,
+            ..
+        } = tree
+            .get(stmt_node)
+            .map_err(|_| PgError::error(SqlState::INTERNAL_ERROR, "missing CopyStmt node"))?
+        else {
+            return Err(PgError::error(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                "unsupported COPY TO form",
+            ));
+        };
+        if *is_program || filename.is_some() {
+            return Err(PgError::error(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                "COPY to a file or a program is not supported",
+            ));
+        }
+        let opts = parse_copy_out_options(tree, options)?;
+        let (select_sql, table_oid, col_names) = if query.is_some() {
+            // `COPY (SELECT ...) TO STDOUT`: extract parenthesized query cleanly from `sql`.
+            let inner = extract_copy_query_sql(sql)?;
+            (inner, None, Vec::new())
+        } else {
+            let Some(rel_id) = relation else {
+                return Err(PgError::error(
+                    SqlState::SYNTAX_ERROR,
+                    "COPY TO requires a table name or query",
+                ));
+            };
+            let Node::RangeVar { relname, .. } = tree
+                .get(*rel_id)
+                .map_err(|_| PgError::error(SqlState::INTERNAL_ERROR, "missing relation node"))?
+            else {
+                return Err(PgError::error(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    "unsupported COPY TO relation",
+                ));
+            };
+            if relname.starts_with("__amphora_") {
+                return Err(PgError::error(
+                    SqlState::new("42939"),
+                    format!("unacceptable relation name \"{relname}\": reserved prefix"),
+                ));
+            }
+            let (oid, all_cols) = self.resolve_public_table_columns(relname)?;
+            let selected_names: Vec<String> = if attlist.is_empty() {
+                all_cols.into_iter().map(|c| c.name).collect()
+            } else {
+                let mut names = Vec::with_capacity(attlist.len());
+                for &id in attlist {
+                    let Node::String(col) = tree.get(id).map_err(|_| {
+                        PgError::error(SqlState::INTERNAL_ERROR, "missing COPY column node")
+                    })?
+                    else {
+                        return Err(PgError::error(
+                            SqlState::SYNTAX_ERROR,
+                            "invalid COPY column name",
+                        ));
+                    };
+                    if !all_cols.iter().any(|c| c.name == *col) {
+                        return Err(PgError::error(
+                            SqlState::new("42703"),
+                            format!("column \"{col}\" of relation \"{relname}\" does not exist"),
+                        ));
+                    }
+                    names.push(col.clone());
+                }
+                names
+            };
+            let q_cols: Vec<String> = selected_names
+                .iter()
+                .map(|c| format!("\"{}\"", c.replace('"', "\"\"")))
+                .collect();
+            let q_tbl = format!("\"{}\"", relname.replace('"', "\"\""));
+            let sel = format!("SELECT {} FROM {q_tbl}", q_cols.join(", "));
+            (sel, Some(oid), selected_names)
+        };
+
+        let (resolved_cols, rows) = self.collect_rows_for_copy_out(&select_sql, table_oid)?;
+        let header_cols = if col_names.is_empty() {
+            resolved_cols
+        } else {
+            col_names
+        };
+        let ncols = u16::try_from(header_cols.len())
+            .map_err(|_| PgError::error(SqlState::INTERNAL_ERROR, "too many COPY TO columns"))?;
+        wire::message(out, b'H', |body| {
+            body.push(0); // text / csv format
+            body.extend_from_slice(&ncols.to_be_bytes());
+            for _ in 0..ncols {
+                body.extend_from_slice(&0u16.to_be_bytes());
+            }
+        })?;
+        if opts.header {
+            let hdr_cells: Vec<Option<String>> = header_cols.iter().cloned().map(Some).collect();
+            let line = format_copy_out_row(&hdr_cells, &opts);
+            wire::message(out, b'd', |body| body.extend_from_slice(line.as_bytes()))?;
+        }
+        let row_count = rows.len();
+        for row in &rows {
+            let line = format_copy_out_row(row, &opts);
+            wire::message(out, b'd', |body| body.extend_from_slice(line.as_bytes()))?;
+        }
+        wire::message(out, b'c', |_| {})?;
+        complete(out, &format!("COPY {row_count}"))?;
+        Ok(Flow::Done)
+    }
+}
+
+/// Active cross-range `COPY FROM STDIN` session staging rows across range groups (`W49-5b`).
+pub(super) struct SplitCopyIn {
+    spec: Spec,
+    reader: Reader,
+    live: Arc<LiveRanges>,
+    home: GroupId,
+    table_ranges: Option<TableRanges>,
+    pk_indices: Vec<(usize, u32)>,
+    unique_indexes: Vec<GlobalUniqueIndexSpec>,
+    omitted_seq_defaults: Vec<(usize, TableSeqDefault)>,
+    all_target_col_names: Vec<String>,
+    rows_by_group: BTreeMap<GroupId, Vec<(u64, String)>>,
+    unique_ops_by_group: BTreeMap<GroupId, Vec<(u64, UniqueKeyOp)>>,
+    seen_pks: BTreeSet<Vec<u8>>,
+    seen_unique_keys: BTreeSet<(String, String)>,
+    eof_seen: bool,
+    copied: u64,
+    own: bool,
+    held: Vec<HeldBytes>,
+}
+
+/// Bundled payload committed atomically by `Executor::exec_split_copy_commit` (`W49-5b`).
+pub(super) struct SplitCopyCommitArgs {
+    pub(super) table_oid: u32,
+    pub(super) table_name: String,
+    pub(super) column_names: Vec<String>,
+    pub(super) live: Arc<LiveRanges>,
+    pub(super) home: GroupId,
+    pub(super) is_local_table: bool,
+    pub(super) rows_by_group: BTreeMap<GroupId, Vec<(u64, String)>>,
+    pub(super) unique_ops_by_group: BTreeMap<GroupId, Vec<(u64, UniqueKeyOp)>>,
+    pub(super) copied: u64,
+    pub(super) own: bool,
+}
+
+#[derive(Debug, Clone)]
+struct CopyOutOptions {
+    csv: bool,
+    delimiter: char,
+    null_str: String,
+    header: bool,
+    quote: char,
+    escape: char,
+}
+
+fn parse_copy_out_options(tree: &Tree, options: &[NodeId]) -> Result<CopyOutOptions, PgError> {
+    let mut csv = false;
+    let mut delimiter: Option<char> = None;
+    let mut null_str: Option<String> = None;
+    let mut header = false;
+    let mut quote = '"';
+    let mut escape: Option<char> = None;
+    for &opt_id in options {
+        let Node::DefElem { defname, arg, .. } = tree
+            .get(opt_id)
+            .map_err(|_| PgError::error(SqlState::INTERNAL_ERROR, "missing DefElem"))?
+        else {
+            continue;
+        };
+        let str_arg = || -> Result<String, PgError> {
+            let Some(aid) = arg else {
+                return Err(PgError::error(
+                    SqlState::SYNTAX_ERROR,
+                    format!("{defname} requires a parameter"),
+                ));
+            };
+            match tree.get(*aid) {
+                Ok(Node::String(s)) => Ok(s.clone()),
+                Ok(Node::AConst {
+                    val: Val::String(s),
+                    ..
+                }) => Ok(s.clone()),
+                Ok(Node::AConst {
+                    val: Val::Boolean(b),
+                    ..
+                }) => Ok(if *b { "true" } else { "false" }.to_owned()),
+                _ => Err(PgError::error(
+                    SqlState::SYNTAX_ERROR,
+                    format!("invalid {defname} option value"),
+                )),
+            }
+        };
+        match defname.as_str() {
+            "format" => {
+                let f = str_arg()?;
+                match f.to_ascii_lowercase().as_str() {
+                    "text" => csv = false,
+                    "csv" => csv = true,
+                    other => {
+                        return Err(PgError::error(
+                            SqlState::FEATURE_NOT_SUPPORTED,
+                            format!("COPY TO format \"{other}\" is not supported"),
+                        ));
+                    }
+                }
+            }
+            "delimiter" => {
+                let s = str_arg()?;
+                let mut chars = s.chars();
+                let (Some(ch), None) = (chars.next(), chars.next()) else {
+                    return Err(PgError::error(
+                        SqlState::new("0A000"),
+                        "COPY delimiter must be a single one-byte character",
+                    ));
+                };
+                delimiter = Some(ch);
+            }
+            "null" => {
+                null_str = Some(str_arg()?);
+            }
+            "header" => {
+                if arg.is_none() {
+                    header = true;
+                } else {
+                    let s = str_arg()?;
+                    header = matches!(
+                        s.to_ascii_lowercase().as_str(),
+                        "true" | "t" | "1" | "on" | "yes"
+                    );
+                }
+            }
+            "quote" => {
+                let s = str_arg()?;
+                let mut chars = s.chars();
+                if let (Some(ch), None) = (chars.next(), chars.next()) {
+                    quote = ch;
+                }
+            }
+            "escape" => {
+                let s = str_arg()?;
+                let mut chars = s.chars();
+                if let (Some(ch), None) = (chars.next(), chars.next()) {
+                    escape = Some(ch);
+                }
+            }
+            other => {
+                return Err(PgError::error(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    format!("COPY TO option \"{other}\" is not supported"),
+                ));
+            }
+        }
+    }
+    Ok(CopyOutOptions {
+        csv,
+        delimiter: delimiter.unwrap_or(if csv { ',' } else { '\t' }),
+        null_str: null_str.unwrap_or_else(|| if csv { String::new() } else { "\\N".to_owned() }),
+        header,
+        quote,
+        escape: escape.unwrap_or(quote),
+    })
+}
+
+fn extract_copy_query_sql(sql: &str) -> Result<String, PgError> {
+    let Some(open) = sql.find('(') else {
+        return Err(PgError::error(
+            SqlState::SYNTAX_ERROR,
+            "missing parenthesized query in COPY TO",
+        ));
+    };
+    let mut depth = 0usize;
+    let mut in_single = false;
+    let mut end_idx = None;
+    let bytes = sql.as_bytes();
+    let mut i = open;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'\'' {
+            in_single = !in_single;
+        } else if !in_single {
+            if b == b'(' {
+                depth = depth.saturating_add(1);
+            } else if b == b')' {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    end_idx = Some(i);
+                    break;
+                }
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    let Some(close) = end_idx else {
+        return Err(PgError::error(
+            SqlState::SYNTAX_ERROR,
+            "unterminated parenthesized query in COPY TO",
+        ));
+    };
+    let start = open.saturating_add(1);
+    sql.get(start..close)
+        .map(|s| s.trim().to_owned())
+        .ok_or_else(|| PgError::error(SqlState::SYNTAX_ERROR, "invalid COPY query slice"))
+}
+
+fn format_copy_out_row(cells: &[Option<String>], opts: &CopyOutOptions) -> String {
+    let mut line = String::new();
+    for (idx, cell) in cells.iter().enumerate() {
+        if idx > 0 {
+            line.push(opts.delimiter);
+        }
+        match cell {
+            None => line.push_str(&opts.null_str),
+            Some(text) if !opts.csv => {
+                for ch in text.chars() {
+                    match ch {
+                        '\u{0008}' => line.push_str("\\b"),
+                        '\u{000C}' => line.push_str("\\f"),
+                        '\n' => line.push_str("\\n"),
+                        '\r' => line.push_str("\\r"),
+                        '\t' => line.push_str("\\t"),
+                        '\u{000B}' => line.push_str("\\v"),
+                        '\\' => line.push_str("\\\\"),
+                        c if c == opts.delimiter => {
+                            line.push('\\');
+                            line.push(c);
+                        }
+                        c => line.push(c),
+                    }
+                }
+            }
+            Some(text) => {
+                let needs_quote = text.contains(opts.delimiter)
+                    || text.contains(opts.quote)
+                    || text.contains('\n')
+                    || text.contains('\r')
+                    || *text == opts.null_str;
+                if !needs_quote {
+                    line.push_str(text);
+                } else {
+                    line.push(opts.quote);
+                    for ch in text.chars() {
+                        if ch == opts.quote || ch == opts.escape {
+                            line.push(opts.escape);
+                        }
+                        line.push(ch);
+                    }
+                    line.push(opts.quote);
+                }
+            }
+        }
+    }
+    line.push('\n');
+    line
+}
+
+pub(super) fn pg_text_to_sql_literal(type_oid: u32, text: &str) -> String {
+    match type_oid {
+        type_oid::BOOL => {
+            if matches!(text, "t" | "true" | "TRUE" | "1") {
+                "true".to_owned()
+            } else {
+                "false".to_owned()
+            }
+        }
+        type_oid::INT2 | type_oid::INT4 | type_oid::INT8 | type_oid::OID => text.trim().to_owned(),
+        _ => format!("'{}'", text.replace('\'', "''")),
     }
 }
 

@@ -2788,6 +2788,63 @@ stateDiagram-v2
 
 **What would falsify it.** Any failed Parallel Commit aborting a non-anchor participant before durable `PgAnchorStatus::Aborted` or returning an error when the anchor already decided `Committed`; any `REPEATABLE READ`/`SERIALIZABLE` snapshot reading past an unprevented undecided intent with `commit_ts <= t0`; any `ensure_read_visibility_barrier` error swallowed into stale rows or any `enqueue_async_resolve` silently dropped under inbound queue saturation; any evicted `(coord, epoch, seq)` accepted by a delayed `Stage` before or after reopen; or any direct/mutual recursion remaining in routed simple-query retry paths.
 
+## Decision (W49-5b): Global `UNIQUE` Indexes, Restartable Sequence Blocks, Atomic Cross-Range `COPY`, & 3-Range Wire Suite (2026-12-17, AC-T1.14.5)
+
+**Problem.** Horizontal key-range sharding distributes table rows by primary key across independent Raft groups, leaving three PostgreSQL 19 guarantees that cannot be enforced shard-locally:
+1. **Non-PK `UNIQUE` constraints / secondary indexes:** Two concurrent or sequential writes on different primary keys targeting different data range groups can carry the same PostgreSQL-equal unique key (`NUMERIC` `1.0 == 1.00`, `BPCHAR` trailing spaces, `-0.0 == 0.0`, composite keys, or `NULLS NOT DISTINCT` `NULL`s). Local shard-only unique indexes cannot detect cross-range collisions or cross-range duplicates during `CREATE UNIQUE INDEX`.
+2. **Sequences across forwarding & restarts:** Calling `nextval(...)` / `SERIAL` / `GENERATED ... AS IDENTITY` from non-home range leaders or forwarding gateways must allocate unique, monotonic values without regressing or duplicating across node crashes, leader failovers, or full cluster restarts, must evaluate PK defaults BEFORE range routing, and must make `setval(...)` / `ALTER SEQUENCE ... RESTART` / `DROP SEQUENCE` immediately visible on every node.
+3. **Cross-range `COPY`:** `COPY <split_table> FROM STDIN` must decode and validate rows under PostgreSQL 19 rules (exact `CONTEXT: COPY <table>, line <N>` attribution), evaluate sequence defaults, route rows across all touched range groups while maintaining global `UNIQUE` indexes, and commit or abort atomically leaving zero partial rows on any range group; `COPY <split_table> TO STDOUT` must emit all rows across ranges cleanly.
+
+**Choice.**
+- **Global `UNIQUE` secondary index registry (`postgres/{ranges,catalog,remote,host,execute}.rs`):**
+  - Pure sans-IO `ranges::encode_unique_key` normalizes every indexed column under PostgreSQL 19 btree equality (`append_hashed_component`), returns `Ok(None)` when `nulls_not_distinct == false` and any column is `NULL`, and tags `NULL` (`0x00`) vs non-`NULL` (`0x01`) when `nulls_not_distinct == true`.
+  - `ranges::unique_key_owner_group` hashes `(unique_index_id(table, index), normalized_key)` modulo the table's sorted `active_span_groups()` so any two PKs on any data ranges with the same unique key map deterministically to the exact same unique-owning range group across both `Ordered` and `Hashed` tables.
+  - A lazy internal table `__amphora_pg_unique_keys(key_slot INTEGER PRIMARY KEY, index_key TEXT, ukey TEXT, owner_pk TEXT, UNIQUE(index_key, ukey))` is created only on range groups touched by a split table with non-PK `UNIQUE` indexes (zero overhead and zero heap allocations on unsplit DBs or non-unique tables). `key_slot` is derived deterministically from `position_of(index_key || 0 || ukey_hex)` (with exact table-size-bounded linear probing on hypothetical 64-bit collisions) so concurrent racing inserts for identical unique keys collide deterministically on `(table_tree, key_slot)` during `StageIntent` while distinct keys remain conflict-free.
+  - `INSERT`/`UPDATE`/`DELETE` maintain `__amphora_pg_unique_keys` inside the SAME single-group transaction or `W49-3` `MultiGroupTxn` Parallel Commit (`RemoteStmt::UniqueOps`), updating old/new keys only when `old_key != new_key` (`Release` before `Claim`) and resolving concurrent `40001` races via `UniqueKeyOp::Probe` to exact PostgreSQL SQLSTATE `23505`.
+  - Online `W49-5a` `CREATE UNIQUE INDEX` (`host.rs`) scans all ranges via `rowid` pagination during `WriteOnly`, claims global unique keys on each key's owning `G_uniq`, reverts cleanly through F1 phases (`InstallOutcome::Violates` -> `WriteOnly -> DeleteOnly -> Absent` + `UniqueKeyOp::DropIndex` purge) on any cross-range `23505` duplicate, and `DROP INDEX`/`DROP TABLE` clean up `__amphora_pg_unique_keys` and `SchemaF1State::unique_indexes`.
+- **Restartable per-node sequence block allocation (`postgres/{databases,remote,execute}.rs`):**
+  - Sequences live durably in lazy `__amphora_pg_sequences` (and `SERIAL`/`IDENTITY` column defaults in lazy `__amphora_pg_column_defaults`) on each database's `home` group.
+  - Each node maintains a lazy `OnceLock<SequenceBlockCache>` on `PgDatabase` (`0` bytes when unused). On cache miss, `RemoteReqKind::AllocateSequenceBlock` serializes on the home leader, derives block length strictly from `max(sequence.CACHE, active_session_concurrency)` (zero picked constants), persists `last_value = end, is_called = 1` durably on the home group's Raft log BEFORE replying, and hands out values locally from `[first..=end]`. Node crashes or full restarts drop only the unused in-memory tail while durable `last_value` guarantees strict uniqueness and post-restart monotonicity.
+  - `setval`, `ALTER SEQUENCE`, and `DROP SEQUENCE` bump durable `epoch` on `home` and synchronously broadcast `RemoteReqKind::InvalidateSequenceCache` to every live peer before returning.
+  - `INSERT` and `COPY FROM STDIN` evaluate `nextval(...)` and omitted `SERIAL`/`IDENTITY`/sequence defaults BEFORE range routing, updating per-session `currval`/`lastval` (`Option<Box<SessionSequenceState>>`).
+- **Atomic cross-range `COPY FROM STDIN` & multi-range `COPY TO STDOUT` (`postgres/{copy,execute}.rs`):**
+  - `SplitCopyIn` reuses PostgreSQL 19's `amphora_pg_analysis::copy::Reader` for text/CSV/binary decoding and `CONTEXT: COPY <table>, line <N>` attribution, charges staged bytes to the session `Lease`, evaluates sequence defaults, detects intra-COPY PK/unique duplicates, groups rows by `G_data` and unique claims by `G_uniq`, and commits atomically on `CopyDone` via single-group fast path or `W49-3` Parallel Commit (aborting all participants on any server-side error or `CopyFail` with zero partial rows).
+  - `exec_copy_to_stdout` executes single-group or multi-range scatter-gather `SELECT` and streams PG v3 `CopyOutResponse` (`'H'`), `CopyData` (`'d'`), `CopyDone` (`'c'`), and `CommandComplete("COPY <N>")`.
+
+```mermaid
+sequenceDiagram
+    participant C as PG Client (any node)
+    participant GW as Gateway Node (Executor)
+    participant Home as Home Group (Sequences)
+    participant GD as Data Range Group (G_data)
+    participant GU as Unique Key Group (G_uniq)
+    C->>GW: INSERT INTO users (email) VALUES ('a@x') RETURNING id
+    GW->>Home: AllocateSequenceBlock(users_id_seq, max(CACHE, sessions))
+    Note over Home: Persist high-water mark on Raft log BEFORE reply
+    Home-->>GW: Block [first..=end], epoch
+    Note over GW: Assign id=first, normalize email -> G_uniq, route id -> G_data
+    par Parallel Commit (W49-3)
+        GW->>GD: BeginAndExecAt(INSERT base row) + StageIntent
+        GW->>GU: BeginAndExecAt(UniqueKeyOp::Claim) + StageIntent
+    end
+    alt Both Staged
+        GW-->>C: DataRow(id) + INSERT 0 1 (async resolve)
+    else Duplicate on G_uniq (23505 or concurrent 40001 -> Probe hit)
+        GW->>GD: Abort (zero orphaned base row)
+        GW->>GU: Abort (zero orphaned unique key)
+        GW-->>C: ErrorResponse(23505 unique_violation)
+    end
+```
+
+**Evidence.** Verified by:
+- `tests/w49_unique_seq_suite.rs::w49_5b_global_unique_index_enforces_23505_across_ranges` (3-node TCP wire cluster, 3-range `Ordered` & `Hashed` tables: sequential + PG19-normalized + concurrent racing `23505`, `NULLS DISTINCT` vs `NULLS NOT DISTINCT`, `UPDATE`/`DELETE`/`ROLLBACK` key reuse, online `CREATE UNIQUE INDEX` cross-range duplicate rejection + clean revert, `DROP INDEX`/`DROP TABLE` cleanup).
+- `tests/w49_unique_seq_suite.rs::w49_5b_sequences_monotone_and_gap_safe_across_restart_and_forwarding` (3-node TCP wire cluster, 3-range split table: `CREATE SEQUENCE`/`SERIAL`/`IDENTITY` across direct + forwarded nodes, `RETURNING`/`currval`/`lastval`, mid-stream node stop + full 3-node cluster restart monotonicity & zero duplicates, immediate cross-node `setval`/`ALTER SEQUENCE RESTART` invalidation).
+- `tests/w49_unique_seq_suite.rs::w49_5b_cross_range_copy_rollback_leaves_zero_partial_rows` (3-node TCP wire cluster, 3-range split table: positive `COPY FROM STDIN` verified across all 3 physical range groups + `COPY TO STDOUT` round-trip, plus bad-type with exact `CONTEXT: COPY items, line 4`, duplicate PK `23505`, global `UNIQUE` `23505`, and client `CopyFail` all leaving zero partial rows on any range group).
+- `tests/w49_unique_seq_suite.rs::w49_5b_replicated_wire_pg_suite_passes_with_three_ranges` (3-node TCP wire cluster comparing an unsplit 1-range oracle DB against a 3-range split DB across `Ordered` int PK, `Hashed` composite/UUID PK, `KeyMap::Local` keyless table, global `UNIQUE`, sequences, `COPY`, DML/transactions/isolation, distributed aggregates/joins, Extended portal resume, and online DDL).
+- Unit tests in `postgres::ranges::tests` (`encode_unique_key`, `unique_key_owner_group`, `w49_1_unsplit_database_routing_allocates_exact_zero_heap_bytes`), `postgres::gather::`, `postgres::remote::`, `replication::`, `schema_f1::`, `db::allocs::`, plus regression suites `w49_schema_f1`, `w49_gather`, `w49_multirange_exec`, and `w49_xgroup_pg`.
+
+**What would falsify it.** Any sequential or concurrent cross-range insert/update committing duplicate PostgreSQL-equal unique values (or duplicate `NULL`s under `NULLS NOT DISTINCT`) or leaving an orphaned row or key on `23505`; any `CREATE UNIQUE INDEX` succeeding over pre-existing cross-range duplicates; any `nextval` duplicate or post-restart regression across forwarding or cluster restart, or stale cached block surviving `setval`/`ALTER SEQUENCE RESTART`; any failed `COPY FROM STDIN` (bad type, PK/unique collision, `CopyFail`) leaving even 1 partial row on any range group; any 3-range wire suite answer diverging from the 1-range unsplit oracle; or any unsplit `range_epoch == 0 && schema_version == 0` routing path allocating `> 0` heap bytes.
+
 ## Choices for Ada
 
 Ada answered all four on 2026-11-23. Her answers bind.

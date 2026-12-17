@@ -54,39 +54,45 @@ use amphora_pg_parser::tree::{
 };
 
 use super::catalog::{
-    ACTIVE_SQL_TRANSACTION, ADMIN_SHUTDOWN, KeyMap, OnlineDdlSpec, POSTGRES_DB_NAME, PgCatalog,
-    rewrite_catalog_queries,
+    ACTIVE_SQL_TRANSACTION, ADMIN_SHUTDOWN, GlobalUniqueIndexSpec, KeyMap, OnlineDdlSpec,
+    POSTGRES_DB_NAME, PgCatalog, rewrite_catalog_queries,
 };
 use super::coalesce::{
     CoalesceOutcome, CoalesceTicket, Coalescer, CoalescerInner, TableStaging, WaveKey, WaveSession,
     build_wave_key, check_table_eligibility, eligible_simple_insert_target, is_guc_sensitive_type,
     is_plain_single_row_insert_ast,
 };
-use super::copy::{CopyIn, Then};
-use super::databases::{DatabaseOpWaiter, DatabaseTarget, LiveRanges, PgDatabase, PgDatabases};
+use super::copy::{CopyIn, SplitCopyCommitArgs, SplitCopyIn, Then, pg_text_to_sql_literal};
+use super::databases::{
+    DatabaseOpWaiter, DatabaseTarget, LiveRanges, PgDatabase, PgDatabases, TableSeqDefault,
+};
 use super::extended::{FormatSpec, Message, Object, Paired, Values, text as pg_text};
 use super::gather::{
     GatherPlan, GatherPlanRequest, GatherPortalCursor, GatheredResult, ShardFanoutPlan,
     describe_gather_select, execute_coordinator_join, merge_shard_fanout, needs_gather_rewrite,
     needs_gather_rewrite_sql, plan_gather_select, validate_gather_supported,
 };
-use super::host::{CATALOG_TABLE_NAME, DatabaseOpDone, OnlineDdlRequest, run_online_ddl};
+use super::host::{
+    CATALOG_TABLE_NAME, DatabaseOpDone, OnlineDdlRequest, commit_catalog_update, run_online_ddl,
+};
 use super::portal::{
     AnyKeysScratch, Compiled, FusedInsertPlan, Keep, LoweredStmt, PairedKind, Portal, Portals,
     PreparedId, PreparedStore, RowLockStmt, SelectBatchScratch, StmtSource, TxnControl,
     TxnPlanScratch, bind_lowered, collect, setting_field, stored_row_bytes,
 };
 use super::ranges::{
-    KeyValue, RangePlan, RouteDecision, RouteInputs, StatementKeyExtractor,
-    route_statement_with_inputs,
+    KeyValue, RangePlan, RouteDecision, RouteInputs, StatementKeyExtractor, encode_key_pos,
+    encode_unique_key, hex_encode_lower, key_value_from_pg_text, route_statement_with_inputs,
+    unique_index_id, unique_index_key, unique_key_owner_group, unique_key_slot,
 };
 use super::remote::{
     AsyncResolveJob, FailedMultiGroupAbortArgs, LocalGroupOpenAtArgs, LocalGroupTxn,
     MultiGroupAbortOutcome, RemoteIsolation, RemotePgHub, RemotePgReply, RemotePgRequest,
-    RemoteReqKind, RemoteRpcWaiter, RemoteStmt, RemoteTxnId, check_local_read_snapshot_ts,
+    RemoteReqKind, RemoteRpcWaiter, RemoteStmt, RemoteTxnId, SequenceControlOp,
+    SequenceControlOutcome, UniqueKeyOp, check_local_read_snapshot_ts,
     check_local_read_snapshot_ts_post, decode_pg_intent_conflict_pg_error,
-    decode_wire_select_result, encode_wire_row_description, encode_wire_select_result,
-    extract_wire_error, is_stale_schema_pg_error, stale_schema_pg_error,
+    decode_wire_select_result, drive_executor_flow, encode_wire_row_description,
+    encode_wire_select_result, extract_wire_error, is_stale_schema_pg_error, stale_schema_pg_error,
     unknown_txn_outcome_pg_error, validate_local_shard_schema_fence,
 };
 use super::session::{Copy, Flow, Statements, TxStatus, WaitLimits};
@@ -3548,6 +3554,8 @@ pub struct Executor {
     committing: Option<Box<Committing>>,
     /// The COPY under way, and what goes on once it ended.
     pub(super) copying: Option<(Box<CopyIn>, Then)>,
+    /// Active cross-range / sequence-aware `COPY FROM STDIN` (`None` -> `0` heap bytes when unused).
+    pub(super) split_copying: Option<Box<SplitCopyIn>>,
     /// The tables the open transaction made or emptied, by OID (`rd_createSubid` and
     /// `rd_newRelfilelocatorSubid`, src/include/utils/rel.h): what COPY FREEZE asks for.
     fresh: BTreeSet<u32>,
@@ -3621,6 +3629,17 @@ pub struct Executor {
     remote_prepared: BTreeMap<String, RemotePreparedSource>,
     /// Bound Extended Query portals routed on split databases (`now_range_epoch != 0`).
     remote_portals: BTreeMap<String, RemoteBoundPortal>,
+    /// Lazy per-session `currval`/`lastval` state (`None` -> `0` heap allocs when unused, `W49-5b`).
+    seq_state: Option<Box<SessionSequenceState>>,
+    /// Global `UNIQUE` claims staged in the active multi-group txn (used to resolve concurrent
+    /// `40001` races into exact PostgreSQL `23505`, empty `Vec` -> `0` heap allocs, `W49-5b`).
+    pending_unique_claims: Vec<(GroupId, UniqueKeyOp)>,
+}
+
+#[derive(Default)]
+struct SessionSequenceState {
+    currval: BTreeMap<String, i64>,
+    lastval: Option<i64>,
 }
 
 /// A Query's statements, the next one to run at `at`.
@@ -3808,6 +3827,7 @@ impl Executor {
             coalesce_cache: CoalesceSessionCache::default(),
             committing: None,
             copying: None,
+            split_copying: None,
             fresh: BTreeSet::new(),
             analyses: Cell::new(0),
             compiles: Cell::new(0),
@@ -3838,6 +3858,8 @@ impl Executor {
             routed_remaining: VecDeque::new(),
             remote_prepared: BTreeMap::new(),
             remote_portals: BTreeMap::new(),
+            seq_state: None,
+            pending_unique_claims: Vec::new(),
         }
         .at_level(Level::ReadCommitted)
     }
@@ -4228,12 +4250,14 @@ impl Executor {
         self.routed_remaining.clear();
         self.route_fences.clear();
         self.pending_intent_prepared = None;
+        self.pending_unique_claims.clear();
         self.fresh.clear();
         self.change_settings(Transactional::rollback);
         if let Some(stopped) = self.stopped.take() {
             self.drop_stopped(stopped);
         }
         self.copying = None;
+        self.split_copying = None;
         if let Some(committing) = self.committing.take() {
             self.drop_committing(committing);
         }
@@ -5599,6 +5623,1093 @@ impl Executor {
         }
     }
 
+    fn internal_table_exists(&self, table_name: &str) -> Result<bool, PgError> {
+        let mut stmt =
+            self.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1 LIMIT 1")?;
+        stmt.bind_at(
+            NonZero::<usize>::MIN,
+            Value::build_text(table_name.to_owned()),
+        )
+        .map_err(engine)?;
+        let rows = stmt.run_collect_rows().map_err(engine)?;
+        Ok(!rows.is_empty())
+    }
+
+    fn ensure_internal_unique_keys_table_on_conn(&mut self) -> Result<bool, PgError> {
+        if self.internal_table_exists("__amphora_pg_unique_keys")? {
+            return Ok(false);
+        }
+        self.change_schema(
+            "CREATE TABLE IF NOT EXISTS \"__amphora_pg_unique_keys\" (\
+             key_slot INTEGER PRIMARY KEY, \
+             index_key TEXT NOT NULL, \
+             ukey TEXT NOT NULL, \
+             owner_pk TEXT NOT NULL, \
+             UNIQUE (index_key, ukey))",
+        )?;
+        Ok(true)
+    }
+
+    fn ensure_internal_sequences_table_on_conn(&mut self) -> Result<bool, PgError> {
+        if self.internal_table_exists("__amphora_pg_sequences")? {
+            return Ok(false);
+        }
+        self.change_schema(
+            "CREATE TABLE IF NOT EXISTS \"__amphora_pg_sequences\" (\
+             seq_name TEXT PRIMARY KEY, \
+             last_value INTEGER NOT NULL, \
+             is_called INTEGER NOT NULL, \
+             increment_by INTEGER NOT NULL, \
+             min_value INTEGER NOT NULL, \
+             max_value INTEGER NOT NULL, \
+             start_value INTEGER NOT NULL, \
+             cache_size INTEGER NOT NULL, \
+             cycle INTEGER NOT NULL, \
+             epoch INTEGER NOT NULL)",
+        )?;
+        Ok(true)
+    }
+
+    fn ensure_internal_col_defaults_table_on_conn(&mut self) -> Result<bool, PgError> {
+        if self.internal_table_exists("__amphora_pg_column_defaults")? {
+            return Ok(false);
+        }
+        self.change_schema(
+            "CREATE TABLE IF NOT EXISTS \"__amphora_pg_column_defaults\" (\
+             table_name TEXT NOT NULL, \
+             column_name TEXT NOT NULL, \
+             seq_name TEXT NOT NULL, \
+             always_identity INTEGER NOT NULL, \
+             PRIMARY KEY (table_name, column_name))",
+        )?;
+        Ok(true)
+    }
+
+    /// Executes one or more typed [`UniqueKeyOp`]s inside the caller's already-open transaction
+    /// (`W49-5b`). Returns `true` when the final op was a `Probe` that found an existing row.
+    pub(crate) fn exec_unique_ops_in_open_txn(
+        &mut self,
+        ops: &[UniqueKeyOp],
+    ) -> Result<bool, PgError> {
+        let mut probe_found = false;
+        for op in ops {
+            match op {
+                UniqueKeyOp::EnsureTable => {
+                    let created = self.ensure_internal_unique_keys_table_on_conn()?;
+                    if created && let Some(spec) = self.replicated_spec.as_mut() {
+                        spec.changed_catalog = true;
+                    }
+                }
+                UniqueKeyOp::Claim {
+                    index_key,
+                    constraint_name,
+                    ukey_hex,
+                    key_slot,
+                    owner_pk,
+                } => {
+                    if !self.internal_table_exists("__amphora_pg_unique_keys")? {
+                        let created = self.ensure_internal_unique_keys_table_on_conn()?;
+                        if created && let Some(spec) = self.replicated_spec.as_mut() {
+                            spec.changed_catalog = true;
+                        }
+                    }
+                    let mut check = self.prepare(
+                        "SELECT owner_pk FROM \"__amphora_pg_unique_keys\" \
+                         WHERE index_key = ?1 AND ukey = ?2 LIMIT 1",
+                    )?;
+                    check
+                        .bind_at(NonZero::<usize>::MIN, Value::build_text(index_key.clone()))
+                        .map_err(engine)?;
+                    check
+                        .bind_at(
+                            NonZero::new(2).unwrap_or(NonZero::<usize>::MIN),
+                            Value::build_text(ukey_hex.clone()),
+                        )
+                        .map_err(engine)?;
+                    let existing = check.run_collect_rows().map_err(engine)?;
+                    if let Some(row) = existing.first() {
+                        let existing_owner = text_of(row.first()).unwrap_or_default();
+                        if existing_owner == *owner_pk {
+                            continue;
+                        }
+                        return Err(PgError::error(
+                            SqlState::new("23505"),
+                            format!(
+                                "duplicate key value violates unique constraint \"{constraint_name}\""
+                            ),
+                        ));
+                    }
+                    let mut slot = *key_slot;
+                    let mut slot_free = {
+                        let mut probe = self.prepare(
+                            "SELECT 1 FROM \"__amphora_pg_unique_keys\" WHERE key_slot = ?1 LIMIT 1",
+                        )?;
+                        probe
+                            .bind_at(
+                                NonZero::<usize>::MIN,
+                                Value::Numeric(amphora_engine::Numeric::Integer(slot)),
+                            )
+                            .map_err(engine)?;
+                        probe.run_collect_rows().map_err(engine)?.is_empty()
+                    };
+                    if !slot_free {
+                        // Exact hash-collision fallback bounded by actual registry row count (`no-picked-constants`).
+                        let count_rows = self
+                            .prepare("SELECT COUNT(*) FROM \"__amphora_pg_unique_keys\"")?
+                            .run_collect_rows()
+                            .map_err(engine)?;
+                        let row_count = count_rows
+                            .first()
+                            .and_then(|r| r.first())
+                            .and_then(|v| match v {
+                                Value::Numeric(amphora_engine::Numeric::Integer(n)) => {
+                                    u64::try_from((*n).max(0)).ok()
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or(0);
+                        for _ in 0..=row_count {
+                            slot = slot.wrapping_add(1);
+                            let mut probe = self.prepare(
+                                "SELECT 1 FROM \"__amphora_pg_unique_keys\" WHERE key_slot = ?1 LIMIT 1",
+                            )?;
+                            probe
+                                .bind_at(
+                                    NonZero::<usize>::MIN,
+                                    Value::Numeric(amphora_engine::Numeric::Integer(slot)),
+                                )
+                                .map_err(engine)?;
+                            if probe.run_collect_rows().map_err(engine)?.is_empty() {
+                                slot_free = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !slot_free {
+                        return Err(internal("could not locate free unique-key registry slot"));
+                    }
+                    let mut ins = self.prepare(
+                        "INSERT INTO \"__amphora_pg_unique_keys\" \
+                         (key_slot, index_key, ukey, owner_pk) VALUES (?1, ?2, ?3, ?4)",
+                    )?;
+                    ins.bind_at(
+                        NonZero::<usize>::MIN,
+                        Value::Numeric(amphora_engine::Numeric::Integer(slot)),
+                    )
+                    .map_err(engine)?;
+                    ins.bind_at(
+                        NonZero::new(2).unwrap_or(NonZero::<usize>::MIN),
+                        Value::build_text(index_key.clone()),
+                    )
+                    .map_err(engine)?;
+                    ins.bind_at(
+                        NonZero::new(3).unwrap_or(NonZero::<usize>::MIN),
+                        Value::build_text(ukey_hex.clone()),
+                    )
+                    .map_err(engine)?;
+                    ins.bind_at(
+                        NonZero::new(4).unwrap_or(NonZero::<usize>::MIN),
+                        Value::build_text(owner_pk.clone()),
+                    )
+                    .map_err(engine)?;
+                    if let Err(err) = ins.run_collect_rows() {
+                        let pg_err = engine(err);
+                        if pg_err.code == SqlState::new("23505") {
+                            return Err(PgError::error(
+                                SqlState::new("23505"),
+                                format!(
+                                    "duplicate key value violates unique constraint \"{constraint_name}\""
+                                ),
+                            ));
+                        }
+                        return Err(pg_err);
+                    }
+                }
+                UniqueKeyOp::Release {
+                    index_key,
+                    ukey_hex,
+                } => {
+                    if !self.internal_table_exists("__amphora_pg_unique_keys")? {
+                        continue;
+                    }
+                    let mut del = self.prepare(
+                        "DELETE FROM \"__amphora_pg_unique_keys\" \
+                         WHERE index_key = ?1 AND ukey = ?2",
+                    )?;
+                    del.bind_at(NonZero::<usize>::MIN, Value::build_text(index_key.clone()))
+                        .map_err(engine)?;
+                    del.bind_at(
+                        NonZero::new(2).unwrap_or(NonZero::<usize>::MIN),
+                        Value::build_text(ukey_hex.clone()),
+                    )
+                    .map_err(engine)?;
+                    let _ = del.run_collect_rows().map_err(engine)?;
+                }
+                UniqueKeyOp::DropIndex { index_key } => {
+                    if !self.internal_table_exists("__amphora_pg_unique_keys")? {
+                        continue;
+                    }
+                    let mut del = self
+                        .prepare("DELETE FROM \"__amphora_pg_unique_keys\" WHERE index_key = ?1")?;
+                    del.bind_at(NonZero::<usize>::MIN, Value::build_text(index_key.clone()))
+                        .map_err(engine)?;
+                    let _ = del.run_collect_rows().map_err(engine)?;
+                }
+                UniqueKeyOp::DropTable { table_prefix } => {
+                    if !self.internal_table_exists("__amphora_pg_unique_keys")? {
+                        continue;
+                    }
+                    let base = table_prefix.strip_suffix(':').unwrap_or(table_prefix);
+                    let upper = format!("{base};");
+                    let mut del = self.prepare(
+                        "DELETE FROM \"__amphora_pg_unique_keys\" \
+                         WHERE index_key >= ?1 AND index_key < ?2",
+                    )?;
+                    del.bind_at(
+                        NonZero::<usize>::MIN,
+                        Value::build_text(table_prefix.clone()),
+                    )
+                    .map_err(engine)?;
+                    del.bind_at(
+                        NonZero::new(2).unwrap_or(NonZero::<usize>::MIN),
+                        Value::build_text(upper),
+                    )
+                    .map_err(engine)?;
+                    let _ = del.run_collect_rows().map_err(engine)?;
+                }
+                UniqueKeyOp::Probe {
+                    index_key,
+                    ukey_hex,
+                } => {
+                    if !self.internal_table_exists("__amphora_pg_unique_keys")? {
+                        probe_found = false;
+                        continue;
+                    }
+                    let mut probe = self.prepare(
+                        "SELECT 1 FROM \"__amphora_pg_unique_keys\" \
+                         WHERE index_key = ?1 AND ukey = ?2 LIMIT 1",
+                    )?;
+                    probe
+                        .bind_at(NonZero::<usize>::MIN, Value::build_text(index_key.clone()))
+                        .map_err(engine)?;
+                    probe
+                        .bind_at(
+                            NonZero::new(2).unwrap_or(NonZero::<usize>::MIN),
+                            Value::build_text(ukey_hex.clone()),
+                        )
+                        .map_err(engine)?;
+                    probe_found = !probe.run_collect_rows().map_err(engine)?.is_empty();
+                }
+            }
+        }
+        Ok(probe_found)
+    }
+
+    /// Executes [`UniqueKeyOp`]s as a standalone autocommit Raft proposal (or direct standalone
+    /// statement when unreplicated), retrying on transient `Serialization`/`Conflict` races.
+    pub(crate) fn exec_unique_ops_autocommit(
+        &mut self,
+        ops: &[UniqueKeyOp],
+        until: Instant,
+    ) -> Result<bool, PgError> {
+        let Some(rep) = self.replica.clone() else {
+            return self.exec_unique_ops_in_open_txn(ops);
+        };
+        let read_only = ops.iter().all(|o| matches!(o, UniqueKeyOp::Probe { .. }));
+        loop {
+            if Instant::now() >= until {
+                return Err(PgError::error(
+                    SqlState::new("57014"),
+                    "timed out executing unique-key registry operation",
+                ));
+            }
+            let rp = rep
+                .handle
+                .read_index_pg(until)
+                .map_err(refusal_to_pg_error)?;
+            self.replicated_rp = Some(rp);
+            self.sync_replicated_catalog();
+            if read_only {
+                let found = self.exec_unique_ops_in_open_txn(ops);
+                self.replicated_rp = None;
+                return found;
+            }
+            let applied_schema = rep.published.schema_version();
+            self.set_expected_schema_version((applied_schema > 0).then_some(applied_schema));
+            if let Err(err) = self.ensure_replicated_speculative() {
+                self.replicated_rp = None;
+                return Err(err);
+            }
+            let res = self.exec_unique_ops_in_open_txn(ops);
+            match res {
+                Ok(probe_found) => match self.finish_replicated_speculative() {
+                    SpeculativeFinish::ReadOnly => {
+                        self.replicated_rp = None;
+                        return Ok(probe_found);
+                    }
+                    SpeculativeFinish::Prepared {
+                        prepared,
+                        spent_oid,
+                    } => {
+                        self.replicated_rp = None;
+                        match rep
+                            .handle
+                            .propose_pg_prepared_sync(*prepared, spent_oid, until)
+                        {
+                            Ok(_) => {
+                                self.sync_replicated_catalog();
+                                return Ok(probe_found);
+                            }
+                            Err(
+                                amphora_api::Refusal::Serialization { .. }
+                                | amphora_api::Refusal::Conflict { .. },
+                            ) => {}
+                            Err(other) => return Err(refusal_to_pg_error(other)),
+                        }
+                    }
+                    SpeculativeFinish::Failed { error, .. } => {
+                        self.replicated_rp = None;
+                        return Err(error);
+                    }
+                },
+                Err(err) => {
+                    let _ = self.abort_replicated_speculative();
+                    self.replicated_rp = None;
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    fn run_allocate_sequence_block_on_conn(
+        &mut self,
+        seq_name: &str,
+        requested_count: u64,
+    ) -> Result<(i64, i64, i64, u64), PgError> {
+        if !self.internal_table_exists("__amphora_pg_sequences")? {
+            return Err(PgError::error(
+                SqlState::new("42P01"),
+                format!("relation \"{seq_name}\" does not exist"),
+            ));
+        }
+        let mut sel = self.prepare(
+            "SELECT last_value, is_called, increment_by, min_value, max_value, cache_size, cycle, epoch \
+             FROM \"__amphora_pg_sequences\" WHERE seq_name = ?1 LIMIT 1",
+        )?;
+        sel.bind_at(
+            NonZero::<usize>::MIN,
+            Value::build_text(seq_name.to_owned()),
+        )
+        .map_err(engine)?;
+        let rows = sel.run_collect_rows().map_err(engine)?;
+        let Some(row) = rows.first() else {
+            return Err(PgError::error(
+                SqlState::new("42P01"),
+                format!("relation \"{seq_name}\" does not exist"),
+            ));
+        };
+        let int_col = |idx: usize| -> Result<i64, PgError> {
+            match row.get(idx) {
+                Some(Value::Numeric(amphora_engine::Numeric::Integer(v))) => Ok(*v),
+                _ => Err(internal("corrupt __amphora_pg_sequences integer column")),
+            }
+        };
+        let last_value = int_col(0)?;
+        let is_called = int_col(1)? != 0;
+        let inc = int_col(2)?;
+        let min_v = int_col(3)?;
+        let max_v = int_col(4)?;
+        let cache_size = int_col(5)?;
+        let cycle = int_col(6)? != 0;
+        let epoch_i64 = int_col(7)?;
+        let epoch = u64::try_from(epoch_i64.max(0)).unwrap_or(0);
+        if inc == 0 {
+            return Err(internal("sequence increment_by cannot be zero"));
+        }
+        let cache_u64 = u64::try_from(cache_size.max(1)).unwrap_or(1);
+        let count = requested_count.max(cache_u64).max(1);
+
+        let first = if !is_called {
+            last_value
+        } else {
+            let cand = i128::from(last_value).checked_add(i128::from(inc));
+            match cand {
+                Some(c) if c >= i128::from(min_v) && c <= i128::from(max_v) => {
+                    i64::try_from(c).map_err(|_| internal("sequence value out of i64 range"))?
+                }
+                _ => {
+                    if cycle {
+                        if inc > 0 { min_v } else { max_v }
+                    } else if inc > 0 {
+                        return Err(PgError::error(
+                            SqlState::new("55000"),
+                            format!(
+                                "nextval: reached maximum value of sequence \"{seq_name}\" ({max_v})"
+                            ),
+                        ));
+                    } else {
+                        return Err(PgError::error(
+                            SqlState::new("55000"),
+                            format!(
+                                "nextval: reached minimum value of sequence \"{seq_name}\" ({min_v})"
+                            ),
+                        ));
+                    }
+                }
+            }
+        };
+
+        // Clamp block end to `[min_v, max_v]` without crossing a wrap boundary inside one block.
+        let steps_wanted = i128::from(count.saturating_sub(1));
+        let end = if steps_wanted == 0 {
+            first
+        } else if inc > 0 {
+            let room = i128::from(max_v).saturating_sub(i128::from(first));
+            let max_steps = room.checked_div(i128::from(inc)).unwrap_or(0).max(0);
+            let actual_steps = steps_wanted.min(max_steps);
+            let end_i128 =
+                i128::from(first).saturating_add(actual_steps.saturating_mul(i128::from(inc)));
+            i64::try_from(end_i128).unwrap_or(max_v)
+        } else {
+            let step_abs = i128::from(inc).saturating_neg();
+            let room = i128::from(first).saturating_sub(i128::from(min_v));
+            let max_steps = room.checked_div(step_abs).unwrap_or(0).max(0);
+            let actual_steps = steps_wanted.min(max_steps);
+            let end_i128 = i128::from(first).saturating_sub(actual_steps.saturating_mul(step_abs));
+            i64::try_from(end_i128).unwrap_or(min_v)
+        };
+
+        let mut upd = self.prepare(
+            "UPDATE \"__amphora_pg_sequences\" SET last_value = ?1, is_called = 1 WHERE seq_name = ?2",
+        )?;
+        upd.bind_at(
+            NonZero::<usize>::MIN,
+            Value::Numeric(amphora_engine::Numeric::Integer(end)),
+        )
+        .map_err(engine)?;
+        upd.bind_at(
+            NonZero::new(2).unwrap_or(NonZero::<usize>::MIN),
+            Value::build_text(seq_name.to_owned()),
+        )
+        .map_err(engine)?;
+        let _ = upd.run_collect_rows().map_err(engine)?;
+        Ok((first, end, inc, epoch))
+    }
+
+    /// Durably reserves a monotonic sequence block `[first..=end]` on the home group's Raft log
+    /// BEFORE returning any value to the caller (`W49-5b`, `safe-to-rerun`).
+    pub(crate) fn exec_allocate_sequence_block_autocommit(
+        &mut self,
+        seq_name: &str,
+        requested_count: u64,
+        until: Instant,
+    ) -> Result<(i64, i64, i64, u64), PgError> {
+        let Some(rep) = self.replica.clone() else {
+            return self.run_allocate_sequence_block_on_conn(seq_name, requested_count);
+        };
+        loop {
+            if Instant::now() >= until {
+                return Err(PgError::error(
+                    SqlState::new("57014"),
+                    "timed out allocating durable sequence block",
+                ));
+            }
+            let rp = rep
+                .handle
+                .read_index_pg(until)
+                .map_err(refusal_to_pg_error)?;
+            self.replicated_rp = Some(rp);
+            self.sync_replicated_catalog();
+            let applied_schema = rep.published.schema_version();
+            self.set_expected_schema_version((applied_schema > 0).then_some(applied_schema));
+            if let Err(err) = self.ensure_replicated_speculative() {
+                self.replicated_rp = None;
+                return Err(err);
+            }
+            match self.run_allocate_sequence_block_on_conn(seq_name, requested_count) {
+                Ok(block) => match self.finish_replicated_speculative() {
+                    SpeculativeFinish::Prepared {
+                        prepared,
+                        spent_oid,
+                    } => {
+                        self.replicated_rp = None;
+                        match rep
+                            .handle
+                            .propose_pg_prepared_sync(*prepared, spent_oid, until)
+                        {
+                            Ok(_) => {
+                                self.sync_replicated_catalog();
+                                return Ok(block);
+                            }
+                            Err(
+                                amphora_api::Refusal::Serialization { .. }
+                                | amphora_api::Refusal::Conflict { .. },
+                            ) => {}
+                            Err(other) => return Err(refusal_to_pg_error(other)),
+                        }
+                    }
+                    SpeculativeFinish::ReadOnly => {
+                        self.replicated_rp = None;
+                        return Ok(block);
+                    }
+                    SpeculativeFinish::Failed { error, .. } => {
+                        self.replicated_rp = None;
+                        return Err(error);
+                    }
+                },
+                Err(err) => {
+                    let _ = self.abort_replicated_speculative();
+                    self.replicated_rp = None;
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    fn run_sequence_control_on_conn(
+        &mut self,
+        op: &SequenceControlOp,
+    ) -> Result<SequenceControlOutcome, PgError> {
+        match op {
+            SequenceControlOp::Create {
+                name,
+                if_not_exists,
+                start,
+                increment,
+                min_value,
+                max_value,
+                cache_size,
+                cycle,
+            } => {
+                if *increment == 0 {
+                    return Err(PgError::error(
+                        SqlState::new("22023"),
+                        "INCREMENT must not be zero",
+                    ));
+                }
+                if *min_value >= *max_value {
+                    return Err(PgError::error(
+                        SqlState::new("22023"),
+                        format!("MINVALUE ({min_value}) must be less than MAXVALUE ({max_value})"),
+                    ));
+                }
+                if *start < *min_value || *start > *max_value {
+                    return Err(PgError::error(
+                        SqlState::new("22023"),
+                        format!(
+                            "START value ({start}) cannot be outside [{min_value}, {max_value}]"
+                        ),
+                    ));
+                }
+                if *cache_size < 1 {
+                    return Err(PgError::error(
+                        SqlState::new("22023"),
+                        format!("CACHE ({cache_size}) must be greater than zero"),
+                    ));
+                }
+                let created = self.ensure_internal_sequences_table_on_conn()?;
+                if created && let Some(spec) = self.replicated_spec.as_mut() {
+                    spec.changed_catalog = true;
+                }
+                let mut check = self.prepare(
+                    "SELECT 1 FROM \"__amphora_pg_sequences\" WHERE seq_name = ?1 LIMIT 1",
+                )?;
+                check
+                    .bind_at(NonZero::<usize>::MIN, Value::build_text(name.clone()))
+                    .map_err(engine)?;
+                if !check.run_collect_rows().map_err(engine)?.is_empty() {
+                    if *if_not_exists {
+                        return Ok(SequenceControlOutcome::Done {
+                            value: None,
+                            epoch: 0,
+                            invalidate_seq: None,
+                            notice: Some(format!("relation \"{name}\" already exists, skipping")),
+                            tag: "CREATE SEQUENCE".to_owned(),
+                        });
+                    }
+                    return Err(PgError::error(
+                        SqlState::new("42P07"),
+                        format!("relation \"{name}\" already exists"),
+                    ));
+                }
+                let mut ins = self.prepare(
+                    "INSERT INTO \"__amphora_pg_sequences\" \
+                     (seq_name, last_value, is_called, increment_by, min_value, max_value, \
+                      start_value, cache_size, cycle, epoch) \
+                     VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6, ?7, ?8, 1)",
+                )?;
+                ins.bind_at(NonZero::<usize>::MIN, Value::build_text(name.clone()))
+                    .map_err(engine)?;
+                ins.bind_at(
+                    NonZero::new(2).unwrap_or(NonZero::<usize>::MIN),
+                    Value::Numeric(amphora_engine::Numeric::Integer(*start)),
+                )
+                .map_err(engine)?;
+                ins.bind_at(
+                    NonZero::new(3).unwrap_or(NonZero::<usize>::MIN),
+                    Value::Numeric(amphora_engine::Numeric::Integer(*increment)),
+                )
+                .map_err(engine)?;
+                ins.bind_at(
+                    NonZero::new(4).unwrap_or(NonZero::<usize>::MIN),
+                    Value::Numeric(amphora_engine::Numeric::Integer(*min_value)),
+                )
+                .map_err(engine)?;
+                ins.bind_at(
+                    NonZero::new(5).unwrap_or(NonZero::<usize>::MIN),
+                    Value::Numeric(amphora_engine::Numeric::Integer(*max_value)),
+                )
+                .map_err(engine)?;
+                ins.bind_at(
+                    NonZero::new(6).unwrap_or(NonZero::<usize>::MIN),
+                    Value::Numeric(amphora_engine::Numeric::Integer(*start)),
+                )
+                .map_err(engine)?;
+                ins.bind_at(
+                    NonZero::new(7).unwrap_or(NonZero::<usize>::MIN),
+                    Value::Numeric(amphora_engine::Numeric::Integer(*cache_size)),
+                )
+                .map_err(engine)?;
+                ins.bind_at(
+                    NonZero::new(8).unwrap_or(NonZero::<usize>::MIN),
+                    Value::Numeric(amphora_engine::Numeric::Integer(i64::from(*cycle))),
+                )
+                .map_err(engine)?;
+                let _ = ins.run_collect_rows().map_err(engine)?;
+                Ok(SequenceControlOutcome::Done {
+                    value: None,
+                    epoch: 1,
+                    invalidate_seq: Some(name.clone()),
+                    notice: None,
+                    tag: "CREATE SEQUENCE".to_owned(),
+                })
+            }
+            SequenceControlOp::Alter {
+                name,
+                if_exists,
+                increment,
+                min_value,
+                max_value,
+                start,
+                restart,
+                cache_size,
+                cycle,
+            } => {
+                if !self.internal_table_exists("__amphora_pg_sequences")? {
+                    if *if_exists {
+                        return Ok(SequenceControlOutcome::Done {
+                            value: None,
+                            epoch: 0,
+                            invalidate_seq: None,
+                            notice: Some(format!("sequence \"{name}\" does not exist, skipping")),
+                            tag: "ALTER SEQUENCE".to_owned(),
+                        });
+                    }
+                    return Err(PgError::error(
+                        SqlState::new("42P01"),
+                        format!("relation \"{name}\" does not exist"),
+                    ));
+                }
+                let mut sel = self.prepare(
+                    "SELECT last_value, is_called, increment_by, min_value, max_value, \
+                            start_value, cache_size, cycle, epoch \
+                     FROM \"__amphora_pg_sequences\" WHERE seq_name = ?1 LIMIT 1",
+                )?;
+                sel.bind_at(NonZero::<usize>::MIN, Value::build_text(name.clone()))
+                    .map_err(engine)?;
+                let rows = sel.run_collect_rows().map_err(engine)?;
+                let Some(row) = rows.first() else {
+                    if *if_exists {
+                        return Ok(SequenceControlOutcome::Done {
+                            value: None,
+                            epoch: 0,
+                            invalidate_seq: None,
+                            notice: Some(format!("sequence \"{name}\" does not exist, skipping")),
+                            tag: "ALTER SEQUENCE".to_owned(),
+                        });
+                    }
+                    return Err(PgError::error(
+                        SqlState::new("42P01"),
+                        format!("relation \"{name}\" does not exist"),
+                    ));
+                };
+                let int_col = |idx: usize| -> Result<i64, PgError> {
+                    match row.get(idx) {
+                        Some(Value::Numeric(amphora_engine::Numeric::Integer(v))) => Ok(*v),
+                        _ => Err(internal("corrupt __amphora_pg_sequences integer column")),
+                    }
+                };
+                let mut last_val = int_col(0)?;
+                let mut is_called = int_col(1)?;
+                let new_inc = increment.unwrap_or(int_col(2)?);
+                let new_min = min_value.unwrap_or(int_col(3)?);
+                let new_max = max_value.unwrap_or(int_col(4)?);
+                let new_start = start.unwrap_or(int_col(5)?);
+                let new_cache = cache_size.unwrap_or(int_col(6)?);
+                let new_cycle = cycle.map_or(int_col(7)?, i64::from);
+                let new_epoch_i64 = int_col(8)?.saturating_add(1);
+                if new_inc == 0 || new_min >= new_max || new_cache < 1 {
+                    return Err(PgError::error(
+                        SqlState::new("22023"),
+                        "invalid ALTER SEQUENCE parameter",
+                    ));
+                }
+                if let Some(restart_opt) = restart {
+                    let target = restart_opt.unwrap_or(new_start);
+                    if target < new_min || target > new_max {
+                        return Err(PgError::error(
+                            SqlState::new("22023"),
+                            format!(
+                                "RESTART value ({target}) cannot be outside [{new_min}, {new_max}]"
+                            ),
+                        ));
+                    }
+                    last_val = target;
+                    is_called = 0;
+                }
+                let mut upd = self.prepare(
+                    "UPDATE \"__amphora_pg_sequences\" \
+                     SET last_value = ?1, is_called = ?2, increment_by = ?3, min_value = ?4, \
+                         max_value = ?5, start_value = ?6, cache_size = ?7, cycle = ?8, epoch = ?9 \
+                     WHERE seq_name = ?10",
+                )?;
+                let vals = [
+                    last_val,
+                    is_called,
+                    new_inc,
+                    new_min,
+                    new_max,
+                    new_start,
+                    new_cache,
+                    new_cycle,
+                    new_epoch_i64,
+                ];
+                for (i, v) in vals.iter().enumerate() {
+                    let pos = i.saturating_add(1);
+                    upd.bind_at(
+                        NonZero::new(pos).unwrap_or(NonZero::<usize>::MIN),
+                        Value::Numeric(amphora_engine::Numeric::Integer(*v)),
+                    )
+                    .map_err(engine)?;
+                }
+                upd.bind_at(
+                    NonZero::new(10).unwrap_or(NonZero::<usize>::MIN),
+                    Value::build_text(name.clone()),
+                )
+                .map_err(engine)?;
+                let _ = upd.run_collect_rows().map_err(engine)?;
+                Ok(SequenceControlOutcome::Done {
+                    value: None,
+                    epoch: u64::try_from(new_epoch_i64.max(1)).unwrap_or(1),
+                    invalidate_seq: Some(name.clone()),
+                    notice: None,
+                    tag: "ALTER SEQUENCE".to_owned(),
+                })
+            }
+            SequenceControlOp::Drop { name, if_exists } => {
+                if !self.internal_table_exists("__amphora_pg_sequences")? {
+                    if *if_exists {
+                        return Ok(SequenceControlOutcome::Done {
+                            value: None,
+                            epoch: 0,
+                            invalidate_seq: None,
+                            notice: Some(format!("sequence \"{name}\" does not exist, skipping")),
+                            tag: "DROP SEQUENCE".to_owned(),
+                        });
+                    }
+                    return Err(PgError::error(
+                        SqlState::new("42P01"),
+                        format!("sequence \"{name}\" does not exist"),
+                    ));
+                }
+                let mut sel = self.prepare(
+                    "SELECT epoch FROM \"__amphora_pg_sequences\" WHERE seq_name = ?1 LIMIT 1",
+                )?;
+                sel.bind_at(NonZero::<usize>::MIN, Value::build_text(name.clone()))
+                    .map_err(engine)?;
+                let rows = sel.run_collect_rows().map_err(engine)?;
+                let Some(row) = rows.first() else {
+                    if *if_exists {
+                        return Ok(SequenceControlOutcome::Done {
+                            value: None,
+                            epoch: 0,
+                            invalidate_seq: None,
+                            notice: Some(format!("sequence \"{name}\" does not exist, skipping")),
+                            tag: "DROP SEQUENCE".to_owned(),
+                        });
+                    }
+                    return Err(PgError::error(
+                        SqlState::new("42P01"),
+                        format!("sequence \"{name}\" does not exist"),
+                    ));
+                };
+                let cur_epoch = match row.first() {
+                    Some(Value::Numeric(amphora_engine::Numeric::Integer(v))) => {
+                        u64::try_from(v.max(&0).saturating_add(1)).unwrap_or(1)
+                    }
+                    _ => 1,
+                };
+                let mut del =
+                    self.prepare("DELETE FROM \"__amphora_pg_sequences\" WHERE seq_name = ?1")?;
+                del.bind_at(NonZero::<usize>::MIN, Value::build_text(name.clone()))
+                    .map_err(engine)?;
+                let _ = del.run_collect_rows().map_err(engine)?;
+                Ok(SequenceControlOutcome::Done {
+                    value: None,
+                    epoch: cur_epoch,
+                    invalidate_seq: Some(name.clone()),
+                    notice: None,
+                    tag: "DROP SEQUENCE".to_owned(),
+                })
+            }
+            SequenceControlOp::SetVal {
+                name,
+                value,
+                is_called,
+            } => {
+                if !self.internal_table_exists("__amphora_pg_sequences")? {
+                    return Err(PgError::error(
+                        SqlState::new("42P01"),
+                        format!("relation \"{name}\" does not exist"),
+                    ));
+                }
+                let mut sel = self.prepare(
+                    "SELECT min_value, max_value, epoch FROM \"__amphora_pg_sequences\" \
+                     WHERE seq_name = ?1 LIMIT 1",
+                )?;
+                sel.bind_at(NonZero::<usize>::MIN, Value::build_text(name.clone()))
+                    .map_err(engine)?;
+                let rows = sel.run_collect_rows().map_err(engine)?;
+                let Some(row) = rows.first() else {
+                    return Err(PgError::error(
+                        SqlState::new("42P01"),
+                        format!("relation \"{name}\" does not exist"),
+                    ));
+                };
+                let int_col = |idx: usize| -> Result<i64, PgError> {
+                    match row.get(idx) {
+                        Some(Value::Numeric(amphora_engine::Numeric::Integer(v))) => Ok(*v),
+                        _ => Err(internal("corrupt __amphora_pg_sequences integer column")),
+                    }
+                };
+                let min_v = int_col(0)?;
+                let max_v = int_col(1)?;
+                let new_epoch_i64 = int_col(2)?.saturating_add(1);
+                if *value < min_v || *value > max_v {
+                    return Err(PgError::error(
+                        SqlState::new("22003"),
+                        format!(
+                            "setval: value {value} is out of bounds for sequence \"{name}\" ({min_v}..{max_v})"
+                        ),
+                    ));
+                }
+                let mut upd = self.prepare(
+                    "UPDATE \"__amphora_pg_sequences\" \
+                     SET last_value = ?1, is_called = ?2, epoch = ?3 WHERE seq_name = ?4",
+                )?;
+                upd.bind_at(
+                    NonZero::<usize>::MIN,
+                    Value::Numeric(amphora_engine::Numeric::Integer(*value)),
+                )
+                .map_err(engine)?;
+                upd.bind_at(
+                    NonZero::new(2).unwrap_or(NonZero::<usize>::MIN),
+                    Value::Numeric(amphora_engine::Numeric::Integer(i64::from(*is_called))),
+                )
+                .map_err(engine)?;
+                upd.bind_at(
+                    NonZero::new(3).unwrap_or(NonZero::<usize>::MIN),
+                    Value::Numeric(amphora_engine::Numeric::Integer(new_epoch_i64)),
+                )
+                .map_err(engine)?;
+                upd.bind_at(
+                    NonZero::new(4).unwrap_or(NonZero::<usize>::MIN),
+                    Value::build_text(name.clone()),
+                )
+                .map_err(engine)?;
+                let _ = upd.run_collect_rows().map_err(engine)?;
+                Ok(SequenceControlOutcome::Done {
+                    value: Some(*value),
+                    epoch: u64::try_from(new_epoch_i64.max(1)).unwrap_or(1),
+                    invalidate_seq: Some(name.clone()),
+                    notice: None,
+                    tag: "SELECT 1".to_owned(),
+                })
+            }
+            SequenceControlOp::RegisterTableDefaults {
+                table_name,
+                defaults,
+            } => {
+                if defaults.is_empty() {
+                    return Ok(SequenceControlOutcome::Done {
+                        value: None,
+                        epoch: 0,
+                        invalidate_seq: None,
+                        notice: None,
+                        tag: "CREATE TABLE".to_owned(),
+                    });
+                }
+                let created = self.ensure_internal_col_defaults_table_on_conn()?;
+                if created && let Some(spec) = self.replicated_spec.as_mut() {
+                    spec.changed_catalog = true;
+                }
+                for def in defaults {
+                    let mut ins = self.prepare(
+                        "INSERT OR REPLACE INTO \"__amphora_pg_column_defaults\" \
+                         (table_name, column_name, seq_name, always_identity) \
+                         VALUES (?1, ?2, ?3, ?4)",
+                    )?;
+                    ins.bind_at(NonZero::<usize>::MIN, Value::build_text(table_name.clone()))
+                        .map_err(engine)?;
+                    ins.bind_at(
+                        NonZero::new(2).unwrap_or(NonZero::<usize>::MIN),
+                        Value::build_text(def.column_name.clone()),
+                    )
+                    .map_err(engine)?;
+                    ins.bind_at(
+                        NonZero::new(3).unwrap_or(NonZero::<usize>::MIN),
+                        Value::build_text(def.seq_name.clone()),
+                    )
+                    .map_err(engine)?;
+                    ins.bind_at(
+                        NonZero::new(4).unwrap_or(NonZero::<usize>::MIN),
+                        Value::Numeric(amphora_engine::Numeric::Integer(i64::from(
+                            def.always_identity,
+                        ))),
+                    )
+                    .map_err(engine)?;
+                    let _ = ins.run_collect_rows().map_err(engine)?;
+                }
+                Ok(SequenceControlOutcome::Done {
+                    value: None,
+                    epoch: 0,
+                    invalidate_seq: None,
+                    notice: None,
+                    tag: "CREATE TABLE".to_owned(),
+                })
+            }
+            SequenceControlOp::FetchTableDefaults { table_name } => {
+                if !self.internal_table_exists("__amphora_pg_column_defaults")? {
+                    return Ok(SequenceControlOutcome::TableDefaults(Vec::new()));
+                }
+                let mut sel = self.prepare(
+                    "SELECT column_name, seq_name, always_identity \
+                     FROM \"__amphora_pg_column_defaults\" WHERE table_name = ?1",
+                )?;
+                sel.bind_at(NonZero::<usize>::MIN, Value::build_text(table_name.clone()))
+                    .map_err(engine)?;
+                let rows = sel.run_collect_rows().map_err(engine)?;
+                let mut defs = Vec::with_capacity(rows.len());
+                for row in rows {
+                    if let (Some(col), Some(seq)) = (text_of(row.first()), text_of(row.get(1))) {
+                        let always = matches!(
+                            row.get(2),
+                            Some(Value::Numeric(amphora_engine::Numeric::Integer(v))) if *v != 0
+                        );
+                        defs.push(TableSeqDefault {
+                            column_name: col,
+                            seq_name: seq,
+                            always_identity: always,
+                        });
+                    }
+                }
+                Ok(SequenceControlOutcome::TableDefaults(defs))
+            }
+            SequenceControlOp::DropTableDefaults { table_name } => {
+                if self.internal_table_exists("__amphora_pg_column_defaults")? {
+                    let mut del = self.prepare(
+                        "DELETE FROM \"__amphora_pg_column_defaults\" WHERE table_name = ?1",
+                    )?;
+                    del.bind_at(NonZero::<usize>::MIN, Value::build_text(table_name.clone()))
+                        .map_err(engine)?;
+                    let _ = del.run_collect_rows().map_err(engine)?;
+                }
+                Ok(SequenceControlOutcome::Done {
+                    value: None,
+                    epoch: 0,
+                    invalidate_seq: None,
+                    notice: None,
+                    tag: "DROP TABLE".to_owned(),
+                })
+            }
+        }
+    }
+
+    /// Executes an authoritative [`SequenceControlOp`] on the database's home group (`W49-5b`),
+    /// durably committing through Raft when replicated.
+    pub(crate) fn exec_sequence_control_autocommit(
+        &mut self,
+        op: &SequenceControlOp,
+        until: Instant,
+    ) -> Result<SequenceControlOutcome, PgError> {
+        let Some(rep) = self.replica.clone() else {
+            return self.run_sequence_control_on_conn(op);
+        };
+        let read_only = matches!(op, SequenceControlOp::FetchTableDefaults { .. });
+        loop {
+            if Instant::now() >= until {
+                return Err(PgError::error(
+                    SqlState::new("57014"),
+                    "timed out executing sequence control operation",
+                ));
+            }
+            let rp = rep
+                .handle
+                .read_index_pg(until)
+                .map_err(refusal_to_pg_error)?;
+            self.replicated_rp = Some(rp);
+            self.sync_replicated_catalog();
+            if read_only {
+                let res = self.run_sequence_control_on_conn(op);
+                self.replicated_rp = None;
+                return res;
+            }
+            let applied_schema = rep.published.schema_version();
+            self.set_expected_schema_version((applied_schema > 0).then_some(applied_schema));
+            if let Err(err) = self.ensure_replicated_speculative() {
+                self.replicated_rp = None;
+                return Err(err);
+            }
+            match self.run_sequence_control_on_conn(op) {
+                Ok(outcome) => match self.finish_replicated_speculative() {
+                    SpeculativeFinish::ReadOnly => {
+                        self.replicated_rp = None;
+                        return Ok(outcome);
+                    }
+                    SpeculativeFinish::Prepared {
+                        prepared,
+                        spent_oid,
+                    } => {
+                        self.replicated_rp = None;
+                        match rep
+                            .handle
+                            .propose_pg_prepared_sync(*prepared, spent_oid, until)
+                        {
+                            Ok(_) => {
+                                self.sync_replicated_catalog();
+                                return Ok(outcome);
+                            }
+                            Err(
+                                amphora_api::Refusal::Serialization { .. }
+                                | amphora_api::Refusal::Conflict { .. },
+                            ) => {}
+                            Err(other) => return Err(refusal_to_pg_error(other)),
+                        }
+                    }
+                    SpeculativeFinish::Failed { error, .. } => {
+                        self.replicated_rp = None;
+                        return Err(error);
+                    }
+                },
+                Err(err) => {
+                    let _ = self.abort_replicated_speculative();
+                    self.replicated_rp = None;
+                    return Err(err);
+                }
+            }
+        }
+    }
+
     /// Rewrites a PostgreSQL table's `sqlite_schema` row via `PostgresDialect::format_rewritten_table_sql`
     /// so `ALTER TABLE ADD COLUMN` and `ALTER TABLE DROP COLUMN` preserve the table's exact
     /// `pg_class` OID and primary-key layout atomically inside one Raft entry (`AC-T1.14.5`).
@@ -6024,9 +7135,12 @@ impl Executor {
             .into());
         }
         if let Node::CopyStmt { is_from, .. } = top {
-            if *is_from {
-                self.writable("COPY FROM")?;
+            if !*is_from {
+                let flow = self.exec_copy_to_stdout(tree, *stmt, sql, out)?;
+                let _ = flow;
+                return Ok(());
             }
+            self.writable("COPY FROM")?;
             if self.block != Block::None {
                 self.take_snapshot()?;
             } else if self.has_async_commit() {
@@ -7201,7 +8315,7 @@ impl Executor {
 
     /// `PreventCommandIfReadOnly` (REL_19_0 src/backend/tcop/utility.c): the command `name` changes
     /// the database, refused `25006` in a READ ONLY transaction.
-    fn writable(&self, name: &str) -> Result<(), PgError> {
+    pub(super) fn writable(&self, name: &str) -> Result<(), PgError> {
         if self.read_only {
             return Err(PgError::error(
                 SqlState::new("25006"),
@@ -7546,6 +8660,7 @@ impl Executor {
         self.route_fences.clear();
         self.expected_schema_version = None;
         self.pending_intent_prepared = None;
+        self.pending_unique_claims.clear();
         self.fresh.clear();
         self.replicated_rp = None;
         self.replicated_lone = None;
@@ -7626,6 +8741,7 @@ impl Executor {
         }
         self.clear_fused();
         self.copying = None;
+        self.split_copying = None;
         let spent_oid = match self.block {
             Block::None | Block::Started | Block::Implicit => self.end_returning_oid(),
             Block::Explicit | Block::Failed => {
@@ -8927,13 +10043,67 @@ impl Executor {
         if self.block == Block::Started {
             self.start_command()?;
         }
-        let flow = match gram::parse_tree(sql.as_bytes()) {
+        if is_w49_5b_special_candidate(sql)
+            && let Some(flow) = self.try_handle_w49_5b_special_stmt(sql, out)?
+        {
+            return Ok(flow);
+        }
+        let rewritten_owned = if is_insert_sequence_candidate(sql, self.may_have_seq_defaults()) {
+            self.maybe_rewrite_insert_sequences(sql)?
+        } else {
+            None
+        };
+        let effective_sql = rewritten_owned.as_deref().unwrap_or(sql);
+        if has_ascii_substr_ci(effective_sql, "returning")
+            && let Some(flow) = self.try_exec_returning_dml(effective_sql, out)?
+        {
+            return Ok(flow);
+        }
+        if self.has_any_global_unique_indexes()
+            && is_dml_candidate(effective_sql)
+            && let Some(target) = self.database_target.as_ref()
+        {
+            let live = target.live_ranges();
+            let home = target.home_group();
+            if let Some(flow) =
+                self.try_exec_unique_or_multirow_dml_raw(effective_sql, &live, home, out)?
+            {
+                return Ok(flow);
+            }
+        }
+        let flow = match gram::parse_tree(effective_sql.as_bytes()) {
             Ok(Parsed::Tree { tree, statements }) => {
                 if statements.is_empty() {
                     wire::message(out, b'I', |_| {})?;
                 }
+                if statements.len() == 1
+                    && let Some(&raw_id) = statements.first()
+                    && let Ok(Node::RawStmt {
+                        stmt: Some(stmt_node),
+                        ..
+                    }) = tree.get(raw_id)
+                    && let Ok(Node::CopyStmt { is_from, .. }) = tree.get(*stmt_node)
+                {
+                    if !*is_from {
+                        return self.exec_copy_to_stdout(&tree, *stmt_node, effective_sql, out);
+                    }
+                    if (self.may_have_seq_defaults() || self.has_any_global_unique_indexes())
+                        && let Some(target) = self.database_target.as_ref()
+                    {
+                        let live = target.live_ranges();
+                        let home = target.home_group();
+                        return self.split_copy_begin(
+                            effective_sql,
+                            &tree,
+                            raw_id,
+                            live,
+                            home,
+                            out,
+                        );
+                    }
+                }
                 let query = Query {
-                    sql: sql.to_owned(),
+                    sql: effective_sql.to_owned(),
                     tree,
                     statements,
                     at: 0,
@@ -8946,7 +10116,7 @@ impl Executor {
                 }
             }
             Ok(Parsed::Unported) => {
-                if let Some(flow) = self.try_dispatch_online_ddl(sql, out)? {
+                if let Some(flow) = self.try_dispatch_online_ddl(effective_sql, out)? {
                     return Ok(flow);
                 }
                 let err = PgError::error(
@@ -8989,6 +10159,7 @@ impl Executor {
             || query.statements.len() != 1
             || self.stopped.is_some()
             || self.copying.is_some()
+            || self.split_copying.is_some()
             || self.committing.is_some()
         {
             return Ok(Err(query));
@@ -9103,6 +10274,7 @@ impl Executor {
             || !self.fresh.is_empty()
             || self.stopped.is_some()
             || self.copying.is_some()
+            || self.split_copying.is_some()
             || self.committing.is_some()
         {
             return Ok(None);
@@ -11910,6 +13082,7 @@ enum ParsedOnlineDdl {
         table: String,
         columns: Vec<String>,
         unique: bool,
+        nulls_not_distinct: bool,
         if_not_exists: bool,
     },
     DropIndex {
@@ -12294,12 +13467,28 @@ fn parse_online_ddl_stmt(sql: &str) -> Result<Option<ParsedOnlineDdl>, PgError> 
             }
             columns.push(col);
         }
+        let mut nulls_not_distinct = false;
+        if tokens.get(pos).is_some_and(|t| pg_token_is_kw(t, "nulls")) {
+            pos = pos.saturating_add(1);
+            if tokens.get(pos).is_some_and(|t| pg_token_is_kw(t, "not")) {
+                nulls_not_distinct = true;
+                pos = pos.saturating_add(1);
+            }
+            if !tokens
+                .get(pos)
+                .is_some_and(|t| pg_token_is_kw(t, "distinct"))
+            {
+                return Ok(None);
+            }
+            pos = pos.saturating_add(1);
+        }
         if !columns.is_empty() && pos == tokens.len() {
             return Ok(Some(ParsedOnlineDdl::CreateIndex {
                 index,
                 table,
                 columns,
                 unique,
+                nulls_not_distinct,
                 if_not_exists,
             }));
         }
@@ -12439,6 +13628,7 @@ impl Executor {
     /// Best-effort cleanup of any open non-home or multi-group transaction on disconnect / `Drop`
     /// (`fail-safely`, `cleanup`).
     fn abort_active_group_txn_best_effort(&mut self) {
+        self.pending_unique_claims.clear();
         let until = self.effective_deadline();
         match std::mem::replace(&mut self.group_txn, ActiveGroupTxn::None) {
             ActiveGroupTxn::None | ActiveGroupTxn::HomeLocal { .. } => {}
@@ -12802,6 +13992,7 @@ impl Executor {
                 table,
                 columns,
                 unique,
+                nulls_not_distinct,
                 if_not_exists,
             } => {
                 if table.starts_with("__amphora_") || index.starts_with("__amphora_") {
@@ -12822,6 +14013,7 @@ impl Executor {
                 };
                 let is_split_table = live_ranges.ranges.tables.contains_key(&oid);
                 if !is_split_table
+                    && !nulls_not_distinct
                     && self.current_range_epoch() == 0
                     && self.current_schema_version() == 0
                 {
@@ -12862,6 +14054,7 @@ impl Executor {
                     index_name: index,
                     columns_sql: columns,
                     unique,
+                    nulls_not_distinct,
                 };
                 (table, oid, spec, JobGoal::Add, "CREATE INDEX")
             }
@@ -12915,14 +14108,27 @@ impl Executor {
                 group_set.insert(g);
             }
         }
-        let pk_column = {
+        let (pk_column, pk_columns, index_column_types) = {
             let pk_attnums = self.catalog.read_primary_key(table_oid);
             let cols = self.catalog.columns(table_oid);
-            pk_attnums
-                .first()
-                .and_then(|att| att.checked_sub(1))
-                .and_then(|idx| cols.get(idx))
+            let pk_cols: Vec<String> = pk_attnums
+                .iter()
+                .filter_map(|att| att.checked_sub(1).and_then(|idx| cols.get(idx)))
                 .map(|c| c.name.clone())
+                .collect();
+            let first_pk = pk_cols.first().cloned();
+            let idx_types = match &spec {
+                OnlineDdlSpec::CreateIndex { columns_sql, .. } => columns_sql
+                    .iter()
+                    .map(|name| {
+                        cols.iter()
+                            .find(|c| c.name.eq_ignore_ascii_case(name))
+                            .map_or(amphora_pg_catalog::data::type_oid::TEXT, |c| c.type_oid)
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            (first_pk, pk_cols, idx_types)
         };
         let target_groups: Vec<GroupId> = group_set.into_iter().collect();
         let _ = table_name;
@@ -12930,6 +14136,8 @@ impl Executor {
             database: db_name,
             table_oid,
             pk_column,
+            pk_columns,
+            index_column_types,
             spec,
             goal,
             target_groups,
@@ -12961,6 +14169,31 @@ impl Executor {
         out: &mut Vec<u8>,
     ) -> Result<RoutedStepOutcome, PgError> {
         self.sync_live_schema_barrier();
+        if self.block != Block::Failed
+            && is_w49_5b_special_candidate(stmt_sql)
+            && let Some(flow) = self.try_handle_w49_5b_special_stmt(stmt_sql, out)?
+        {
+            return Ok(RoutedStepOutcome::Done(flow));
+        }
+        let rewritten_owned =
+            if self.block != Block::Failed && is_insert_sequence_candidate(stmt_sql, true) {
+                match self.maybe_rewrite_insert_sequences(stmt_sql) {
+                    Ok(rewritten) => rewritten,
+                    Err(err) => {
+                        self.record_routed_error(&err, out)?;
+                        return Ok(RoutedStepOutcome::Done(Flow::Done));
+                    }
+                }
+            } else {
+                None
+            };
+        let stmt_sql = rewritten_owned.as_deref().unwrap_or(stmt_sql);
+        if self.block != Block::Failed
+            && has_ascii_substr_ci(stmt_sql, "returning")
+            && let Some(flow) = self.try_exec_returning_dml(stmt_sql, out)?
+        {
+            return Ok(RoutedStepOutcome::Done(flow));
+        }
         let (tree, statements) = match gram::parse_tree(stmt_sql.as_bytes()) {
             Ok(Parsed::Tree { tree, statements }) => (tree, statements),
             Ok(Parsed::Unported) => {
@@ -13038,13 +14271,33 @@ impl Executor {
         {
             return Ok(RoutedStepOutcome::Done(flow));
         }
+        if let Node::CopyStmt { is_from, .. } = top {
+            if !*is_from {
+                return self
+                    .exec_copy_to_stdout(&tree, *stmt_node, stmt_sql, out)
+                    .map(RoutedStepOutcome::Done);
+            }
+            if let Some(target) = self.database_target.as_ref() {
+                let live = target.live_ranges();
+                let home = target.home_group();
+                return match self.split_copy_begin(stmt_sql, &tree, raw_id, live, home, out) {
+                    Ok(flow) => Ok(RoutedStepOutcome::Done(flow)),
+                    Err(err) => {
+                        self.record_routed_error(&err, out)?;
+                        Ok(RoutedStepOutcome::Done(Flow::Done))
+                    }
+                };
+            }
+            return self
+                .run_home_local_simple_stmt(stmt_sql, Vec::new(), out)
+                .map(RoutedStepOutcome::Done);
+        }
         if matches!(
             top,
             Node::VariableShowStmt { .. }
                 | Node::VariableSetStmt { .. }
                 | Node::CreatedbStmt { .. }
                 | Node::DropdbStmt { .. }
-                | Node::CopyStmt { .. }
                 | Node::VacuumStmt { .. }
         ) {
             return self
@@ -13133,6 +14386,20 @@ impl Executor {
         };
         let live = target.live_ranges();
         let home = target.home_group();
+        if matches!(
+            query.command,
+            Command::Insert | Command::Update | Command::Delete
+        ) && let Some(flow) = self.try_exec_unique_or_multirow_dml(
+            UniqueDmlArgs {
+                query: &query,
+                stmt_sql,
+                live: &live,
+                home,
+            },
+            out,
+        )? {
+            return Ok(RoutedStepOutcome::Done(flow));
+        }
         let decision = route_statement_with_inputs(
             &live.ranges,
             &live.local_holders,
@@ -13773,7 +15040,7 @@ impl Executor {
                 RemoteStmt::Simple { sql } => self
                     .run_home_local_simple_stmt(&sql, fences, out)
                     .map(RoutedStepOutcome::Done),
-                RemoteStmt::Extended { .. } => {
+                RemoteStmt::Extended { .. } | RemoteStmt::UniqueOps { .. } => {
                     let err = PgError::error(
                         SqlState::FEATURE_NOT_SUPPORTED,
                         "range routing requires a bound database registry",
@@ -14428,6 +15695,16 @@ impl Executor {
                     RemoteStmt::Simple { sql } => {
                         self.run_home_local_simple_stmt(&sql, fences, out)
                     }
+                    RemoteStmt::UniqueOps { ops } => match self.exec_unique_ops_in_open_txn(&ops) {
+                        Ok(_) => {
+                            complete(out, "UNIQUE")?;
+                            Ok(Flow::Done)
+                        }
+                        Err(err) => {
+                            self.record_routed_error(&err, out)?;
+                            Ok(refused_flow)
+                        }
+                    },
                     RemoteStmt::Extended { .. } => {
                         let err = PgError::error(
                             SqlState::FEATURE_NOT_SUPPORTED,
@@ -15046,7 +16323,8 @@ impl Executor {
             ));
         }
 
-        if let Some(err) = failure {
+        if let Some(mut err) = failure {
+            let staged_unique_claims = std::mem::take(&mut self.pending_unique_claims);
             let outcome = self.abort_failed_multi_group(
                 mg,
                 MultiGroupAbortContext {
@@ -15072,6 +16350,39 @@ impl Executor {
                     return Ok(Flow::Done);
                 }
                 MultiGroupAbortOutcome::Aborted => {
+                    if err.code == SqlState::new("40001")
+                        && !staged_unique_claims.is_empty()
+                        && let Some(hub) = &hub_opt
+                    {
+                        for (g_uniq, claim) in staged_unique_claims {
+                            if let UniqueKeyOp::Claim {
+                                index_key,
+                                constraint_name,
+                                ukey_hex,
+                                ..
+                            } = claim
+                                && hub
+                                    .unique_key_control_on_group(
+                                        &db_name,
+                                        g_uniq,
+                                        UniqueKeyOp::Probe {
+                                            index_key,
+                                            ukey_hex,
+                                        },
+                                        until,
+                                    )
+                                    .unwrap_or(false)
+                            {
+                                err = PgError::error(
+                                    SqlState::new("23505"),
+                                    format!(
+                                        "duplicate key value violates unique constraint \"{constraint_name}\""
+                                    ),
+                                );
+                                break;
+                            }
+                        }
+                    }
                     self.end();
                     self.routed_remaining.clear();
                     wire::error_response(out, &err)?;
@@ -15085,6 +16396,7 @@ impl Executor {
                 }
             }
         }
+        self.pending_unique_claims.clear();
 
         // ALL participants staged durably (and anchor holds `Staging { participants, commit_ts }`):
         // transaction is atomically committed in ONE consensus round! Dispatch async resolve across
@@ -15348,6 +16660,28 @@ impl Executor {
     ) -> Result<Flow, PgError> {
         match stmt {
             RemoteStmt::Simple { sql } => self.run_home_local_simple_stmt(&sql, fences, out),
+            RemoteStmt::UniqueOps { ops } => {
+                let until = self.effective_deadline();
+                let res = if self.block == Block::Explicit {
+                    self.exec_unique_ops_in_open_txn(&ops)
+                } else {
+                    self.exec_unique_ops_autocommit(&ops, until)
+                };
+                match res {
+                    Ok(_) => {
+                        complete(out, "UNIQUE")?;
+                        Ok(Flow::Done)
+                    }
+                    Err(err) => {
+                        self.record_routed_error(&err, out)?;
+                        Ok(if matches!(origin, RemoteRpcOrigin::Simple) {
+                            Flow::Done
+                        } else {
+                            Flow::Refused
+                        })
+                    }
+                }
+            }
             RemoteStmt::Extended {
                 sql,
                 param_oids,
@@ -15864,7 +17198,11 @@ impl Executor {
                 | RemotePgReply::IntentConflict { .. }
                 | RemotePgReply::AnchorStatus { .. }
                 | RemotePgReply::IntentState { .. }
-                | RemotePgReply::BackfillBatchResult { .. },
+                | RemotePgReply::BackfillBatchResult { .. }
+                | RemotePgReply::UniqueProbeResult { .. }
+                | RemotePgReply::SequenceBlock { .. }
+                | RemotePgReply::SequenceControlResult { .. }
+                | RemotePgReply::TableDefaults { .. },
             ) => {
                 let err = internal("unexpected PG intent control reply on single-group RPC");
                 if matches!(ctx.op, RemoteRpcOp::Commit | RemoteRpcOp::Rollback) {
@@ -16838,7 +18176,11 @@ impl Executor {
                             | RemotePgReply::IntentConflict { .. }
                             | RemotePgReply::AnchorStatus { .. }
                             | RemotePgReply::IntentState { .. }
-                            | RemotePgReply::BackfillBatchResult { .. },
+                            | RemotePgReply::BackfillBatchResult { .. }
+                            | RemotePgReply::UniqueProbeResult { .. }
+                            | RemotePgReply::SequenceBlock { .. }
+                            | RemotePgReply::SequenceControlResult { .. }
+                            | RemotePgReply::TableDefaults { .. },
                         ) => {
                             next_shards.push(GatherShardSlot::Done(Err(internal(
                                 "unexpected PG intent control reply on scatter-gather read",
@@ -18111,6 +19453,4311 @@ pub(super) fn row_description(
 /// CommandComplete.
 pub(super) fn complete(out: &mut Vec<u8>, tag: &str) -> Result<(), PgError> {
     wire::message(out, b'C', |out| wire::put_cstr(out, tag.as_bytes()))
+}
+
+// ============================================================================
+// W49-5b: Global UNIQUE Indexes, Restartable Sequence Blocks, & Cross-Range COPY
+// ============================================================================
+
+fn leading_ascii_word(sql: &str) -> &str {
+    let trimmed = sql.trim_start();
+    let end = trimmed
+        .bytes()
+        .position(|b| !b.is_ascii_alphanumeric() && b != b'_')
+        .unwrap_or(trimmed.len());
+    trimmed.get(..end).unwrap_or("")
+}
+
+fn has_ascii_substr_ci(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || n.len() > h.len() {
+        return false;
+    }
+    let last = h.len().saturating_sub(n.len());
+    let mut i = 0usize;
+    while i <= last {
+        if let Some(win) = h.get(i..i.saturating_add(n.len()))
+            && win.eq_ignore_ascii_case(n)
+        {
+            return true;
+        }
+        i = i.saturating_add(1);
+    }
+    false
+}
+
+/// Zero-allocation fast pre-filter for W49-5b sequence DDL/functions, extended `CREATE TABLE`,
+/// `NULLS NOT DISTINCT` unique index DDL, and `DROP TABLE` cleanup.
+fn is_w49_5b_special_candidate(sql: &str) -> bool {
+    let word = leading_ascii_word(sql);
+    if word.eq_ignore_ascii_case("create") {
+        return has_ascii_substr_ci(sql, "sequence")
+            || has_ascii_substr_ci(sql, "serial")
+            || has_ascii_substr_ci(sql, "identity")
+            || has_ascii_substr_ci(sql, "unique")
+            || has_ascii_substr_ci(sql, "check")
+            || has_ascii_substr_ci(sql, "nextval");
+    }
+    if word.eq_ignore_ascii_case("alter") {
+        return has_ascii_substr_ci(sql, "sequence");
+    }
+    if word.eq_ignore_ascii_case("drop") {
+        return has_ascii_substr_ci(sql, "sequence") || has_ascii_substr_ci(sql, "table");
+    }
+    if word.eq_ignore_ascii_case("select") {
+        return has_ascii_substr_ci(sql, "nextval")
+            || has_ascii_substr_ci(sql, "currval")
+            || has_ascii_substr_ci(sql, "lastval")
+            || has_ascii_substr_ci(sql, "setval");
+    }
+    false
+}
+
+fn is_insert_sequence_candidate(sql: &str, check_defaults: bool) -> bool {
+    if !leading_ascii_word(sql).eq_ignore_ascii_case("insert") {
+        return false;
+    }
+    check_defaults || has_ascii_substr_ci(sql, "nextval")
+}
+
+fn is_dml_candidate(sql: &str) -> bool {
+    let w = leading_ascii_word(sql);
+    w.eq_ignore_ascii_case("insert")
+        || w.eq_ignore_ascii_case("update")
+        || w.eq_ignore_ascii_case("delete")
+}
+
+fn quote_sql_ident(ident: &str) -> String {
+    format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+fn parse_string_token(tok: &amphora_pg_parser::lex::Token) -> Option<String> {
+    match &tok.value {
+        PgLexValue::Str(bytes) => std::str::from_utf8(bytes).ok().map(str::to_owned),
+        _ => None,
+    }
+}
+
+fn normalize_seq_name_arg(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("public.")
+        .or_else(|| trimmed.strip_prefix("\"public\"."))
+        .unwrap_or(trimmed);
+    if stripped.starts_with('"') && stripped.ends_with('"') && stripped.len() >= 2 {
+        stripped
+            .get(1..stripped.len().saturating_sub(1))
+            .unwrap_or(stripped)
+            .replace("\"\"", "\"")
+    } else {
+        stripped.to_ascii_lowercase()
+    }
+}
+
+/// Splits `inner` on top-level commas (outside quotes and nested parentheses), iteratively (`CLAUDE.md §11`).
+fn split_top_level_commas(inner: &str) -> Vec<&str> {
+    let bytes = inner.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while let Some(&b) = bytes.get(i) {
+        if in_single {
+            if b == b'\'' {
+                if bytes.get(i.saturating_add(1)) == Some(&b'\'') {
+                    i = i.saturating_add(2);
+                    continue;
+                }
+                in_single = false;
+            }
+        } else if in_double {
+            if b == b'"' {
+                if bytes.get(i.saturating_add(1)) == Some(&b'"') {
+                    i = i.saturating_add(2);
+                    continue;
+                }
+                in_double = false;
+            }
+        } else {
+            match b {
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b'(' => depth = depth.saturating_add(1),
+                b')' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => {
+                    if let Some(slice) = inner.get(start..i) {
+                        let t = slice.trim();
+                        if !t.is_empty() {
+                            parts.push(t);
+                        }
+                    }
+                    start = i.saturating_add(1);
+                }
+                _ => {}
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    if let Some(tail) = inner.get(start..) {
+        let t = tail.trim();
+        if !t.is_empty() {
+            parts.push(t);
+        }
+    }
+    parts
+}
+
+/// Finds the matching `')'` for `'('` at byte offset `open` in `sql` (iterative, quote-aware).
+fn find_matching_paren(sql: &str, open: usize) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    if bytes.get(open) != Some(&b'(') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = open;
+    while let Some(&b) = bytes.get(i) {
+        if in_single {
+            if b == b'\'' {
+                if bytes.get(i.saturating_add(1)) == Some(&b'\'') {
+                    i = i.saturating_add(2);
+                    continue;
+                }
+                in_single = false;
+            }
+        } else if in_double {
+            if b == b'"' {
+                if bytes.get(i.saturating_add(1)) == Some(&b'"') {
+                    i = i.saturating_add(2);
+                    continue;
+                }
+                in_double = false;
+            }
+        } else {
+            match b {
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b'(' => depth = depth.saturating_add(1),
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    None
+}
+
+struct ParsedCreateTableUnique {
+    index_name: String,
+    columns: Vec<String>,
+    nulls_not_distinct: bool,
+}
+
+struct ParsedCreateTableSeq {
+    column_name: String,
+    seq_name: String,
+    always_identity: bool,
+    start: i64,
+    increment: i64,
+    min_value: i64,
+    max_value: i64,
+    cache_size: i64,
+    cycle: bool,
+}
+
+struct ParsedExtendedCreateTable {
+    table_name: String,
+    if_not_exists: bool,
+    column_defs: Vec<(String, String, bool, u32)>,
+    pk_columns: Vec<String>,
+    check_clauses: Vec<String>,
+    unique_constraints: Vec<ParsedCreateTableUnique>,
+    sequences: Vec<ParsedCreateTableSeq>,
+    explicit_seq_defaults: Vec<TableSeqDefault>,
+}
+
+fn pg_type_oid_for_name(raw_type: &str) -> u32 {
+    let lower = raw_type.trim().to_ascii_lowercase();
+    let base = lower.split('(').next().unwrap_or(&lower).trim();
+    match base {
+        "bool" | "boolean" => amphora_pg_catalog::data::type_oid::BOOL,
+        "int2" | "smallint" | "smallserial" | "serial2" => amphora_pg_catalog::data::type_oid::INT2,
+        "int4" | "int" | "integer" | "serial" | "serial4" => {
+            amphora_pg_catalog::data::type_oid::INT4
+        }
+        "int8" | "bigint" | "bigserial" | "serial8" => amphora_pg_catalog::data::type_oid::INT8,
+        "oid" => amphora_pg_catalog::data::type_oid::OID,
+        "float4" | "real" => amphora_pg_catalog::data::type_oid::FLOAT4,
+        "float8" | "double precision" | "double" => amphora_pg_catalog::data::type_oid::FLOAT8,
+        "numeric" | "decimal" => amphora_pg_catalog::data::type_oid::NUMERIC,
+        "uuid" => amphora_pg_catalog::data::type_oid::UUID,
+        "char" | "character" | "bpchar" => amphora_pg_catalog::data::type_oid::BPCHAR,
+        "varchar" | "character varying" => amphora_pg_catalog::data::type_oid::VARCHAR,
+        "bytea" => amphora_pg_catalog::data::type_oid::BYTEA,
+        "date" => amphora_pg_catalog::data::type_oid::DATE,
+        "timestamp" | "timestamp without time zone" => {
+            amphora_pg_catalog::data::type_oid::TIMESTAMP
+        }
+        "timestamptz" | "timestamp with time zone" => {
+            amphora_pg_catalog::data::type_oid::TIMESTAMPTZ
+        }
+        _ => amphora_pg_catalog::data::type_oid::TEXT,
+    }
+}
+
+fn parse_seq_options_from_tokens(
+    tokens: &[amphora_pg_parser::lex::Token],
+    mut pos: usize,
+    default_max: i64,
+) -> Option<(i64, i64, i64, i64, i64, bool)> {
+    let mut increment: i64 = 1;
+    let mut min_value: Option<i64> = None;
+    let mut max_value: Option<i64> = None;
+    let mut start: Option<i64> = None;
+    let mut cache_size: i64 = 1;
+    let mut cycle = false;
+    while let Some(tok) = tokens.get(pos) {
+        if pg_token_is_kw(tok, "increment") {
+            pos = pos.saturating_add(1);
+            if tokens.get(pos).is_some_and(|t| pg_token_is_kw(t, "by")) {
+                pos = pos.saturating_add(1);
+            }
+            increment = parse_signed_i64_token(tokens, &mut pos)?;
+        } else if pg_token_is_kw(tok, "minvalue") {
+            pos = pos.saturating_add(1);
+            min_value = Some(parse_signed_i64_token(tokens, &mut pos)?);
+        } else if pg_token_is_kw(tok, "maxvalue") {
+            pos = pos.saturating_add(1);
+            max_value = Some(parse_signed_i64_token(tokens, &mut pos)?);
+        } else if pg_token_is_kw(tok, "start") {
+            pos = pos.saturating_add(1);
+            if tokens.get(pos).is_some_and(|t| pg_token_is_kw(t, "with")) {
+                pos = pos.saturating_add(1);
+            }
+            start = Some(parse_signed_i64_token(tokens, &mut pos)?);
+        } else if pg_token_is_kw(tok, "cache") {
+            pos = pos.saturating_add(1);
+            cache_size = parse_signed_i64_token(tokens, &mut pos)?;
+        } else if pg_token_is_kw(tok, "cycle") {
+            cycle = true;
+            pos = pos.saturating_add(1);
+        } else if pg_token_is_kw(tok, "no") {
+            pos = pos.saturating_add(1);
+            if tokens.get(pos).is_some_and(|t| pg_token_is_kw(t, "cycle")) {
+                cycle = false;
+                pos = pos.saturating_add(1);
+            } else if tokens
+                .get(pos)
+                .is_some_and(|t| pg_token_is_kw(t, "minvalue"))
+            {
+                min_value = None;
+                pos = pos.saturating_add(1);
+            } else if tokens
+                .get(pos)
+                .is_some_and(|t| pg_token_is_kw(t, "maxvalue"))
+            {
+                max_value = None;
+                pos = pos.saturating_add(1);
+            } else {
+                return None;
+            }
+        } else if pg_token_is_kw(tok, "as") {
+            pos = pos.saturating_add(2);
+        } else {
+            return None;
+        }
+    }
+    let eff_min = min_value.unwrap_or(if increment > 0 { 1 } else { i64::MIN });
+    let eff_max = max_value.unwrap_or(if increment > 0 { default_max } else { -1 });
+    let eff_start = start.unwrap_or(if increment > 0 { eff_min } else { eff_max });
+    Some((eff_start, increment, eff_min, eff_max, cache_size, cycle))
+}
+
+fn parse_sequence_ddl(sql: &str) -> Result<Option<SequenceControlOp>, PgError> {
+    let mut lexer = PgLexer::new(sql.as_bytes());
+    let mut tokens = Vec::new();
+    while let Some(tok) = lexer.next_token().map_err(|e| unparsed(e.into()))? {
+        tokens.push(tok);
+    }
+    while tokens.last().is_some_and(|t| pg_token_is_char(t, b';')) {
+        tokens.pop();
+    }
+    if tokens.len() < 3 {
+        return Ok(None);
+    }
+    let first = tokens.first();
+    let second = tokens.get(1);
+
+    // CREATE SEQUENCE [IF NOT EXISTS] <name> [options...]
+    if first.is_some_and(|t| pg_token_is_kw(t, "create"))
+        && second.is_some_and(|t| pg_token_is_kw(t, "sequence"))
+    {
+        let mut pos = 2usize;
+        let mut if_not_exists = false;
+        if tokens.get(pos).is_some_and(|t| pg_token_is_kw(t, "if"))
+            && tokens
+                .get(pos.saturating_add(1))
+                .is_some_and(|t| pg_token_is_kw(t, "not"))
+            && tokens
+                .get(pos.saturating_add(2))
+                .is_some_and(|t| pg_token_is_kw(t, "exists"))
+        {
+            if_not_exists = true;
+            pos = pos.saturating_add(3);
+        }
+        let Some(name) = parse_optional_public_ident(&tokens, &mut pos) else {
+            return Ok(None);
+        };
+        let Some((start, increment, min_value, max_value, cache_size, cycle)) =
+            parse_seq_options_from_tokens(&tokens, pos, i64::MAX)
+        else {
+            return Ok(None);
+        };
+        return Ok(Some(SequenceControlOp::Create {
+            name,
+            if_not_exists,
+            start,
+            increment,
+            min_value,
+            max_value,
+            cache_size,
+            cycle,
+        }));
+    }
+
+    // ALTER SEQUENCE [IF EXISTS] <name> [options...]
+    if first.is_some_and(|t| pg_token_is_kw(t, "alter"))
+        && second.is_some_and(|t| pg_token_is_kw(t, "sequence"))
+    {
+        let mut pos = 2usize;
+        let mut if_exists = false;
+        if tokens.get(pos).is_some_and(|t| pg_token_is_kw(t, "if"))
+            && tokens
+                .get(pos.saturating_add(1))
+                .is_some_and(|t| pg_token_is_kw(t, "exists"))
+        {
+            if_exists = true;
+            pos = pos.saturating_add(2);
+        }
+        let Some(name) = parse_optional_public_ident(&tokens, &mut pos) else {
+            return Ok(None);
+        };
+        let mut increment = None;
+        let mut min_value = None;
+        let mut max_value = None;
+        let mut start = None;
+        let mut restart: Option<Option<i64>> = None;
+        let mut cache_size = None;
+        let mut cycle = None;
+        while let Some(tok) = tokens.get(pos) {
+            if pg_token_is_kw(tok, "increment") {
+                pos = pos.saturating_add(1);
+                if tokens.get(pos).is_some_and(|t| pg_token_is_kw(t, "by")) {
+                    pos = pos.saturating_add(1);
+                }
+                increment = Some(parse_signed_i64_token(&tokens, &mut pos).ok_or_else(|| {
+                    PgError::error(SqlState::SYNTAX_ERROR, "invalid INCREMENT value")
+                })?);
+            } else if pg_token_is_kw(tok, "minvalue") {
+                pos = pos.saturating_add(1);
+                min_value = Some(parse_signed_i64_token(&tokens, &mut pos).ok_or_else(|| {
+                    PgError::error(SqlState::SYNTAX_ERROR, "invalid MINVALUE value")
+                })?);
+            } else if pg_token_is_kw(tok, "maxvalue") {
+                pos = pos.saturating_add(1);
+                max_value = Some(parse_signed_i64_token(&tokens, &mut pos).ok_or_else(|| {
+                    PgError::error(SqlState::SYNTAX_ERROR, "invalid MAXVALUE value")
+                })?);
+            } else if pg_token_is_kw(tok, "start") {
+                pos = pos.saturating_add(1);
+                if tokens.get(pos).is_some_and(|t| pg_token_is_kw(t, "with")) {
+                    pos = pos.saturating_add(1);
+                }
+                start = Some(parse_signed_i64_token(&tokens, &mut pos).ok_or_else(|| {
+                    PgError::error(SqlState::SYNTAX_ERROR, "invalid START value")
+                })?);
+            } else if pg_token_is_kw(tok, "restart") {
+                pos = pos.saturating_add(1);
+                if tokens.get(pos).is_some_and(|t| pg_token_is_kw(t, "with")) {
+                    pos = pos.saturating_add(1);
+                    let val = parse_signed_i64_token(&tokens, &mut pos).ok_or_else(|| {
+                        PgError::error(SqlState::SYNTAX_ERROR, "invalid RESTART value")
+                    })?;
+                    restart = Some(Some(val));
+                } else if let Some(val) = parse_signed_i64_token(&tokens, &mut pos) {
+                    restart = Some(Some(val));
+                } else {
+                    restart = Some(None);
+                }
+            } else if pg_token_is_kw(tok, "cache") {
+                pos = pos.saturating_add(1);
+                cache_size = Some(parse_signed_i64_token(&tokens, &mut pos).ok_or_else(|| {
+                    PgError::error(SqlState::SYNTAX_ERROR, "invalid CACHE value")
+                })?);
+            } else if pg_token_is_kw(tok, "cycle") {
+                cycle = Some(true);
+                pos = pos.saturating_add(1);
+            } else if pg_token_is_kw(tok, "no")
+                && tokens
+                    .get(pos.saturating_add(1))
+                    .is_some_and(|t| pg_token_is_kw(t, "cycle"))
+            {
+                cycle = Some(false);
+                pos = pos.saturating_add(2);
+            } else {
+                return Ok(None);
+            }
+        }
+        return Ok(Some(SequenceControlOp::Alter {
+            name,
+            if_exists,
+            increment,
+            min_value,
+            max_value,
+            start,
+            restart,
+            cache_size,
+            cycle,
+        }));
+    }
+
+    // DROP SEQUENCE [IF EXISTS] <name> [RESTRICT | CASCADE]
+    if first.is_some_and(|t| pg_token_is_kw(t, "drop"))
+        && second.is_some_and(|t| pg_token_is_kw(t, "sequence"))
+    {
+        let mut pos = 2usize;
+        let mut if_exists = false;
+        if tokens.get(pos).is_some_and(|t| pg_token_is_kw(t, "if"))
+            && tokens
+                .get(pos.saturating_add(1))
+                .is_some_and(|t| pg_token_is_kw(t, "exists"))
+        {
+            if_exists = true;
+            pos = pos.saturating_add(2);
+        }
+        let Some(name) = parse_optional_public_ident(&tokens, &mut pos) else {
+            return Ok(None);
+        };
+        if tokens
+            .get(pos)
+            .is_some_and(|t| pg_token_is_kw(t, "restrict") || pg_token_is_kw(t, "cascade"))
+        {
+            pos = pos.saturating_add(1);
+        }
+        if pos == tokens.len() {
+            return Ok(Some(SequenceControlOp::Drop { name, if_exists }));
+        }
+    }
+    Ok(None)
+}
+
+enum SeqSelectExpr {
+    NextVal {
+        seq: String,
+        alias: String,
+    },
+    CurrVal {
+        seq: String,
+        alias: String,
+    },
+    LastVal {
+        alias: String,
+    },
+    SetVal {
+        seq: String,
+        value: i64,
+        is_called: bool,
+        alias: String,
+    },
+}
+
+fn parse_sequence_select(sql: &str) -> Result<Option<Vec<SeqSelectExpr>>, PgError> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    if !leading_ascii_word(trimmed).eq_ignore_ascii_case("select") {
+        return Ok(None);
+    }
+    if has_ascii_substr_ci(trimmed, " from ") {
+        return Ok(None);
+    }
+    let body = trimmed.get(6..).unwrap_or("").trim();
+    if body.is_empty() {
+        return Ok(None);
+    }
+    let items = split_top_level_commas(body);
+    let mut parsed = Vec::with_capacity(items.len());
+    for item in items {
+        let mut lexer = PgLexer::new(item.as_bytes());
+        let mut toks = Vec::new();
+        while let Some(tok) = lexer.next_token().map_err(|e| unparsed(e.into()))? {
+            toks.push(tok);
+        }
+        let Some(fn_name) = toks.first().and_then(pg_token_ident) else {
+            return Ok(None);
+        };
+        if !toks.get(1).is_some_and(|t| pg_token_is_char(t, b'(')) {
+            return Ok(None);
+        }
+        let mut pos = 2usize;
+        let lower_fn = fn_name.to_ascii_lowercase();
+        let (kind, default_alias) = match lower_fn.as_str() {
+            "nextval" => {
+                let Some(seq_raw) = toks.get(pos).and_then(parse_string_token) else {
+                    return Ok(None);
+                };
+                pos = pos.saturating_add(1);
+                // Allow optional `::regclass` cast
+                if toks
+                    .get(pos)
+                    .is_some_and(|t| t.token == scan_tokens::TYPECAST)
+                {
+                    pos = pos.saturating_add(2);
+                }
+                if !toks.get(pos).is_some_and(|t| pg_token_is_char(t, b')')) {
+                    return Ok(None);
+                }
+                pos = pos.saturating_add(1);
+                (
+                    SeqSelectExpr::NextVal {
+                        seq: normalize_seq_name_arg(&seq_raw),
+                        alias: String::new(),
+                    },
+                    "nextval",
+                )
+            }
+            "currval" => {
+                let Some(seq_raw) = toks.get(pos).and_then(parse_string_token) else {
+                    return Ok(None);
+                };
+                pos = pos.saturating_add(1);
+                if toks
+                    .get(pos)
+                    .is_some_and(|t| t.token == scan_tokens::TYPECAST)
+                {
+                    pos = pos.saturating_add(2);
+                }
+                if !toks.get(pos).is_some_and(|t| pg_token_is_char(t, b')')) {
+                    return Ok(None);
+                }
+                pos = pos.saturating_add(1);
+                (
+                    SeqSelectExpr::CurrVal {
+                        seq: normalize_seq_name_arg(&seq_raw),
+                        alias: String::new(),
+                    },
+                    "currval",
+                )
+            }
+            "lastval" => {
+                if !toks.get(pos).is_some_and(|t| pg_token_is_char(t, b')')) {
+                    return Ok(None);
+                }
+                pos = pos.saturating_add(1);
+                (
+                    SeqSelectExpr::LastVal {
+                        alias: String::new(),
+                    },
+                    "lastval",
+                )
+            }
+            "setval" => {
+                let Some(seq_raw) = toks.get(pos).and_then(parse_string_token) else {
+                    return Ok(None);
+                };
+                pos = pos.saturating_add(1);
+                if toks
+                    .get(pos)
+                    .is_some_and(|t| t.token == scan_tokens::TYPECAST)
+                {
+                    pos = pos.saturating_add(2);
+                }
+                if !toks.get(pos).is_some_and(|t| pg_token_is_char(t, b',')) {
+                    return Ok(None);
+                }
+                pos = pos.saturating_add(1);
+                let Some(val) = parse_signed_i64_token(&toks, &mut pos) else {
+                    return Ok(None);
+                };
+                let mut is_called = true;
+                if toks.get(pos).is_some_and(|t| pg_token_is_char(t, b',')) {
+                    pos = pos.saturating_add(1);
+                    if let Some(btok) = toks.get(pos) {
+                        if pg_token_is_kw(btok, "false") {
+                            is_called = false;
+                            pos = pos.saturating_add(1);
+                        } else if pg_token_is_kw(btok, "true") {
+                            is_called = true;
+                            pos = pos.saturating_add(1);
+                        } else {
+                            return Ok(None);
+                        }
+                    } else {
+                        return Ok(None);
+                    }
+                }
+                if !toks.get(pos).is_some_and(|t| pg_token_is_char(t, b')')) {
+                    return Ok(None);
+                }
+                pos = pos.saturating_add(1);
+                (
+                    SeqSelectExpr::SetVal {
+                        seq: normalize_seq_name_arg(&seq_raw),
+                        value: val,
+                        is_called,
+                        alias: String::new(),
+                    },
+                    "setval",
+                )
+            }
+            _ => return Ok(None),
+        };
+        let alias = if pos < toks.len() {
+            if toks.get(pos).is_some_and(|t| pg_token_is_kw(t, "as")) {
+                pos = pos.saturating_add(1);
+            }
+            let Some(a) = toks.get(pos).and_then(pg_token_ident) else {
+                return Ok(None);
+            };
+            pos = pos.saturating_add(1);
+            if pos != toks.len() {
+                return Ok(None);
+            }
+            a
+        } else {
+            default_alias.to_owned()
+        };
+        let expr = match kind {
+            SeqSelectExpr::NextVal { seq, .. } => SeqSelectExpr::NextVal { seq, alias },
+            SeqSelectExpr::CurrVal { seq, .. } => SeqSelectExpr::CurrVal { seq, alias },
+            SeqSelectExpr::LastVal { .. } => SeqSelectExpr::LastVal { alias },
+            SeqSelectExpr::SetVal {
+                seq,
+                value,
+                is_called,
+                ..
+            } => SeqSelectExpr::SetVal {
+                seq,
+                value,
+                is_called,
+                alias,
+            },
+        };
+        parsed.push(expr);
+    }
+    if parsed.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(parsed))
+    }
+}
+
+fn parse_extended_create_table(sql: &str) -> Result<Option<ParsedExtendedCreateTable>, PgError> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let Some(open_paren) = trimmed.find('(') else {
+        return Ok(None);
+    };
+    let Some(close_paren) = find_matching_paren(trimmed, open_paren) else {
+        return Ok(None);
+    };
+    if trimmed
+        .get(close_paren.saturating_add(1)..)
+        .is_some_and(|tail| !tail.trim().is_empty())
+    {
+        return Ok(None);
+    }
+    let header = trimmed.get(..open_paren).unwrap_or("");
+    let mut hlex = PgLexer::new(header.as_bytes());
+    let mut htoks = Vec::new();
+    while let Some(tok) = hlex.next_token().map_err(|e| unparsed(e.into()))? {
+        htoks.push(tok);
+    }
+    if !htoks.first().is_some_and(|t| pg_token_is_kw(t, "create"))
+        || !htoks.get(1).is_some_and(|t| pg_token_is_kw(t, "table"))
+    {
+        return Ok(None);
+    }
+    let mut hpos = 2usize;
+    let mut if_not_exists = false;
+    if htoks.get(hpos).is_some_and(|t| pg_token_is_kw(t, "if"))
+        && htoks
+            .get(hpos.saturating_add(1))
+            .is_some_and(|t| pg_token_is_kw(t, "not"))
+        && htoks
+            .get(hpos.saturating_add(2))
+            .is_some_and(|t| pg_token_is_kw(t, "exists"))
+    {
+        if_not_exists = true;
+        hpos = hpos.saturating_add(3);
+    }
+    let Some(table_name) = parse_optional_public_ident(&htoks, &mut hpos) else {
+        return Ok(None);
+    };
+    if hpos != htoks.len() {
+        return Ok(None);
+    }
+    let inner = trimmed
+        .get(open_paren.saturating_add(1)..close_paren)
+        .unwrap_or("");
+    let elements = split_top_level_commas(inner);
+    if elements.is_empty() {
+        return Ok(None);
+    }
+
+    let mut column_defs: Vec<(String, String, bool, u32)> = Vec::new();
+    let mut pk_columns: Vec<String> = Vec::new();
+    let mut check_clauses: Vec<String> = Vec::new();
+    let mut unique_constraints: Vec<ParsedCreateTableUnique> = Vec::new();
+    let mut sequences: Vec<ParsedCreateTableSeq> = Vec::new();
+    let mut explicit_seq_defaults: Vec<TableSeqDefault> = Vec::new();
+    let mut has_extended_feature = false;
+
+    for elem in elements {
+        let mut lex = PgLexer::new(elem.as_bytes());
+        let mut toks = Vec::new();
+        while let Some(tok) = lex.next_token().map_err(|e| unparsed(e.into()))? {
+            toks.push(tok);
+        }
+        if toks.is_empty() {
+            continue;
+        }
+        let mut pos = 0usize;
+        let mut constraint_name: Option<String> = None;
+        if toks
+            .get(pos)
+            .is_some_and(|t| pg_token_is_kw(t, "constraint"))
+        {
+            pos = pos.saturating_add(1);
+            constraint_name = toks.get(pos).and_then(pg_token_ident);
+            pos = pos.saturating_add(1);
+        }
+        // Table-level PRIMARY KEY (cols...)
+        if toks.get(pos).is_some_and(|t| pg_token_is_kw(t, "primary"))
+            && toks
+                .get(pos.saturating_add(1))
+                .is_some_and(|t| pg_token_is_kw(t, "key"))
+        {
+            pos = pos.saturating_add(2);
+            if !toks.get(pos).is_some_and(|t| pg_token_is_char(t, b'(')) {
+                return Ok(None);
+            }
+            pos = pos.saturating_add(1);
+            while let Some(t) = toks.get(pos) {
+                if pg_token_is_char(t, b')') {
+                    break;
+                }
+                if pg_token_is_char(t, b',') {
+                    pos = pos.saturating_add(1);
+                    continue;
+                }
+                if let Some(c) = pg_token_ident(t) {
+                    pk_columns.push(c);
+                }
+                pos = pos.saturating_add(1);
+            }
+            continue;
+        }
+        // Table-level UNIQUE [NULLS [NOT] DISTINCT] (cols...)
+        if toks.get(pos).is_some_and(|t| pg_token_is_kw(t, "unique")) {
+            has_extended_feature = true;
+            pos = pos.saturating_add(1);
+            let mut nulls_not_distinct = false;
+            if toks.get(pos).is_some_and(|t| pg_token_is_kw(t, "nulls")) {
+                pos = pos.saturating_add(1);
+                if toks.get(pos).is_some_and(|t| pg_token_is_kw(t, "not")) {
+                    nulls_not_distinct = true;
+                    pos = pos.saturating_add(1);
+                }
+                if toks.get(pos).is_some_and(|t| pg_token_is_kw(t, "distinct")) {
+                    pos = pos.saturating_add(1);
+                }
+            }
+            if !toks.get(pos).is_some_and(|t| pg_token_is_char(t, b'(')) {
+                return Ok(None);
+            }
+            pos = pos.saturating_add(1);
+            let mut ucols = Vec::new();
+            while let Some(t) = toks.get(pos) {
+                if pg_token_is_char(t, b')') {
+                    break;
+                }
+                if pg_token_is_char(t, b',') {
+                    pos = pos.saturating_add(1);
+                    continue;
+                }
+                if let Some(c) = pg_token_ident(t) {
+                    ucols.push(c);
+                }
+                pos = pos.saturating_add(1);
+            }
+            let idx_name =
+                constraint_name.unwrap_or_else(|| format!("{table_name}_{}_key", ucols.join("_")));
+            unique_constraints.push(ParsedCreateTableUnique {
+                index_name: idx_name,
+                columns: ucols,
+                nulls_not_distinct,
+            });
+            continue;
+        }
+        // Table-level CHECK (...)
+        if toks.get(pos).is_some_and(|t| pg_token_is_kw(t, "check")) {
+            has_extended_feature = true;
+            let check_off = toks.get(pos).map_or(0, |t| t.offset);
+            if let Some(slice) = elem.get(check_off..) {
+                check_clauses.push(slice.trim().to_owned());
+            }
+            continue;
+        }
+
+        // Column definition: `<col_name> <type...> [constraints...]`
+        let Some(col_name) = toks.first().and_then(pg_token_ident) else {
+            return Ok(None);
+        };
+        let mut cpos = 1usize;
+        let Some(type_tok) = toks.get(cpos) else {
+            return Ok(None);
+        };
+        let type_start = type_tok.offset;
+        let Some(first_type_word) = pg_token_ident(type_tok) else {
+            return Ok(None);
+        };
+        let first_type_lower = first_type_word.to_ascii_lowercase();
+        cpos = cpos.saturating_add(1);
+        // Handle multi-word PG types (`double precision`, `character varying`, `timestamp with time zone`).
+        if first_type_lower == "double"
+            && toks
+                .get(cpos)
+                .is_some_and(|t| pg_token_is_kw(t, "precision"))
+        {
+            cpos = cpos.saturating_add(1);
+        } else if first_type_lower == "character"
+            && toks.get(cpos).is_some_and(|t| pg_token_is_kw(t, "varying"))
+        {
+            cpos = cpos.saturating_add(1);
+        }
+        // Optional type modifiers `(p)` or `(p, s)`
+        if toks.get(cpos).is_some_and(|t| pg_token_is_char(t, b'(')) {
+            let mut d = 0usize;
+            while let Some(t) = toks.get(cpos) {
+                if pg_token_is_char(t, b'(') {
+                    d = d.saturating_add(1);
+                } else if pg_token_is_char(t, b')') {
+                    d = d.saturating_sub(1);
+                    cpos = cpos.saturating_add(1);
+                    if d == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                cpos = cpos.saturating_add(1);
+            }
+        }
+        if first_type_lower == "timestamp"
+            && toks
+                .get(cpos)
+                .is_some_and(|t| pg_token_is_kw(t, "with") || pg_token_is_kw(t, "without"))
+            && toks
+                .get(cpos.saturating_add(1))
+                .is_some_and(|t| pg_token_is_kw(t, "time"))
+            && toks
+                .get(cpos.saturating_add(2))
+                .is_some_and(|t| pg_token_is_kw(t, "zone"))
+        {
+            cpos = cpos.saturating_add(3);
+        }
+        let type_end = toks.get(cpos).map_or(elem.len(), |t| t.offset);
+        let raw_type_sql = elem.get(type_start..type_end).unwrap_or("").trim();
+        let mut not_null = false;
+        let mut extra_col_sql = String::new();
+
+        let (mut engine_type_sql, col_type_oid) = match first_type_lower.as_str() {
+            "smallserial" | "serial2" => {
+                has_extended_feature = true;
+                not_null = true;
+                let seq_name = format!("{table_name}_{col_name}_seq");
+                sequences.push(ParsedCreateTableSeq {
+                    column_name: col_name.clone(),
+                    seq_name,
+                    always_identity: false,
+                    start: 1,
+                    increment: 1,
+                    min_value: 1,
+                    max_value: i64::from(i16::MAX),
+                    cache_size: 1,
+                    cycle: false,
+                });
+                (
+                    "smallint".to_owned(),
+                    amphora_pg_catalog::data::type_oid::INT2,
+                )
+            }
+            "serial" | "serial4" => {
+                has_extended_feature = true;
+                not_null = true;
+                let seq_name = format!("{table_name}_{col_name}_seq");
+                sequences.push(ParsedCreateTableSeq {
+                    column_name: col_name.clone(),
+                    seq_name,
+                    always_identity: false,
+                    start: 1,
+                    increment: 1,
+                    min_value: 1,
+                    max_value: i64::from(i32::MAX),
+                    cache_size: 1,
+                    cycle: false,
+                });
+                (
+                    "integer".to_owned(),
+                    amphora_pg_catalog::data::type_oid::INT4,
+                )
+            }
+            "bigserial" | "serial8" => {
+                has_extended_feature = true;
+                not_null = true;
+                let seq_name = format!("{table_name}_{col_name}_seq");
+                sequences.push(ParsedCreateTableSeq {
+                    column_name: col_name.clone(),
+                    seq_name,
+                    always_identity: false,
+                    start: 1,
+                    increment: 1,
+                    min_value: 1,
+                    max_value: i64::MAX,
+                    cache_size: 1,
+                    cycle: false,
+                });
+                (
+                    "bigint".to_owned(),
+                    amphora_pg_catalog::data::type_oid::INT8,
+                )
+            }
+            _ => (raw_type_sql.to_owned(), pg_type_oid_for_name(raw_type_sql)),
+        };
+
+        // Parse inline column constraints
+        while let Some(tok) = toks.get(cpos) {
+            if pg_token_is_kw(tok, "not")
+                && toks
+                    .get(cpos.saturating_add(1))
+                    .is_some_and(|t| pg_token_is_kw(t, "null"))
+            {
+                not_null = true;
+                cpos = cpos.saturating_add(2);
+            } else if pg_token_is_kw(tok, "null") {
+                cpos = cpos.saturating_add(1);
+            } else if pg_token_is_kw(tok, "primary")
+                && toks
+                    .get(cpos.saturating_add(1))
+                    .is_some_and(|t| pg_token_is_kw(t, "key"))
+            {
+                not_null = true;
+                pk_columns.push(col_name.clone());
+                cpos = cpos.saturating_add(2);
+            } else if pg_token_is_kw(tok, "unique") {
+                has_extended_feature = true;
+                cpos = cpos.saturating_add(1);
+                let mut nulls_not_distinct = false;
+                if toks.get(cpos).is_some_and(|t| pg_token_is_kw(t, "nulls")) {
+                    cpos = cpos.saturating_add(1);
+                    if toks.get(cpos).is_some_and(|t| pg_token_is_kw(t, "not")) {
+                        nulls_not_distinct = true;
+                        cpos = cpos.saturating_add(1);
+                    }
+                    if toks
+                        .get(cpos)
+                        .is_some_and(|t| pg_token_is_kw(t, "distinct"))
+                    {
+                        cpos = cpos.saturating_add(1);
+                    }
+                }
+                unique_constraints.push(ParsedCreateTableUnique {
+                    index_name: format!("{table_name}_{col_name}_key"),
+                    columns: vec![col_name.clone()],
+                    nulls_not_distinct,
+                });
+            } else if pg_token_is_kw(tok, "generated") {
+                has_extended_feature = true;
+                not_null = true;
+                cpos = cpos.saturating_add(1);
+                let always_identity = if toks.get(cpos).is_some_and(|t| pg_token_is_kw(t, "always"))
+                {
+                    cpos = cpos.saturating_add(1);
+                    true
+                } else if toks.get(cpos).is_some_and(|t| pg_token_is_kw(t, "by"))
+                    && toks
+                        .get(cpos.saturating_add(1))
+                        .is_some_and(|t| pg_token_is_kw(t, "default"))
+                {
+                    cpos = cpos.saturating_add(2);
+                    false
+                } else {
+                    return Ok(None);
+                };
+                if !toks.get(cpos).is_some_and(|t| pg_token_is_kw(t, "as"))
+                    || !toks
+                        .get(cpos.saturating_add(1))
+                        .is_some_and(|t| pg_token_is_kw(t, "identity"))
+                {
+                    return Ok(None);
+                }
+                cpos = cpos.saturating_add(2);
+                let default_max = match col_type_oid {
+                    amphora_pg_catalog::data::type_oid::INT2 => i64::from(i16::MAX),
+                    amphora_pg_catalog::data::type_oid::INT4 => i64::from(i32::MAX),
+                    _ => i64::MAX,
+                };
+                let (mut start, mut inc, mut min_v, mut max_v, mut cache_sz, mut cyc) =
+                    (1i64, 1i64, 1i64, default_max, 1i64, false);
+                if let Some(open_tok) = toks.get(cpos)
+                    && pg_token_is_char(open_tok, b'(')
+                {
+                    let Some(close_off) = find_matching_paren(elem, open_tok.offset) else {
+                        return Ok(None);
+                    };
+                    let opt_str = elem
+                        .get(open_tok.offset.saturating_add(1)..close_off)
+                        .unwrap_or("");
+                    let mut olex = PgLexer::new(opt_str.as_bytes());
+                    let mut otoks = Vec::new();
+                    while let Some(ot) = olex.next_token().map_err(|e| unparsed(e.into()))? {
+                        otoks.push(ot);
+                    }
+                    if let Some((s, i, mn, mx, cs, cy)) =
+                        parse_seq_options_from_tokens(&otoks, 0, default_max)
+                    {
+                        start = s;
+                        inc = i;
+                        min_v = mn;
+                        max_v = mx;
+                        cache_sz = cs;
+                        cyc = cy;
+                    }
+                    while toks.get(cpos).is_some_and(|t| t.offset <= close_off) {
+                        cpos = cpos.saturating_add(1);
+                    }
+                }
+                let seq_name = format!("{table_name}_{col_name}_seq");
+                sequences.push(ParsedCreateTableSeq {
+                    column_name: col_name.clone(),
+                    seq_name,
+                    always_identity,
+                    start,
+                    increment: inc,
+                    min_value: min_v,
+                    max_value: max_v,
+                    cache_size: cache_sz,
+                    cycle: cyc,
+                });
+            } else if pg_token_is_kw(tok, "default") {
+                cpos = cpos.saturating_add(1);
+                if let Some(next_tok) = toks.get(cpos) {
+                    // Detect `DEFAULT nextval('seq')` or `DEFAULT (nextval('seq'))`
+                    let mut look = cpos;
+                    if toks.get(look).is_some_and(|t| pg_token_is_char(t, b'(')) {
+                        look = look.saturating_add(1);
+                    }
+                    if toks
+                        .get(look)
+                        .and_then(pg_token_ident)
+                        .is_some_and(|n| n.eq_ignore_ascii_case("nextval"))
+                        && toks
+                            .get(look.saturating_add(1))
+                            .is_some_and(|t| pg_token_is_char(t, b'('))
+                        && let Some(seq_raw) = toks
+                            .get(look.saturating_add(2))
+                            .and_then(parse_string_token)
+                    {
+                        has_extended_feature = true;
+                        explicit_seq_defaults.push(TableSeqDefault {
+                            column_name: col_name.clone(),
+                            seq_name: normalize_seq_name_arg(&seq_raw),
+                            always_identity: false,
+                        });
+                        // Skip past closing paren(s) of nextval(...)
+                        let mut skip_off = next_tok.offset;
+                        if let Some(open_p) = elem.get(skip_off..).and_then(|s| s.find('(')) {
+                            let abs_open = skip_off.saturating_add(open_p);
+                            if let Some(close_p) = find_matching_paren(elem, abs_open) {
+                                skip_off = close_p;
+                            }
+                        }
+                        while toks.get(cpos).is_some_and(|t| t.offset <= skip_off) {
+                            cpos = cpos.saturating_add(1);
+                        }
+                    } else {
+                        let def_start = next_tok.offset;
+                        let mut depth = 0usize;
+                        while let Some(dt) = toks.get(cpos) {
+                            if pg_token_is_char(dt, b'(') {
+                                depth = depth.saturating_add(1);
+                            } else if pg_token_is_char(dt, b')') {
+                                depth = depth.saturating_sub(1);
+                            } else if depth == 0
+                                && (pg_token_is_kw(dt, "not")
+                                    || pg_token_is_kw(dt, "null")
+                                    || pg_token_is_kw(dt, "primary")
+                                    || pg_token_is_kw(dt, "unique")
+                                    || pg_token_is_kw(dt, "check"))
+                            {
+                                break;
+                            }
+                            cpos = cpos.saturating_add(1);
+                        }
+                        let def_end = toks.get(cpos).map_or(elem.len(), |t| t.offset);
+                        let def_expr = elem.get(def_start..def_end).unwrap_or("").trim();
+                        if !def_expr.is_empty() {
+                            extra_col_sql.push_str(" DEFAULT ");
+                            extra_col_sql.push_str(def_expr);
+                        }
+                    }
+                }
+            } else if pg_token_is_kw(tok, "check") {
+                has_extended_feature = true;
+                cpos = cpos.saturating_add(1);
+                if let Some(open_tok) = toks.get(cpos)
+                    && pg_token_is_char(open_tok, b'(')
+                    && let Some(close_off) = find_matching_paren(elem, open_tok.offset)
+                {
+                    if let Some(chk) = elem.get(tok.offset..=close_off) {
+                        check_clauses.push(chk.trim().to_owned());
+                    }
+                    while toks.get(cpos).is_some_and(|t| t.offset <= close_off) {
+                        cpos = cpos.saturating_add(1);
+                    }
+                } else {
+                    return Ok(None);
+                }
+            } else {
+                return Ok(None);
+            }
+        }
+        if !extra_col_sql.is_empty() {
+            engine_type_sql.push_str(&extra_col_sql);
+        }
+        column_defs.push((col_name, engine_type_sql, not_null, col_type_oid));
+    }
+
+    if !has_extended_feature {
+        return Ok(None);
+    }
+    Ok(Some(ParsedExtendedCreateTable {
+        table_name,
+        if_not_exists,
+        column_defs,
+        pk_columns,
+        check_clauses,
+        unique_constraints,
+        sequences,
+        explicit_seq_defaults,
+    }))
+}
+
+impl Executor {
+    pub(super) fn catalog_primary_key_attnums(&self, table_oid: u32) -> Vec<usize> {
+        self.catalog.read_primary_key(table_oid)
+    }
+
+    pub(super) fn resolve_public_table_columns(
+        &self,
+        table_name: &str,
+    ) -> Result<(u32, Vec<amphora_pg_analysis::Column>), PgError> {
+        let Some(public_ns) = self.catalog.namespace("public") else {
+            return Err(internal("public namespace missing from catalog"));
+        };
+        let Some(oid) = self.catalog.relation(public_ns, table_name) else {
+            return Err(PgError::error(
+                SqlState::new("42P01"),
+                format!("relation \"{table_name}\" does not exist"),
+            ));
+        };
+        Ok((oid, self.catalog.columns(oid)))
+    }
+
+    pub(super) fn active_group_txn_group(&self) -> Option<GroupId> {
+        self.group_txn.group()
+    }
+
+    pub(super) fn refund_charge(&mut self, charge: HeldBytes) {
+        self.refund(charge);
+    }
+
+    pub(super) fn record_routed_error_pub(
+        &mut self,
+        err: &PgError,
+        out: &mut Vec<u8>,
+    ) -> Result<(), PgError> {
+        self.record_routed_error(err, out)
+    }
+
+    fn may_have_seq_defaults(&self) -> bool {
+        if self.seq_state.is_some() {
+            return true;
+        }
+        self.database_target
+            .as_ref()
+            .is_some_and(|t| t.range_epoch() != 0)
+            || self
+                .internal_table_exists("__amphora_pg_column_defaults")
+                .unwrap_or(false)
+    }
+
+    fn has_any_global_unique_indexes(&self) -> bool {
+        let Some(target) = self.database_target.as_ref() else {
+            return false;
+        };
+        if target.range_epoch() != 0 || target.schema_version() != 0 {
+            return true;
+        }
+        !target.live_schema().state.unique_indexes.is_empty()
+    }
+
+    /// Resolves all active non-PK global `UNIQUE` secondary indexes on `table_name` (`W49-5b`),
+    /// merging durable `SchemaF1State::unique_indexes` (carrying `nulls_not_distinct`) with any
+    /// non-PK `CREATE UNIQUE INDEX` present in `sqlite_schema`. Zero heap allocations when empty.
+    pub(super) fn resolve_table_global_unique_indexes(
+        &self,
+        table_oid: u32,
+        table_name: &str,
+    ) -> Vec<GlobalUniqueIndexSpec> {
+        let is_split = self
+            .database_target
+            .as_ref()
+            .is_some_and(|t| t.live_ranges().ranges.tables.contains_key(&table_oid));
+        let mut out: Vec<GlobalUniqueIndexSpec> = Vec::new();
+        if let Some(target) = self.database_target.as_ref() {
+            let live_schema = target.live_schema();
+            for spec in live_schema.state.unique_indexes.values() {
+                if spec.table_name.eq_ignore_ascii_case(table_name)
+                    && (is_split || spec.nulls_not_distinct)
+                {
+                    out.push(spec.clone());
+                }
+            }
+        }
+        if !is_split {
+            return out;
+        }
+        // Also discover any non-PK `CREATE UNIQUE INDEX` already created before the table was split.
+        let pkey_name = engine_index_name(&format!("{table_name}_pkey"));
+        let Some(rows) = self.catalog.rows(
+            "SELECT name, sql FROM sqlite_schema WHERE type = 'index' AND tbl_name = ?1",
+            &[Value::build_text(table_name.to_owned())],
+        ) else {
+            return out;
+        };
+        let table_cols = self.catalog.columns(table_oid);
+        for row in rows {
+            let Some(raw_name) = text_of(row.first()) else {
+                continue;
+            };
+            let Some(sql) = text_of(row.get(1)) else {
+                continue;
+            };
+            if raw_name == pkey_name || raw_name.starts_with("sqlite_autoindex_") {
+                continue;
+            }
+            if !has_ascii_substr_ci(&sql, "create unique index") {
+                continue;
+            }
+            let logical_name = raw_name
+                .strip_prefix("pg_idx_")
+                .unwrap_or(&raw_name)
+                .to_owned();
+            if out
+                .iter()
+                .any(|s| s.index_name.eq_ignore_ascii_case(&logical_name))
+            {
+                continue;
+            }
+            let col_names = parse_index_key_columns(&sql);
+            if col_names.is_empty() {
+                continue;
+            }
+            let typed_cols: Vec<(String, u32)> = col_names
+                .into_iter()
+                .map(|cn| {
+                    let oid = table_cols
+                        .iter()
+                        .find(|c| c.name.eq_ignore_ascii_case(&cn))
+                        .map_or(amphora_pg_catalog::data::type_oid::TEXT, |c| c.type_oid);
+                    (cn, oid)
+                })
+                .collect();
+            out.push(GlobalUniqueIndexSpec {
+                table_name: table_name.to_owned(),
+                index_name: logical_name,
+                columns: typed_cols,
+                nulls_not_distinct: false,
+            });
+        }
+        out
+    }
+
+    fn run_sequence_control_op(
+        &mut self,
+        op: SequenceControlOp,
+    ) -> Result<SequenceControlOutcome, PgError> {
+        let until = self.effective_deadline();
+        if let (Some(dbs), Some(target)) = (self.databases.clone(), self.database_target.as_ref()) {
+            let db_name = self.session_database_name().to_owned();
+            let home = target.home_group();
+            if let Some(hub) = dbs.remote_hub().cloned() {
+                return hub.sequence_control_on_home(&db_name, home, op, until);
+            }
+        }
+        let outcome = self.exec_sequence_control_autocommit(&op, until)?;
+        if let SequenceControlOutcome::Done {
+            epoch,
+            invalidate_seq: Some(ref seq),
+            ..
+        } = outcome
+            && let Some(target) = self.database_target.as_ref()
+        {
+            target
+                .database()
+                .invalidate_sequence_cache(Some(seq.as_str()), epoch);
+        }
+        Ok(outcome)
+    }
+
+    /// Allocates one monotonic value from `seq_name` using this node's durable block cache
+    /// (`W49-5b`), updating session-local `currval`/`lastval`.
+    pub(super) fn allocate_nextval(&mut self, seq_name: &str) -> Result<i64, PgError> {
+        let normalized = normalize_seq_name_arg(seq_name);
+        let val = if let Some((db, home)) = self
+            .database_target
+            .as_ref()
+            .map(|t| (Arc::clone(t.database()), t.home_group()))
+        {
+            if let Some(cached) = db.take_cached_sequence_value(&normalized) {
+                cached
+            } else {
+                let requested = db.sequence_concurrency_hint();
+                let until = self.effective_deadline();
+                let (first, end, inc, epoch) = if let Some(hub) = self
+                    .databases
+                    .as_ref()
+                    .and_then(|dbs| dbs.remote_hub().cloned())
+                {
+                    let db_name = self.session_database_name().to_owned();
+                    hub.allocate_sequence_block_on_home(
+                        &db_name,
+                        home,
+                        &normalized,
+                        requested,
+                        until,
+                    )?
+                } else {
+                    self.exec_allocate_sequence_block_autocommit(&normalized, requested, until)?
+                };
+                db.install_sequence_block(&normalized, first, end, inc, epoch)
+            }
+        } else {
+            let until = self.effective_deadline();
+            let (first, _, _, _) =
+                self.exec_allocate_sequence_block_autocommit(&normalized, 1, until)?;
+            first
+        };
+        let state = self
+            .seq_state
+            .get_or_insert_with(|| Box::new(SessionSequenceState::default()));
+        state.currval.insert(normalized, val);
+        state.lastval = Some(val);
+        Ok(val)
+    }
+
+    pub(super) fn fetch_table_seq_defaults(
+        &mut self,
+        table_name: &str,
+    ) -> Result<Vec<TableSeqDefault>, PgError> {
+        if let Some(target) = self.database_target.as_ref()
+            && let Some(cached) = target.database().cached_table_seq_defaults(table_name)
+        {
+            return Ok(cached);
+        }
+        let outcome = self.run_sequence_control_op(SequenceControlOp::FetchTableDefaults {
+            table_name: table_name.to_owned(),
+        })?;
+        let defs = match outcome {
+            SequenceControlOutcome::TableDefaults(d) => d,
+            SequenceControlOutcome::Done { .. } => Vec::new(),
+        };
+        if let Some(target) = self.database_target.as_ref() {
+            target
+                .database()
+                .set_cached_table_seq_defaults(table_name, defs.clone());
+        }
+        Ok(defs)
+    }
+
+    pub(crate) fn exec_home_engine_ddl_autocommit(
+        &mut self,
+        engine_sql: &str,
+    ) -> Result<(), PgError> {
+        let Some(rep) = self.replica.clone() else {
+            return self.change_schema(engine_sql);
+        };
+        let until = self.effective_deadline();
+        loop {
+            if Instant::now() >= until {
+                return Err(PgError::error(
+                    SqlState::new("57014"),
+                    "timed out executing home DDL",
+                ));
+            }
+            let rp = rep
+                .handle
+                .read_index_pg(until)
+                .map_err(refusal_to_pg_error)?;
+            self.replicated_rp = Some(rp);
+            self.sync_replicated_catalog();
+            let applied_schema = rep.published.schema_version();
+            self.set_expected_schema_version((applied_schema > 0).then_some(applied_schema));
+            if let Err(err) = self.ensure_replicated_speculative() {
+                self.replicated_rp = None;
+                return Err(err);
+            }
+            if let Some(spec) = self.replicated_spec.as_mut() {
+                spec.changed_catalog = true;
+            }
+            match self.change_schema(engine_sql) {
+                Ok(()) => match self.finish_replicated_speculative() {
+                    SpeculativeFinish::ReadOnly => {
+                        self.replicated_rp = None;
+                        return Ok(());
+                    }
+                    SpeculativeFinish::Prepared {
+                        prepared,
+                        spent_oid,
+                    } => {
+                        self.replicated_rp = None;
+                        match rep
+                            .handle
+                            .propose_pg_prepared_sync(*prepared, spent_oid, until)
+                        {
+                            Ok(_) => {
+                                self.sync_replicated_catalog();
+                                return Ok(());
+                            }
+                            Err(
+                                amphora_api::Refusal::Serialization { .. }
+                                | amphora_api::Refusal::Conflict { .. },
+                            ) => {}
+                            Err(other) => return Err(refusal_to_pg_error(other)),
+                        }
+                    }
+                    SpeculativeFinish::Failed { error, .. } => {
+                        self.replicated_rp = None;
+                        return Err(error);
+                    }
+                },
+                Err(err) => {
+                    let _ = self.abort_replicated_speculative();
+                    self.replicated_rp = None;
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    fn ensure_unique_keys_table_on_group(
+        &mut self,
+        group: GroupId,
+        home: GroupId,
+        until: Instant,
+    ) -> Result<(), PgError> {
+        if let Some(target) = self.database_target.as_ref()
+            && target.database().is_unique_keys_table_ensured(group)
+        {
+            return Ok(());
+        }
+        if let Some(hub) = self
+            .databases
+            .as_ref()
+            .and_then(|dbs| dbs.remote_hub().cloned())
+        {
+            let db_name = self.session_database_name().to_owned();
+            hub.unique_key_control_on_group(&db_name, group, UniqueKeyOp::EnsureTable, until)?;
+        } else if group == home {
+            self.exec_unique_ops_autocommit(&[UniqueKeyOp::EnsureTable], until)?;
+        }
+        if let Some(target) = self.database_target.as_ref() {
+            target.database().mark_unique_keys_table_ensured(group);
+        }
+        Ok(())
+    }
+
+    /// Handles W49-5b sequence DDL, sequence functions (`nextval`/`currval`/`lastval`/`setval`),
+    /// extended `CREATE TABLE` (`SERIAL`/`IDENTITY`/`UNIQUE`/`CHECK`), unsplit `NULLS NOT
+    /// DISTINCT` unique indexes, and `DROP TABLE` cleanup.
+    fn try_handle_w49_5b_special_stmt(
+        &mut self,
+        sql: &str,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<Flow>, PgError> {
+        // 1. Sequence DDL (`CREATE SEQUENCE`, `ALTER SEQUENCE`, `DROP SEQUENCE`)
+        if let Some(seq_op) = parse_sequence_ddl(sql)? {
+            self.writable("SEQUENCE DDL")?;
+            match self.run_sequence_control_op(seq_op) {
+                Ok(SequenceControlOutcome::Done { notice, tag, .. }) => {
+                    if let Some(msg) = notice {
+                        wire::notice_response(out, "NOTICE", "00000", &msg)?;
+                    }
+                    complete(out, &tag)?;
+                    return Ok(Some(Flow::Done));
+                }
+                Ok(SequenceControlOutcome::TableDefaults(_)) => {
+                    complete(out, "SEQUENCE")?;
+                    return Ok(Some(Flow::Done));
+                }
+                Err(err) => {
+                    self.record_routed_error(&err, out)?;
+                    return Ok(Some(Flow::Done));
+                }
+            }
+        }
+
+        // 2. `SELECT nextval(...), currval(...), lastval(), setval(...)`
+        if let Some(exprs) = parse_sequence_select(sql)? {
+            let mut col_descs = Vec::with_capacity(exprs.len());
+            let mut row_cells = Vec::with_capacity(exprs.len());
+            for expr in exprs {
+                match expr {
+                    SeqSelectExpr::NextVal { seq, alias } => {
+                        let val = match self.allocate_nextval(&seq) {
+                            Ok(v) => v,
+                            Err(err) => {
+                                self.record_routed_error(&err, out)?;
+                                return Ok(Some(Flow::Done));
+                            }
+                        };
+                        col_descs.push(super::remote::WireColumnDesc {
+                            name: alias,
+                            table_oid: 0,
+                            attnum: 0,
+                            type_oid: amphora_pg_catalog::data::type_oid::INT8,
+                            type_len: 8,
+                            type_mod: -1,
+                            format: 0,
+                        });
+                        row_cells.push(Some(val.to_string()));
+                    }
+                    SeqSelectExpr::CurrVal { seq, alias } => {
+                        let got = self
+                            .seq_state
+                            .as_ref()
+                            .and_then(|st| st.currval.get(&seq).copied());
+                        let Some(val) = got else {
+                            let err = PgError::error(
+                                SqlState::new("55000"),
+                                format!(
+                                    "currval of sequence \"{seq}\" is not yet defined in this session"
+                                ),
+                            );
+                            self.record_routed_error(&err, out)?;
+                            return Ok(Some(Flow::Done));
+                        };
+                        col_descs.push(super::remote::WireColumnDesc {
+                            name: alias,
+                            table_oid: 0,
+                            attnum: 0,
+                            type_oid: amphora_pg_catalog::data::type_oid::INT8,
+                            type_len: 8,
+                            type_mod: -1,
+                            format: 0,
+                        });
+                        row_cells.push(Some(val.to_string()));
+                    }
+                    SeqSelectExpr::LastVal { alias } => {
+                        let got = self.seq_state.as_ref().and_then(|st| st.lastval);
+                        let Some(val) = got else {
+                            let err = PgError::error(
+                                SqlState::new("55000"),
+                                "lastval is not yet defined in this session",
+                            );
+                            self.record_routed_error(&err, out)?;
+                            return Ok(Some(Flow::Done));
+                        };
+                        col_descs.push(super::remote::WireColumnDesc {
+                            name: alias,
+                            table_oid: 0,
+                            attnum: 0,
+                            type_oid: amphora_pg_catalog::data::type_oid::INT8,
+                            type_len: 8,
+                            type_mod: -1,
+                            format: 0,
+                        });
+                        row_cells.push(Some(val.to_string()));
+                    }
+                    SeqSelectExpr::SetVal {
+                        seq,
+                        value,
+                        is_called,
+                        alias,
+                    } => {
+                        let res = self.run_sequence_control_op(SequenceControlOp::SetVal {
+                            name: seq.clone(),
+                            value,
+                            is_called,
+                        });
+                        let val = match res {
+                            Ok(SequenceControlOutcome::Done { value: Some(v), .. }) => v,
+                            Ok(_) => value,
+                            Err(err) => {
+                                self.record_routed_error(&err, out)?;
+                                return Ok(Some(Flow::Done));
+                            }
+                        };
+                        let st = self
+                            .seq_state
+                            .get_or_insert_with(|| Box::new(SessionSequenceState::default()));
+                        st.currval.insert(seq, val);
+                        st.lastval = Some(val);
+                        col_descs.push(super::remote::WireColumnDesc {
+                            name: alias,
+                            table_oid: 0,
+                            attnum: 0,
+                            type_oid: amphora_pg_catalog::data::type_oid::INT8,
+                            type_len: 8,
+                            type_mod: -1,
+                            format: 0,
+                        });
+                        row_cells.push(Some(val.to_string()));
+                    }
+                }
+            }
+            encode_wire_select_result(&col_descs, &[row_cells], true, out)?;
+            return Ok(Some(Flow::Done));
+        }
+
+        // 3. Extended `CREATE TABLE` with SERIAL / IDENTITY / UNIQUE / CHECK / DEFAULT nextval
+        if leading_ascii_word(sql).eq_ignore_ascii_case("create")
+            && has_ascii_substr_ci(sql, "table")
+            && let Some(ct) = parse_extended_create_table(sql)?
+        {
+            self.writable("CREATE TABLE")?;
+            if ct.table_name.starts_with("__amphora_") {
+                let err = PgError::error(
+                    SqlState::new("42939"),
+                    format!(
+                        "unacceptable relation name \"{}\": \"__amphora_*\" names are reserved",
+                        ct.table_name
+                    ),
+                );
+                self.record_routed_error(&err, out)?;
+                return Ok(Some(Flow::Done));
+            }
+            if let Some(public_ns) = self.catalog.namespace("public")
+                && self.catalog.relation(public_ns, &ct.table_name).is_some()
+            {
+                if ct.if_not_exists {
+                    wire::notice_response(
+                        out,
+                        "NOTICE",
+                        "00000",
+                        &format!("relation \"{}\" already exists, skipping", ct.table_name),
+                    )?;
+                    complete(out, "CREATE TABLE")?;
+                    return Ok(Some(Flow::Done));
+                }
+                let err = PgError::error(
+                    SqlState::new("42P07"),
+                    format!("relation \"{}\" already exists", ct.table_name),
+                );
+                self.record_routed_error(&err, out)?;
+                return Ok(Some(Flow::Done));
+            }
+            // Build base engine CREATE TABLE SQL (with CHECKs preserved, SERIAL/IDENTITY lowered).
+            let mut def_parts: Vec<String> =
+                Vec::with_capacity(ct.column_defs.len().saturating_add(ct.check_clauses.len()));
+            for (cname, ctype, not_null, _) in &ct.column_defs {
+                let nn = if *not_null || ct.pk_columns.iter().any(|p| p.eq_ignore_ascii_case(cname))
+                {
+                    " NOT NULL"
+                } else {
+                    ""
+                };
+                def_parts.push(format!("{} {ctype}{nn}", quote_sql_ident(cname)));
+            }
+            for chk in &ct.check_clauses {
+                def_parts.push(chk.clone());
+            }
+            let create_sql = format!(
+                "CREATE TABLE {}({})",
+                quote_sql_ident(&ct.table_name),
+                def_parts.join(", ")
+            );
+            let mut ddl_stmts = vec![create_sql];
+            if !ct.pk_columns.is_empty() {
+                let qcols: Vec<String> = ct.pk_columns.iter().map(|c| quote_sql_ident(c)).collect();
+                let pk_name = format!("{}_pkey", ct.table_name);
+                ddl_stmts.push(
+                    rewrite_create_index_sql(&format!(
+                        "CREATE UNIQUE INDEX {} ON {}({})",
+                        quote_sql_ident(&pk_name),
+                        quote_sql_ident(&ct.table_name),
+                        qcols.join(", ")
+                    ))
+                    .into_owned(),
+                );
+            }
+            for uc in &ct.unique_constraints {
+                let qcols: Vec<String> = uc.columns.iter().map(|c| quote_sql_ident(c)).collect();
+                ddl_stmts.push(
+                    rewrite_create_index_sql(&format!(
+                        "CREATE UNIQUE INDEX {} ON {}({})",
+                        quote_sql_ident(&uc.index_name),
+                        quote_sql_ident(&ct.table_name),
+                        qcols.join(", ")
+                    ))
+                    .into_owned(),
+                );
+            }
+            // Execute table + index DDL on `home` (forwarding to home leader if needed).
+            let until = self.effective_deadline();
+            let home_local = self
+                .database_target
+                .as_ref()
+                .zip(self.databases.as_ref())
+                .is_none_or(|(t, dbs)| {
+                    dbs.remote_hub().is_none() || is_group_local_leader(dbs, t.home_group())
+                });
+            for stmt_ddl in &ddl_stmts {
+                let res = if home_local {
+                    self.exec_home_engine_ddl_autocommit(stmt_ddl)
+                } else if let (Some(dbs), Some(target)) =
+                    (self.databases.as_ref(), self.database_target.as_ref())
+                    && let Some(hub) = dbs.remote_hub().cloned()
+                {
+                    let db_name = self.session_database_name().to_owned();
+                    let home = target.home_group();
+                    hub.exec_home_ddl_on_group(&db_name, home, stmt_ddl.clone(), until)
+                } else {
+                    self.exec_home_engine_ddl_autocommit(stmt_ddl)
+                };
+                if let Err(err) = res {
+                    self.record_routed_error(&err, out)?;
+                    return Ok(Some(Flow::Done));
+                }
+            }
+            // Create backing sequences & register table defaults on `home`.
+            let mut all_defaults = ct.explicit_seq_defaults;
+            for seq in ct.sequences {
+                if let Err(err) = self.run_sequence_control_op(SequenceControlOp::Create {
+                    name: seq.seq_name.clone(),
+                    if_not_exists: true,
+                    start: seq.start,
+                    increment: seq.increment,
+                    min_value: seq.min_value,
+                    max_value: seq.max_value,
+                    cache_size: seq.cache_size,
+                    cycle: seq.cycle,
+                }) {
+                    self.record_routed_error(&err, out)?;
+                    return Ok(Some(Flow::Done));
+                }
+                all_defaults.push(TableSeqDefault {
+                    column_name: seq.column_name,
+                    seq_name: seq.seq_name,
+                    always_identity: seq.always_identity,
+                });
+            }
+            if !all_defaults.is_empty() {
+                if let Err(err) =
+                    self.run_sequence_control_op(SequenceControlOp::RegisterTableDefaults {
+                        table_name: ct.table_name.clone(),
+                        defaults: all_defaults.clone(),
+                    })
+                {
+                    self.record_routed_error(&err, out)?;
+                    return Ok(Some(Flow::Done));
+                }
+                if let Some(target) = self.database_target.as_ref() {
+                    target
+                        .database()
+                        .set_cached_table_seq_defaults(&ct.table_name, all_defaults);
+                }
+            }
+            // Register durable GlobalUniqueIndexSpec in PgCatalog for every non-PK UNIQUE constraint.
+            if !ct.unique_constraints.is_empty()
+                && let Some(dbs) = self.databases.clone()
+            {
+                let db_name = self.session_database_name().to_owned();
+                let home = self
+                    .database_target
+                    .as_ref()
+                    .map_or(super::catalog::CONTROL_GROUP_ID, DatabaseTarget::home_group);
+                for uc in &ct.unique_constraints {
+                    let typed_cols: Vec<(String, u32)> = uc
+                        .columns
+                        .iter()
+                        .map(|cn| {
+                            let oid = ct
+                                .column_defs
+                                .iter()
+                                .find(|(n, _, _, _)| n.eq_ignore_ascii_case(cn))
+                                .map_or(
+                                    amphora_pg_catalog::data::type_oid::TEXT,
+                                    |(_, _, _, o)| *o,
+                                );
+                            (cn.clone(), oid)
+                        })
+                        .collect();
+                    let spec = GlobalUniqueIndexSpec {
+                        table_name: ct.table_name.clone(),
+                        index_name: uc.index_name.clone(),
+                        columns: typed_cols,
+                        nulls_not_distinct: uc.nulls_not_distinct,
+                    };
+                    let db_c = db_name.clone();
+                    let _ = commit_catalog_update(&dbs, until, move |cat| {
+                        let next = cat.register_unique_index(&db_c, spec.clone())?;
+                        Ok(Some((next, ())))
+                    });
+                    if uc.nulls_not_distinct {
+                        let _ = self.ensure_unique_keys_table_on_group(home, home, until);
+                    }
+                }
+            }
+            complete(out, "CREATE TABLE")?;
+            return Ok(Some(Flow::Done));
+        }
+
+        // 4. Unsplit `CREATE UNIQUE INDEX ... NULLS [NOT] DISTINCT` (when not handled by online DDL)
+        if leading_ascii_word(sql).eq_ignore_ascii_case("create")
+            && has_ascii_substr_ci(sql, "unique")
+            && has_ascii_substr_ci(sql, "index")
+            && has_ascii_substr_ci(sql, "nulls")
+            && let Some(ParsedOnlineDdl::CreateIndex {
+                index,
+                table,
+                columns,
+                unique: true,
+                nulls_not_distinct,
+                if_not_exists,
+            }) = parse_online_ddl_stmt(sql)?
+        {
+            let is_split = self.database_target.as_ref().is_some_and(|t| {
+                let live = t.live_ranges();
+                self.catalog
+                    .namespace("public")
+                    .and_then(|ns| self.catalog.relation(ns, &table))
+                    .is_some_and(|oid| live.ranges.tables.contains_key(&oid))
+            });
+            if is_split {
+                if let Some(flow) = self.try_dispatch_online_ddl(sql, out)? {
+                    return Ok(Some(flow));
+                }
+            } else {
+                self.writable("CREATE INDEX")?;
+                let (oid, table_cols) = match self.resolve_public_table_columns(&table) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        self.record_routed_error(&err, out)?;
+                        return Ok(Some(Flow::Done));
+                    }
+                };
+                if let Some(ns) = self.catalog.namespace("public")
+                    && self.catalog.index_in_namespace(ns, &index)
+                {
+                    if if_not_exists {
+                        wire::notice_response(
+                            out,
+                            "NOTICE",
+                            "00000",
+                            &format!("relation \"{index}\" already exists, skipping"),
+                        )?;
+                        complete(out, "CREATE INDEX")?;
+                        return Ok(Some(Flow::Done));
+                    }
+                    let err = PgError::error(
+                        SqlState::new("42P07"),
+                        format!("relation \"{index}\" already exists"),
+                    );
+                    self.record_routed_error(&err, out)?;
+                    return Ok(Some(Flow::Done));
+                }
+                let qcols: Vec<String> = columns.iter().map(|c| quote_sql_ident(c)).collect();
+                let idx_sql = rewrite_create_index_sql(&format!(
+                    "CREATE UNIQUE INDEX {} ON {}({})",
+                    quote_sql_ident(&index),
+                    quote_sql_ident(&table),
+                    qcols.join(", ")
+                ))
+                .into_owned();
+                let until = self.effective_deadline();
+                let home = self
+                    .database_target
+                    .as_ref()
+                    .map_or(super::catalog::CONTROL_GROUP_ID, DatabaseTarget::home_group);
+                // Check existing rows for NULLS NOT DISTINCT collisions BEFORE creating index!
+                let typed_cols: Vec<(String, u32)> = columns
+                    .iter()
+                    .map(|cn| {
+                        let col_oid = table_cols
+                            .iter()
+                            .find(|c| c.name.eq_ignore_ascii_case(cn))
+                            .map_or(amphora_pg_catalog::data::type_oid::TEXT, |c| c.type_oid);
+                        (cn.clone(), col_oid)
+                    })
+                    .collect();
+                let pk_cols: Vec<String> = self
+                    .catalog
+                    .read_primary_key(oid)
+                    .iter()
+                    .filter_map(|att| att.checked_sub(1).and_then(|i| table_cols.get(i)))
+                    .map(|c| c.name.clone())
+                    .collect();
+                let mut claim_ops = Vec::new();
+                if nulls_not_distinct {
+                    let mut sel_cols: Vec<String> = vec!["rowid".to_owned()];
+                    for pkc in &pk_cols {
+                        sel_cols.push(quote_sql_ident(pkc));
+                    }
+                    for (cn, _) in &typed_cols {
+                        sel_cols.push(quote_sql_ident(cn));
+                    }
+                    let sel_sql = format!(
+                        "SELECT {} FROM {}",
+                        sel_cols.join(", "),
+                        quote_sql_ident(&table)
+                    );
+                    let (_, existing_rows) = self.collect_rows_for_copy_out(&sel_sql, Some(oid))?;
+                    let idx_key = unique_index_key(&table, &index);
+                    let mut seen = BTreeSet::new();
+                    for row in existing_rows {
+                        let pk_end = 1usize.saturating_add(pk_cols.len());
+                        let owner_pk = if pk_cols.is_empty() {
+                            row.first()
+                                .and_then(Option::as_deref)
+                                .unwrap_or("0")
+                                .to_owned()
+                        } else {
+                            row.get(1..pk_end)
+                                .unwrap_or_default()
+                                .iter()
+                                .map(|c| c.clone().unwrap_or_default())
+                                .collect::<Vec<_>>()
+                                .join("\0")
+                        };
+                        let mut parsed = Vec::with_capacity(typed_cols.len());
+                        for (j, (_, col_oid)) in typed_cols.iter().enumerate() {
+                            let cell = row.get(pk_end.saturating_add(j)).and_then(Option::as_deref);
+                            match cell {
+                                None => parsed.push(None),
+                                Some(t) => parsed.push(Some(
+                                    key_value_from_pg_text(*col_oid, t)
+                                        .unwrap_or_else(|_| KeyValue::Text(t.to_owned())),
+                                )),
+                            }
+                        }
+                        let refs: Vec<(u32, Option<&KeyValue>)> = typed_cols
+                            .iter()
+                            .zip(parsed.iter())
+                            .map(|((_, coid), opt)| (*coid, opt.as_ref()))
+                            .collect();
+                        if let Ok(Some(norm)) = encode_unique_key(&refs, true) {
+                            let ukey_hex = hex_encode_lower(&norm);
+                            if !seen.insert(ukey_hex.clone()) {
+                                let err = PgError::error(
+                                    SqlState::new("23505"),
+                                    format!(
+                                        "could not create unique index \"{index}\": duplicate key value violates unique constraint"
+                                    ),
+                                );
+                                self.record_routed_error(&err, out)?;
+                                return Ok(Some(Flow::Done));
+                            }
+                            let key_slot = unique_key_slot(&idx_key, &ukey_hex);
+                            claim_ops.push(UniqueKeyOp::Claim {
+                                index_key: idx_key.clone(),
+                                constraint_name: index.clone(),
+                                ukey_hex,
+                                key_slot,
+                                owner_pk,
+                            });
+                        }
+                    }
+                }
+                let home_local = self
+                    .database_target
+                    .as_ref()
+                    .zip(self.databases.as_ref())
+                    .is_none_or(|(t, dbs)| {
+                        dbs.remote_hub().is_none() || is_group_local_leader(dbs, t.home_group())
+                    });
+                let ddl_res = if home_local {
+                    self.exec_home_engine_ddl_autocommit(&idx_sql)
+                } else if let Some(hub) = self
+                    .databases
+                    .as_ref()
+                    .and_then(|dbs| dbs.remote_hub().cloned())
+                {
+                    let db_name = self.session_database_name().to_owned();
+                    hub.exec_home_ddl_on_group(&db_name, home, idx_sql.clone(), until)
+                } else {
+                    self.exec_home_engine_ddl_autocommit(&idx_sql)
+                };
+                if let Err(err) = ddl_res {
+                    self.record_routed_error(&err, out)?;
+                    return Ok(Some(Flow::Done));
+                }
+                if nulls_not_distinct {
+                    self.ensure_unique_keys_table_on_group(home, home, until)?;
+                    if !claim_ops.is_empty() {
+                        if let Some(hub) = self
+                            .databases
+                            .as_ref()
+                            .and_then(|dbs| dbs.remote_hub().cloned())
+                        {
+                            let db_name = self.session_database_name().to_owned();
+                            for op in claim_ops {
+                                if let Err(err) =
+                                    hub.unique_key_control_on_group(&db_name, home, op, until)
+                                {
+                                    self.record_routed_error(&err, out)?;
+                                    return Ok(Some(Flow::Done));
+                                }
+                            }
+                        } else if let Err(err) = self.exec_unique_ops_autocommit(&claim_ops, until)
+                        {
+                            self.record_routed_error(&err, out)?;
+                            return Ok(Some(Flow::Done));
+                        }
+                    }
+                    if let Some(dbs) = self.databases.clone() {
+                        let db_name = self.session_database_name().to_owned();
+                        let spec = GlobalUniqueIndexSpec {
+                            table_name: table,
+                            index_name: index,
+                            columns: typed_cols,
+                            nulls_not_distinct: true,
+                        };
+                        let _ = commit_catalog_update(&dbs, until, move |cat| {
+                            let next = cat.register_unique_index(&db_name, spec.clone())?;
+                            Ok(Some((next, ())))
+                        });
+                    }
+                }
+                complete(out, "CREATE INDEX")?;
+                return Ok(Some(Flow::Done));
+            }
+        }
+
+        // 5. `DROP TABLE [IF EXISTS] <table>`: clean up global unique keys & sequence defaults,
+        //    then return `Ok(None)` so standard `DROP TABLE` finishes cleanly.
+        if leading_ascii_word(sql).eq_ignore_ascii_case("drop")
+            && has_ascii_substr_ci(sql, "table")
+            && (self.has_any_global_unique_indexes() || self.may_have_seq_defaults())
+        {
+            let mut lex = PgLexer::new(sql.as_bytes());
+            let mut toks = Vec::new();
+            while let Ok(Some(tok)) = lex.next_token() {
+                toks.push(tok);
+            }
+            if toks.first().is_some_and(|t| pg_token_is_kw(t, "drop"))
+                && toks.get(1).is_some_and(|t| pg_token_is_kw(t, "table"))
+            {
+                let mut pos = 2usize;
+                if toks.get(pos).is_some_and(|t| pg_token_is_kw(t, "if"))
+                    && toks
+                        .get(pos.saturating_add(1))
+                        .is_some_and(|t| pg_token_is_kw(t, "exists"))
+                {
+                    pos = pos.saturating_add(2);
+                }
+                if let Some(table) = parse_optional_public_ident(&toks, &mut pos) {
+                    let until = self.effective_deadline();
+                    let mut groups = BTreeSet::new();
+                    if let Some(target) = self.database_target.as_ref() {
+                        groups.insert(target.home_group());
+                        let live = target.live_ranges();
+                        if let Some(ns) = self.catalog.namespace("public")
+                            && let Some(oid) = self.catalog.relation(ns, &table)
+                            && let Some(tr) = live.ranges.tables.get(&oid)
+                        {
+                            groups.extend(tr.all_groups());
+                        }
+                        target
+                            .database()
+                            .invalidate_table_seq_defaults(Some(&table));
+                    }
+                    let prefix = format!("{table}:");
+                    if let Some(hub) = self
+                        .databases
+                        .as_ref()
+                        .and_then(|dbs| dbs.remote_hub().cloned())
+                    {
+                        let db_name = self.session_database_name().to_owned();
+                        for g in groups {
+                            let _ = hub.unique_key_control_on_group(
+                                &db_name,
+                                g,
+                                UniqueKeyOp::DropTable {
+                                    table_prefix: prefix.clone(),
+                                },
+                                until,
+                            );
+                        }
+                    } else {
+                        let _ = self.exec_unique_ops_autocommit(
+                            &[UniqueKeyOp::DropTable {
+                                table_prefix: prefix,
+                            }],
+                            until,
+                        );
+                    }
+                    if let Some(dbs) = self.databases.clone() {
+                        let db_name = self.session_database_name().to_owned();
+                        let tbl_c = table.clone();
+                        let _ = commit_catalog_update(&dbs, until, move |cat| {
+                            let next = cat.unregister_table_unique_indexes(&db_name, &tbl_c)?;
+                            Ok(Some((next, ())))
+                        });
+                    }
+                    let _ = self.run_sequence_control_op(SequenceControlOp::DropTableDefaults {
+                        table_name: table,
+                    });
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// Evaluates `nextval(...)` calls and omitted/`DEFAULT` `SERIAL`/`IDENTITY`/sequence defaults
+    /// in an `INSERT INTO <table> ... VALUES (...) [RETURNING ...]` BEFORE range routing (`W49-5b`).
+    fn maybe_rewrite_insert_sequences(&mut self, sql: &str) -> Result<Option<String>, PgError> {
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        let mut lex = PgLexer::new(trimmed.as_bytes());
+        let mut toks = Vec::new();
+        while let Some(tok) = lex.next_token().map_err(|e| unparsed(e.into()))? {
+            toks.push(tok);
+        }
+        if !toks.first().is_some_and(|t| pg_token_is_kw(t, "insert"))
+            || !toks.get(1).is_some_and(|t| pg_token_is_kw(t, "into"))
+        {
+            return Ok(None);
+        }
+        let mut pos = 2usize;
+        let Some(table_name) = parse_optional_public_ident(&toks, &mut pos) else {
+            return Ok(None);
+        };
+        let has_inline_nextval = has_ascii_substr_ci(trimmed, "nextval");
+        let seq_defaults = self.fetch_table_seq_defaults(&table_name)?;
+        if !has_inline_nextval && seq_defaults.is_empty() {
+            return Ok(None);
+        }
+        // Optional column list `(c1, c2, ...)`
+        let mut explicit_cols: Option<Vec<String>> = None;
+        if let Some(open_tok) = toks.get(pos)
+            && pg_token_is_char(open_tok, b'(')
+        {
+            let Some(close_off) = find_matching_paren(trimmed, open_tok.offset) else {
+                return Ok(None);
+            };
+            let inner = trimmed
+                .get(open_tok.offset.saturating_add(1)..close_off)
+                .unwrap_or("");
+            let cols: Vec<String> = split_top_level_commas(inner)
+                .into_iter()
+                .map(|c| c.trim().trim_matches('"').to_owned())
+                .collect();
+            explicit_cols = Some(cols);
+            while toks.get(pos).is_some_and(|t| t.offset <= close_off) {
+                pos = pos.saturating_add(1);
+            }
+        }
+        // Optional `OVERRIDING {SYSTEM | USER} VALUE`
+        let mut overriding_system = false;
+        if toks
+            .get(pos)
+            .is_some_and(|t| pg_token_is_kw(t, "overriding"))
+        {
+            pos = pos.saturating_add(1);
+            if toks.get(pos).is_some_and(|t| pg_token_is_kw(t, "system")) {
+                overriding_system = true;
+                pos = pos.saturating_add(1);
+            } else if toks.get(pos).is_some_and(|t| pg_token_is_kw(t, "user")) {
+                pos = pos.saturating_add(1);
+            }
+            if toks.get(pos).is_some_and(|t| pg_token_is_kw(t, "value")) {
+                pos = pos.saturating_add(1);
+            }
+        }
+        // Handle `DEFAULT VALUES` or `VALUES (...), (...) [RETURNING ...]`
+        let table_cols = self
+            .resolve_public_table_columns(&table_name)
+            .map(|(_, cols)| cols)
+            .unwrap_or_default();
+        let (target_cols, raw_tuples, returning_tail) =
+            if toks.get(pos).is_some_and(|t| pg_token_is_kw(t, "default"))
+                && toks
+                    .get(pos.saturating_add(1))
+                    .is_some_and(|t| pg_token_is_kw(t, "values"))
+            {
+                let tail_pos = pos.saturating_add(2);
+                let tail = toks
+                    .get(tail_pos)
+                    .and_then(|t| trimmed.get(t.offset..))
+                    .unwrap_or("")
+                    .trim();
+                let all_cols: Vec<String> = table_cols.iter().map(|c| c.name.clone()).collect();
+                let default_tuple = vec!["DEFAULT".to_owned(); all_cols.len()];
+                (all_cols, vec![default_tuple], tail.to_owned())
+            } else if let Some(val_tok) = toks.get(pos)
+                && pg_token_is_kw(val_tok, "values")
+            {
+                let after_values = val_tok.offset.saturating_add(6);
+                let mut cur = after_values;
+                let mut tuples: Vec<Vec<String>> = Vec::new();
+                let bytes = trimmed.as_bytes();
+                let tail_start: usize;
+                loop {
+                    while bytes.get(cur).is_some_and(u8::is_ascii_whitespace) {
+                        cur = cur.saturating_add(1);
+                    }
+                    if bytes.get(cur) != Some(&b'(') {
+                        tail_start = cur;
+                        break;
+                    }
+                    let Some(close) = find_matching_paren(trimmed, cur) else {
+                        return Ok(None);
+                    };
+                    let inner = trimmed.get(cur.saturating_add(1)..close).unwrap_or("");
+                    let exprs: Vec<String> = split_top_level_commas(inner)
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect();
+                    tuples.push(exprs);
+                    cur = close.saturating_add(1);
+                    while bytes.get(cur).is_some_and(u8::is_ascii_whitespace) {
+                        cur = cur.saturating_add(1);
+                    }
+                    if bytes.get(cur) == Some(&b',') {
+                        cur = cur.saturating_add(1);
+                        continue;
+                    }
+                    tail_start = cur;
+                    break;
+                }
+                if tuples.is_empty() {
+                    return Ok(None);
+                }
+                let cols = explicit_cols.unwrap_or_else(|| {
+                    table_cols
+                        .iter()
+                        .take(tuples.first().map_or(0, Vec::len))
+                        .map(|c| c.name.clone())
+                        .collect()
+                });
+                let tail = trimmed.get(tail_start..).unwrap_or("").trim().to_owned();
+                (cols, tuples, tail)
+            } else {
+                return Ok(None);
+            };
+
+        // Determine omitted sequence-backed columns to append automatically.
+        let mut omitted_defs: Vec<&TableSeqDefault> = Vec::new();
+        for def in &seq_defaults {
+            if !target_cols
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(&def.column_name))
+            {
+                omitted_defs.push(def);
+            }
+        }
+        let mut final_cols = target_cols.clone();
+        for def in &omitted_defs {
+            final_cols.push(def.column_name.clone());
+        }
+
+        let mut rewritten_tuples: Vec<String> = Vec::with_capacity(raw_tuples.len());
+        let mut any_rewritten = !omitted_defs.is_empty();
+        for tuple in raw_tuples {
+            let mut out_exprs: Vec<String> = Vec::with_capacity(final_cols.len());
+            for (idx, expr) in tuple.iter().enumerate() {
+                let col_name = target_cols.get(idx).map(String::as_str);
+                let col_def = col_name.and_then(|cn| {
+                    seq_defaults
+                        .iter()
+                        .find(|d| d.column_name.eq_ignore_ascii_case(cn))
+                });
+                if expr.trim().eq_ignore_ascii_case("default") {
+                    if let Some(def) = col_def {
+                        let val = self.allocate_nextval(&def.seq_name)?;
+                        out_exprs.push(val.to_string());
+                        any_rewritten = true;
+                        continue;
+                    }
+                    out_exprs.push(expr.clone());
+                    continue;
+                }
+                if let Some(def) = col_def
+                    && def.always_identity
+                    && !overriding_system
+                {
+                    return Err(PgError::error(
+                        SqlState::new("428C9"),
+                        format!(
+                            "cannot insert a non-DEFAULT value into column \"{}\"",
+                            def.column_name
+                        ),
+                    ));
+                }
+                if has_ascii_substr_ci(expr, "nextval") {
+                    let replaced = self.replace_inline_nextval_calls(expr)?;
+                    out_exprs.push(replaced);
+                    any_rewritten = true;
+                } else {
+                    out_exprs.push(expr.clone());
+                }
+            }
+            for def in &omitted_defs {
+                let val = self.allocate_nextval(&def.seq_name)?;
+                out_exprs.push(val.to_string());
+            }
+            rewritten_tuples.push(format!("({})", out_exprs.join(", ")));
+        }
+
+        if !any_rewritten {
+            return Ok(None);
+        }
+        let qcols: Vec<String> = final_cols.iter().map(|c| quote_sql_ident(c)).collect();
+        let mut out_sql = format!(
+            "INSERT INTO {} ({}) VALUES {}",
+            quote_sql_ident(&table_name),
+            qcols.join(", "),
+            rewritten_tuples.join(", ")
+        );
+        if !returning_tail.is_empty() {
+            out_sql.push(' ');
+            out_sql.push_str(&returning_tail);
+        }
+        Ok(Some(out_sql))
+    }
+
+    /// Replaces inline `nextval('seq')` calls in an expression left-to-right (iterative, `CLAUDE.md §11`).
+    fn replace_inline_nextval_calls(&mut self, expr: &str) -> Result<String, PgError> {
+        let mut result = String::with_capacity(expr.len());
+        let bytes = expr.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if let Some(slice) = expr.get(i..)
+                && slice.len() >= 8
+                && slice
+                    .get(..7)
+                    .is_some_and(|w| w.eq_ignore_ascii_case("nextval"))
+                && let Some(open_rel) = slice.get(7..).and_then(|rest| {
+                    let ws = rest.len().saturating_sub(rest.trim_start().len());
+                    if rest.as_bytes().get(ws) == Some(&b'(') {
+                        Some(7usize.saturating_add(ws))
+                    } else {
+                        None
+                    }
+                })
+            {
+                let abs_open = i.saturating_add(open_rel);
+                if let Some(abs_close) = find_matching_paren(expr, abs_open) {
+                    let arg_slice = expr
+                        .get(abs_open.saturating_add(1)..abs_close)
+                        .unwrap_or("")
+                        .trim();
+                    let mut alex = PgLexer::new(arg_slice.as_bytes());
+                    if let Ok(Some(first_tok)) = alex.next_token()
+                        && let Some(seq_raw) = parse_string_token(&first_tok)
+                    {
+                        let val = self.allocate_nextval(&seq_raw)?;
+                        result.push_str(&val.to_string());
+                        i = abs_close.saturating_add(1);
+                        continue;
+                    }
+                }
+            }
+            if let Some(ch) = expr.get(i..).and_then(|s| s.chars().next()) {
+                result.push(ch);
+                i = i.saturating_add(ch.len_utf8());
+            } else {
+                break;
+            }
+        }
+        Ok(result)
+    }
+
+    fn exec_local_pg_sql(&mut self, sql: &str, out: &mut Vec<u8>) -> Result<Flow, PgError> {
+        let Parsed::Tree { tree, statements } =
+            gram::parse_tree(sql.as_bytes()).map_err(unparsed)?
+        else {
+            return Err(PgError::error(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                "a rule this statement needs has no ported action yet",
+            ));
+        };
+        let query = Query {
+            sql: sql.to_owned(),
+            tree,
+            statements,
+            at: 0,
+            began: None,
+            until: None,
+        };
+        self.run_query(query, None, out)
+    }
+
+    fn is_home_local_leader(&self) -> bool {
+        self.database_target
+            .as_ref()
+            .zip(self.databases.as_ref())
+            .is_none_or(|(t, dbs)| {
+                dbs.remote_hub().is_none() || is_group_local_leader(dbs, t.home_group())
+            })
+    }
+
+    /// Executes `INSERT ... VALUES (...) RETURNING ...` and `UPDATE ... SET ... [WHERE ...] RETURNING ...`
+    /// consistently across both 1-range and 3-range databases (leaving `DELETE ... RETURNING`
+    /// untouched so `0A000` behavior stays intact, `W49-5b`).
+    fn try_exec_returning_dml(
+        &mut self,
+        stmt_sql: &str,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<Flow>, PgError> {
+        let trimmed = stmt_sql.trim().trim_end_matches(';').trim();
+        let mut lex = PgLexer::new(trimmed.as_bytes());
+        let Ok(Some(first)) = lex.next_token() else {
+            return Ok(None);
+        };
+        if pg_token_is_kw(&first, "insert") {
+            let Ok(Some(second)) = lex.next_token() else {
+                return Ok(None);
+            };
+            if !pg_token_is_kw(&second, "into") {
+                return Ok(None);
+            }
+            let mut toks = vec![first, second];
+            while let Ok(Some(t)) = lex.next_token() {
+                toks.push(t);
+            }
+            let mut pos = 2usize;
+            let Some(table_name) = parse_optional_public_ident(&toks, &mut pos) else {
+                return Ok(None);
+            };
+            let Ok((table_oid, _)) = self.resolve_public_table_columns(&table_name) else {
+                return Ok(None);
+            };
+            let unique_indexes = self.resolve_table_global_unique_indexes(table_oid, &table_name);
+            let Some(target) = self.database_target.as_ref() else {
+                return Ok(None);
+            };
+            let live = target.live_ranges();
+            let home = target.home_group();
+            return self
+                .exec_unique_or_multirow_insert(
+                    UniqueInsertArgs {
+                        table_oid,
+                        table_name: &table_name,
+                        stmt_sql: trimmed,
+                        live: &live,
+                        home,
+                        unique_indexes: &unique_indexes,
+                    },
+                    out,
+                )
+                .map(Some);
+        }
+        if pg_token_is_kw(&first, "update") {
+            let Some((plain_update_sql, ret_list)) = split_top_level_returning(trimmed) else {
+                return Ok(None);
+            };
+            let Ok(Parsed::Tree { tree, statements }) =
+                gram::parse_tree(plain_update_sql.as_bytes())
+            else {
+                return Ok(None);
+            };
+            let Some(&raw_id) = statements.first() else {
+                return Ok(None);
+            };
+            let now = if self.block == Block::None {
+                (self.clock)()
+            } else {
+                self.began
+            };
+            let query = {
+                let session = self.analysis(Some(now));
+                match analyze(&tree, raw_id, &session, &[]) {
+                    Ok(q) => q,
+                    Err(_) => return Ok(None),
+                }
+            };
+            let Some(target_tbl) = query.tables.first() else {
+                return Ok(None);
+            };
+            let table_oid = target_tbl.oid;
+            let Some((_, table_name)) = self.catalog.name(table_oid) else {
+                return Ok(None);
+            };
+            let q_tbl = quote_sql_ident(&table_name);
+            let where_clause = extract_top_level_where_clause(plain_update_sql);
+            let select_sql = match where_clause {
+                Some(ref w) => format!("SELECT {ret_list} FROM {q_tbl} WHERE {w}"),
+                None => format!("SELECT {ret_list} FROM {q_tbl}"),
+            };
+            let target_info = self
+                .database_target
+                .as_ref()
+                .map(|t| (t.live_ranges(), t.home_group()));
+            let use_group_txn = target_info.as_ref().is_some_and(|(live, _)| {
+                !live.ranges.tables.is_empty()
+                    || !matches!(self.group_txn, ActiveGroupTxn::None)
+                    || !self.is_home_local_leader()
+            });
+            if !use_group_txn {
+                // Local unsplit execution inside the session's active local transaction.
+                let was_autocommit = self.block == Block::None;
+                if was_autocommit {
+                    let mut b_out = Vec::new();
+                    self.exec_local_pg_sql("BEGIN", &mut b_out)?;
+                }
+                let mut upd_out = Vec::new();
+                self.exec_local_pg_sql(plain_update_sql, &mut upd_out)?;
+                if let Some(err) = extract_wire_error(&upd_out) {
+                    if was_autocommit {
+                        let mut r_out = Vec::new();
+                        let _ = self.exec_local_pg_sql("ROLLBACK", &mut r_out);
+                    }
+                    wire::error_response(out, &err)?;
+                    return Ok(Some(Flow::Done));
+                }
+                let mut sel_out = Vec::new();
+                self.exec_local_pg_sql(&select_sql, &mut sel_out)?;
+                if let Some(err) = extract_wire_error(&sel_out) {
+                    if was_autocommit {
+                        let mut r_out = Vec::new();
+                        let _ = self.exec_local_pg_sql("ROLLBACK", &mut r_out);
+                    }
+                    wire::error_response(out, &err)?;
+                    return Ok(Some(Flow::Done));
+                }
+                if was_autocommit {
+                    let mut c_out = Vec::new();
+                    self.exec_local_pg_sql("COMMIT", &mut c_out)?;
+                    if let Some(err) = extract_wire_error(&c_out) {
+                        wire::error_response(out, &err)?;
+                        return Ok(Some(Flow::Done));
+                    }
+                }
+                let dec = decode_wire_select_result(&sel_out)?;
+                encode_wire_row_description(&dec.columns, out)?;
+                for row in &dec.rows {
+                    super::remote::encode_wire_data_row(row, out)?;
+                }
+                complete(out, &format!("UPDATE {}", dec.rows.len()))?;
+                return Ok(Some(Flow::Done));
+            }
+            let Some((live, home)) = target_info else {
+                return Ok(None);
+            };
+            let plan = StatementKeyExtractor::extract(&query, &self.catalog);
+            let decision = route_statement_with_inputs(
+                &live.ranges,
+                &live.local_holders,
+                home,
+                &plan,
+                &RouteInputs {
+                    txn_group: self.group_txn.group(),
+                    params: &[],
+                    array_params: &[],
+                    tz: &self.time_zone,
+                },
+            );
+            let target_group = match decision {
+                RouteDecision::Home(g) | RouteDecision::SingleGroup { group: g, .. } => g,
+                _ => return Ok(None),
+            };
+            let fences = Self::fences_for_table_on_group(&live, table_oid, target_group);
+            let was_autocommit = self.block == Block::None;
+            let unique_indexes = self.resolve_table_global_unique_indexes(table_oid, &table_name);
+            let table_cols = self.catalog.columns(table_oid);
+            let touches_unique = query.targets.iter().any(|t| {
+                t.attnum
+                    .checked_sub(1)
+                    .and_then(|i| table_cols.get(i))
+                    .is_some_and(|col| {
+                        unique_indexes.iter().any(|u| {
+                            u.columns
+                                .iter()
+                                .any(|(uc, _)| uc.eq_ignore_ascii_case(&col.name))
+                        })
+                    })
+            });
+            let sel_wire_res: Result<Vec<u8>, PgError> = (|| {
+                if touches_unique {
+                    let mut u_out = Vec::new();
+                    let prev = self.block;
+                    if self.block == Block::None {
+                        self.block = Block::Explicit;
+                    }
+                    let _ = self.exec_unique_update(
+                        UniqueMutateArgs {
+                            table_oid,
+                            table_name: &table_name,
+                            stmt_sql: plain_update_sql,
+                            target_group,
+                            live: &live,
+                            home,
+                            unique_indexes: &unique_indexes,
+                        },
+                        &mut u_out,
+                    )?;
+                    if prev == Block::None {
+                        self.block = Block::None;
+                    }
+                    if let Some(err) = extract_wire_error(&u_out) {
+                        return Err(err);
+                    }
+                } else {
+                    let _ = self.exec_in_multi_group_participant(
+                        target_group,
+                        home,
+                        &live,
+                        fences.clone(),
+                        RemoteStmt::Simple {
+                            sql: plain_update_sql.to_owned(),
+                        },
+                    )?;
+                }
+                self.exec_in_multi_group_participant(
+                    target_group,
+                    home,
+                    &live,
+                    fences,
+                    RemoteStmt::Simple { sql: select_sql },
+                )
+            })();
+            let sel_wire = match sel_wire_res {
+                Ok(w) => w,
+                Err(err) => {
+                    if was_autocommit {
+                        self.abort_active_group_txn_best_effort();
+                        self.end();
+                        wire::error_response(out, &err)?;
+                    } else {
+                        self.record_routed_error(&err, out)?;
+                    }
+                    return Ok(Some(Flow::Done));
+                }
+            };
+            if was_autocommit {
+                let mut commit_scratch = Vec::new();
+                let flow = self.commit_active_multi_or_single(&mut commit_scratch)?;
+                if let Some(err) = extract_wire_error(&commit_scratch) {
+                    wire::error_response(out, &err)?;
+                    return Ok(Some(flow));
+                }
+            }
+            let dec = decode_wire_select_result(&sel_wire)?;
+            encode_wire_row_description(&dec.columns, out)?;
+            for row in &dec.rows {
+                super::remote::encode_wire_data_row(row, out)?;
+            }
+            complete(out, &format!("UPDATE {}", dec.rows.len()))?;
+            return Ok(Some(Flow::Done));
+        }
+        Ok(None)
+    }
+
+    fn try_exec_unique_or_multirow_dml_raw(
+        &mut self,
+        stmt_sql: &str,
+        live: &LiveRanges,
+        home: GroupId,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<Flow>, PgError> {
+        let Ok(Parsed::Tree { tree, statements }) = gram::parse_tree(stmt_sql.as_bytes()) else {
+            return Ok(None);
+        };
+        if statements.len() != 1 {
+            return Ok(None);
+        }
+        let Some(&raw_id) = statements.first() else {
+            return Ok(None);
+        };
+        let Ok(Node::RawStmt { stmt: Some(_), .. }) = tree.get(raw_id) else {
+            return Ok(None);
+        };
+        let now = if self.block == Block::None {
+            (self.clock)()
+        } else {
+            self.began
+        };
+        let query = {
+            let session = self.analysis(Some(now));
+            match analyze(&tree, raw_id, &session, &[]) {
+                Ok(q) => q,
+                Err(_) => return Ok(None),
+            }
+        };
+        self.try_exec_unique_or_multirow_dml(
+            UniqueDmlArgs {
+                query: &query,
+                stmt_sql,
+                live,
+                home,
+            },
+            out,
+        )
+    }
+
+    /// Enforces global `UNIQUE` secondary indexes across ranges (and unsplit `NULLS NOT DISTINCT`)
+    /// on `INSERT`/`UPDATE`/`DELETE`, plus multi-row cross-range `INSERT`, committing base rows
+    /// and `__amphora_pg_unique_keys` atomically inside ONE transaction (`W49-5b`).
+    fn try_exec_unique_or_multirow_dml(
+        &mut self,
+        args: UniqueDmlArgs<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<Flow>, PgError> {
+        let UniqueDmlArgs {
+            query,
+            stmt_sql,
+            live,
+            home,
+        } = args;
+        let Some(target_tbl) = query.tables.first() else {
+            return Ok(None);
+        };
+        let table_oid = target_tbl.oid;
+        let Some((_, table_name)) = self.catalog.name(table_oid) else {
+            return Ok(None);
+        };
+        let table_ranges = live.ranges.tables.get(&table_oid);
+        let unique_indexes = self.resolve_table_global_unique_indexes(table_oid, &table_name);
+        match query.command {
+            Command::Insert => {
+                // Intercept if table has global unique indexes OR is a split multi-row INSERT.
+                let is_split = table_ranges.is_some();
+                let is_multi_row =
+                    is_split && count_insert_values_tuples(stmt_sql).unwrap_or(1) > 1;
+                if unique_indexes.is_empty() && !is_multi_row {
+                    return Ok(None);
+                }
+                self.exec_unique_or_multirow_insert(
+                    UniqueInsertArgs {
+                        table_oid,
+                        table_name: &table_name,
+                        stmt_sql,
+                        live,
+                        home,
+                        unique_indexes: &unique_indexes,
+                    },
+                    out,
+                )
+                .map(Some)
+            }
+            Command::Update => {
+                if unique_indexes.is_empty() {
+                    return Ok(None);
+                }
+                // Check whether ANY SET target touches a column belonging to a global unique index.
+                let table_cols = self.catalog.columns(table_oid);
+                let touches_unique = query.targets.iter().any(|t| {
+                    t.attnum
+                        .checked_sub(1)
+                        .and_then(|i| table_cols.get(i))
+                        .is_some_and(|col| {
+                            unique_indexes.iter().any(|u| {
+                                u.columns
+                                    .iter()
+                                    .any(|(uc, _)| uc.eq_ignore_ascii_case(&col.name))
+                            })
+                        })
+                });
+                if !touches_unique {
+                    return Ok(None);
+                }
+                let plan = StatementKeyExtractor::extract(query, &self.catalog);
+                let decision = route_statement_with_inputs(
+                    &live.ranges,
+                    &live.local_holders,
+                    home,
+                    &plan,
+                    &RouteInputs {
+                        txn_group: self.group_txn.group(),
+                        params: &[],
+                        array_params: &[],
+                        tz: &self.time_zone,
+                    },
+                );
+                let target_group = match decision {
+                    RouteDecision::Home(g) | RouteDecision::SingleGroup { group: g, .. } => g,
+                    _ => return Ok(None),
+                };
+                self.exec_unique_update(
+                    UniqueMutateArgs {
+                        table_oid,
+                        table_name: &table_name,
+                        stmt_sql,
+                        target_group,
+                        live,
+                        home,
+                        unique_indexes: &unique_indexes,
+                    },
+                    out,
+                )
+                .map(Some)
+            }
+            Command::Delete => {
+                if unique_indexes.is_empty() {
+                    return Ok(None);
+                }
+                let plan = StatementKeyExtractor::extract(query, &self.catalog);
+                let decision = route_statement_with_inputs(
+                    &live.ranges,
+                    &live.local_holders,
+                    home,
+                    &plan,
+                    &RouteInputs {
+                        txn_group: self.group_txn.group(),
+                        params: &[],
+                        array_params: &[],
+                        tz: &self.time_zone,
+                    },
+                );
+                let target_group = match decision {
+                    RouteDecision::Home(g) | RouteDecision::SingleGroup { group: g, .. } => g,
+                    _ => return Ok(None),
+                };
+                self.exec_unique_delete(
+                    UniqueMutateArgs {
+                        table_oid,
+                        table_name: &table_name,
+                        stmt_sql,
+                        target_group,
+                        live,
+                        home,
+                        unique_indexes: &unique_indexes,
+                    },
+                    out,
+                )
+                .map(Some)
+            }
+            Command::Select => Ok(None),
+        }
+    }
+
+    /// Executes one statement on `group` inside the active `MultiGroupTxn` (opening/promoting a
+    /// participant if needed) and returns its raw PG wire bytes (`W49-5b`).
+    fn exec_in_multi_group_participant(
+        &mut self,
+        group: GroupId,
+        home: GroupId,
+        live: &LiveRanges,
+        fences: Vec<RouteFence>,
+        stmt: RemoteStmt,
+    ) -> Result<Vec<u8>, PgError> {
+        let mut scratch = Vec::new();
+        let prev_block = self.block;
+        if self.block == Block::None {
+            self.block = Block::Explicit;
+        }
+        let flow = self.dispatch_multi_group_stmt(
+            SingleGroupCall {
+                group,
+                home,
+                live,
+                fences,
+                local_write: false,
+                stmt,
+                origin: RemoteRpcOrigin::Simple,
+                retry_sql: None,
+                schema_retries: 0,
+            },
+            &mut scratch,
+        )?;
+        let _ = flow;
+        if let Some(err) = extract_wire_error(&scratch) {
+            if prev_block == Block::None {
+                self.block = Block::None;
+            }
+            return Err(err);
+        }
+        if prev_block == Block::None {
+            self.block = Block::None;
+        }
+        Ok(scratch)
+    }
+
+    fn fences_for_table_on_group(
+        live: &LiveRanges,
+        table_oid: u32,
+        group: GroupId,
+    ) -> Vec<RouteFence> {
+        let Some(tr) = live.ranges.tables.get(&table_oid) else {
+            return Vec::new();
+        };
+        let Some(span) = tr.directory.span_of(group) else {
+            return Vec::new();
+        };
+        vec![RouteFence {
+            table_id: table_oid,
+            span,
+            epoch: tr.epoch,
+        }]
+    }
+
+    fn exec_unique_or_multirow_insert(
+        &mut self,
+        args: UniqueInsertArgs<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<Flow, PgError> {
+        let UniqueInsertArgs {
+            table_oid,
+            table_name,
+            stmt_sql,
+            live,
+            home,
+            unique_indexes,
+        } = args;
+        let parsed = match parse_insert_values_rows(stmt_sql, &self.catalog.columns(table_oid))? {
+            Some(p) => p,
+            None => {
+                let err = PgError::error(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    "INSERT form on table with global UNIQUE index is not supported",
+                );
+                self.record_routed_error(&err, out)?;
+                return Ok(Flow::Done);
+            }
+        };
+        let table_cols = self.catalog.columns(table_oid);
+        let pk_attnums = self.catalog.read_primary_key(table_oid);
+        let pk_indices: Vec<(usize, u32)> = pk_attnums
+            .iter()
+            .filter_map(|att| {
+                att.checked_sub(1)
+                    .and_then(|i| table_cols.get(i).map(|c| (i, c.type_oid)))
+            })
+            .collect();
+        let table_ranges = live.ranges.tables.get(&table_oid);
+        let returning_proj = match parsed.returning_clause.as_deref() {
+            Some(clause) => Some(resolve_returning_projection(clause, &table_cols)?),
+            None => None,
+        };
+        let mut returning_rows: Vec<Vec<Option<String>>> = Vec::new();
+        let mut rows_by_group: BTreeMap<GroupId, Vec<String>> = BTreeMap::new();
+        let mut unique_ops_by_group: BTreeMap<GroupId, Vec<UniqueKeyOp>> = BTreeMap::new();
+        let mut seen_unique: BTreeSet<(String, String)> = BTreeSet::new();
+
+        let now = if self.block == Block::None {
+            (self.clock)()
+        } else {
+            self.began
+        };
+        for (row_idx, raw_exprs) in parsed.rows.iter().enumerate() {
+            // Analyze single-row VALUES slice via PG19 analyzer to evaluate typed literals/casts!
+            let single_sql = format!(
+                "INSERT INTO {} ({}) VALUES ({})",
+                quote_sql_ident(table_name),
+                parsed
+                    .target_col_names
+                    .iter()
+                    .map(|c| quote_sql_ident(c))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                raw_exprs.join(", ")
+            );
+            let full_row_text = self.eval_single_insert_row_text(&single_sql, table_oid, now)?;
+            if let Some(ref proj) = returning_proj {
+                let mut rrow = Vec::with_capacity(proj.len());
+                for (cidx, _) in proj {
+                    rrow.push(full_row_text.get(*cidx).cloned().flatten());
+                }
+                returning_rows.push(rrow);
+            }
+
+            let mut pk_kvals = Vec::with_capacity(pk_indices.len());
+            let mut pk_parts = Vec::with_capacity(pk_indices.len());
+            for &(col_idx, col_oid) in &pk_indices {
+                let Some(text) = full_row_text.get(col_idx).and_then(Option::as_deref) else {
+                    let err = PgError::error(
+                        SqlState::new("23502"),
+                        "null value in primary key column violates not-null constraint",
+                    );
+                    self.record_routed_error(&err, out)?;
+                    return Ok(Flow::Done);
+                };
+                let kv = key_value_from_pg_text(col_oid, text).map_err(|_| {
+                    PgError::error(SqlState::new("22P02"), "invalid primary key literal")
+                })?;
+                pk_kvals.push(kv);
+                pk_parts.push(text.to_owned());
+            }
+            let owner_pk = if pk_parts.is_empty() {
+                format!("ins:{row_idx}")
+            } else {
+                pk_parts.join("\0")
+            };
+            let data_group = match table_ranges {
+                None => home,
+                Some(tr) => match &tr.key {
+                    KeyMap::Local => self.group_txn.group().unwrap_or(home),
+                    KeyMap::Ordered { .. } | KeyMap::Hashed { .. } => {
+                        let pos = encode_key_pos(&tr.key, &pk_kvals).map_err(|_| {
+                            PgError::error(SqlState::new("22003"), "primary key out of range")
+                        })?;
+                        tr.directory.owner(pos).unwrap_or(home)
+                    }
+                },
+            };
+
+            for idx_spec in unique_indexes {
+                let mut parsed_vals = Vec::with_capacity(idx_spec.columns.len());
+                for (cn, col_oid) in &idx_spec.columns {
+                    let col_idx = table_cols
+                        .iter()
+                        .position(|c| c.name.eq_ignore_ascii_case(cn));
+                    let cell = col_idx
+                        .and_then(|i| full_row_text.get(i))
+                        .and_then(Option::as_deref);
+                    match cell {
+                        None => parsed_vals.push(None),
+                        Some(text) => parsed_vals.push(Some(
+                            key_value_from_pg_text(*col_oid, text)
+                                .unwrap_or_else(|_| KeyValue::Text(text.to_owned())),
+                        )),
+                    }
+                }
+                let refs: Vec<(u32, Option<&KeyValue>)> = idx_spec
+                    .columns
+                    .iter()
+                    .zip(parsed_vals.iter())
+                    .map(|((_, oid), opt)| (*oid, opt.as_ref()))
+                    .collect();
+                let Some(norm) = encode_unique_key(&refs, idx_spec.nulls_not_distinct)
+                    .map_err(|_| internal("unique key normalization failed"))?
+                else {
+                    continue;
+                };
+                let idx_key = unique_index_key(&idx_spec.table_name, &idx_spec.index_name);
+                let ukey_hex = hex_encode_lower(&norm);
+                if !seen_unique.insert((idx_key.clone(), ukey_hex.clone())) {
+                    let err = PgError::error(
+                        SqlState::new("23505"),
+                        format!(
+                            "duplicate key value violates unique constraint \"{}\"",
+                            idx_spec.index_name
+                        ),
+                    );
+                    self.record_routed_error(&err, out)?;
+                    return Ok(Flow::Done);
+                }
+                let idx_id = unique_index_id(&idx_spec.table_name, &idx_spec.index_name);
+                let uniq_group = match table_ranges {
+                    Some(tr) => unique_key_owner_group(tr, idx_id, &norm).unwrap_or(home),
+                    None => home,
+                };
+                let key_slot = unique_key_slot(&idx_key, &ukey_hex);
+                unique_ops_by_group
+                    .entry(uniq_group)
+                    .or_default()
+                    .push(UniqueKeyOp::Claim {
+                        index_key: idx_key,
+                        constraint_name: idx_spec.index_name.clone(),
+                        ukey_hex,
+                        key_slot,
+                        owner_pk: owner_pk.clone(),
+                    });
+            }
+            rows_by_group
+                .entry(data_group)
+                .or_default()
+                .push(format!("({})", raw_exprs.join(", ")));
+        }
+
+        let until = self.effective_deadline();
+        for &g_uniq in unique_ops_by_group.keys() {
+            self.ensure_unique_keys_table_on_group(g_uniq, home, until)?;
+        }
+
+        let was_autocommit = self.block == Block::None;
+        let q_tbl = quote_sql_ident(table_name);
+        let q_cols = parsed
+            .target_col_names
+            .iter()
+            .map(|c| quote_sql_ident(c))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let returning_cols: Option<Vec<super::remote::WireColumnDesc>> =
+            returning_proj.map(|proj| proj.into_iter().map(|(_, desc)| desc).collect());
+        let total_rows = parsed.rows.len();
+
+        let use_local_unsplit = unique_ops_by_group.is_empty()
+            && live.ranges.tables.is_empty()
+            && matches!(self.group_txn, ActiveGroupTxn::None)
+            && self.is_home_local_leader()
+            && rows_by_group.len() == 1
+            && rows_by_group.contains_key(&home);
+
+        if use_local_unsplit {
+            if let Some(tuples) = rows_by_group.get(&home) {
+                let ins_sql = format!(
+                    "INSERT INTO {q_tbl} ({q_cols}) VALUES {}",
+                    tuples.join(", ")
+                );
+                let mut ins_out = Vec::new();
+                self.exec_local_pg_sql(&ins_sql, &mut ins_out)?;
+                if let Some(err) = extract_wire_error(&ins_out) {
+                    wire::error_response(out, &err)?;
+                    return Ok(Flow::Done);
+                }
+            }
+        } else {
+            loop {
+                let run_result: Result<(), PgError> = (|| {
+                    for (&g_data, tuples) in &rows_by_group {
+                        let ins_sql = format!(
+                            "INSERT INTO {q_tbl} ({q_cols}) VALUES {}",
+                            tuples.join(", ")
+                        );
+                        let fences = Self::fences_for_table_on_group(live, table_oid, g_data);
+                        let _ = self.exec_in_multi_group_participant(
+                            g_data,
+                            home,
+                            live,
+                            fences,
+                            RemoteStmt::Simple { sql: ins_sql },
+                        )?;
+                    }
+                    for (&g_uniq, ops) in &unique_ops_by_group {
+                        for op in ops {
+                            self.pending_unique_claims.push((g_uniq, op.clone()));
+                        }
+                        let fences = Self::fences_for_table_on_group(live, table_oid, g_uniq);
+                        let _ = self.exec_in_multi_group_participant(
+                            g_uniq,
+                            home,
+                            live,
+                            fences,
+                            RemoteStmt::UniqueOps { ops: ops.clone() },
+                        )?;
+                    }
+                    Ok(())
+                })();
+
+                if let Err(err) = run_result {
+                    if was_autocommit {
+                        self.pending_unique_claims.clear();
+                        self.abort_active_group_txn_best_effort();
+                        self.end();
+                        if err.code == SqlState::new("40001") && Instant::now() < until {
+                            continue;
+                        }
+                        wire::error_response(out, &err)?;
+                    } else {
+                        self.record_routed_error(&err, out)?;
+                    }
+                    return Ok(Flow::Done);
+                }
+
+                if was_autocommit {
+                    let mut commit_scratch = Vec::new();
+                    let flow = self.commit_active_multi_or_single(&mut commit_scratch)?;
+                    if let Some(err) = extract_wire_error(&commit_scratch) {
+                        if err.code == SqlState::new("40001") && Instant::now() < until {
+                            continue;
+                        }
+                        wire::error_response(out, &err)?;
+                        return Ok(flow);
+                    }
+                }
+                break;
+            }
+        }
+        let tag = format!("INSERT 0 {total_rows}");
+        if let Some(cols) = returning_cols {
+            encode_wire_row_description(&cols, out)?;
+            for row in &returning_rows {
+                super::remote::encode_wire_data_row(row, out)?;
+            }
+            complete(out, &tag)?;
+        } else {
+            complete(out, &tag)?;
+        }
+        Ok(Flow::Done)
+    }
+
+    fn exec_unique_update(
+        &mut self,
+        args: UniqueMutateArgs<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<Flow, PgError> {
+        let UniqueMutateArgs {
+            table_oid,
+            table_name,
+            stmt_sql,
+            target_group,
+            live,
+            home,
+            unique_indexes,
+        } = args;
+        let table_cols = self.catalog.columns(table_oid);
+        let pk_attnums = self.catalog.read_primary_key(table_oid);
+        let pk_cols: Vec<(String, u32)> = pk_attnums
+            .iter()
+            .filter_map(|att| {
+                att.checked_sub(1)
+                    .and_then(|i| table_cols.get(i))
+                    .map(|c| (c.name.clone(), c.type_oid))
+            })
+            .collect();
+        let mut unique_col_list: Vec<(String, u32)> = Vec::new();
+        for idx in unique_indexes {
+            for (cn, oid) in &idx.columns {
+                if !unique_col_list
+                    .iter()
+                    .any(|(n, _)| n.eq_ignore_ascii_case(cn))
+                {
+                    unique_col_list.push((cn.clone(), *oid));
+                }
+            }
+        }
+        let where_clause = extract_top_level_where_clause(stmt_sql);
+        let q_tbl = quote_sql_ident(table_name);
+        let mut select_cols =
+            Vec::with_capacity(pk_cols.len().saturating_add(unique_col_list.len()));
+        for (c, _) in &pk_cols {
+            select_cols.push(quote_sql_ident(c));
+        }
+        for (c, _) in &unique_col_list {
+            select_cols.push(quote_sql_ident(c));
+        }
+        let pre_sql = match where_clause {
+            Some(ref w) => format!("SELECT {} FROM {q_tbl} WHERE {w}", select_cols.join(", ")),
+            None => format!("SELECT {} FROM {q_tbl}", select_cols.join(", ")),
+        };
+
+        let table_ranges = live.ranges.tables.get(&table_oid);
+        let until = self.effective_deadline();
+        if let Some(tr) = table_ranges {
+            for (g, _) in tr.directory.groups() {
+                self.ensure_unique_keys_table_on_group(g, home, until)?;
+            }
+        } else {
+            self.ensure_unique_keys_table_on_group(home, home, until)?;
+        }
+        let was_autocommit = self.block == Block::None;
+        let fences = Self::fences_for_table_on_group(live, table_oid, target_group);
+        let mut upd_wire = Vec::new();
+
+        loop {
+            upd_wire.clear();
+            let run_result: Result<(), PgError> = (|| {
+                // 1. Pre-image scan inside the transaction.
+                let pre_wire = self.exec_in_multi_group_participant(
+                    target_group,
+                    home,
+                    live,
+                    fences.clone(),
+                    RemoteStmt::Simple {
+                        sql: pre_sql.clone(),
+                    },
+                )?;
+                let pre_dec = decode_wire_select_result(&pre_wire)?;
+                // 2. Execute the user's UPDATE inside the same open transaction.
+                upd_wire = self.exec_in_multi_group_participant(
+                    target_group,
+                    home,
+                    live,
+                    fences.clone(),
+                    RemoteStmt::Simple {
+                        sql: stmt_sql.to_owned(),
+                    },
+                )?;
+                if pre_dec.rows.is_empty() {
+                    return Ok(());
+                }
+                // 3. Re-read post-image by PKs inside the same open transaction.
+                let mut post_by_pk: BTreeMap<String, Vec<Option<String>>> = BTreeMap::new();
+                for pre_row in &pre_dec.rows {
+                    let pk_vals = pre_row.get(..pk_cols.len()).unwrap_or_default();
+                    let mut preds = Vec::with_capacity(pk_cols.len());
+                    for ((cname, oid), cell) in pk_cols.iter().zip(pk_vals.iter()) {
+                        if let Some(txt) = cell {
+                            preds.push(format!(
+                                "{} = {}",
+                                quote_sql_ident(cname),
+                                pg_text_to_sql_literal(*oid, txt)
+                            ));
+                        }
+                    }
+                    if preds.is_empty() {
+                        continue;
+                    }
+                    let post_sql = format!(
+                        "SELECT {} FROM {q_tbl} WHERE {}",
+                        select_cols.join(", "),
+                        preds.join(" AND ")
+                    );
+                    let post_wire = self.exec_in_multi_group_participant(
+                        target_group,
+                        home,
+                        live,
+                        fences.clone(),
+                        RemoteStmt::Simple { sql: post_sql },
+                    )?;
+                    let post_dec = decode_wire_select_result(&post_wire)?;
+                    if let Some(post_row) = post_dec.rows.into_iter().next() {
+                        let owner_pk = pk_vals
+                            .iter()
+                            .map(|c| c.clone().unwrap_or_default())
+                            .collect::<Vec<_>>()
+                            .join("\0");
+                        post_by_pk.insert(owner_pk, post_row);
+                    }
+                }
+
+                // 4. Diff old vs new unique keys (all Releases first, then Claims!).
+                let mut releases: BTreeMap<GroupId, Vec<UniqueKeyOp>> = BTreeMap::new();
+                let mut claims: BTreeMap<GroupId, Vec<UniqueKeyOp>> = BTreeMap::new();
+                for pre_row in &pre_dec.rows {
+                    let owner_pk = pre_row
+                        .get(..pk_cols.len())
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|c| c.clone().unwrap_or_default())
+                        .collect::<Vec<_>>()
+                        .join("\0");
+                    let Some(post_row) = post_by_pk.get(&owner_pk) else {
+                        continue;
+                    };
+                    for idx_spec in unique_indexes {
+                        let old_norm = extract_row_unique_key(
+                            pre_row,
+                            pk_cols.len(),
+                            &unique_col_list,
+                            idx_spec,
+                        )?;
+                        let new_norm = extract_row_unique_key(
+                            post_row,
+                            pk_cols.len(),
+                            &unique_col_list,
+                            idx_spec,
+                        )?;
+                        if old_norm == new_norm {
+                            continue;
+                        }
+                        let idx_key = unique_index_key(&idx_spec.table_name, &idx_spec.index_name);
+                        let idx_id = unique_index_id(&idx_spec.table_name, &idx_spec.index_name);
+                        if let Some(old_bytes) = old_norm {
+                            let g_old = match table_ranges {
+                                Some(tr) => {
+                                    unique_key_owner_group(tr, idx_id, &old_bytes).unwrap_or(home)
+                                }
+                                None => home,
+                            };
+                            releases
+                                .entry(g_old)
+                                .or_default()
+                                .push(UniqueKeyOp::Release {
+                                    index_key: idx_key.clone(),
+                                    ukey_hex: hex_encode_lower(&old_bytes),
+                                });
+                        }
+                        if let Some(new_bytes) = new_norm {
+                            let g_new = match table_ranges {
+                                Some(tr) => {
+                                    unique_key_owner_group(tr, idx_id, &new_bytes).unwrap_or(home)
+                                }
+                                None => home,
+                            };
+                            let ukey_hex = hex_encode_lower(&new_bytes);
+                            let key_slot = unique_key_slot(&idx_key, &ukey_hex);
+                            claims.entry(g_new).or_default().push(UniqueKeyOp::Claim {
+                                index_key: idx_key,
+                                constraint_name: idx_spec.index_name.clone(),
+                                ukey_hex,
+                                key_slot,
+                                owner_pk: owner_pk.clone(),
+                            });
+                        }
+                    }
+                }
+                for (&g_old, ops) in &releases {
+                    let gf = Self::fences_for_table_on_group(live, table_oid, g_old);
+                    let _ = self.exec_in_multi_group_participant(
+                        g_old,
+                        home,
+                        live,
+                        gf,
+                        RemoteStmt::UniqueOps { ops: ops.clone() },
+                    )?;
+                }
+                for (&g_new, ops) in &claims {
+                    for op in ops {
+                        self.pending_unique_claims.push((g_new, op.clone()));
+                    }
+                    let gf = Self::fences_for_table_on_group(live, table_oid, g_new);
+                    let _ = self.exec_in_multi_group_participant(
+                        g_new,
+                        home,
+                        live,
+                        gf,
+                        RemoteStmt::UniqueOps { ops: ops.clone() },
+                    )?;
+                }
+                Ok(())
+            })();
+
+            if let Err(err) = run_result {
+                if was_autocommit {
+                    self.pending_unique_claims.clear();
+                    self.abort_active_group_txn_best_effort();
+                    self.end();
+                    if err.code == SqlState::new("40001") && Instant::now() < until {
+                        continue;
+                    }
+                    wire::error_response(out, &err)?;
+                } else {
+                    self.record_routed_error(&err, out)?;
+                }
+                return Ok(Flow::Done);
+            }
+            if was_autocommit {
+                let mut commit_scratch = Vec::new();
+                let flow = self.commit_active_multi_or_single(&mut commit_scratch)?;
+                if let Some(err) = extract_wire_error(&commit_scratch) {
+                    if err.code == SqlState::new("40001") && Instant::now() < until {
+                        continue;
+                    }
+                    wire::error_response(out, &err)?;
+                    return Ok(flow);
+                }
+            }
+            break;
+        }
+        out.extend_from_slice(&upd_wire);
+        Ok(Flow::Done)
+    }
+
+    fn exec_unique_delete(
+        &mut self,
+        args: UniqueMutateArgs<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<Flow, PgError> {
+        let UniqueMutateArgs {
+            table_oid,
+            table_name,
+            stmt_sql,
+            target_group,
+            live,
+            home,
+            unique_indexes,
+        } = args;
+        let table_cols = self.catalog.columns(table_oid);
+        let pk_attnums = self.catalog.read_primary_key(table_oid);
+        let pk_cols: Vec<(String, u32)> = pk_attnums
+            .iter()
+            .filter_map(|att| {
+                att.checked_sub(1)
+                    .and_then(|i| table_cols.get(i))
+                    .map(|c| (c.name.clone(), c.type_oid))
+            })
+            .collect();
+        let mut unique_col_list: Vec<(String, u32)> = Vec::new();
+        for idx in unique_indexes {
+            for (cn, oid) in &idx.columns {
+                if !unique_col_list
+                    .iter()
+                    .any(|(n, _)| n.eq_ignore_ascii_case(cn))
+                {
+                    unique_col_list.push((cn.clone(), *oid));
+                }
+            }
+        }
+        let where_clause = extract_top_level_where_clause(stmt_sql);
+        let q_tbl = quote_sql_ident(table_name);
+        let mut select_cols =
+            Vec::with_capacity(pk_cols.len().saturating_add(unique_col_list.len()));
+        for (c, _) in &pk_cols {
+            select_cols.push(quote_sql_ident(c));
+        }
+        for (c, _) in &unique_col_list {
+            select_cols.push(quote_sql_ident(c));
+        }
+        let pre_sql = match where_clause {
+            Some(ref w) => format!("SELECT {} FROM {q_tbl} WHERE {w}", select_cols.join(", ")),
+            None => format!("SELECT {} FROM {q_tbl}", select_cols.join(", ")),
+        };
+
+        let table_ranges = live.ranges.tables.get(&table_oid);
+        let was_autocommit = self.block == Block::None;
+        let fences = Self::fences_for_table_on_group(live, table_oid, target_group);
+        let mut del_wire = Vec::new();
+
+        let run_result: Result<(), PgError> = (|| {
+            let pre_wire = self.exec_in_multi_group_participant(
+                target_group,
+                home,
+                live,
+                fences.clone(),
+                RemoteStmt::Simple { sql: pre_sql },
+            )?;
+            let pre_dec = decode_wire_select_result(&pre_wire)?;
+            del_wire = self.exec_in_multi_group_participant(
+                target_group,
+                home,
+                live,
+                fences.clone(),
+                RemoteStmt::Simple {
+                    sql: stmt_sql.to_owned(),
+                },
+            )?;
+            let mut releases: BTreeMap<GroupId, Vec<UniqueKeyOp>> = BTreeMap::new();
+            for pre_row in &pre_dec.rows {
+                for idx_spec in unique_indexes {
+                    if let Some(old_bytes) =
+                        extract_row_unique_key(pre_row, pk_cols.len(), &unique_col_list, idx_spec)?
+                    {
+                        let idx_key = unique_index_key(&idx_spec.table_name, &idx_spec.index_name);
+                        let idx_id = unique_index_id(&idx_spec.table_name, &idx_spec.index_name);
+                        let g_old = match table_ranges {
+                            Some(tr) => {
+                                unique_key_owner_group(tr, idx_id, &old_bytes).unwrap_or(home)
+                            }
+                            None => home,
+                        };
+                        releases
+                            .entry(g_old)
+                            .or_default()
+                            .push(UniqueKeyOp::Release {
+                                index_key: idx_key,
+                                ukey_hex: hex_encode_lower(&old_bytes),
+                            });
+                    }
+                }
+            }
+            for (&g_old, ops) in &releases {
+                let gf = Self::fences_for_table_on_group(live, table_oid, g_old);
+                let _ = self.exec_in_multi_group_participant(
+                    g_old,
+                    home,
+                    live,
+                    gf,
+                    RemoteStmt::UniqueOps { ops: ops.clone() },
+                )?;
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = run_result {
+            if was_autocommit {
+                self.abort_active_group_txn_best_effort();
+                self.end();
+                wire::error_response(out, &err)?;
+            } else {
+                self.record_routed_error(&err, out)?;
+            }
+            return Ok(Flow::Done);
+        }
+        if was_autocommit {
+            let mut commit_scratch = Vec::new();
+            let flow = self.commit_active_multi_or_single(&mut commit_scratch)?;
+            if let Some(err) = extract_wire_error(&commit_scratch) {
+                wire::error_response(out, &err)?;
+                return Ok(flow);
+            }
+        }
+        out.extend_from_slice(&del_wire);
+        Ok(Flow::Done)
+    }
+
+    fn commit_active_multi_or_single(&mut self, out: &mut Vec<u8>) -> Result<Flow, PgError> {
+        let active = std::mem::replace(&mut self.group_txn, ActiveGroupTxn::None);
+        let until = self.effective_deadline();
+        match active {
+            ActiveGroupTxn::None => {
+                self.end();
+                complete(out, "COMMIT")?;
+                Ok(Flow::Done)
+            }
+            ActiveGroupTxn::MultiGroup(mut mg) if mg.participants.len() == 1 => {
+                // Single-group fast path (zero 2PC / zero coordinator holds!).
+                let Some((group, part)) = mg.participants.pop_first() else {
+                    self.end();
+                    complete(out, "COMMIT")?;
+                    return Ok(Flow::Done);
+                };
+                self.pending_unique_claims.clear();
+                match part {
+                    MultiGroupParticipant::HomeSelf { .. } => {
+                        let res = self.run_home_local_simple_stmt("COMMIT", Vec::new(), out);
+                        if self.block != Block::None {
+                            self.end();
+                        }
+                        res
+                    }
+                    MultiGroupParticipant::Local { txn } => {
+                        let res = txn.commit(until);
+                        self.end();
+                        match res {
+                            Ok((bytes, _)) => {
+                                out.extend_from_slice(&bytes);
+                                Ok(Flow::Done)
+                            }
+                            Err(err) => {
+                                wire::error_response(out, &err)?;
+                                Ok(Flow::Done)
+                            }
+                        }
+                    }
+                    MultiGroupParticipant::Remote {
+                        peer,
+                        txn_id,
+                        next_req_id,
+                        fences,
+                    } => {
+                        let Some(hub) = self
+                            .databases
+                            .as_ref()
+                            .and_then(|dbs| dbs.remote_hub().cloned())
+                        else {
+                            self.end();
+                            wire::error_response(out, &internal("missing remote hub on commit"))?;
+                            return Ok(Flow::Done);
+                        };
+                        let (expected_schema_version, lease_expiry_hlc) =
+                            self.current_schema_fence();
+                        let req = RemotePgRequest {
+                            txn_id,
+                            req_id: next_req_id,
+                            database: self.session_database_name().to_owned(),
+                            group,
+                            role: self.role.clone(),
+                            superuser: self.superuser,
+                            time_zone: self.time_zone_name(),
+                            route_fences: fences,
+                            kind: RemoteReqKind::Commit,
+                        }
+                        .with_schema_fence(expected_schema_version, lease_expiry_hlc);
+                        let reply = hub
+                            .send_request(peer, req)
+                            .and_then(|w| w.wait_until(until));
+                        self.end();
+                        match reply {
+                            Ok(RemotePgReply::Wire { bytes, .. }) => {
+                                out.extend_from_slice(&bytes);
+                                Ok(Flow::Done)
+                            }
+                            Ok(RemotePgReply::PgError(e)) => {
+                                wire::error_response(out, &e.into_pg())?;
+                                Ok(Flow::Done)
+                            }
+                            Ok(other) => {
+                                wire::error_response(
+                                    out,
+                                    &internal(&format!(
+                                        "unexpected single-group commit reply: {other:?}"
+                                    )),
+                                )?;
+                                Ok(Flow::Done)
+                            }
+                            Err(err) => {
+                                wire::error_response(out, &err)?;
+                                Ok(Flow::Done)
+                            }
+                        }
+                    }
+                }
+            }
+            ActiveGroupTxn::MultiGroup(mg) => self.commit_multi_group_txn(*mg, false, out),
+            other => {
+                self.group_txn = other;
+                self.handle_routed_transaction_stmt(
+                    TransactionStmtKind::Commit,
+                    &[],
+                    RemoteRpcOrigin::Simple,
+                    out,
+                )
+            }
+        }
+    }
+
+    fn eval_single_insert_row_text(
+        &self,
+        single_sql: &str,
+        table_oid: u32,
+        now: i64,
+    ) -> Result<Vec<Option<String>>, PgError> {
+        let (tree, stmts) = gram::parse(single_sql.as_bytes()).map_err(unparsed)?;
+        let Some(&raw_id) = stmts.first() else {
+            return Err(internal("empty single-row INSERT"));
+        };
+        let session = self.analysis(Some(now));
+        let analyzed = analyze(&tree, raw_id, &session, &[]).map_err(|e| refusal(e, single_sql))?;
+        let table_cols = self.catalog.columns(table_oid);
+        let mut full_row: Vec<Option<String>> = vec![None; table_cols.len()];
+        for target in &analyzed.targets {
+            let Some(col_idx) = target.attnum.checked_sub(1) else {
+                continue;
+            };
+            let Some(col) = table_cols.get(col_idx) else {
+                continue;
+            };
+            let val_opt =
+                amphora_pg_analysis::func::eval(&analyzed.exprs, target.expr, &session, &[])
+                    .map_err(|e| refusal(e, single_sql))?;
+            if let Some(val) = val_opt {
+                let text = amphora_pg_analysis::func::output(col.type_oid, &val, &session)
+                    .map_err(|e| refusal(e, single_sql))?;
+                if let Some(slot) = full_row.get_mut(col_idx) {
+                    *slot = Some(text);
+                }
+            }
+        }
+        Ok(full_row)
+    }
+
+    /// Commits a cross-range `COPY FROM STDIN` batch atomically across all touched range groups
+    /// (`W49-5b`), rolling back ALL participants cleanly leaving ZERO partial rows on any error.
+    pub(super) fn exec_split_copy_commit(
+        &mut self,
+        args: SplitCopyCommitArgs,
+        out: &mut Vec<u8>,
+    ) -> Result<Flow, PgError> {
+        if args.copied == 0 {
+            complete(out, "COPY 0")?;
+            return Ok(Flow::Done);
+        }
+        let until = self.effective_deadline();
+        for &g_uniq in args.unique_ops_by_group.keys() {
+            self.ensure_unique_keys_table_on_group(g_uniq, args.home, until)?;
+        }
+        if args.is_local_table
+            && let Some(dbs) = self.databases.clone()
+        {
+            for &g in args.rows_by_group.keys() {
+                if g != args.home && !args.live.local_holders.contains(&g) {
+                    dbs.ensure_local_holder(self.session_database_name(), g)?;
+                }
+            }
+        }
+        let q_tbl = quote_sql_ident(&args.table_name);
+        let q_cols = args
+            .column_names
+            .iter()
+            .map(|c| quote_sql_ident(c))
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        let run_res: Result<(), PgError> = (|| {
+            for (&g_data, rows) in &args.rows_by_group {
+                let fences = Self::fences_for_table_on_group(&args.live, args.table_oid, g_data);
+                for (line_no, tuple_sql) in rows {
+                    let ins_sql = format!("INSERT INTO {q_tbl} ({q_cols}) VALUES {tuple_sql}");
+                    if let Err(err) = self.exec_in_multi_group_participant(
+                        g_data,
+                        args.home,
+                        &args.live,
+                        fences.clone(),
+                        RemoteStmt::Simple { sql: ins_sql },
+                    ) {
+                        return Err(
+                            err.with_context(format!("COPY {}, line {line_no}", args.table_name))
+                        );
+                    }
+                }
+            }
+            for (&g_uniq, ops) in &args.unique_ops_by_group {
+                let fences = Self::fences_for_table_on_group(&args.live, args.table_oid, g_uniq);
+                for (line_no, op) in ops {
+                    self.pending_unique_claims.push((g_uniq, op.clone()));
+                    if let Err(err) = self.exec_in_multi_group_participant(
+                        g_uniq,
+                        args.home,
+                        &args.live,
+                        fences.clone(),
+                        RemoteStmt::UniqueOps {
+                            ops: vec![op.clone()],
+                        },
+                    ) {
+                        return Err(
+                            err.with_context(format!("COPY {}, line {line_no}", args.table_name))
+                        );
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = run_res {
+            if args.own {
+                self.abort_active_group_txn_best_effort();
+                self.end();
+                wire::error_response(out, &err)?;
+            } else {
+                self.record_routed_error(&err, out)?;
+            }
+            return Ok(Flow::Done);
+        }
+        if args.own {
+            let mut commit_scratch = Vec::new();
+            let flow = self.commit_active_multi_or_single(&mut commit_scratch)?;
+            if let Some(err) = extract_wire_error(&commit_scratch) {
+                wire::error_response(out, &err)?;
+                return Ok(flow);
+            }
+        }
+        complete(out, &format!("COPY {}", args.copied))?;
+        Ok(Flow::Done)
+    }
+
+    /// Collects all rows for `COPY ... TO STDOUT` across either the local home group (unsplit)
+    /// or all active range groups + local holders (split) (`W49-5b`).
+    pub(super) fn collect_rows_for_copy_out(
+        &mut self,
+        select_sql: &str,
+        table_oid: Option<u32>,
+    ) -> Result<(Vec<String>, Vec<Vec<Option<String>>>), PgError> {
+        let Some(target) = self.database_target.as_ref() else {
+            return self.collect_rows_local_select(select_sql);
+        };
+        let live = target.live_ranges();
+        let home = target.home_group();
+        let mut groups: BTreeSet<GroupId> = BTreeSet::new();
+        if let Some(oid) = table_oid {
+            if let Some(tr) = live.ranges.tables.get(&oid) {
+                if matches!(tr.key, KeyMap::Local) {
+                    groups.insert(home);
+                    groups.extend(live.ranges.active_span_groups());
+                    groups.extend(live.local_holders.iter().copied());
+                } else {
+                    groups.extend(tr.active_span_groups());
+                }
+            } else {
+                groups.insert(home);
+                if !live.local_holders.is_empty() {
+                    groups.extend(live.local_holders.iter().copied());
+                }
+            }
+        } else if !live.ranges.is_empty() || !live.local_holders.is_empty() {
+            groups.insert(home);
+            groups.extend(live.ranges.active_span_groups());
+            groups.extend(live.local_holders.iter().copied());
+        } else {
+            groups.insert(home);
+        }
+        if groups.len() <= 1 && groups.contains(&home) {
+            return self.collect_rows_local_select(select_sql);
+        }
+        let Some(dbs) = self.databases.clone() else {
+            return self.collect_rows_local_select(select_sql);
+        };
+        let hub_opt = dbs.remote_hub().cloned();
+        let until = self.effective_deadline();
+        let read_ts = if self.block == Block::Explicit {
+            self.ensure_txn_read_ts()
+        } else {
+            None
+        };
+        let (expected_schema_version, lease_expiry_hlc) = self.current_schema_fence();
+        let db_name = self.session_database_name().to_owned();
+        let mut col_names: Vec<String> = Vec::new();
+        let mut all_rows: Vec<Vec<Option<String>>> = Vec::new();
+
+        for g in groups {
+            let wire_bytes = if is_group_local_leader(&dbs, g)
+                && let Some(rt) = dbs.group_runtime(g)
+            {
+                let budget = self.effective_budget();
+                let tz = self.time_zone_name();
+                let mut txn = LocalGroupTxn::open_at(LocalGroupOpenAtArgs {
+                    database: &db_name,
+                    group: g,
+                    runtime: &rt,
+                    hub: hub_opt.as_ref(),
+                    budget: &budget,
+                    role: &self.role,
+                    superuser: self.superuser,
+                    time_zone: &tz,
+                    route_fences: Vec::new(),
+                    read_ts,
+                    until,
+                })?;
+                txn.set_expected_schema_version(expected_schema_version);
+                let (bytes, _) = txn.exec_stmt(
+                    &RemoteStmt::Simple {
+                        sql: select_sql.to_owned(),
+                    },
+                    until,
+                )?;
+                bytes
+            } else if let Some(ref hub) = hub_opt {
+                let candidates = candidate_peers_for_group(&dbs, &live, home, g, hub);
+                let req = RemotePgRequest {
+                    txn_id: hub.next_txn_id(),
+                    req_id: 1,
+                    database: db_name.clone(),
+                    group: g,
+                    role: self.role.clone(),
+                    superuser: self.superuser,
+                    time_zone: self.time_zone_name(),
+                    route_fences: Vec::new(),
+                    kind: RemoteReqKind::ReadQueryAt {
+                        stmt: RemoteStmt::Simple {
+                            sql: select_sql.to_owned(),
+                        },
+                        read_ts,
+                    },
+                }
+                .with_schema_fence(expected_schema_version, lease_expiry_hlc);
+                match self.send_multi_group_remote_sync(hub, &candidates, req, until)? {
+                    (_, RemotePgReply::Wire { bytes, .. }) => bytes,
+                    (_, RemotePgReply::PgError(e)) => return Err(e.into_pg()),
+                    (_, other) => {
+                        return Err(internal(&format!(
+                            "unexpected COPY TO shard reply: {other:?}"
+                        )));
+                    }
+                }
+            } else {
+                return self.collect_rows_local_select(select_sql);
+            };
+            let dec = decode_wire_select_result(&wire_bytes)?;
+            if col_names.is_empty() {
+                col_names = dec.columns.into_iter().map(|c| c.name).collect();
+            }
+            all_rows.extend(dec.rows);
+        }
+        Ok((col_names, all_rows))
+    }
+
+    fn collect_rows_local_select(
+        &mut self,
+        select_sql: &str,
+    ) -> Result<(Vec<String>, Vec<Vec<Option<String>>>), PgError> {
+        let mut wire_buf = Vec::new();
+        let (tree, stmts) = gram::parse(select_sql.as_bytes()).map_err(unparsed)?;
+        let query = Query {
+            sql: select_sql.to_owned(),
+            tree,
+            statements: stmts,
+            at: 0,
+            began: None,
+            until: None,
+        };
+        let flow = self.run_query(query, None, &mut wire_buf)?;
+        let until = self.effective_deadline();
+        let _ = drive_executor_flow(self, flow, &mut wire_buf, until)?;
+        let dec = decode_wire_select_result(&wire_buf)?;
+        let cols = dec.columns.into_iter().map(|c| c.name).collect();
+        Ok((cols, dec.rows))
+    }
+}
+
+struct UniqueDmlArgs<'a> {
+    query: &'a Analyzed,
+    stmt_sql: &'a str,
+    live: &'a LiveRanges,
+    home: GroupId,
+}
+
+struct UniqueInsertArgs<'a> {
+    table_oid: u32,
+    table_name: &'a str,
+    stmt_sql: &'a str,
+    live: &'a LiveRanges,
+    home: GroupId,
+    unique_indexes: &'a [GlobalUniqueIndexSpec],
+}
+
+struct UniqueMutateArgs<'a> {
+    table_oid: u32,
+    table_name: &'a str,
+    stmt_sql: &'a str,
+    target_group: GroupId,
+    live: &'a LiveRanges,
+    home: GroupId,
+    unique_indexes: &'a [GlobalUniqueIndexSpec],
+}
+
+struct ParsedInsertValues {
+    target_col_names: Vec<String>,
+    rows: Vec<Vec<String>>,
+    returning_clause: Option<String>,
+}
+
+fn count_insert_values_tuples(sql: &str) -> Option<usize> {
+    let parsed = parse_insert_values_rows(sql, &[]).ok()??;
+    Some(parsed.rows.len())
+}
+
+fn parse_insert_values_rows(
+    sql: &str,
+    table_cols: &[amphora_pg_analysis::Column],
+) -> Result<Option<ParsedInsertValues>, PgError> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let mut lex = PgLexer::new(trimmed.as_bytes());
+    let mut toks = Vec::new();
+    while let Some(tok) = lex.next_token().map_err(|e| unparsed(e.into()))? {
+        toks.push(tok);
+    }
+    if !toks.first().is_some_and(|t| pg_token_is_kw(t, "insert"))
+        || !toks.get(1).is_some_and(|t| pg_token_is_kw(t, "into"))
+    {
+        return Ok(None);
+    }
+    let mut pos = 2usize;
+    let _table = parse_optional_public_ident(&toks, &mut pos);
+    let mut explicit_cols: Option<Vec<String>> = None;
+    if let Some(open_tok) = toks.get(pos)
+        && pg_token_is_char(open_tok, b'(')
+    {
+        let Some(close_off) = find_matching_paren(trimmed, open_tok.offset) else {
+            return Ok(None);
+        };
+        let inner = trimmed
+            .get(open_tok.offset.saturating_add(1)..close_off)
+            .unwrap_or("");
+        explicit_cols = Some(
+            split_top_level_commas(inner)
+                .into_iter()
+                .map(|c| c.trim().trim_matches('"').to_owned())
+                .collect(),
+        );
+        while toks.get(pos).is_some_and(|t| t.offset <= close_off) {
+            pos = pos.saturating_add(1);
+        }
+    }
+    let Some(val_tok) = toks.get(pos) else {
+        return Ok(None);
+    };
+    if !pg_token_is_kw(val_tok, "values") {
+        return Ok(None);
+    }
+    let mut cur = val_tok.offset.saturating_add(6);
+    let bytes = trimmed.as_bytes();
+    let mut rows = Vec::new();
+    let tail_start: usize;
+    loop {
+        while bytes.get(cur).is_some_and(u8::is_ascii_whitespace) {
+            cur = cur.saturating_add(1);
+        }
+        if bytes.get(cur) != Some(&b'(') {
+            tail_start = cur;
+            break;
+        }
+        let Some(close) = find_matching_paren(trimmed, cur) else {
+            return Ok(None);
+        };
+        let inner = trimmed.get(cur.saturating_add(1)..close).unwrap_or("");
+        let exprs: Vec<String> = split_top_level_commas(inner)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        rows.push(exprs);
+        cur = close.saturating_add(1);
+        while bytes.get(cur).is_some_and(u8::is_ascii_whitespace) {
+            cur = cur.saturating_add(1);
+        }
+        if bytes.get(cur) == Some(&b',') {
+            cur = cur.saturating_add(1);
+            continue;
+        }
+        tail_start = cur;
+        break;
+    }
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let target_col_names = explicit_cols.unwrap_or_else(|| {
+        table_cols
+            .iter()
+            .take(rows.first().map_or(0, Vec::len))
+            .map(|c| c.name.clone())
+            .collect()
+    });
+    let tail = trimmed.get(tail_start..).unwrap_or("").trim();
+    let returning_clause = if tail.is_empty() {
+        None
+    } else if leading_ascii_word(tail).eq_ignore_ascii_case("returning") {
+        Some(tail.to_owned())
+    } else {
+        // ON CONFLICT etc. — fall back cleanly.
+        return Ok(None);
+    };
+    Ok(Some(ParsedInsertValues {
+        target_col_names,
+        rows,
+        returning_clause,
+    }))
+}
+
+fn resolve_returning_projection(
+    returning_clause: &str,
+    table_cols: &[amphora_pg_analysis::Column],
+) -> Result<Vec<(usize, super::remote::WireColumnDesc)>, PgError> {
+    let trimmed = returning_clause.trim().trim_end_matches(';').trim();
+    let rest = if trimmed.len() >= 9
+        && trimmed
+            .get(..9)
+            .is_some_and(|p| p.eq_ignore_ascii_case("returning"))
+    {
+        trimmed.get(9..).unwrap_or("").trim()
+    } else {
+        trimmed
+    };
+    let mut out = Vec::new();
+    for item in split_top_level_commas(rest) {
+        let item = item.trim();
+        if item == "*" {
+            for (idx, col) in table_cols.iter().enumerate() {
+                out.push((
+                    idx,
+                    super::remote::WireColumnDesc {
+                        name: col.name.clone(),
+                        table_oid: 0,
+                        attnum: 0,
+                        type_oid: col.type_oid,
+                        type_len: -1,
+                        type_mod: -1,
+                        format: 0,
+                    },
+                ));
+            }
+            continue;
+        }
+        let mut lex = PgLexer::new(item.as_bytes());
+        let mut toks = Vec::new();
+        while let Ok(Some(t)) = lex.next_token() {
+            toks.push(t);
+        }
+        let Some(first) = toks.first().and_then(parse_string_token) else {
+            return Err(PgError::error(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                format!("unsupported RETURNING expression `{item}`"),
+            ));
+        };
+        let alias = if toks.len() >= 3 && toks.get(1).is_some_and(|t| pg_token_is_kw(t, "as")) {
+            toks.get(2).and_then(parse_string_token)
+        } else if toks.len() == 2 {
+            toks.get(1).and_then(parse_string_token)
+        } else {
+            None
+        };
+        let Some((idx, col)) = table_cols
+            .iter()
+            .enumerate()
+            .find(|(_, c)| c.name.eq_ignore_ascii_case(&first))
+        else {
+            return Err(PgError::error(
+                SqlState::new("42703"),
+                format!("column \"{first}\" does not exist"),
+            ));
+        };
+        out.push((
+            idx,
+            super::remote::WireColumnDesc {
+                name: alias.unwrap_or_else(|| col.name.clone()),
+                table_oid: 0,
+                attnum: 0,
+                type_oid: col.type_oid,
+                type_len: -1,
+                type_mod: -1,
+                format: 0,
+            },
+        ));
+    }
+    Ok(out)
+}
+
+fn split_top_level_returning(sql: &str) -> Option<(&str, &str)> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let mut lex = PgLexer::new(trimmed.as_bytes());
+    let mut depth = 0usize;
+    while let Ok(Some(tok)) = lex.next_token() {
+        if pg_token_is_char(&tok, b'(') {
+            depth = depth.saturating_add(1);
+        } else if pg_token_is_char(&tok, b')') {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 && pg_token_is_kw(&tok, "returning") {
+            let prefix = trimmed.get(..tok.offset)?.trim();
+            let suffix = trimmed.get(tok.offset.saturating_add(9)..)?.trim();
+            if !prefix.is_empty() && !suffix.is_empty() {
+                return Some((prefix, suffix));
+            }
+        }
+    }
+    None
+}
+
+fn extract_top_level_where_clause(sql: &str) -> Option<String> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let mut lex = PgLexer::new(trimmed.as_bytes());
+    let mut toks = Vec::new();
+    while let Ok(Some(tok)) = lex.next_token() {
+        toks.push(tok);
+    }
+    let mut depth = 0usize;
+    let mut where_start: Option<usize> = None;
+    let mut where_end: usize = trimmed.len();
+    for tok in &toks {
+        if pg_token_is_char(tok, b'(') {
+            depth = depth.saturating_add(1);
+        } else if pg_token_is_char(tok, b')') {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 {
+            if where_start.is_none() && pg_token_is_kw(tok, "where") {
+                where_start = Some(tok.offset.saturating_add(5));
+            } else if where_start.is_some() && pg_token_is_kw(tok, "returning") {
+                where_end = tok.offset;
+                break;
+            }
+        }
+    }
+    let start = where_start?;
+    let slice = trimmed.get(start..where_end)?.trim();
+    if slice.is_empty() {
+        None
+    } else {
+        Some(slice.to_owned())
+    }
+}
+
+fn extract_row_unique_key(
+    row: &[Option<String>],
+    pk_len: usize,
+    unique_col_list: &[(String, u32)],
+    idx_spec: &GlobalUniqueIndexSpec,
+) -> Result<Option<Vec<u8>>, PgError> {
+    let mut parsed = Vec::with_capacity(idx_spec.columns.len());
+    for (cn, col_oid) in &idx_spec.columns {
+        let pos = unique_col_list
+            .iter()
+            .position(|(n, _)| n.eq_ignore_ascii_case(cn));
+        let cell = pos
+            .and_then(|p| row.get(pk_len.saturating_add(p)))
+            .and_then(Option::as_deref);
+        match cell {
+            None => parsed.push(None),
+            Some(text) => parsed.push(Some(
+                key_value_from_pg_text(*col_oid, text)
+                    .unwrap_or_else(|_| KeyValue::Text(text.to_owned())),
+            )),
+        }
+    }
+    let refs: Vec<(u32, Option<&KeyValue>)> = idx_spec
+        .columns
+        .iter()
+        .zip(parsed.iter())
+        .map(|((_, oid), opt)| (*oid, opt.as_ref()))
+        .collect();
+    encode_unique_key(&refs, idx_spec.nulls_not_distinct)
+        .map_err(|_| internal("unique key normalization failed"))
 }
 
 #[cfg(test)]

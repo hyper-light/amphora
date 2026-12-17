@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::memory::Budget;
 use crate::postgres::catalog::{ADMIN_SHUTDOWN, CONFIGURATION_LIMIT_EXCEEDED};
-use crate::postgres::databases::PgDatabases;
+use crate::postgres::databases::{PgDatabases, TableSeqDefault};
 use crate::postgres::execute::{Executor, SessionRole, StageIntentOutcome};
 use crate::postgres::extended::Message;
 use crate::postgres::runtime::PgRuntime;
@@ -53,6 +53,88 @@ pub enum RemoteIsolation {
     Serializable,
 }
 
+/// One typed operation on the lazy internal `__amphora_pg_unique_keys` registry (`W49-5b`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UniqueKeyOp {
+    /// Lazily ensures `__amphora_pg_unique_keys` exists on the target group.
+    EnsureTable,
+    /// Claims `(index_key, ukey_hex)` for `owner_pk`, failing with SQLSTATE `23505` if another row
+    /// already holds the key.
+    Claim {
+        index_key: String,
+        constraint_name: String,
+        ukey_hex: String,
+        key_slot: i64,
+        owner_pk: String,
+    },
+    /// Releases `(index_key, ukey_hex)` atomically inside the caller's transaction.
+    Release { index_key: String, ukey_hex: String },
+    /// Removes all global unique-key entries belonging to one dropped/reverted index.
+    DropIndex { index_key: String },
+    /// Removes all global unique-key entries belonging to a dropped table (`"{table}:"` prefix).
+    DropTable { table_prefix: String },
+    /// Probes whether `(index_key, ukey_hex)` is currently committed in `__amphora_pg_unique_keys`.
+    Probe { index_key: String, ukey_hex: String },
+}
+
+/// Authoritative sequence DDL / control operation routed to the database's `home` group (`W49-5b`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SequenceControlOp {
+    Create {
+        name: String,
+        if_not_exists: bool,
+        start: i64,
+        increment: i64,
+        min_value: i64,
+        max_value: i64,
+        cache_size: i64,
+        cycle: bool,
+    },
+    Alter {
+        name: String,
+        if_exists: bool,
+        increment: Option<i64>,
+        min_value: Option<i64>,
+        max_value: Option<i64>,
+        start: Option<i64>,
+        restart: Option<Option<i64>>,
+        cache_size: Option<i64>,
+        cycle: Option<bool>,
+    },
+    Drop {
+        name: String,
+        if_exists: bool,
+    },
+    SetVal {
+        name: String,
+        value: i64,
+        is_called: bool,
+    },
+    RegisterTableDefaults {
+        table_name: String,
+        defaults: Vec<TableSeqDefault>,
+    },
+    FetchTableDefaults {
+        table_name: String,
+    },
+    DropTableDefaults {
+        table_name: String,
+    },
+}
+
+/// Result of executing one [`SequenceControlOp`] on the authoritative home group (`W49-5b`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SequenceControlOutcome {
+    Done {
+        value: Option<i64>,
+        epoch: u64,
+        invalidate_seq: Option<String>,
+        notice: Option<String>,
+        tag: String,
+    },
+    TableDefaults(Vec<TableSeqDefault>),
+}
+
 /// One PostgreSQL statement payload routed to a target group's executor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RemoteStmt {
@@ -65,6 +147,11 @@ pub enum RemoteStmt {
         raw_bind_bytes: Vec<u8>,
         max_rows: i32,
     },
+    /// Internal `__amphora_pg_unique_keys` operations executed inside the same MVCC transaction
+    /// and Parallel Commit intent as the base row's DML (`W49-5b`).
+    UniqueOps {
+        ops: Vec<UniqueKeyOp>,
+    },
 }
 
 /// What one bounded multi-range `WriteOnly` backfill batch executes on a shard (`AC-T1.14.5`).
@@ -75,10 +162,17 @@ pub enum BackfillBatchAction {
         column_name: String,
         default_sql: Option<String>,
     },
-    /// Scans rows in primary-key order to verify/cover secondary index entries during `WriteOnly`.
+    /// Scans rows to verify/cover secondary index entries during `WriteOnly` (and extract
+    /// `(owner_pk, indexed_col_values)` for cross-range global `UNIQUE` index population).
     VerifyIndexRange {
         index_name: String,
         columns: Vec<String>,
+        #[serde(default)]
+        unique: bool,
+        #[serde(default)]
+        nulls_not_distinct: bool,
+        #[serde(default)]
+        pk_columns: Vec<String>,
     },
 }
 
@@ -183,6 +277,24 @@ pub enum RemoteReqKind {
         max_rows: usize,
         action: BackfillBatchAction,
     },
+    /// Executes an autocommit control operation on `__amphora_pg_unique_keys` (`W49-5b`).
+    UniqueKeyControl { op: UniqueKeyOp },
+    /// Allocates a durable monotonic block of sequence values from the home group's Raft log
+    /// (`W49-5b`, `AC-T1.14.5`).
+    AllocateSequenceBlock {
+        seq_name: String,
+        requested_count: u64,
+    },
+    /// Executes an authoritative sequence DDL / `setval` / default metadata op on `home` (`W49-5b`).
+    SequenceControl { op: SequenceControlOp },
+    /// Invalidates cached per-node sequence block(s) after `setval` / `ALTER SEQUENCE` / `DROP SEQUENCE`.
+    InvalidateSequenceCache {
+        seq_name: Option<String>,
+        epoch: u64,
+    },
+    /// Executes an engine-level DDL statement (`CREATE TABLE`, `CREATE INDEX`, etc.) on the
+    /// database's authoritative `home` group leader (`W49-5b`).
+    ExecHomeDdl { sql: String },
 }
 
 /// Correlated request sent from a client-facing gateway node to a target range group's leader.
@@ -339,7 +451,27 @@ pub enum RemotePgReply {
         exhausted: bool,
         elapsed_ns: u64,
         waiting_ops: u64,
+        #[serde(default)]
+        unique_rows: Vec<(String, Vec<Option<String>>)>,
     },
+    /// Result of probing `__amphora_pg_unique_keys` (`exists` = `true` when key is committed).
+    UniqueProbeResult { exists: bool },
+    /// Durable monotonic sequence block persisted on the home group's Raft log (`W49-5b`).
+    SequenceBlock {
+        first: i64,
+        end: i64,
+        increment: i64,
+        epoch: u64,
+    },
+    /// Outcome of a home-group [`SequenceControlOp`] (`W49-5b`).
+    SequenceControlResult {
+        value: Option<i64>,
+        epoch: u64,
+        notice: Option<String>,
+        tag: String,
+    },
+    /// Cached sequence-backed table column defaults fetched from `home` (`W49-5b`).
+    TableDefaults { defaults: Vec<TableSeqDefault> },
     /// Execution or admission error on the remote leader.
     PgError(WirePgError),
     /// Durable invisible PG intent staged successfully in Raft quorum (`AC-T1.14.4`).
@@ -550,7 +682,7 @@ impl Wake for CondWake {
 /// event-driven until it reaches a terminal [`Flow`] (`Done` / `Refused` / `Fatal`) or `until`.
 /// Returns `(flow, active_work_ns)` where `active_work_ns` counts on-thread execution time
 /// excluding parked Raft consensus waits.
-fn drive_executor_flow(
+pub(crate) fn drive_executor_flow(
     exec: &mut Executor,
     initial: Flow,
     out: &mut Vec<u8>,
@@ -806,6 +938,27 @@ impl LocalGroupTxn {
                     total_work = total_work.saturating_add(w);
                 }
                 Ok((out, total_work))
+            }
+            RemoteStmt::UniqueOps { ops } => {
+                let t0 = Instant::now();
+                let res = if self.in_explicit_block {
+                    self.exec.exec_unique_ops_in_open_txn(ops)
+                } else {
+                    self.exec.exec_unique_ops_autocommit(ops, until)
+                };
+                let work_ns = duration_ns(t0.elapsed());
+                match res {
+                    Ok(_) => {
+                        wire::message(&mut out, b'C', |buf| {
+                            buf.extend_from_slice(b"UNIQUE\0");
+                        })?;
+                        Ok((out, work_ns))
+                    }
+                    Err(err) => {
+                        wire::error_response(&mut out, &err)?;
+                        Ok((out, work_ns))
+                    }
+                }
             }
         }
     }
@@ -1260,7 +1413,7 @@ pub struct BackfillBatchArgs {
 }
 
 /// Outcome returned by [`RemotePgHub::run_backfill_batch_on_group`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackfillBatchOutcome {
     pub last_pk: Option<i64>,
     pub rows_scanned: u64,
@@ -1268,6 +1421,7 @@ pub struct BackfillBatchOutcome {
     pub exhausted: bool,
     pub elapsed_ns: u64,
     pub waiting_ops: u64,
+    pub unique_rows: Vec<(String, Vec<Option<String>>)>,
 }
 
 /// Snapshot of online F1 schema fencing & backfill counters (`AC-T1.14.5`).
@@ -1475,6 +1629,9 @@ pub struct RemotePgHub {
     schema_phases_applied_total: AtomicU64,
     backfill_rows_scanned_total: AtomicU64,
     backfill_rows_updated_total: AtomicU64,
+    /// Serializes authoritative home-group sequence block allocations and control mutations
+    /// without blocking unrelated data groups (`W49-5b`).
+    seq_alloc_lock: Mutex<()>,
 }
 
 fn current_epoch_nanos() -> u64 {
@@ -1550,6 +1707,7 @@ impl RemotePgHub {
             schema_phases_applied_total: AtomicU64::new(0),
             backfill_rows_scanned_total: AtomicU64::new(0),
             backfill_rows_updated_total: AtomicU64::new(0),
+            seq_alloc_lock: Mutex::new(()),
         })
     }
 
@@ -2924,6 +3082,31 @@ impl RemotePgHub {
                 },
                 until,
             ),
+            RemoteReqKind::UniqueKeyControl { op } => {
+                self.handle_unique_key_control_local(req.group, &op, until)
+            }
+            RemoteReqKind::AllocateSequenceBlock {
+                seq_name,
+                requested_count,
+            } => self.handle_allocate_sequence_block_local(
+                req.group,
+                &seq_name,
+                requested_count,
+                until,
+            ),
+            RemoteReqKind::SequenceControl { op } => {
+                self.handle_sequence_control_local(&req.database, req.group, &op, until)
+            }
+            RemoteReqKind::InvalidateSequenceCache { seq_name, epoch } => {
+                if let Some(dbs) = self.databases.upgrade() {
+                    dbs.invalidate_sequence_cache(&req.database, seq_name.as_deref(), epoch);
+                }
+                RemotePgReply::Ok {
+                    leader_work_ns: duration_ns(work_start.elapsed()),
+                    queue_wait_ns,
+                }
+            }
+            RemoteReqKind::ExecHomeDdl { sql } => self.handle_exec_home_ddl_local(req.group, &sql),
             RemoteReqKind::SchemaFenced { .. } => RemotePgReply::PgError(WirePgError::from_pg(
                 &PgError::error(SqlState::INTERNAL_ERROR, "nested SchemaFenced request"),
             )),
@@ -3489,7 +3672,7 @@ impl RemotePgHub {
     }
 
     fn try_control_local(
-        &self,
+        self: &Arc<Self>,
         database: &str,
         group: GroupId,
         kind: &RemoteReqKind,
@@ -3571,6 +3754,46 @@ impl RemotePgHub {
                     },
                     until,
                 );
+                if matches!(reply, RemotePgReply::NotLeader { .. }) {
+                    Err(reply)
+                } else {
+                    Ok(reply)
+                }
+            }
+            RemoteReqKind::UniqueKeyControl { op } => {
+                let reply = self.handle_unique_key_control_local(group, op, until);
+                if matches!(reply, RemotePgReply::NotLeader { .. }) {
+                    Err(reply)
+                } else {
+                    Ok(reply)
+                }
+            }
+            RemoteReqKind::AllocateSequenceBlock {
+                seq_name,
+                requested_count,
+            } => {
+                let reply = self.handle_allocate_sequence_block_local(
+                    group,
+                    seq_name,
+                    *requested_count,
+                    until,
+                );
+                if matches!(reply, RemotePgReply::NotLeader { .. }) {
+                    Err(reply)
+                } else {
+                    Ok(reply)
+                }
+            }
+            RemoteReqKind::SequenceControl { op } => {
+                let reply = self.handle_sequence_control_local(database, group, op, until);
+                if matches!(reply, RemotePgReply::NotLeader { .. }) {
+                    Err(reply)
+                } else {
+                    Ok(reply)
+                }
+            }
+            RemoteReqKind::ExecHomeDdl { sql } => {
+                let reply = self.handle_exec_home_ddl_local(group, sql);
                 if matches!(reply, RemotePgReply::NotLeader { .. }) {
                     Err(reply)
                 } else {
@@ -3692,6 +3915,28 @@ impl RemotePgHub {
                     "SELECT {q_pk}, {q_col} FROM {q_tbl}{where_clause} ORDER BY {q_pk} ASC LIMIT {probe_limit}"
                 )
             }
+            BackfillBatchAction::VerifyIndexRange {
+                columns,
+                unique: true,
+                pk_columns,
+                ..
+            } => {
+                let rowid_where = match args.after_pk {
+                    Some(prev) => format!(" WHERE rowid > {prev}"),
+                    None => String::new(),
+                };
+                let mut select_list = vec!["rowid".to_owned()];
+                for pk_col in pk_columns {
+                    select_list.push(quote_pg_ident(pk_col));
+                }
+                for col in columns {
+                    select_list.push(quote_pg_ident(col));
+                }
+                format!(
+                    "SELECT {} FROM {q_tbl}{rowid_where} ORDER BY rowid ASC LIMIT {probe_limit}",
+                    select_list.join(", ")
+                )
+            }
             BackfillBatchAction::VerifyIndexRange { .. } => {
                 format!(
                     "SELECT {q_pk} FROM {q_tbl}{where_clause} ORDER BY {q_pk} ASC LIMIT {probe_limit}"
@@ -3754,6 +3999,7 @@ impl RemotePgHub {
         let batch = decoded.rows.get(..batch_len).unwrap_or_default();
         let mut last_pk = args.after_pk;
         let mut null_pks: Vec<i64> = Vec::new();
+        let mut unique_rows: Vec<(String, Vec<Option<String>>)> = Vec::new();
         for row in batch {
             if let Some(Some(pk_str)) = row.first()
                 && let Ok(pk_val) = pk_str.parse::<i64>()
@@ -3768,6 +4014,29 @@ impl RemotePgHub {
                 ) && row.get(1).is_none_or(Option::is_none)
                 {
                     null_pks.push(pk_val);
+                }
+                if let BackfillBatchAction::VerifyIndexRange {
+                    unique: true,
+                    pk_columns,
+                    columns,
+                    ..
+                } = &args.action
+                {
+                    let pk_end = 1usize.saturating_add(pk_columns.len());
+                    let owner_pk = if pk_columns.is_empty() {
+                        format!("g{}:{pk_val}", group.0)
+                    } else {
+                        let pk_parts: Vec<String> = row
+                            .get(1..pk_end)
+                            .unwrap_or_default()
+                            .iter()
+                            .map(|cell| cell.clone().unwrap_or_default())
+                            .collect();
+                        pk_parts.join("\0")
+                    };
+                    let idx_end = pk_end.saturating_add(columns.len());
+                    let vals = row.get(pk_end..idx_end).unwrap_or_default().to_vec();
+                    unique_rows.push((owner_pk, vals));
                 }
             }
         }
@@ -3847,6 +4116,399 @@ impl RemotePgHub {
             exhausted,
             elapsed_ns: duration_ns(t0.elapsed()).max(1),
             waiting_ops: u64::try_from(self.active_remote_txns()).unwrap_or(0),
+            unique_rows,
+        }
+    }
+
+    fn handle_unique_key_control_local(
+        &self,
+        group: GroupId,
+        op: &UniqueKeyOp,
+        until: Instant,
+    ) -> RemotePgReply {
+        let t0 = Instant::now();
+        let write = !matches!(op, UniqueKeyOp::Probe { .. });
+        let runtime = match self.resolve_local_leader_runtime(group, write) {
+            Ok(rt) => rt,
+            Err(reply) => return reply,
+        };
+        let mut exec = match runtime
+            .db
+            .session(
+                SessionRole {
+                    name: "postgres",
+                    superuser: true,
+                },
+                "UTC",
+                0,
+            )
+            .map(|e| e.charged_to(Arc::clone(&self.budget)))
+        {
+            Ok(mut e) => {
+                if let Some(commits) = runtime.commits.clone() {
+                    e = e.with_committer(commits);
+                }
+                if let Some(coalescer) = runtime.coalescer.clone() {
+                    e = e.with_coalescer(coalescer);
+                }
+                e
+            }
+            Err(err) => return RemotePgReply::PgError(WirePgError::from_pg(&err)),
+        };
+        match exec.exec_unique_ops_autocommit(std::slice::from_ref(op), until) {
+            Ok(exists) => {
+                if matches!(op, UniqueKeyOp::Probe { .. }) {
+                    RemotePgReply::UniqueProbeResult { exists }
+                } else {
+                    RemotePgReply::Ok {
+                        leader_work_ns: duration_ns(t0.elapsed()),
+                        queue_wait_ns: 0,
+                    }
+                }
+            }
+            Err(err) => {
+                if is_not_leader_pg_error(&err) {
+                    RemotePgReply::NotLeader {
+                        leader: self.current_leader_hint(group),
+                    }
+                } else {
+                    RemotePgReply::PgError(WirePgError::from_pg(&err))
+                }
+            }
+        }
+    }
+
+    fn handle_exec_home_ddl_local(&self, group: GroupId, sql: &str) -> RemotePgReply {
+        let t0 = Instant::now();
+        let runtime = match self.resolve_local_leader_runtime(group, true) {
+            Ok(rt) => rt,
+            Err(reply) => return reply,
+        };
+        let mut exec = match runtime
+            .db
+            .session(
+                SessionRole {
+                    name: "postgres",
+                    superuser: true,
+                },
+                "UTC",
+                0,
+            )
+            .map(|e| e.charged_to(Arc::clone(&self.budget)))
+        {
+            Ok(mut e) => {
+                if let Some(commits) = runtime.commits.clone() {
+                    e = e.with_committer(commits);
+                }
+                if let Some(coalescer) = runtime.coalescer.clone() {
+                    e = e.with_coalescer(coalescer);
+                }
+                e
+            }
+            Err(err) => return RemotePgReply::PgError(WirePgError::from_pg(&err)),
+        };
+        match exec.exec_home_engine_ddl_autocommit(sql) {
+            Ok(()) => RemotePgReply::Ok {
+                leader_work_ns: duration_ns(t0.elapsed()),
+                queue_wait_ns: 0,
+            },
+            Err(err) => {
+                if is_not_leader_pg_error(&err) {
+                    RemotePgReply::NotLeader {
+                        leader: self.current_leader_hint(group),
+                    }
+                } else {
+                    RemotePgReply::PgError(WirePgError::from_pg(&err))
+                }
+            }
+        }
+    }
+
+    fn handle_allocate_sequence_block_local(
+        &self,
+        group: GroupId,
+        seq_name: &str,
+        requested_count: u64,
+        until: Instant,
+    ) -> RemotePgReply {
+        let _guard = self
+            .seq_alloc_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let runtime = match self.resolve_local_leader_runtime(group, true) {
+            Ok(rt) => rt,
+            Err(reply) => return reply,
+        };
+        let mut exec = match runtime
+            .db
+            .session(
+                SessionRole {
+                    name: "postgres",
+                    superuser: true,
+                },
+                "UTC",
+                0,
+            )
+            .map(|e| e.charged_to(Arc::clone(&self.budget)))
+        {
+            Ok(mut e) => {
+                if let Some(commits) = runtime.commits.clone() {
+                    e = e.with_committer(commits);
+                }
+                e
+            }
+            Err(err) => return RemotePgReply::PgError(WirePgError::from_pg(&err)),
+        };
+        match exec.exec_allocate_sequence_block_autocommit(seq_name, requested_count, until) {
+            Ok((first, end, increment, epoch)) => RemotePgReply::SequenceBlock {
+                first,
+                end,
+                increment,
+                epoch,
+            },
+            Err(err) => {
+                if is_not_leader_pg_error(&err) {
+                    RemotePgReply::NotLeader {
+                        leader: self.current_leader_hint(group),
+                    }
+                } else {
+                    RemotePgReply::PgError(WirePgError::from_pg(&err))
+                }
+            }
+        }
+    }
+
+    fn handle_sequence_control_local(
+        self: &Arc<Self>,
+        database: &str,
+        group: GroupId,
+        op: &SequenceControlOp,
+        until: Instant,
+    ) -> RemotePgReply {
+        let _guard = self
+            .seq_alloc_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let write = !matches!(op, SequenceControlOp::FetchTableDefaults { .. });
+        let runtime = match self.resolve_local_leader_runtime(group, write) {
+            Ok(rt) => rt,
+            Err(reply) => return reply,
+        };
+        let mut exec = match runtime
+            .db
+            .session(
+                SessionRole {
+                    name: "postgres",
+                    superuser: true,
+                },
+                "UTC",
+                0,
+            )
+            .map(|e| e.charged_to(Arc::clone(&self.budget)))
+        {
+            Ok(mut e) => {
+                if let Some(commits) = runtime.commits.clone() {
+                    e = e.with_committer(commits);
+                }
+                e
+            }
+            Err(err) => return RemotePgReply::PgError(WirePgError::from_pg(&err)),
+        };
+        match exec.exec_sequence_control_autocommit(op, until) {
+            Ok(SequenceControlOutcome::Done {
+                value,
+                epoch,
+                invalidate_seq,
+                notice,
+                tag,
+            }) => {
+                if let Some(ref seq_to_inv) = invalidate_seq {
+                    self.broadcast_invalidate_sequence_cache(
+                        database,
+                        group,
+                        Some(seq_to_inv.as_str()),
+                        epoch,
+                        until,
+                    );
+                }
+                RemotePgReply::SequenceControlResult {
+                    value,
+                    epoch,
+                    notice,
+                    tag,
+                }
+            }
+            Ok(SequenceControlOutcome::TableDefaults(defaults)) => {
+                RemotePgReply::TableDefaults { defaults }
+            }
+            Err(err) => {
+                if is_not_leader_pg_error(&err) {
+                    RemotePgReply::NotLeader {
+                        leader: self.current_leader_hint(group),
+                    }
+                } else {
+                    RemotePgReply::PgError(WirePgError::from_pg(&err))
+                }
+            }
+        }
+    }
+
+    /// Broadcasts sequence block cache invalidation to all live peers (plus this node) so
+    /// `setval`, `ALTER SEQUENCE ... RESTART`, and `DROP SEQUENCE` take effect cluster-wide
+    /// before returning to the client (`W49-5b`).
+    pub fn broadcast_invalidate_sequence_cache(
+        self: &Arc<Self>,
+        database: &str,
+        group: GroupId,
+        seq_name: Option<&str>,
+        epoch: u64,
+        until: Instant,
+    ) {
+        if let Some(dbs) = self.databases.upgrade() {
+            dbs.invalidate_sequence_cache(database, seq_name, epoch);
+        }
+        let peers = self.peer_ids();
+        let mut waiters = Vec::new();
+        for peer in peers {
+            if peer == self.node_id {
+                continue;
+            }
+            let req = RemotePgRequest {
+                txn_id: self.next_txn_id(),
+                req_id: 1,
+                database: database.to_owned(),
+                group,
+                role: String::new(),
+                superuser: true,
+                time_zone: "UTC".to_owned(),
+                route_fences: Vec::new(),
+                kind: RemoteReqKind::InvalidateSequenceCache {
+                    seq_name: seq_name.map(str::to_owned),
+                    epoch,
+                },
+            };
+            if let Ok(w) = self.send_request(peer, req) {
+                waiters.push(w);
+            }
+        }
+        for waiter in waiters {
+            let _ = waiter.wait_until(until);
+        }
+    }
+
+    /// Executes an autocommit [`UniqueKeyOp`] on `group`'s Raft leader (local fast path or peer RPC).
+    pub fn unique_key_control_on_group(
+        self: &Arc<Self>,
+        database: &str,
+        group: GroupId,
+        op: UniqueKeyOp,
+        until: Instant,
+    ) -> Result<bool, PgError> {
+        match self.send_control_to_group(
+            database,
+            group,
+            RemoteReqKind::UniqueKeyControl { op },
+            until,
+        )? {
+            RemotePgReply::Ok { .. } => Ok(false),
+            RemotePgReply::UniqueProbeResult { exists } => Ok(exists),
+            RemotePgReply::PgError(err) => Err(err.into_pg()),
+            other => Err(PgError::error(
+                SqlState::INTERNAL_ERROR,
+                format!("unexpected UniqueKeyControl reply: {other:?}"),
+            )),
+        }
+    }
+
+    /// Allocates a durable monotonic sequence block from the database's `home` group leader.
+    pub fn allocate_sequence_block_on_home(
+        self: &Arc<Self>,
+        database: &str,
+        home: GroupId,
+        seq_name: &str,
+        requested_count: u64,
+        until: Instant,
+    ) -> Result<(i64, i64, i64, u64), PgError> {
+        match self.send_control_to_group(
+            database,
+            home,
+            RemoteReqKind::AllocateSequenceBlock {
+                seq_name: seq_name.to_owned(),
+                requested_count,
+            },
+            until,
+        )? {
+            RemotePgReply::SequenceBlock {
+                first,
+                end,
+                increment,
+                epoch,
+            } => Ok((first, end, increment, epoch)),
+            RemotePgReply::PgError(err) => Err(err.into_pg()),
+            other => Err(PgError::error(
+                SqlState::INTERNAL_ERROR,
+                format!("unexpected AllocateSequenceBlock reply: {other:?}"),
+            )),
+        }
+    }
+
+    /// Executes an engine-level DDL statement on `home`'s Raft leader (local or peer-forwarded).
+    pub fn exec_home_ddl_on_group(
+        self: &Arc<Self>,
+        database: &str,
+        home: GroupId,
+        sql: String,
+        until: Instant,
+    ) -> Result<(), PgError> {
+        match self.send_control_to_group(
+            database,
+            home,
+            RemoteReqKind::ExecHomeDdl { sql },
+            until,
+        )? {
+            RemotePgReply::Ok { .. } => Ok(()),
+            RemotePgReply::PgError(err) => Err(err.into_pg()),
+            other => Err(PgError::error(
+                SqlState::INTERNAL_ERROR,
+                format!("unexpected ExecHomeDdl reply: {other:?}"),
+            )),
+        }
+    }
+
+    /// Runs an authoritative [`SequenceControlOp`] on the database's `home` group leader.
+    pub fn sequence_control_on_home(
+        self: &Arc<Self>,
+        database: &str,
+        home: GroupId,
+        op: SequenceControlOp,
+        until: Instant,
+    ) -> Result<SequenceControlOutcome, PgError> {
+        match self.send_control_to_group(
+            database,
+            home,
+            RemoteReqKind::SequenceControl { op },
+            until,
+        )? {
+            RemotePgReply::SequenceControlResult {
+                value,
+                epoch,
+                notice,
+                tag,
+            } => Ok(SequenceControlOutcome::Done {
+                value,
+                epoch,
+                invalidate_seq: None,
+                notice,
+                tag,
+            }),
+            RemotePgReply::TableDefaults { defaults } => {
+                Ok(SequenceControlOutcome::TableDefaults(defaults))
+            }
+            RemotePgReply::PgError(err) => Err(err.into_pg()),
+            other => Err(PgError::error(
+                SqlState::INTERNAL_ERROR,
+                format!("unexpected SequenceControl reply: {other:?}"),
+            )),
         }
     }
 
@@ -3909,6 +4571,7 @@ impl RemotePgHub {
                 exhausted,
                 elapsed_ns,
                 waiting_ops,
+                unique_rows,
             } => Ok(BackfillBatchOutcome {
                 last_pk,
                 rows_scanned,
@@ -3916,6 +4579,7 @@ impl RemotePgHub {
                 exhausted,
                 elapsed_ns,
                 waiting_ops,
+                unique_rows,
             }),
             RemotePgReply::StaleSchema { message, .. } => Err(stale_schema_pg_error(message)),
             RemotePgReply::PgError(err) => Err(err.into_pg()),

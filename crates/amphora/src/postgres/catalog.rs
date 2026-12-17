@@ -456,6 +456,16 @@ fn validate_table_ranges_entry(
     Ok(())
 }
 
+/// Durable descriptor of a non-PK global `UNIQUE` secondary index (`AC-T1.14.5`, `W49-5b`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlobalUniqueIndexSpec {
+    pub table_name: String,
+    pub index_name: String,
+    /// Ordered indexed columns `(column_name, pg_type_oid)` in exact index key order.
+    pub columns: Vec<(String, u32)>,
+    pub nulls_not_distinct: bool,
+}
+
 /// Online DDL specification persisted inside [`SchemaF1State`] (`AC-T1.14.5`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OnlineDdlSpec {
@@ -475,6 +485,8 @@ pub enum OnlineDdlSpec {
         index_name: String,
         columns_sql: Vec<String>,
         unique: bool,
+        #[serde(default)]
+        nulls_not_distinct: bool,
     },
     DropIndex {
         table_name: String,
@@ -556,13 +568,20 @@ pub struct SchemaF1State {
     pub prior_lease_horizon_hlc: u64,
     #[serde(default)]
     pub cluster_epoch: u64,
+    /// Durable metadata for non-PK global `UNIQUE` secondary indexes (keyed by
+    /// `"{table_name}:{index_name}"`, empty with `0` heap allocations on unsplit/non-unique DBs).
+    #[serde(default)]
+    pub unique_indexes: BTreeMap<String, GlobalUniqueIndexSpec>,
 }
 
 impl SchemaF1State {
-    /// Returns `true` when no F1 schema tables, elements, or jobs exist.
+    /// Returns `true` when no F1 schema tables, elements, jobs, or global unique indexes exist.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.tables.is_empty() && self.active_jobs.is_empty() && self.element_specs.is_empty()
+        self.tables.is_empty()
+            && self.active_jobs.is_empty()
+            && self.element_specs.is_empty()
+            && self.unique_indexes.is_empty()
     }
 
     /// Returns `true` when `column_name` on `table_oid` is readable under PostgreSQL F1 read
@@ -2055,6 +2074,104 @@ impl PgCatalog {
         let mut next = self.clone();
         next.epoch = epoch;
         next.databases.insert(args.database, Arc::new(updated));
+        next.validate_ranges()?;
+        Ok(next)
+    }
+
+    /// Registers durable metadata for a non-PK global `UNIQUE` secondary index (`W49-5b`)
+    /// without bumping `schema_version` on unsplit databases.
+    pub fn register_unique_index(
+        &self,
+        database: &str,
+        spec: GlobalUniqueIndexSpec,
+    ) -> Result<Self, CatalogError> {
+        let Some(row) = self.databases.get(database) else {
+            return Err(CatalogError::DoesNotExist {
+                name: database.to_owned(),
+            });
+        };
+        let key = format!("{}:{}", spec.table_name, spec.index_name);
+        if row.ranges.schema_f1.unique_indexes.get(&key) == Some(&spec) {
+            return Ok(self.clone());
+        }
+        let epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or(CatalogError::Overflow { what: "epoch" })?;
+        let mut updated = (**row).clone();
+        updated.ranges.schema_f1.unique_indexes.insert(key, spec);
+        let mut next = self.clone();
+        next.epoch = epoch;
+        next.databases
+            .insert(database.to_owned(), Arc::new(updated));
+        next.validate_ranges()?;
+        Ok(next)
+    }
+
+    /// Removes durable metadata for one non-PK global `UNIQUE` secondary index (`W49-5b`).
+    pub fn unregister_unique_index(
+        &self,
+        database: &str,
+        table_name: &str,
+        index_name: &str,
+    ) -> Result<Self, CatalogError> {
+        let Some(row) = self.databases.get(database) else {
+            return Err(CatalogError::DoesNotExist {
+                name: database.to_owned(),
+            });
+        };
+        let key = format!("{table_name}:{index_name}");
+        if !row.ranges.schema_f1.unique_indexes.contains_key(&key) {
+            return Ok(self.clone());
+        }
+        let epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or(CatalogError::Overflow { what: "epoch" })?;
+        let mut updated = (**row).clone();
+        updated.ranges.schema_f1.unique_indexes.remove(&key);
+        let mut next = self.clone();
+        next.epoch = epoch;
+        next.databases
+            .insert(database.to_owned(), Arc::new(updated));
+        next.validate_ranges()?;
+        Ok(next)
+    }
+
+    /// Removes durable metadata for all global `UNIQUE` secondary indexes owned by `table_name`.
+    pub fn unregister_table_unique_indexes(
+        &self,
+        database: &str,
+        table_name: &str,
+    ) -> Result<Self, CatalogError> {
+        let Some(row) = self.databases.get(database) else {
+            return Err(CatalogError::DoesNotExist {
+                name: database.to_owned(),
+            });
+        };
+        let has_any = row
+            .ranges
+            .schema_f1
+            .unique_indexes
+            .values()
+            .any(|spec| spec.table_name.eq_ignore_ascii_case(table_name));
+        if !has_any {
+            return Ok(self.clone());
+        }
+        let epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or(CatalogError::Overflow { what: "epoch" })?;
+        let mut updated = (**row).clone();
+        updated
+            .ranges
+            .schema_f1
+            .unique_indexes
+            .retain(|_, spec| !spec.table_name.eq_ignore_ascii_case(table_name));
+        let mut next = self.clone();
+        next.epoch = epoch;
+        next.databases
+            .insert(database.to_owned(), Arc::new(updated));
         next.validate_ranges()?;
         Ok(next)
     }

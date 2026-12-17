@@ -118,6 +118,127 @@ pub struct LiveSchema {
     pub lease_expiry_hlc: u64,
 }
 
+/// Cached sequence-backed default descriptor for one column of a table (`W49-5b`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TableSeqDefault {
+    pub column_name: String,
+    pub seq_name: String,
+    /// `true` for `GENERATED ALWAYS AS IDENTITY` (rejects explicit non-`OVERRIDING` inserts).
+    pub always_identity: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SequenceBlock {
+    next: i64,
+    end: i64,
+    increment: i64,
+    epoch: u64,
+}
+
+impl SequenceBlock {
+    fn has_remaining(&self) -> bool {
+        if self.increment > 0 {
+            self.next <= self.end
+        } else {
+            self.next >= self.end
+        }
+    }
+
+    fn take_one(&mut self) -> Option<i64> {
+        if !self.has_remaining() {
+            return None;
+        }
+        let val = self.next;
+        if val == self.end {
+            if self.increment > 0 {
+                self.end = val.saturating_sub(1);
+            } else {
+                self.end = val.saturating_add(1);
+            }
+            if !self.has_remaining() {
+                return Some(val);
+            }
+            self.next = if self.increment > 0 {
+                i64::MAX
+            } else {
+                i64::MIN
+            };
+            return Some(val);
+        }
+        if let Some(after) = val.checked_add(self.increment) {
+            self.next = after;
+        } else if self.increment > 0 {
+            self.end = val.saturating_sub(1);
+        } else {
+            self.end = val.saturating_add(1);
+        }
+        Some(val)
+    }
+}
+
+/// Lazily initialized node-local sequence block cache (`OnceLock` on [`PgDatabase`], `0` heap
+/// bytes when unused; `W49-5b`, `safe-to-rerun`).
+#[derive(Default)]
+struct SequenceBlockCache {
+    min_epoch: AtomicU64,
+    blocks: Mutex<BTreeMap<String, SequenceBlock>>,
+}
+
+impl SequenceBlockCache {
+    fn take_cached(&self, seq_name: &str) -> Option<i64> {
+        let floor = self.min_epoch.load(Ordering::Acquire);
+        let mut guard = self.blocks.lock().unwrap_or_else(PoisonError::into_inner);
+        let block = guard.get_mut(seq_name)?;
+        if block.epoch < floor {
+            guard.remove(seq_name);
+            return None;
+        }
+        let val = block.take_one();
+        if !block.has_remaining() {
+            guard.remove(seq_name);
+        }
+        val
+    }
+
+    fn install_and_take_first(
+        &self,
+        seq_name: &str,
+        first: i64,
+        end: i64,
+        increment: i64,
+        epoch: u64,
+    ) -> i64 {
+        let floor = self.min_epoch.load(Ordering::Acquire);
+        let mut block = SequenceBlock {
+            next: first,
+            end,
+            increment,
+            epoch,
+        };
+        let out = block.take_one().unwrap_or(first);
+        if block.has_remaining() && epoch >= floor {
+            let mut guard = self.blocks.lock().unwrap_or_else(PoisonError::into_inner);
+            if epoch >= self.min_epoch.load(Ordering::Acquire) {
+                guard.insert(seq_name.to_owned(), block);
+            }
+        }
+        out
+    }
+
+    fn invalidate(&self, seq_name: Option<&str>, new_epoch: u64) {
+        self.min_epoch.fetch_max(new_epoch, Ordering::AcqRel);
+        let mut guard = self.blocks.lock().unwrap_or_else(PoisonError::into_inner);
+        match seq_name {
+            Some(name) => {
+                guard.remove(name);
+            }
+            None => {
+                guard.clear();
+            }
+        }
+    }
+}
+
 /// Bounded lease cache slot count derived from `SNAPSHOT_CHUNK_TARGET_BYTES` (`no-picked-constants`).
 fn schema_lease_cache_capacity() -> NonZeroUsize {
     let slot_bytes = std::mem::size_of::<SchemaLease>().max(1);
@@ -148,6 +269,13 @@ pub struct PgDatabase {
     live_schema: RwLock<Arc<LiveSchema>>,
     /// Lazily allocated lock-free per-table F1 lease table (`None` / `0` bytes on unsplit DBs).
     schema_leases: OnceLock<SchemaLeaseCache>,
+    /// Lazily allocated node-local sequence block cache (`0` bytes until first sequence use).
+    sequence_cache: OnceLock<SequenceBlockCache>,
+    /// Lazily allocated table sequence-default metadata cache (`0` bytes until first use).
+    table_seq_defaults: OnceLock<RwLock<BTreeMap<String, Vec<TableSeqDefault>>>>,
+    /// Lazily allocated set of range groups on which `__amphora_pg_unique_keys` was ensured
+    /// (`0` bytes until a split table with non-PK `UNIQUE` indexes writes).
+    ensured_unique_groups: OnceLock<RwLock<BTreeSet<GroupId>>>,
     /// Set when `DROP DATABASE ... WITH (FORCE)` or isolated group failure retires this runtime so
     /// already-bound sessions immediately terminate cleanly (`57P01` / `57P03`).
     evicted: AtomicBool,
@@ -187,6 +315,9 @@ impl PgDatabase {
             schema_version: AtomicU64::new(initial_schema_v),
             live_schema: RwLock::new(live_schema),
             schema_leases: OnceLock::new(),
+            sequence_cache: OnceLock::new(),
+            table_seq_defaults: OnceLock::new(),
+            ensured_unique_groups: OnceLock::new(),
             evicted: AtomicBool::new(false),
             terminate_gen: AtomicU64::new(0),
             evict_waiters: Mutex::new(EvictWaiters::default()),
@@ -284,6 +415,99 @@ impl PgDatabase {
             *guard = Arc::new(next);
             self.schema_version.fetch_max(version, Ordering::Release);
         }
+    }
+
+    /// Takes the next cached sequence value from this node's pre-allocated durable block, if one
+    /// is available and valid for the current invalidation epoch (`W49-5b`).
+    #[must_use]
+    pub fn take_cached_sequence_value(&self, seq_name: &str) -> Option<i64> {
+        self.sequence_cache
+            .get()
+            .and_then(|cache| cache.take_cached(seq_name))
+    }
+
+    /// Installs a newly Raft-persisted sequence block `[first..=end]` (step `increment`) into this
+    /// node's lazy cache and consumes `first` immediately (`W49-5b`).
+    #[must_use]
+    pub fn install_sequence_block(
+        &self,
+        seq_name: &str,
+        first: i64,
+        end: i64,
+        increment: i64,
+        epoch: u64,
+    ) -> i64 {
+        let cache = self.sequence_cache.get_or_init(SequenceBlockCache::default);
+        cache.install_and_take_first(seq_name, first, end, increment, epoch)
+    }
+
+    /// Invalidates cached sequence block(s) on this node when `setval`, `ALTER SEQUENCE`, or
+    /// `DROP SEQUENCE` commits on `home` (`W49-5b`).
+    pub fn invalidate_sequence_cache(&self, seq_name: Option<&str>, new_epoch: u64) {
+        let cache = self.sequence_cache.get_or_init(SequenceBlockCache::default);
+        cache.invalidate(seq_name, new_epoch);
+    }
+
+    /// Derives the requested sequence block size from the active session concurrency on this
+    /// database (`no-picked-constants`: 1 session -> 1, `N` concurrent sessions -> `N`; the
+    /// authoritative home allocator further raises this to at least the sequence's `CACHE` clause).
+    #[must_use]
+    pub fn sequence_concurrency_hint(&self) -> u64 {
+        u64::try_from(self.sessions().max(1)).unwrap_or(1)
+    }
+
+    /// Looks up cached sequence-backed column defaults for `table_name`, if populated.
+    #[must_use]
+    pub fn cached_table_seq_defaults(&self, table_name: &str) -> Option<Vec<TableSeqDefault>> {
+        let map = self.table_seq_defaults.get()?;
+        map.read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(table_name)
+            .cloned()
+    }
+
+    /// Records sequence-backed column defaults for `table_name` in this database's lazy cache.
+    pub fn set_cached_table_seq_defaults(&self, table_name: &str, defs: Vec<TableSeqDefault>) {
+        let map = self
+            .table_seq_defaults
+            .get_or_init(|| RwLock::new(BTreeMap::new()));
+        map.write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(table_name.to_owned(), defs);
+    }
+
+    /// Clears cached sequence-backed column defaults for `table_name` (or all tables if `None`).
+    pub fn invalidate_table_seq_defaults(&self, table_name: Option<&str>) {
+        let Some(map) = self.table_seq_defaults.get() else {
+            return;
+        };
+        let mut guard = map.write().unwrap_or_else(PoisonError::into_inner);
+        match table_name {
+            Some(name) => {
+                guard.remove(name);
+            }
+            None => guard.clear(),
+        }
+    }
+
+    /// Returns whether `__amphora_pg_unique_keys` is known to exist on `group`.
+    #[must_use]
+    pub fn is_unique_keys_table_ensured(&self, group: GroupId) -> bool {
+        self.ensured_unique_groups.get().is_some_and(|set| {
+            set.read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&group)
+        })
+    }
+
+    /// Records that `__amphora_pg_unique_keys` has been created/verified on `group`.
+    pub fn mark_unique_keys_table_ensured(&self, group: GroupId) {
+        let set = self
+            .ensured_unique_groups
+            .get_or_init(|| RwLock::new(BTreeSet::new()));
+        set.write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(group);
     }
 
     /// Synchronizes live `(range_epoch, RangeMap, local_holders)` AND live F1 `(schema_version,
@@ -1257,6 +1481,18 @@ impl PgDatabases {
             db.adopt_schema_lease(version, lease_expiry_hlc);
         }
         self.notify_catalog_waiters();
+    }
+
+    /// Invalidates cached sequence blocks for `database` on this node (`W49-5b`).
+    pub fn invalidate_sequence_cache(
+        &self,
+        database: &str,
+        seq_name: Option<&str>,
+        new_epoch: u64,
+    ) {
+        if let Some(db) = self.open_database_by_name(database) {
+            db.invalidate_sequence_cache(seq_name, new_epoch);
+        }
     }
 
     /// Spawns a non-blocking online F1 DDL operation on the bounded `db_ops` worker pool so the

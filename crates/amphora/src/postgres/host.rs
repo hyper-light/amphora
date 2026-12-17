@@ -23,13 +23,17 @@ use crate::memory::Budget;
 use crate::postgres::catalog::{
     AbortSchemaJobArgs, AdvanceSchemaJobArgs, CONTROL_GROUP_ID, CatalogError, CommitSchemaStepArgs,
     DatabaseRow, DatabaseState, DropMemberReport, DropStart, FIRST_USER_GROUP_ID,
-    FinishSchemaJobArgs, GrantSchemaLeaseArgs, OnlineDdlSpec, PgCatalog, RangeBackfillProgress,
-    RecordBackfillCursorArgs, choose_initial_lead,
+    FinishSchemaJobArgs, GlobalUniqueIndexSpec, GrantSchemaLeaseArgs, OnlineDdlSpec, PgCatalog,
+    RangeBackfillProgress, RecordBackfillCursorArgs, choose_initial_lead,
 };
 use crate::postgres::databases::{PgDatabase, PgDatabases};
 use crate::postgres::execute::Database as PgExecDatabase;
+use crate::postgres::ranges::{
+    KeyValue, encode_unique_key, hex_encode_lower, key_value_from_pg_text, unique_index_id,
+    unique_index_key, unique_key_owner_group_from_groups, unique_key_slot,
+};
 use crate::postgres::remote::{
-    ApplySchemaPhaseArgs, BackfillBatchAction, BackfillBatchArgs, RemotePgHub,
+    ApplySchemaPhaseArgs, BackfillBatchAction, BackfillBatchArgs, RemotePgHub, UniqueKeyOp,
 };
 use crate::postgres::runtime::{PgRuntime, ReplicatedPgGroupOpen};
 use crate::postgres::wire::{PgError, SqlState};
@@ -1056,6 +1060,8 @@ pub struct OnlineDdlRequest {
     pub database: String,
     pub table_oid: u32,
     pub pk_column: Option<String>,
+    pub pk_columns: Vec<String>,
+    pub index_column_types: Vec<u32>,
     pub spec: OnlineDdlSpec,
     pub goal: JobGoal,
     pub target_groups: Vec<GroupId>,
@@ -1105,6 +1111,7 @@ fn build_phase_ddl_sql(
                 index_name,
                 columns_sql,
                 unique,
+                ..
             },
         ) => {
             let uniq = if *unique { "UNIQUE " } else { "" };
@@ -1449,8 +1456,11 @@ struct MultiRangeBackfillTarget<'a> {
     job_id: u64,
     write_only_version: u64,
     pk_column: Option<String>,
+    pk_columns: Vec<String>,
+    index_column_types: Vec<u32>,
     spec: OnlineDdlSpec,
     target_groups: Vec<GroupId>,
+    unique_owner_groups: Vec<GroupId>,
     until: Instant,
     fence: Option<StorageFence>,
     next_group_idx: usize,
@@ -1459,6 +1469,7 @@ struct MultiRangeBackfillTarget<'a> {
     progress_seq: u64,
     last_batch_elapsed_ns: u64,
     last_error: Option<PgError>,
+    pending_unique_rows: Mutex<Vec<(String, Vec<Option<String>>)>>,
 }
 
 impl MultiRangeBackfillTarget<'_> {
@@ -1488,10 +1499,15 @@ impl MultiRangeBackfillTarget<'_> {
             OnlineDdlSpec::CreateIndex {
                 index_name,
                 columns_sql,
+                unique,
+                nulls_not_distinct,
                 ..
             } => Some(BackfillBatchAction::VerifyIndexRange {
                 index_name: index_name.clone(),
                 columns: columns_sql.clone(),
+                unique: *unique,
+                nulls_not_distinct: *nulls_not_distinct,
+                pk_columns: self.pk_columns.clone(),
             }),
             OnlineDdlSpec::DropColumn { .. } | OnlineDdlSpec::DropIndex { .. } => None,
         }
@@ -1522,8 +1538,14 @@ impl BackfillTarget for MultiRangeBackfillTarget<'_> {
         let Some(action) = self.backfill_action() else {
             return Ok(ScanEnd::Exhausted);
         };
-        let Some(pk_column) = self.pk_column.as_ref() else {
-            return Ok(ScanEnd::Exhausted);
+        let pk_column = match &action {
+            BackfillBatchAction::VerifyIndexRange { unique: true, .. } => {
+                self.pk_column.clone().unwrap_or_else(|| "rowid".to_owned())
+            }
+            _ => match self.pk_column.as_ref() {
+                Some(c) => c.clone(),
+                None => return Ok(ScanEnd::Exhausted),
+            },
         };
         let Some(&group) = self.target_groups.get(self.next_group_idx) else {
             return Ok(ScanEnd::Exhausted);
@@ -1539,7 +1561,7 @@ impl BackfillTarget for MultiRangeBackfillTarget<'_> {
                 BackfillBatchArgs {
                     expected_schema_version: self.write_only_version,
                     table_name: self.spec.table_name().to_owned(),
-                    pk_column: pk_column.clone(),
+                    pk_column,
                     after_pk,
                     max_rows: limit.max(1),
                     action,
@@ -1547,6 +1569,13 @@ impl BackfillTarget for MultiRangeBackfillTarget<'_> {
                 self.until,
             )
             .map_err(|_| SchemaRefusal::StoreUnavailable)?;
+        if !outcome.unique_rows.is_empty() {
+            let mut pending = self
+                .pending_unique_rows
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            pending.extend(outcome.unique_rows);
+        }
 
         let min_key = match resume {
             BackfillResume::Start => 1,
@@ -1613,11 +1642,120 @@ impl BackfillTarget for MultiRangeBackfillTarget<'_> {
         fence: StorageFence,
     ) -> Result<InstallOutcome, SchemaRefusal> {
         self.admit_fence(fence)?;
+        let rows = {
+            let mut guard = self
+                .pending_unique_rows
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut *guard)
+        };
+        if rows.is_empty() {
+            return Ok(InstallOutcome::Installed);
+        }
+        let OnlineDdlSpec::CreateIndex {
+            table_name,
+            index_name,
+            unique: true,
+            nulls_not_distinct,
+            ..
+        } = &self.spec
+        else {
+            return Ok(InstallOutcome::Installed);
+        };
+        let Some(hub) = self.hub.as_ref() else {
+            return Ok(InstallOutcome::Installed);
+        };
+        let idx_key = unique_index_key(table_name, index_name);
+        let idx_id = unique_index_id(table_name, index_name);
+        for (owner_pk, cells) in rows {
+            let mut parsed: Vec<Option<KeyValue>> = Vec::with_capacity(cells.len());
+            for (pos, cell) in cells.iter().enumerate() {
+                let oid = self
+                    .index_column_types
+                    .get(pos)
+                    .copied()
+                    .unwrap_or(amphora_pg_catalog::data::type_oid::TEXT);
+                match cell {
+                    None => parsed.push(None),
+                    Some(text) => {
+                        let kv = key_value_from_pg_text(oid, text)
+                            .unwrap_or_else(|_| KeyValue::Text(text.clone()));
+                        parsed.push(Some(kv));
+                    }
+                }
+            }
+            let typed_refs: Vec<(u32, Option<&KeyValue>)> = parsed
+                .iter()
+                .enumerate()
+                .map(|(pos, opt)| {
+                    let oid = self
+                        .index_column_types
+                        .get(pos)
+                        .copied()
+                        .unwrap_or(amphora_pg_catalog::data::type_oid::TEXT);
+                    (oid, opt.as_ref())
+                })
+                .collect();
+            let norm = match encode_unique_key(&typed_refs, *nulls_not_distinct) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => continue,
+                Err(_) => return Err(SchemaRefusal::StoreUnavailable),
+            };
+            let Some(owner_group) =
+                unique_key_owner_group_from_groups(&self.unique_owner_groups, idx_id, &norm)
+            else {
+                continue;
+            };
+            let ukey_hex = hex_encode_lower(&norm);
+            let key_slot = unique_key_slot(&idx_key, &ukey_hex);
+            let op = UniqueKeyOp::Claim {
+                index_key: idx_key.clone(),
+                constraint_name: index_name.clone(),
+                ukey_hex,
+                key_slot,
+                owner_pk,
+            };
+            match hub.unique_key_control_on_group(&self.database, owner_group, op, self.until) {
+                Ok(_) => {}
+                Err(err) if err.code == SqlState::new("23505") => {
+                    self.last_error = Some(err);
+                    return Ok(InstallOutcome::Violates);
+                }
+                Err(err) => {
+                    self.last_error = Some(err);
+                    return Err(SchemaRefusal::StoreUnavailable);
+                }
+            }
+        }
         Ok(InstallOutcome::Installed)
     }
 
     fn purge(&mut self, fence: StorageFence) -> Result<u64, SchemaRefusal> {
         self.admit_fence(fence)?;
+        if let OnlineDdlSpec::CreateIndex {
+            table_name,
+            index_name,
+            unique: true,
+            ..
+        }
+        | OnlineDdlSpec::DropIndex {
+            table_name,
+            index_name,
+        } = &self.spec
+            && let Some(hub) = self.hub.as_ref()
+        {
+            let idx_key = unique_index_key(table_name, index_name);
+            for &g in &self.target_groups {
+                let _ = hub.unique_key_control_on_group(
+                    &self.database,
+                    g,
+                    UniqueKeyOp::DropIndex {
+                        index_key: idx_key.clone(),
+                    },
+                    self.until,
+                );
+            }
+        }
         Ok(0)
     }
 }
@@ -1801,6 +1939,8 @@ pub(crate) fn run_online_ddl(
             element_id: job.element_id,
             job_id: job.job_id,
             pk_column: req.pk_column,
+            pk_columns: req.pk_columns,
+            index_column_types: req.index_column_types,
             spec: req.spec,
             target_groups,
             command_tag: req.command_tag,
@@ -1851,6 +1991,8 @@ pub fn abort_and_revert_schema_job(
             element_id,
             job_id: active.job.job_id,
             pk_column: None,
+            pk_columns: Vec::new(),
+            index_column_types: Vec::new(),
             spec: active.spec,
             target_groups: active.target_groups,
             command_tag: "ALTER TABLE",
@@ -1866,6 +2008,8 @@ struct DriveSchemaJobArgs {
     element_id: u64,
     job_id: u64,
     pk_column: Option<String>,
+    pk_columns: Vec<String>,
+    index_column_types: Vec<u32>,
     spec: OnlineDdlSpec,
     target_groups: Vec<GroupId>,
     command_tag: &'static str,
@@ -1884,6 +2028,17 @@ fn drive_schema_job_to_completion(
     let max_rows = derive_backfill_max_rows();
     let mut pace = BackfillPaceBudget::new(max_rows);
     let mut scratch = Vec::with_capacity(max_rows.get().min(64));
+    let unique_owner_groups: Vec<GroupId> = databases
+        .catalog()
+        .databases
+        .get(&args.database)
+        .and_then(|row| {
+            u32::try_from(args.table_id)
+                .ok()
+                .and_then(|oid| row.ranges.tables.get(&oid))
+                .map(|tbl| tbl.active_span_groups().into_iter().collect())
+        })
+        .unwrap_or_else(|| args.target_groups.clone());
     let mut target = MultiRangeBackfillTarget {
         store,
         hub: hub.clone(),
@@ -1893,8 +2048,11 @@ fn drive_schema_job_to_completion(
         job_id: args.job_id,
         write_only_version: databases.database_schema_version(&args.database),
         pk_column: args.pk_column,
+        pk_columns: args.pk_columns,
+        index_column_types: args.index_column_types.clone(),
         spec: args.spec.clone(),
         target_groups: args.target_groups.clone(),
+        unique_owner_groups,
         until: args.until,
         fence: None,
         next_group_idx: 0,
@@ -1903,6 +2061,7 @@ fn drive_schema_job_to_completion(
         progress_seq: 0,
         last_batch_elapsed_ns: 1,
         last_error: None,
+        pending_unique_rows: Mutex::new(Vec::new()),
     };
 
     let mut revert_error: Option<PgError> = None;
@@ -1979,6 +2138,50 @@ fn drive_schema_job_to_completion(
                 }
                 if to == SchemaElementState::WriteOnly {
                     target.write_only_version = version;
+                    if let OnlineDdlSpec::CreateIndex {
+                        table_name,
+                        index_name,
+                        columns_sql,
+                        unique: true,
+                        nulls_not_distinct,
+                    } = &args.spec
+                        && current_goal == JobGoal::Add
+                    {
+                        if let Some(ref hub) = hub {
+                            for &g in &target.unique_owner_groups {
+                                let _ = hub.unique_key_control_on_group(
+                                    &args.database,
+                                    g,
+                                    UniqueKeyOp::EnsureTable,
+                                    args.until,
+                                );
+                            }
+                        }
+                        let typed_cols: Vec<(String, u32)> = columns_sql
+                            .iter()
+                            .enumerate()
+                            .map(|(i, col)| {
+                                let oid = args
+                                    .index_column_types
+                                    .get(i)
+                                    .copied()
+                                    .unwrap_or(amphora_pg_catalog::data::type_oid::TEXT);
+                                (col.clone(), oid)
+                            })
+                            .collect();
+                        let unique_spec = GlobalUniqueIndexSpec {
+                            table_name: table_name.clone(),
+                            index_name: index_name.clone(),
+                            columns: typed_cols,
+                            nulls_not_distinct: *nulls_not_distinct,
+                        };
+                        let db_for_cat = args.database.clone();
+                        let _ = commit_catalog_update(databases, args.until, move |cat| {
+                            let next =
+                                cat.register_unique_index(&db_for_cat, unique_spec.clone())?;
+                            Ok(Some((next, ())))
+                        });
+                    }
                 }
                 let now_hlc = advance_hlc_ns(0);
                 let expiry_hlc = now_hlc.saturating_add(lease_term_ns).min(u64::MAX - 1);
@@ -2064,12 +2267,49 @@ fn drive_schema_job_to_completion(
                 last_idle_ns = lease_term_ns.max(1);
             }
             Ok(StepOutcome::Reverting { primary_key }) => {
-                revert_error = Some(PgError::error(
-                    SqlState::new("23505"),
-                    format!("online backfill constraint violation at primary key {primary_key}"),
-                ));
+                revert_error = Some(target.last_error.take().unwrap_or_else(|| {
+                    PgError::error(
+                        SqlState::new("23505"),
+                        format!(
+                            "online backfill constraint violation at primary key {primary_key}"
+                        ),
+                    )
+                }));
             }
-            Ok(StepOutcome::Finished { .. }) => {
+            Ok(StepOutcome::Finished { state, .. }) => {
+                if state == SchemaElementState::Absent
+                    && let OnlineDdlSpec::CreateIndex {
+                        table_name,
+                        index_name,
+                        unique: true,
+                        ..
+                    }
+                    | OnlineDdlSpec::DropIndex {
+                        table_name,
+                        index_name,
+                    } = &args.spec
+                {
+                    if let Some(ref hub) = hub {
+                        let idx_key = unique_index_key(table_name, index_name);
+                        for &g in &args.target_groups {
+                            let _ = hub.unique_key_control_on_group(
+                                &args.database,
+                                g,
+                                UniqueKeyOp::DropIndex {
+                                    index_key: idx_key.clone(),
+                                },
+                                args.until,
+                            );
+                        }
+                    }
+                    let db_for_cat = args.database.clone();
+                    let tbl = table_name.clone();
+                    let idx = index_name.clone();
+                    let _ = commit_catalog_update(databases, args.until, move |cat| {
+                        let next = cat.unregister_unique_index(&db_for_cat, &tbl, &idx)?;
+                        Ok(Some((next, ())))
+                    });
+                }
                 // Ensure the local home replica has applied the final schema fence so the caller's
                 // very next statement on this node sees the updated schema immediately!
                 if let Some(home) = home_group
