@@ -23,6 +23,7 @@ mod copy;
 pub mod databases;
 pub mod execute;
 pub mod extended;
+pub mod gather;
 pub mod host;
 pub mod listener;
 mod portal;

@@ -609,6 +609,26 @@ fn hold_read_point(storage: &VersionedStorage, point: AppliedReadPoint) -> Optio
     }
 }
 
+/// Monotonic nanosecond hybrid-logical clock shared across local groups and propagated over
+/// `MUX_PG_REMOTE` so cross-group `REPEATABLE READ` / `SERIALIZABLE` snapshots and committed
+/// writes share one strictly ordered timeline (`AC-T1.14.5`).
+pub(crate) fn advance_hlc_ns(observed: u64) -> u64 {
+    static HLC_NS: AtomicU64 = AtomicU64::new(0);
+    let wall = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+        .max(1);
+    let floor = wall.max(observed);
+    let mut cur = HLC_NS.load(Ordering::Acquire);
+    loop {
+        let next = floor.max(cur.saturating_add(1));
+        match HLC_NS.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return next,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
 /// Lock-free single-writer / multi-reader seqlock publishing the replica's latest
 /// [`AppliedReadPoint`] so caller-thread wait-free reads never acquire locks or bounce `Arc`
 /// refcounts (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.4).
@@ -620,6 +640,7 @@ pub(crate) struct PublishedReadPoint {
     has_closed: AtomicBool,
     mvcc_ts: AtomicU64,
     gen_id: AtomicU64,
+    last_data_commit_ts: AtomicU64,
     pg_intents: PgIntentView,
 }
 
@@ -633,8 +654,22 @@ impl PublishedReadPoint {
             has_closed: AtomicBool::new(has_closed),
             mvcc_ts: AtomicU64::new(point.mvcc_ts),
             gen_id: AtomicU64::new(point.gen_id),
+            last_data_commit_ts: AtomicU64::new(0),
             pg_intents: PgIntentView::default(),
         }
+    }
+
+    /// Wait-free monotonic HLC timestamp of the newest visible data write committed on this group
+    /// (`0` if no user write has committed since open, `AC-T1.14.5`).
+    #[inline]
+    pub(crate) fn last_data_commit_ts(&self) -> u64 {
+        self.last_data_commit_ts.load(Ordering::Acquire)
+    }
+
+    /// Advances the group's visible data commit HLC watermark monotonically (`0` locks, `0` allocs).
+    #[inline]
+    pub(crate) fn record_data_commit_ts(&self, ts: u64) {
+        self.last_data_commit_ts.fetch_max(ts, Ordering::Release);
     }
 
     /// Wait-free single atomic check whether this group currently holds any unresolved invisible
@@ -6705,6 +6740,7 @@ impl Machine {
         let mut user_ops = Vec::new();
         let mut lock = None;
         let mut applied_data = false;
+        let mut explicit_commit_ts: u64 = 0;
         let mut range_fence_ops: Vec<RangeFenceOp> = Vec::new();
         let mut pg_intent_plan: Option<PgIntentPersistPlan> = None;
         if !data.is_empty() {
@@ -6714,6 +6750,9 @@ impl Machine {
                 return Err(failed("resolved delta baseline identity differs"));
             }
             if let Some(intent_op) = prepared.pg_intent.as_deref() {
+                if let PgIntentOp::Commit { commit_ts, .. } = intent_op {
+                    explicit_commit_ts = *commit_ts;
+                }
                 match self.evaluate_pg_intent_op(at, &prepared, intent_op) {
                     Ok((ops, plan)) => {
                         user_ops = ops;
@@ -6794,13 +6833,14 @@ impl Machine {
             pitr_dirty = true;
         }
 
+        let wrote_visible_data = applied_data && !user_ops.is_empty();
         let configuration = self.configuration.clone();
         let deferred_ts = if lock.is_none()
             && range_fence_ops.is_empty()
             && pg_intent_plan.is_none()
             && let Some(roots) = self.meta_roots
         {
-            if applied_data && !user_ops.is_empty() {
+            if wrote_visible_data {
                 self.record_committed_writes(at.index, &user_ops);
             }
             buf.clear();
@@ -6816,6 +6856,10 @@ impl Machine {
             )?;
             let ts =
                 self.commit_resolved_ops(at, buf, &configuration, false, next.time, publish)?;
+            if wrote_visible_data {
+                self.published
+                    .record_data_commit_ts(advance_hlc_ns(explicit_commit_ts));
+            }
             if !self.applied_fences.is_empty()
                 && buf.iter().any(|op| {
                     matches!(
@@ -6834,7 +6878,7 @@ impl Machine {
         } else {
             let applied_fence_updates = range_fence_ops;
             let had_pg_intent = pg_intent_plan.is_some();
-            if applied_data && !user_ops.is_empty() {
+            if wrote_visible_data {
                 self.record_committed_writes(at.index, &user_ops);
             }
             let persist_ref = pg_intent_plan.as_ref();
@@ -6857,6 +6901,10 @@ impl Machine {
                 }
                 Ok(())
             })?;
+            if wrote_visible_data {
+                self.published
+                    .record_data_commit_ts(advance_hlc_ns(explicit_commit_ts));
+            }
             if let Some(plan) = pg_intent_plan {
                 self.apply_pg_intent_plan_in_memory(plan);
             }

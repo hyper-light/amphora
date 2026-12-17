@@ -2626,6 +2626,56 @@ sequenceDiagram
 
 **What would falsify it.** Any paused staged intent leaking into visible reads before or after restart; any crash step leaving divergent commit/abort outcomes or balance drift across 3 groups; any dead-coordinator hold requiring coordinator restart to clear; any cross-group `REPEATABLE READ` lost update or `SERIALIZABLE` write skew committing instead of returning `40001`; or any Parallel Commit requiring `> 1` consensus round before client ack.
 
+## Decision (W49-4): Distributed Reads (`postgres/gather.rs`) & Consistent Cross-Group Read Snapshots (2026-12-17, AC-T1.14.5, T-T1.14.5)
+
+**Context.** W49-2 (`AC-T1.14.3`) provided a minimal inline scatter-gather limited to plain row unions and ungrouped `COUNT`/`SUM`/`MIN`/`MAX`, refusing `DISTINCT`, `AVG`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`, `OFFSET`, joins, and Extended portal resume with `0A000`. Real multi-range PostgreSQL workloads require full distributed read parity with unsplit databases across targeted `IN`/`ANY` pruning, exact aggregates, streaming ordered pagination, secondary-index predicates, `KeyMap::Local` table scans, distributed joins, and consistent cross-group read snapshot timestamps under `REPEATABLE READ` and `SERIALIZABLE`.
+
+**Decision.**
+- **Pure sans-IO distributed read planner and merge engine (`crates/amphora/src/postgres/gather.rs`):**
+  - Replaces W49-2's inline scatter-gather with a single unified `plan_gather_select` -> `GatherPlan::{ShardFanout, CoordinatorJoin}` architecture. Every intermediate buffer, aggregate hash table, join build table, and suspended portal cursor is charged to the session `Budget` (`Use::Sessions`, failing closed with `53200` on exhaustion) with zero runtime recursion and zero picked constants (`COMMAND_BYTES / 2` batched lookup bound, PG 19 `NUMERIC_MIN_DISPLAY_SCALE = 16`).
+  - **Unsplit zero-overhead invariant preserved:** When `range_epoch == 0 && group_txn.is_none()`, `Executor` never enters `gather.rs` (`db::allocs::count_exact == 0` heap bytes on unsplit routing, and unsplit `pg-analysis` semantics remain 100% untouched).
+  - **Targeted `IN (...)` & `= ANY(...)` pruning:** Strengthened `ranges.rs` (`ScalarArrayOp` + `Relabel` + `ViaIo` array literals) and `gather.rs` predicate pruning so multi-key `IN` / `= ANY` predicates dispatch strictly to the matching shard subset (`pruned shard count < total ranges`).
+  - **Exact partial/final aggregates (`GROUP BY`, `HAVING`, `AVG`, `COUNT(DISTINCT)`, `SELECT DISTINCT`):**
+    - `COUNT(*)`, `COUNT(expr)`, `SUM`, `MIN`, `MAX`, and `AVG(expr)` (rewritten per-shard to `(SUM(expr), COUNT(expr))` pairs and merged via exact `PgDecimal` / PG 19 `NUMERIC` division — never average-of-averages) run as partial shard aggregates combined globally at the coordinator, with `HAVING` evaluated on final merged group aggregates.
+    - `COUNT(DISTINCT expr)`, `SUM(DISTINCT expr)`, and `SELECT DISTINCT` fetch deduplicated raw shard tuples and perform global deduplication across all shards before final aggregation/projection (never summing local distinct counts).
+  - **Streaming `ORDER BY`, `LIMIT`, `OFFSET`, & Extended-protocol portal resume:**
+    - `ORDER BY` supports single and multi-column PG type-aware comparisons (`ASC`/`DESC`, `NULLS FIRST`/`NULLS LAST`, positional `ORDER BY 1`, aliases, and non-projected sort expressions), pushing `LIMIT (limit + offset)` per shard and merging at the coordinator.
+    - Extended-protocol `Bind` + repeated `Execute(portal, max_rows = k)` caches a budget-charged `GatherPortalCursor` on `RemoteBoundPortal`, emitting `PortalSuspended` (`b's'`) between chunks and `CommandComplete("SELECT N")` at EOF (`portal.rs:6417` parity), releasing its `Charge` on EOF, `Close(Portal)`, or session drop.
+  - **Secondary-index scatter-gather & `KeyMap::Local` scans:**
+    - Predicates on non-PK / secondary-indexed columns scatter across all active range groups; `KeyMap::Local` tables (`pgbench_history`) scan `{home} ∪ all_active_range_groups ∪ local_holders` (including when `ranges.is_empty()` and only `local_holders` is non-empty).
+  - **Distributed `INNER JOIN` & `LEFT JOIN`:**
+    - **Colocated join pushdown:** Detects identical `TableRanges` key maps + spans joined on aligned PK equi-join predicates and pushes the entire `JOIN` down to each shard in a single parallel wave (`colocated_joins_total`).
+    - **Coordinator join:** Joins across unsplit small tables or differently-split tables execute at the coordinator (`coordinator_joins_total`) using bounded batched PK lookups (`WHERE pk IN (...)` pruned to owning shards, batch byte cap `COMMAND_BYTES / 2`) or budget-charged hash joins, with exact `LEFT JOIN` NULL-padding and post-join `WHERE`/`GROUP BY`/`HAVING`/`ORDER BY`/`LIMIT`/`OFFSET`.
+  - **Fail-closed `0A000` boundary:** Multi-group `FOR UPDATE`/`FOR SHARE`, window functions (`OVER (...)`), set operations (`UNION`/`INTERSECT`/`EXCEPT`), `WITH` CTEs, subqueries/`SubLink`, `DISTINCT ON`, `GROUP BY DISTINCT`, and `FILTER`/`WITHIN GROUP` aggregates fail closed immediately with PostgreSQL SQLSTATE `0A000`.
+- **Consistent cross-group read snapshot timestamps (`replication.rs`, `postgres/{remote,execute}.rs`):**
+  - `replication::advance_hlc_ns` maintains a wait-free monotonic nanosecond HLC shared across Raft apply and `RemotePgHub::next_commit_ts`. `PublishedReadPoint` tracks wait-free `last_data_commit_ts: AtomicU64` updated whenever `Machine::apply_entry_inner` applies user data mutations (ordinary writes and `PgIntentOp::Commit` materialization; zero locks, zero allocs on unsplit DBs).
+  - Inside an explicit `REPEATABLE READ` or `SERIALIZABLE` transaction, `Executor::ensure_txn_read_ts()` stamps `txn_read_ts = Some(t0)` once on the first statement/read and propagates `read_ts = Some(t0)` on every newly-touched group (via `RemoteReqKind::ReadQueryAt`, `RemoteReqKind::BeginAndExecAt`, and local `check_local_read_snapshot_ts`).
+  - Before reading or opening a newly-touched group, the group executes `ensure_read_visibility_barrier` (preserving W49-3 paused-intent invisibility and committed-intent linearizability) followed by `replica.read_index_pg(until)` and checks `last_data_commit_ts > t0`. Any concurrent commit on an untouched group after `t0` deterministically fails closed with SQLSTATE `40001` instead of returning a torn future snapshot.
+
+```mermaid
+flowchart TD
+    Q["PG Wire SELECT (Simple / Extended)"] --> R{"range_epoch == 0<br/>&& group_txn.is_none()?"}
+    R -- Yes --> U["Unsplit Fast Path (0 heap allocs)"]
+    R -- No --> P["gather::plan_gather_select<br/>(validate_gather_supported -> 0A000 on unsupported)"]
+    P --> TS["ensure_txn_read_ts() (RR/SER pins t0 once)"]
+    TS --> K{"GatherPlan"}
+    K -- ShardFanout --> F["Parallel Fan-out: LocalGroupTxn + MUX_PG_REMOTE ReadQueryAt(t0)<br/>(pruned IN/ANY, colocated JOIN, idx scan, KeyMap::Local)"]
+    K -- CoordinatorJoin --> J["Bounded Coordinator INNER/LEFT JOIN<br/>(batched PK lookup <= COMMAND_BYTES/2 or hash join)"]
+    F --> B["Per-shard: ensure_read_visibility_barrier +<br/>read_index_pg + last_data_commit_ts > t0 -> 40001"]
+    J --> B
+    B --> M["Budget-charged Merge (Use::Sessions)<br/>Partial/Final Aggs (AVG via SUM+COUNT), Global DISTINCT,<br/>GROUP BY / HAVING, Type-aware ORDER BY + LIMIT/OFFSET"]
+    M --> W{"Extended max_rows > 0?"}
+    W -- Yes --> CUR["GatherPortalCursor -> PortalSuspended (b's') / CommandComplete"]
+    W -- No --> OUT["RowDescription + DataRow + CommandComplete"]
+```
+
+**Evidence.** Verified by:
+- `tests/w49_gather.rs::w49_4_split_and_unsplit_answer_alike` (differential 1-range unsplit vs 3-range split replicated cluster over PG wire covering targeted `IN`/`= ANY` pruning with `last_shard_count < 3`, skewed `1 / 40 / 5` `AVG` exact PG 19 `NUMERIC` vs naive avg-of-avgs, global `COUNT(DISTINCT)` & `SELECT DISTINCT`, `GROUP BY` + `HAVING`, `ORDER BY` + `LIMIT` + `OFFSET` including `NULLS FIRST`/`LAST` & positional/alias sorts, Extended `Bind` + repeated `Execute(portal, max_rows)` `PortalSuspended` resume, secondary-index scatter-gather, `KeyMap::Local` `pgbench_history` scans, colocated & coordinator `INNER`/`LEFT` joins, and clean `0A000` refusals).
+- `tests/w49_gather.rs::w49_4_mid_transaction_newly_touched_group_snapshot_is_consistent` (`REPEATABLE READ` and `SERIALIZABLE` concurrent commit on an untouched group after `t0` deterministically returning `40001` on both single-group and gather reads without leaking torn future writes, positive control succeeding when untouched group is unmodified, and W49-3 staged-intent invisibility preserved during gather reads).
+- Unit tests: `postgres::gather::tests::w49_4_*`, `postgres::ranges::tests::w49_1_*` (exact `0` heap allocs on unsplit routing preserved), `postgres::remote::tests::*`, `replication::*`, `db::allocs::*`, plus regression gates `tests/w49_multirange_exec.rs` (`4/4`) and `tests/w49_xgroup_pg.rs` (`5/5`).
+
+**What would falsify it.** Any split-vs-unsplit answer divergence across supported `SELECT` shapes; `IN`/`= ANY` hitting all shards instead of the pruned subset; skewed `AVG` computing an average-of-averages; `COUNT(DISTINCT)` summing local shard counts instead of globally deduplicating; Extended portal resume dropping, duplicating, or mis-framing `PortalSuspended`; any mid-transaction read on a newly-touched group under `REPEATABLE READ`/`SERIALIZABLE` leaking a commit `t1 > t0` instead of returning `40001`; any unsupported multi-group shape returning a wrong answer instead of `0A000`; or any unsplit `range_epoch == 0` routing path allocating `> 0` heap bytes.
+
 ## Choices for Ada
 
 Ada answered all four on 2026-11-23. Her answers bind.

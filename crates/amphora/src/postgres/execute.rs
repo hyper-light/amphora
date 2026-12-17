@@ -39,8 +39,8 @@ use amphora_pg_analysis::datetime::TimeZone;
 use amphora_pg_analysis::stmt::Command;
 use amphora_pg_analysis::utility::{Effect, Utility};
 use amphora_pg_analysis::{
-    Column, Error, ExprKind, Field, Query as Analyzed, Relations, Value as PgValue, analyze,
-    binary, fields, input, output, utility,
+    Column, Error, Field, Query as Analyzed, Relations, Value as PgValue, analyze, binary, fields,
+    input, output, utility,
 };
 use amphora_pg_catalog::data::{PG_TYPE, type_oid};
 use amphora_pg_catalog::{Datum, PG_CATALOG_NAMESPACE, SearchPath, catalog_by_oid, catalog_named};
@@ -61,6 +61,11 @@ use super::coalesce::{
 use super::copy::{CopyIn, Then};
 use super::databases::{DatabaseOpWaiter, DatabaseTarget, LiveRanges, PgDatabases};
 use super::extended::{FormatSpec, Message, Object, Paired, Values, text as pg_text};
+use super::gather::{
+    GatherPlan, GatherPlanRequest, GatherPortalCursor, GatheredResult, ShardFanoutPlan,
+    describe_gather_select, execute_coordinator_join, merge_shard_fanout, needs_gather_rewrite,
+    needs_gather_rewrite_sql, plan_gather_select, validate_gather_supported,
+};
 use super::host::{CATALOG_TABLE_NAME, DatabaseOpDone};
 use super::portal::{
     AnyKeysScratch, Compiled, FusedInsertPlan, Keep, LoweredStmt, PairedKind, Portal, Portals,
@@ -73,9 +78,9 @@ use super::ranges::{
 };
 use super::remote::{
     AsyncResolveJob, LocalGroupTxn, RemoteIsolation, RemotePgHub, RemotePgReply, RemotePgRequest,
-    RemoteReqKind, RemoteRpcWaiter, RemoteStmt, RemoteTxnId, ResolveIntentParams, WireColumnDesc,
-    decode_pg_intent_conflict_pg_error, decode_wire_select_result, encode_wire_select_result,
-    extract_wire_error,
+    RemoteReqKind, RemoteRpcWaiter, RemoteStmt, RemoteTxnId, ResolveIntentParams,
+    check_local_read_snapshot_ts, decode_pg_intent_conflict_pg_error, decode_wire_select_result,
+    encode_wire_row_description, encode_wire_select_result, extract_wire_error,
 };
 use super::session::{Copy, Flow, Statements, TxStatus, WaitLimits};
 use super::settings::{Settings, Transactional, level_name, level_named};
@@ -86,8 +91,8 @@ use crate::replication::readsets::LogicalReadSet;
 use crate::replication::{
     AppliedReadPoint, PG_INTENT_CONFLICT_WHAT, PgIntentConflict, PgIntentOp, PgIntentOutcome,
     PgIntentPriority, PgIntentTxnId, Prepared as ReplicatedPrepared, PublishedReadPoint,
-    ReplicaHandle, RouteFence, STALE_RANGE_WHAT, Written, decode_pg_intent_conflict,
-    is_stale_range_refusal,
+    ReplicaHandle, RouteFence, STALE_RANGE_WHAT, Written, advance_hlc_ns,
+    decode_pg_intent_conflict, is_stale_range_refusal,
 };
 use crate::reshard::{GroupId, NodeId as ReshardNodeId};
 use hyper_durable::Point;
@@ -3060,16 +3065,23 @@ struct RemotePreparedSource {
     requested_types: Vec<u32>,
 }
 
-/// Bound Extended Query portal tracked on split databases (`now_range_epoch != 0`) so `Execute`
-/// routes directly to local home, local range, remote leader, or scatter-gather (`AC-T1.14.3`).
+/// Immutable bound Extended Query specification retained on split databases (`AC-T1.14.3–5`).
 #[derive(Clone)]
-struct RemoteBoundPortal {
+struct RemoteBoundPortalSpec {
     sql: String,
     requested_types: Vec<u32>,
     resolved_types: Vec<u32>,
     raw_bind_bytes: Vec<u8>,
     params: Vec<Option<PgValue>>,
     result_formats: FormatSpec,
+}
+
+/// Bound Extended Query portal tracked on split databases (`now_range_epoch != 0`), carrying any
+/// suspended distributed [`GatherPortalCursor`] across `Execute(portal, max_rows = k)` resumes
+/// (`AC-T1.14.5`).
+struct RemoteBoundPortal {
+    spec: RemoteBoundPortalSpec,
+    cursor: Option<GatherPortalCursor>,
 }
 
 enum RemoteRpcOp {
@@ -3099,19 +3111,6 @@ struct RemoteRpcCtx {
     origin: RemoteRpcOrigin,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum GatherAggKind {
-    Count,
-    Sum,
-    Min,
-    Max,
-}
-
-enum ScatterGatherMode {
-    PlainUnion,
-    Aggregates(Vec<GatherAggKind>),
-}
-
 struct GatherPendingShard {
     group: GroupId,
     peer: ReshardNodeId,
@@ -3128,9 +3127,11 @@ enum GatherShardSlot {
 }
 
 struct RemoteGatherCtx {
-    mode: ScatterGatherMode,
+    plan: Box<ShardFanoutPlan>,
     include_row_description: bool,
     origin: RemoteRpcOrigin,
+    portal_name: Option<String>,
+    max_rows: i32,
     shards: Vec<GatherShardSlot>,
 }
 
@@ -3518,6 +3519,10 @@ pub struct Executor {
     /// Active transaction group affinity on a split database (`ActiveGroupTxn::None` on
     /// unsplit DBs; zero allocations).
     group_txn: ActiveGroupTxn,
+    /// Cross-group snapshot read timestamp (`REPEATABLE READ` / `SERIALIZABLE`) initialized on
+    /// the first routed statement/read of an explicit transaction on a split DB (`AC-T1.14.5`).
+    /// Always `None` on unsplit DBs (`range_epoch == 0`, zero overhead).
+    txn_read_ts: Option<u64>,
     /// Remaining statements in a multi-statement routed Simple Query waiting behind an async step.
     routed_remaining: VecDeque<String>,
     /// Prepared statement sources retained for range-routed Extended Query forwarding.
@@ -3734,6 +3739,7 @@ impl Executor {
             route_fences: Vec::new(),
             pending_intent_prepared: None,
             group_txn: ActiveGroupTxn::None,
+            txn_read_ts: None,
             routed_remaining: VecDeque::new(),
             remote_prepared: BTreeMap::new(),
             remote_portals: BTreeMap::new(),
@@ -4009,6 +4015,7 @@ impl Executor {
         self.queried = false;
         self.clear_portals();
         self.remote_portals.clear();
+        self.txn_read_ts = None;
         self.routed_remaining.clear();
         self.route_fences.clear();
         self.pending_intent_prepared = None;
@@ -7012,6 +7019,7 @@ impl Executor {
         self.queried = false;
         self.clear_portals();
         self.remote_portals.clear();
+        self.txn_read_ts = None;
         self.route_fences.clear();
         self.pending_intent_prepared = None;
         self.fresh.clear();
@@ -11208,275 +11216,6 @@ fn candidate_peers_for_group(
     ordered
 }
 
-/// Iterative check (zero runtime recursion, `CLAUDE.md §11`) for any `ExprKind::Agg` or sublink
-/// inside `root`.
-fn expr_has_agg_or_subquery(query: &Analyzed, root: amphora_pg_analysis::ExprId) -> bool {
-    let mut stack = vec![root];
-    while let Some(id) = stack.pop() {
-        let Ok(expr) = query.exprs.get(id) else {
-            return true;
-        };
-        match &expr.kind {
-            ExprKind::Agg { .. } => return true,
-            ExprKind::Func { function, args, .. } => {
-                if function.oid == 0 && function.src.contains("sublink") {
-                    return true;
-                }
-                stack.extend(args.iter().copied());
-            }
-            ExprKind::Op { args, .. } | ExprKind::Bool { args, .. } => {
-                stack.extend(args.iter().copied());
-            }
-            ExprKind::ScalarArrayOp { left, right, .. } => {
-                stack.push(*left);
-                stack.push(*right);
-            }
-            ExprKind::Array { elements } => {
-                stack.extend(elements.iter().copied());
-            }
-            ExprKind::Relabel { arg, .. }
-            | ExprKind::ViaIo { arg, .. }
-            | ExprKind::NullTest { arg, .. } => {
-                stack.push(*arg);
-            }
-            ExprKind::Const(_)
-            | ExprKind::Param(_)
-            | ExprKind::Var { .. }
-            | ExprKind::CurrentTimestamp => {}
-        }
-    }
-    false
-}
-
-/// Classifies a multi-group read-only `SELECT` as either plain row union or ungrouped associative
-/// aggregates (`COUNT`/`SUM`/`MIN`/`MAX`), rejecting `DISTINCT`, `GROUP BY`, `HAVING`, `ORDER BY`,
-/// `LIMIT`, `OFFSET`, `FOR UPDATE`, set-ops, window functions, CTEs, subqueries, and joins (`0A000`).
-fn classify_scatter_gather(
-    tree: &Tree,
-    stmt_node: NodeId,
-    query: &Analyzed,
-) -> Option<ScatterGatherMode> {
-    if query.command != Command::Select
-        || query.tables.len() != 1
-        || !query.group.is_empty()
-        || !query.sort.is_empty()
-        || query.limit.is_some()
-        || query.locking.is_some()
-    {
-        return None;
-    }
-    let Node::SelectStmt(select) = tree.get(stmt_node).ok()? else {
-        return None;
-    };
-    if !select.distinct_clause.is_empty()
-        || !select.group_clause.is_empty()
-        || select.having_clause.is_some()
-        || !select.window_clause.is_empty()
-        || !select.sort_clause.is_empty()
-        || select.limit_offset.is_some()
-        || select.limit_count.is_some()
-        || !select.locking_clause.is_empty()
-        || select.with_clause.is_some()
-        || select.larg.is_some()
-        || select.rarg.is_some()
-    {
-        return None;
-    }
-    if let Some(filter) = query.filter
-        && expr_has_agg_or_subquery(query, filter)
-    {
-        return None;
-    }
-    let visible: Vec<&amphora_pg_analysis::stmt::Target> =
-        query.targets.iter().filter(|t| !t.junk).collect();
-    if visible.is_empty() {
-        return None;
-    }
-    let mut aggs = Vec::new();
-    let mut plain_count = 0usize;
-    for target in &visible {
-        let expr = query.exprs.get(target.expr).ok()?;
-        match &expr.kind {
-            ExprKind::Agg {
-                function,
-                args,
-                distinct: false,
-            } => {
-                if args.iter().any(|&a| expr_has_agg_or_subquery(query, a)) {
-                    return None;
-                }
-                let kind = match function.name {
-                    "count" => GatherAggKind::Count,
-                    "sum" => GatherAggKind::Sum,
-                    "min" => GatherAggKind::Min,
-                    "max" => GatherAggKind::Max,
-                    _ => return None,
-                };
-                aggs.push(kind);
-            }
-            ExprKind::Agg { distinct: true, .. } => return None,
-            _ => {
-                if expr_has_agg_or_subquery(query, target.expr) {
-                    return None;
-                }
-                plain_count = plain_count.saturating_add(1);
-            }
-        }
-    }
-    if aggs.is_empty() && plain_count == visible.len() {
-        Some(ScatterGatherMode::PlainUnion)
-    } else if plain_count == 0 && aggs.len() == visible.len() {
-        Some(ScatterGatherMode::Aggregates(aggs))
-    } else {
-        None
-    }
-}
-
-type MergedGatherResult = (Vec<WireColumnDesc>, Vec<Vec<Option<String>>>);
-
-/// Merges decoded per-shard `SELECT` replies according to `mode`.
-fn merge_gather_results(
-    mode: &ScatterGatherMode,
-    shard_wires: &[Vec<u8>],
-) -> Result<MergedGatherResult, PgError> {
-    let mut columns: Vec<WireColumnDesc> = Vec::new();
-    let mut decoded_all = Vec::with_capacity(shard_wires.len());
-    for wire in shard_wires {
-        let dec = decode_wire_select_result(wire)?;
-        if columns.is_empty() && !dec.columns.is_empty() {
-            columns = dec.columns.clone();
-        }
-        decoded_all.push(dec);
-    }
-    match mode {
-        ScatterGatherMode::PlainUnion => {
-            let mut merged_rows = Vec::new();
-            for dec in decoded_all {
-                merged_rows.extend(dec.rows);
-            }
-            Ok((columns, merged_rows))
-        }
-        ScatterGatherMode::Aggregates(kinds) => {
-            let mut row = Vec::with_capacity(kinds.len());
-            for (col_idx, &kind) in kinds.iter().enumerate() {
-                let type_oid = columns.get(col_idx).map_or(type_oid::INT8, |c| c.type_oid);
-                let is_numeric = matches!(
-                    type_oid,
-                    type_oid::INT2
-                        | type_oid::INT4
-                        | type_oid::INT8
-                        | type_oid::OID
-                        | type_oid::FLOAT4
-                        | type_oid::FLOAT8
-                        | type_oid::NUMERIC
-                );
-                let mut cells: Vec<&str> = Vec::new();
-                for dec in &decoded_all {
-                    if let Some(first_row) = dec.rows.first()
-                        && let Some(Some(val)) = first_row.get(col_idx)
-                    {
-                        cells.push(val.as_str());
-                    }
-                }
-                let merged = match kind {
-                    GatherAggKind::Count => {
-                        let mut total: i128 = 0;
-                        for s in cells {
-                            let n = s.trim().parse::<i128>().map_err(|_| {
-                                PgError::error(
-                                    SqlState::INTERNAL_ERROR,
-                                    format!("invalid COUNT shard value '{s}'"),
-                                )
-                            })?;
-                            total = total.checked_add(n).ok_or_else(|| {
-                                PgError::error(SqlState::new("22003"), "COUNT overflow")
-                            })?;
-                        }
-                        Some(total.to_string())
-                    }
-                    GatherAggKind::Sum => {
-                        if cells.is_empty() {
-                            None
-                        } else if cells.iter().all(|s| s.trim().parse::<i128>().is_ok()) {
-                            let mut total: i128 = 0;
-                            for s in cells {
-                                let n = s.trim().parse::<i128>().map_err(|_| {
-                                    PgError::error(
-                                        SqlState::INTERNAL_ERROR,
-                                        format!("invalid SUM integer shard value '{s}'"),
-                                    )
-                                })?;
-                                total = total.checked_add(n).ok_or_else(|| {
-                                    PgError::error(SqlState::new("22003"), "SUM overflow")
-                                })?;
-                            }
-                            Some(total.to_string())
-                        } else {
-                            let mut total = 0.0f64;
-                            for s in cells {
-                                let n = s.trim().parse::<f64>().map_err(|_| {
-                                    PgError::error(
-                                        SqlState::INTERNAL_ERROR,
-                                        format!("invalid SUM numeric shard value '{s}'"),
-                                    )
-                                })?;
-                                total += n;
-                            }
-                            Some(total.to_string())
-                        }
-                    }
-                    GatherAggKind::Min | GatherAggKind::Max => {
-                        let want_min = kind == GatherAggKind::Min;
-                        if cells.is_empty() {
-                            None
-                        } else if is_numeric
-                            && cells.iter().all(|s| s.trim().parse::<i128>().is_ok())
-                        {
-                            let mut best: Option<i128> = None;
-                            for s in cells {
-                                if let Ok(n) = s.trim().parse::<i128>() {
-                                    best = Some(match best {
-                                        None => n,
-                                        Some(cur) if want_min => cur.min(n),
-                                        Some(cur) => cur.max(n),
-                                    });
-                                }
-                            }
-                            best.map(|v| v.to_string())
-                        } else if is_numeric
-                            && cells.iter().all(|s| s.trim().parse::<f64>().is_ok())
-                        {
-                            let mut best: Option<f64> = None;
-                            for s in cells {
-                                if let Ok(n) = s.trim().parse::<f64>() {
-                                    best = Some(match best {
-                                        None => n,
-                                        Some(cur) if want_min => cur.min(n),
-                                        Some(cur) => cur.max(n),
-                                    });
-                                }
-                            }
-                            best.map(|v| v.to_string())
-                        } else {
-                            let mut best: Option<&str> = None;
-                            for s in cells {
-                                best = Some(match best {
-                                    None => s,
-                                    Some(cur) if want_min => cur.min(s),
-                                    Some(cur) => cur.max(s),
-                                });
-                            }
-                            best.map(str::to_owned)
-                        }
-                    }
-                };
-                row.push(merged);
-            }
-            Ok((columns, vec![row]))
-        }
-    }
-}
-
 /// Decodes raw Extended `Bind` parameter bytes into [`PgValue`]s for live range routing
 /// (`check-your-boundaries`).
 fn decode_bind_routing_params(
@@ -11567,16 +11306,41 @@ struct RemoteRpcLaunch {
 struct MultiGroupSelectCall<'a> {
     tree: &'a Tree,
     stmt_node: NodeId,
-    query: &'a Analyzed,
-    groups: &'a [GroupId],
+    routed_groups: Option<&'a [GroupId]>,
     home: GroupId,
     live: &'a LiveRanges,
-    stmt: RemoteStmt,
+    params: &'a [Option<PgValue>],
+    param_oids: &'a [u32],
+    requested_types: &'a [u32],
+    raw_bind_bytes: Option<&'a [u8]>,
     include_row_description: bool,
+    portal_name: Option<String>,
+    max_rows: i32,
     origin: RemoteRpcOrigin,
 }
 
 impl Executor {
+    /// Initializes the transaction-level cross-group snapshot read timestamp once on the first
+    /// statement/read of an explicit `REPEATABLE READ` or `SERIALIZABLE` transaction on a split
+    /// database (`AC-T1.14.5`).
+    fn ensure_txn_read_ts(&mut self) -> Option<u64> {
+        if self.block != Block::Explicit
+            || !matches!(self.level, Level::RepeatableRead | Level::Serializable)
+        {
+            return None;
+        }
+        if let Some(ts) = self.txn_read_ts {
+            return Some(ts);
+        }
+        let ts = self
+            .databases
+            .as_ref()
+            .and_then(|dbs| dbs.remote_hub())
+            .map_or_else(|| advance_hlc_ns(0), |hub| hub.next_commit_ts());
+        self.txn_read_ts = Some(ts);
+        Some(ts)
+    }
+
     fn remote_isolation(&self) -> RemoteIsolation {
         match self.level {
             Level::ReadUncommitted | Level::ReadCommitted => RemoteIsolation::ReadCommitted,
@@ -11849,6 +11613,34 @@ impl Executor {
             return self.run_home_local_simple_stmt(stmt_sql, Vec::new(), out);
         }
 
+        // 2b. Distributed `SELECT` shapes using `AVG(...)` or `OFFSET` bypass `pg-analysis` and
+        // plan directly through `postgres/gather.rs` (rewriting shards to PG-valid SQL, `AC-T1.14.5`).
+        if matches!(top, Node::SelectStmt(_))
+            && needs_gather_rewrite(&tree, *stmt_node)
+            && let Some(target) = self.database_target.as_ref()
+        {
+            let live = target.live_ranges();
+            let home = target.home_group();
+            return self.dispatch_multi_group_select(
+                MultiGroupSelectCall {
+                    tree: &tree,
+                    stmt_node: *stmt_node,
+                    routed_groups: None,
+                    home,
+                    live: &live,
+                    params: &[],
+                    param_oids: &[],
+                    requested_types: &[],
+                    raw_bind_bytes: None,
+                    include_row_description: true,
+                    portal_name: None,
+                    max_rows: 0,
+                    origin: RemoteRpcOrigin::Simple,
+                },
+                out,
+            );
+        }
+
         // 3. Analyze DML / `SELECT` and evaluate live range routing.
         let query = {
             let session = self.analysis(Some(now));
@@ -11939,14 +11731,16 @@ impl Executor {
                     MultiGroupSelectCall {
                         tree: &tree,
                         stmt_node: *stmt_node,
-                        query: &query,
-                        groups: &groups,
+                        routed_groups: Some(&groups),
                         home,
                         live: &live,
-                        stmt: RemoteStmt::Simple {
-                            sql: stmt_sql.to_owned(),
-                        },
+                        params: &[],
+                        param_oids: &[],
+                        requested_types: &[],
+                        raw_bind_bytes: None,
                         include_row_description: true,
+                        portal_name: None,
+                        max_rows: 0,
                         origin: RemoteRpcOrigin::Simple,
                     },
                     out,
@@ -12005,6 +11799,7 @@ impl Executor {
                 self.queried = false;
                 self.block = Block::Explicit;
                 self.group_txn = ActiveGroupTxn::None;
+                self.txn_read_ts = None;
                 complete(out, tag)?;
                 if is_extended {
                     self.pipelining = true;
@@ -12441,6 +12236,8 @@ impl Executor {
         } else {
             Flow::Done
         };
+        let prior_read_ts = self.txn_read_ts;
+        let _ = self.ensure_txn_read_ts();
         // Promote explicit transactions touching >= 2 distinct groups into Parallel Commits
         // (`Protocol::Parallel`, `AC-T1.14.4`). Single-group transactions remain on the exact
         // zero-2PC fast path below!
@@ -12584,6 +12381,22 @@ impl Executor {
         let has_hub = databases.remote_hub().is_some();
         let local_leader = is_group_local_leader(&databases, group);
         if group == home && (local_leader || !has_hub) {
+            if self.block == Block::Explicit
+                && prior_read_ts.is_some()
+                && let Some(rt) = databases.group_runtime(group)
+            {
+                if let Some(hub) = databases.remote_hub().cloned() {
+                    let _ = hub.ensure_read_visibility_barrier(
+                        self.session_database_name(),
+                        group,
+                        until,
+                    );
+                }
+                if let Err(err) = check_local_read_snapshot_ts(&rt, group, prior_read_ts, until) {
+                    self.record_routed_error(&err, out)?;
+                    return Ok(refused_flow);
+                }
+            }
             return self.exec_home_local_stmt(stmt, fences, origin, out);
         }
         if group != home
@@ -12598,6 +12411,12 @@ impl Executor {
                     hub.ensure_read_visibility_barrier(self.session_database_name(), group, until);
             }
             if self.block == Block::Explicit {
+                if prior_read_ts.is_some()
+                    && let Err(err) = check_local_read_snapshot_ts(&rt, group, prior_read_ts, until)
+                {
+                    self.record_routed_error(&err, out)?;
+                    return Ok(refused_flow);
+                }
                 let mut txn = match LocalGroupTxn::open(
                     group,
                     &rt,
@@ -12726,12 +12545,22 @@ impl Executor {
             let txn_id = hub.next_txn_id();
             let attempts = candidates.len().saturating_add(1);
             let (kind, op) = if self.block == Block::Explicit {
-                (
+                let begin_kind = if prior_read_ts.is_some() {
+                    RemoteReqKind::BeginAndExecAt {
+                        stmt,
+                        isolation: self.remote_isolation(),
+                        read_only: self.read_only,
+                        read_ts: prior_read_ts,
+                    }
+                } else {
                     RemoteReqKind::BeginAndExec {
                         stmt,
                         isolation: self.remote_isolation(),
                         read_only: self.read_only,
-                    },
+                    }
+                };
+                (
+                    begin_kind,
                     RemoteRpcOp::BeginAndExec {
                         group,
                         fences: fences.clone(),
@@ -13026,10 +12855,24 @@ impl Executor {
         }
 
         // Open a brand-new participant for `group` inside the active `MultiGroupTxn`.
+        let read_ts = self.ensure_txn_read_ts();
         if group == home
             && (local_leader || hub_opt.is_none())
             && matches!(stmt, RemoteStmt::Simple { .. })
         {
+            if let Some(rt) = databases.group_runtime(group) {
+                if let Some(hub) = &hub_opt {
+                    let _ = hub.ensure_read_visibility_barrier(
+                        self.session_database_name(),
+                        group,
+                        until,
+                    );
+                }
+                if let Err(err) = check_local_read_snapshot_ts(&rt, group, read_ts, until) {
+                    self.record_routed_error(&err, out)?;
+                    return Ok(refused_flow);
+                }
+            }
             if let ActiveGroupTxn::MultiGroup(mg) = &mut self.group_txn {
                 mg.participants.insert(
                     group,
@@ -13049,6 +12892,10 @@ impl Executor {
             if let Some(hub) = &hub_opt {
                 let _ =
                     hub.ensure_read_visibility_barrier(self.session_database_name(), group, until);
+            }
+            if let Err(err) = check_local_read_snapshot_ts(&rt, group, read_ts, until) {
+                self.record_routed_error(&err, out)?;
+                return Ok(refused_flow);
             }
             let budget = self.effective_budget();
             let tz = self.time_zone_name();
@@ -13118,10 +12965,11 @@ impl Executor {
             superuser: self.superuser,
             time_zone: self.time_zone_name(),
             route_fences: fences.clone(),
-            kind: RemoteReqKind::BeginAndExec {
+            kind: RemoteReqKind::BeginAndExecAt {
                 stmt,
                 isolation: self.remote_isolation(),
                 read_only: self.read_only,
+                read_ts,
             },
         };
         match self.send_multi_group_remote_sync(&hub, &candidates, request, until) {
@@ -13889,7 +13737,8 @@ impl Executor {
                 let fences = ctx.request.route_fences;
                 let stmt = match ctx.request.kind {
                     RemoteReqKind::Autocommit { stmt }
-                    | RemoteReqKind::BeginAndExec { stmt, .. } => stmt,
+                    | RemoteReqKind::BeginAndExec { stmt, .. }
+                    | RemoteReqKind::BeginAndExecAt { stmt, .. } => stmt,
                     _ => {
                         let err = internal("unexpected request kind on local leader redirect");
                         self.record_routed_error(&err, out)?;
@@ -14107,9 +13956,11 @@ impl Executor {
         }
     }
 
-    /// Fans out a read-only multi-group `SELECT` across all participating groups in parallel
-    /// (`LocalGroupTxn` for locally led shards + `RemotePgHub` for remote shards), merging results
-    /// via `decode_wire_select_result` / `encode_wire_select_result` (`AC-T1.14.3`).
+    /// Plans and executes a distributed read-only `SELECT` via `postgres/gather.rs` (`AC-T1.14.5`):
+    /// targeted `IN`/`ANY` pruning, partial/final aggregates (`AVG`, `COUNT(DISTINCT)`, `GROUP BY`,
+    /// `HAVING`), streaming `ORDER BY`/`LIMIT`/`OFFSET` + Extended portal suspend/resume, secondary
+    /// index scans, `KeyMap::Local` scans, colocated and coordinator `INNER`/`LEFT` joins, and
+    /// consistent cross-group read snapshot timestamps under `REPEATABLE READ`/`SERIALIZABLE`.
     fn dispatch_multi_group_select(
         &mut self,
         call: MultiGroupSelectCall<'_>,
@@ -14118,12 +13969,16 @@ impl Executor {
         let MultiGroupSelectCall {
             tree,
             stmt_node,
-            query,
-            groups,
+            routed_groups,
             home,
             live,
-            stmt,
+            params,
+            param_oids,
+            requested_types,
+            raw_bind_bytes,
             include_row_description,
+            portal_name,
+            max_rows,
             origin,
         } = call;
         let is_extended = !matches!(origin, RemoteRpcOrigin::Simple);
@@ -14132,137 +13987,603 @@ impl Executor {
         } else {
             Flow::Done
         };
-        if !self.group_txn.is_none() {
-            let err = PgError::error(
-                SqlState::FEATURE_NOT_SUPPORTED,
-                "multi-group SELECT inside an open single-group transaction is not supported yet",
-            );
-            self.record_routed_error(&err, out)?;
-            return Ok(refused_flow);
-        }
-        let Some(mode) = classify_scatter_gather(tree, stmt_node, query) else {
-            let ids: Vec<u64> = groups.iter().map(|g| g.0).collect();
-            let err = PgError::error(
-                SqlState::FEATURE_NOT_SUPPORTED,
-                format!("multi-group query shape across range groups {ids:?} is not supported yet"),
-            );
-            self.record_routed_error(&err, out)?;
-            return Ok(refused_flow);
-        };
         let Some(databases) = self.databases.clone() else {
             let err = PgError::error(
                 SqlState::FEATURE_NOT_SUPPORTED,
-                "multi-group scatter-gather requires a bound database registry",
+                "distributed SELECT requires a bound database registry",
             );
             self.record_routed_error(&err, out)?;
             return Ok(refused_flow);
         };
         let hub_opt = databases.remote_hub().cloned();
-        // Verify EVERY participating group is reachable locally or remotely before dispatching any.
-        for &g in groups {
-            if databases.group_runtime(g).is_none() && hub_opt.is_none() {
-                let ids: Vec<u64> = groups.iter().map(|id| id.0).collect();
-                let err = PgError::error(
-                    SqlState::FEATURE_NOT_SUPPORTED,
-                    format!(
-                        "statement routed across range groups {ids:?}; distributed execution is not enabled yet"
-                    ),
-                );
+        let read_ts = self.ensure_txn_read_ts();
+
+        let plan = match plan_gather_select(GatherPlanRequest {
+            tree,
+            stmt_node,
+            catalog: &self.catalog,
+            live,
+            home,
+            routed_groups,
+            params,
+            param_oids,
+            requested_types,
+            raw_bind_bytes,
+        }) {
+            Ok(p) => p,
+            Err(err) => {
                 self.record_routed_error(&err, out)?;
                 return Ok(refused_flow);
             }
-        }
+        };
 
         let until = self.effective_deadline();
         let budget = self.effective_budget();
         let tz = self.time_zone_name();
-        let mut shards = Vec::with_capacity(groups.len());
-        let mut any_pending = false;
 
-        // Always send `Simple` or `Extended` consistently; for Extended scatter-gather we also need
-        // `RowDescription` column metadata for numeric MIN/MAX typing, which `Simple` carries
-        // directly; for `Extended`, `encode_wire_select_result(..., false, out)` emits only
-        // `DataRow` + `CommandComplete` matching PG v3 Extended Execute!
-        for &group in groups {
-            let local_leader = is_group_local_leader(&databases, group);
-            if (local_leader || hub_opt.is_none())
-                && let Some(rt) = databases.group_runtime(group)
-            {
+        match plan {
+            GatherPlan::CoordinatorJoin(join_plan) => {
+                let mut total_shards = 0usize;
+                let join_res = execute_coordinator_join(&join_plan, &budget, |fetch| {
+                    let mut rows = Vec::new();
+                    for &group in &fetch.groups {
+                        total_shards = total_shards.saturating_add(1);
+                        let wire = self.exec_gather_shard_sync(SyncShardExecArgs {
+                            databases: &databases,
+                            hub_opt: hub_opt.as_ref(),
+                            live,
+                            home,
+                            group,
+                            stmt: &fetch.stmt,
+                            read_ts,
+                            until,
+                            budget: &budget,
+                            tz: &tz,
+                        })?;
+                        let dec = decode_wire_select_result(&wire)?;
+                        rows.extend(dec.rows);
+                    }
+                    Ok(rows)
+                });
                 if let Some(hub) = &hub_opt {
-                    let _ = hub.ensure_read_visibility_barrier(
-                        self.session_database_name(),
-                        group,
-                        until,
+                    hub.record_gather_query(
+                        u64::try_from(total_shards).unwrap_or(u64::MAX),
+                        false,
+                        true,
                     );
                 }
-                let res = LocalGroupTxn::open(
-                    group,
-                    &rt,
-                    &budget,
-                    &self.role,
-                    self.superuser,
-                    &tz,
-                    Vec::new(),
-                )
-                .and_then(|mut txn| txn.exec_stmt(&stmt, until).map(|(bytes, _)| bytes));
-                shards.push(GatherShardSlot::Done(res));
-            } else if let Some(hub) = &hub_opt {
-                let candidates = candidate_peers_for_group(&databases, live, home, group, hub);
-                let Some(&first_peer) = candidates.first() else {
-                    let err = PgError::error(
-                        SqlState::new("08006"),
-                        format!("no peer leader reachable for range group {}", group.0),
-                    );
-                    self.record_routed_error(&err, out)?;
-                    return Ok(refused_flow);
-                };
-                let request = RemotePgRequest {
-                    txn_id: hub.next_txn_id(),
-                    req_id: 1,
-                    database: self.session_database_name().to_owned(),
-                    group,
-                    role: self.role.clone(),
-                    superuser: self.superuser,
-                    time_zone: tz.clone(),
-                    route_fences: Vec::new(),
-                    kind: RemoteReqKind::ReadQuery { stmt: stmt.clone() },
-                };
-                let attempts = candidates.len().saturating_add(1);
-                match hub.send_request(first_peer, request.clone()) {
-                    Ok(waiter) => {
-                        any_pending = true;
-                        shards.push(GatherShardSlot::Pending(Box::new(GatherPendingShard {
-                            group,
-                            peer: first_peer,
-                            candidates,
-                            attempts_left: attempts,
-                            request,
-                            waiter,
-                            settled: None,
-                        })));
-                    }
+                match join_res {
+                    Ok(result) => self.finish_gathered_result(
+                        FinishGatherArgs {
+                            result,
+                            include_row_description,
+                            portal_name,
+                            max_rows,
+                            is_extended,
+                        },
+                        out,
+                    ),
                     Err(err) => {
-                        shards.push(GatherShardSlot::Done(Err(err)));
+                        self.record_routed_error(&err, out)?;
+                        Ok(refused_flow)
                     }
                 }
             }
+            GatherPlan::ShardFanout(fanout_plan) => {
+                for &g in &fanout_plan.groups {
+                    if databases.group_runtime(g).is_none() && hub_opt.is_none() {
+                        let ids: Vec<u64> = fanout_plan.groups.iter().map(|id| id.0).collect();
+                        let err = PgError::error(
+                            SqlState::FEATURE_NOT_SUPPORTED,
+                            format!(
+                                "statement routed across range groups {ids:?}; distributed execution is not enabled yet"
+                            ),
+                        );
+                        self.record_routed_error(&err, out)?;
+                        return Ok(refused_flow);
+                    }
+                }
+                if let Some(hub) = &hub_opt {
+                    hub.record_gather_query(
+                        u64::try_from(fanout_plan.groups.len()).unwrap_or(u64::MAX),
+                        fanout_plan.is_colocated_join,
+                        false,
+                    );
+                }
+                if fanout_plan.groups.is_empty() {
+                    return match merge_shard_fanout(&fanout_plan, &[], &budget) {
+                        Ok(result) => self.finish_gathered_result(
+                            FinishGatherArgs {
+                                result,
+                                include_row_description,
+                                portal_name,
+                                max_rows,
+                                is_extended,
+                            },
+                            out,
+                        ),
+                        Err(err) => {
+                            self.record_routed_error(&err, out)?;
+                            Ok(refused_flow)
+                        }
+                    };
+                }
+
+                let mut shards = Vec::with_capacity(fanout_plan.groups.len());
+                let mut any_pending = false;
+
+                for &group in &fanout_plan.groups {
+                    if let Some(slot) = self.try_dispatch_open_txn_gather_shard(
+                        OpenTxnGatherArgs {
+                            group,
+                            stmt: &fanout_plan.shard_stmt,
+                            hub_opt: hub_opt.as_ref(),
+                            until,
+                            tz: &tz,
+                        },
+                        &mut any_pending,
+                    )? {
+                        shards.push(slot);
+                        continue;
+                    }
+
+                    let local_leader = is_group_local_leader(&databases, group);
+                    if (local_leader || hub_opt.is_none())
+                        && let Some(rt) = databases.group_runtime(group)
+                    {
+                        if let Some(hub) = &hub_opt {
+                            let _ = hub.ensure_read_visibility_barrier(
+                                self.session_database_name(),
+                                group,
+                                until,
+                            );
+                        }
+                        if let Err(err) = check_local_read_snapshot_ts(&rt, group, read_ts, until) {
+                            shards.push(GatherShardSlot::Done(Err(err)));
+                            continue;
+                        }
+                        let res = LocalGroupTxn::open(
+                            group,
+                            &rt,
+                            &budget,
+                            &self.role,
+                            self.superuser,
+                            &tz,
+                            Vec::new(),
+                        )
+                        .and_then(|mut txn| {
+                            txn.exec_stmt(&fanout_plan.shard_stmt, until)
+                                .map(|(bytes, _)| bytes)
+                        });
+                        shards.push(GatherShardSlot::Done(res));
+                    } else if let Some(hub) = &hub_opt {
+                        let candidates =
+                            candidate_peers_for_group(&databases, live, home, group, hub);
+                        let Some(&first_peer) = candidates.first() else {
+                            let err = PgError::error(
+                                SqlState::new("08006"),
+                                format!("no peer leader reachable for range group {}", group.0),
+                            );
+                            self.record_routed_error(&err, out)?;
+                            return Ok(refused_flow);
+                        };
+                        let kind = if read_ts.is_some() {
+                            RemoteReqKind::ReadQueryAt {
+                                stmt: fanout_plan.shard_stmt.clone(),
+                                read_ts,
+                            }
+                        } else {
+                            RemoteReqKind::ReadQuery {
+                                stmt: fanout_plan.shard_stmt.clone(),
+                            }
+                        };
+                        let request = RemotePgRequest {
+                            txn_id: hub.next_txn_id(),
+                            req_id: 1,
+                            database: self.session_database_name().to_owned(),
+                            group,
+                            role: self.role.clone(),
+                            superuser: self.superuser,
+                            time_zone: tz.clone(),
+                            route_fences: Vec::new(),
+                            kind,
+                        };
+                        let attempts = candidates.len().saturating_add(1);
+                        match hub.send_request(first_peer, request.clone()) {
+                            Ok(waiter) => {
+                                any_pending = true;
+                                shards.push(GatherShardSlot::Pending(Box::new(
+                                    GatherPendingShard {
+                                        group,
+                                        peer: first_peer,
+                                        candidates,
+                                        attempts_left: attempts,
+                                        request,
+                                        waiter,
+                                        settled: None,
+                                    },
+                                )));
+                            }
+                            Err(err) => {
+                                shards.push(GatherShardSlot::Done(Err(err)));
+                            }
+                        }
+                    }
+                }
+
+                let ctx = RemoteGatherCtx {
+                    plan: fanout_plan,
+                    include_row_description,
+                    origin,
+                    portal_name,
+                    max_rows,
+                    shards,
+                };
+                if any_pending {
+                    self.committing = Some(Box::new(Committing {
+                        state: CommitState::RemoteGather,
+                        then: AfterCommit::RemoteGather(Box::new(ctx)),
+                    }));
+                    Ok(Flow::Committing)
+                } else {
+                    self.settle_remote_gather(ctx, out)
+                }
+            }
+        }
+    }
+
+    fn try_dispatch_open_txn_gather_shard(
+        &mut self,
+        args: OpenTxnGatherArgs<'_>,
+        any_pending: &mut bool,
+    ) -> Result<Option<GatherShardSlot>, PgError> {
+        let OpenTxnGatherArgs {
+            group,
+            stmt,
+            hub_opt,
+            until,
+            tz,
+        } = args;
+        let db_name = self.session_database_name().to_owned();
+        let role = self.role.clone();
+        let superuser = self.superuser;
+        let has_home_writes = self.replicated_spec.is_some();
+
+        match &mut self.group_txn {
+            ActiveGroupTxn::None => Ok(None),
+            ActiveGroupTxn::HomeLocal { group: g, .. } if *g == group => {
+                if has_home_writes {
+                    Ok(Some(GatherShardSlot::Done(Err(PgError::error(
+                        SqlState::FEATURE_NOT_SUPPORTED,
+                        "distributed SELECT over uncommitted home-group writes is not supported",
+                    )))))
+                } else {
+                    // Read-only `HomeLocal` executes through the local runtime path below with
+                    // `read_ts` enforced so concurrent commits on `home` cannot leak.
+                    Ok(None)
+                }
+            }
+            ActiveGroupTxn::LocalRange { group: g, txn } if *g == group => {
+                if let Some(hub) = hub_opt {
+                    let _ = hub.ensure_read_visibility_barrier(&db_name, group, until);
+                }
+                let res = txn.exec_stmt(stmt, until).map(|(bytes, _)| bytes);
+                Ok(Some(GatherShardSlot::Done(res)))
+            }
+            ActiveGroupTxn::Remote {
+                group: g,
+                peer,
+                txn_id,
+                next_req_id,
+                fences,
+                started_remote,
+            } if *g == group && *started_remote => {
+                let Some(hub) = hub_opt else {
+                    return Ok(Some(GatherShardSlot::Done(Err(internal(
+                        "remote PG hub missing for active remote transaction",
+                    )))));
+                };
+                let req_id = *next_req_id;
+                *next_req_id = next_req_id.saturating_add(1);
+                let request = RemotePgRequest {
+                    txn_id: *txn_id,
+                    req_id,
+                    database: db_name,
+                    group,
+                    role,
+                    superuser,
+                    time_zone: tz.to_owned(),
+                    route_fences: fences.clone(),
+                    kind: RemoteReqKind::Exec { stmt: stmt.clone() },
+                };
+                match hub.send_request(*peer, request.clone()) {
+                    Ok(waiter) => {
+                        *any_pending = true;
+                        Ok(Some(GatherShardSlot::Pending(Box::new(
+                            GatherPendingShard {
+                                group,
+                                peer: *peer,
+                                candidates: vec![*peer],
+                                attempts_left: 1,
+                                request,
+                                waiter,
+                                settled: None,
+                            },
+                        ))))
+                    }
+                    Err(err) => Ok(Some(GatherShardSlot::Done(Err(err)))),
+                }
+            }
+            ActiveGroupTxn::MultiGroup(mg) => match mg.participants.get_mut(&group) {
+                Some(MultiGroupParticipant::HomeSelf { .. }) => {
+                    if has_home_writes {
+                        Ok(Some(GatherShardSlot::Done(Err(PgError::error(
+                            SqlState::FEATURE_NOT_SUPPORTED,
+                            "distributed SELECT over uncommitted home-group writes is not supported",
+                        )))))
+                    } else {
+                        Ok(None)
+                    }
+                }
+                Some(MultiGroupParticipant::Local { txn }) => {
+                    if let Some(hub) = hub_opt {
+                        let _ = hub.ensure_read_visibility_barrier(&db_name, group, until);
+                    }
+                    let res = txn.exec_stmt(stmt, until).map(|(bytes, _)| bytes);
+                    Ok(Some(GatherShardSlot::Done(res)))
+                }
+                Some(MultiGroupParticipant::Remote {
+                    peer,
+                    txn_id,
+                    next_req_id,
+                    fences,
+                }) => {
+                    let Some(hub) = hub_opt else {
+                        return Ok(Some(GatherShardSlot::Done(Err(internal(
+                            "remote PG hub missing for active multi-group transaction",
+                        )))));
+                    };
+                    let req_id = *next_req_id;
+                    *next_req_id = next_req_id.saturating_add(1);
+                    let request = RemotePgRequest {
+                        txn_id: *txn_id,
+                        req_id,
+                        database: db_name,
+                        group,
+                        role,
+                        superuser,
+                        time_zone: tz.to_owned(),
+                        route_fences: fences.clone(),
+                        kind: RemoteReqKind::Exec { stmt: stmt.clone() },
+                    };
+                    match hub.send_request(*peer, request.clone()) {
+                        Ok(waiter) => {
+                            *any_pending = true;
+                            Ok(Some(GatherShardSlot::Pending(Box::new(
+                                GatherPendingShard {
+                                    group,
+                                    peer: *peer,
+                                    candidates: vec![*peer],
+                                    attempts_left: 1,
+                                    request,
+                                    waiter,
+                                    settled: None,
+                                },
+                            ))))
+                        }
+                        Err(err) => Ok(Some(GatherShardSlot::Done(Err(err)))),
+                    }
+                }
+                None => Ok(None),
+            },
+            _ => Ok(None),
+        }
+    }
+
+    fn exec_gather_shard_sync(&mut self, args: SyncShardExecArgs<'_>) -> Result<Vec<u8>, PgError> {
+        let SyncShardExecArgs {
+            databases,
+            hub_opt,
+            live,
+            home,
+            group,
+            stmt,
+            read_ts,
+            until,
+            budget,
+            tz,
+        } = args;
+        let mut open_pending = false;
+        if let Some(slot) = self.try_dispatch_open_txn_gather_shard(
+            OpenTxnGatherArgs {
+                group,
+                stmt,
+                hub_opt,
+                until,
+                tz,
+            },
+            &mut open_pending,
+        )? {
+            return match slot {
+                GatherShardSlot::Done(res) => res,
+                GatherShardSlot::Pending(pending) => match pending.waiter.wait_until(until)? {
+                    RemotePgReply::Wire { bytes, .. } => Ok(bytes),
+                    RemotePgReply::PgError(werr) => Err(werr.into_pg()),
+                    RemotePgReply::StaleRange { message } => {
+                        Err(PgError::error(SqlState::new("40001"), message)
+                            .with_detail(STALE_RANGE_WHAT))
+                    }
+                    RemotePgReply::Ok { .. } => Ok(Vec::new()),
+                    other => Err(internal(&format!(
+                        "unexpected open-txn coordinator join reply: {other:?}"
+                    ))),
+                },
+            };
         }
 
-        let ctx = RemoteGatherCtx {
-            mode,
-            include_row_description,
-            origin,
-            shards,
-        };
-        if any_pending {
-            self.committing = Some(Box::new(Committing {
-                state: CommitState::RemoteGather,
-                then: AfterCommit::RemoteGather(Box::new(ctx)),
-            }));
-            Ok(Flow::Committing)
-        } else {
-            self.settle_remote_gather(ctx, out)
+        let local_leader = is_group_local_leader(databases, group);
+        if (local_leader || hub_opt.is_none())
+            && let Some(rt) = databases.group_runtime(group)
+        {
+            if let Some(hub) = hub_opt {
+                let _ =
+                    hub.ensure_read_visibility_barrier(self.session_database_name(), group, until);
+            }
+            check_local_read_snapshot_ts(&rt, group, read_ts, until)?;
+            let mut txn = LocalGroupTxn::open(
+                group,
+                &rt,
+                budget,
+                &self.role,
+                self.superuser,
+                tz,
+                Vec::new(),
+            )?;
+            return txn.exec_stmt(stmt, until).map(|(bytes, _)| bytes);
         }
+
+        let Some(hub) = hub_opt else {
+            return Err(PgError::error(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                format!(
+                    "range group {} is not reachable locally or remotely",
+                    group.0
+                ),
+            ));
+        };
+        let candidates = candidate_peers_for_group(databases, live, home, group, hub);
+        let Some(&first_peer) = candidates.first() else {
+            return Err(PgError::error(
+                SqlState::new("08006"),
+                format!("no peer leader reachable for range group {}", group.0),
+            ));
+        };
+        let kind = if read_ts.is_some() {
+            RemoteReqKind::ReadQueryAt {
+                stmt: stmt.clone(),
+                read_ts,
+            }
+        } else {
+            RemoteReqKind::ReadQuery { stmt: stmt.clone() }
+        };
+        let request = RemotePgRequest {
+            txn_id: hub.next_txn_id(),
+            req_id: 1,
+            database: self.session_database_name().to_owned(),
+            group,
+            role: self.role.clone(),
+            superuser: self.superuser,
+            time_zone: tz.to_owned(),
+            route_fences: Vec::new(),
+            kind,
+        };
+        let mut peer = first_peer;
+        let mut attempts_left = candidates.len().saturating_add(1);
+        loop {
+            let reply = hub.send_request(peer, request.clone())?.wait_until(until)?;
+            match reply {
+                RemotePgReply::Wire { bytes, .. } => return Ok(bytes),
+                RemotePgReply::Ok { .. } => return Ok(Vec::new()),
+                RemotePgReply::PgError(werr) => return Err(werr.into_pg()),
+                RemotePgReply::StaleRange { message } => {
+                    return Err(PgError::error(SqlState::new("40001"), message)
+                        .with_detail(STALE_RANGE_WHAT));
+                }
+                RemotePgReply::NotLeader { leader } if attempts_left > 1 => {
+                    attempts_left = attempts_left.saturating_sub(1);
+                    if leader == Some(hub.node_id().0)
+                        && let Some(rt) = databases.group_runtime(group)
+                    {
+                        let _ = hub.ensure_read_visibility_barrier(
+                            self.session_database_name(),
+                            group,
+                            until,
+                        );
+                        check_local_read_snapshot_ts(&rt, group, read_ts, until)?;
+                        let mut txn = LocalGroupTxn::open(
+                            group,
+                            &rt,
+                            budget,
+                            &self.role,
+                            self.superuser,
+                            tz,
+                            Vec::new(),
+                        )?;
+                        return txn.exec_stmt(stmt, until).map(|(bytes, _)| bytes);
+                    }
+                    let next_peer = leader
+                        .map(ReshardNodeId)
+                        .filter(|&id| id != hub.node_id() && id != peer && id.0 != 0)
+                        .or_else(|| {
+                            candidates
+                                .iter()
+                                .copied()
+                                .find(|&p| p != peer && p != hub.node_id())
+                        });
+                    if let Some(np) = next_peer {
+                        peer = np;
+                        continue;
+                    }
+                    return Err(PgError::error(
+                        SqlState::new("25006"),
+                        format!("range group {} has no reachable leader", group.0),
+                    ));
+                }
+                RemotePgReply::NotLeader { .. } => {
+                    return Err(PgError::error(
+                        SqlState::new("25006"),
+                        format!("range group {} has no reachable leader", group.0),
+                    ));
+                }
+                other => {
+                    return Err(internal(&format!(
+                        "unexpected coordinator join shard reply: {other:?}"
+                    )));
+                }
+            }
+        }
+    }
+
+    fn finish_gathered_result(
+        &mut self,
+        args: FinishGatherArgs,
+        out: &mut Vec<u8>,
+    ) -> Result<Flow, PgError> {
+        let FinishGatherArgs {
+            result,
+            include_row_description,
+            portal_name,
+            max_rows,
+            is_extended,
+        } = args;
+        if include_row_description {
+            encode_wire_select_result(&result.columns, &result.rows, true, out)?;
+            if !self.routed_remaining.is_empty() {
+                return self.run_routed_simple_queue(out);
+            }
+            return Ok(Flow::Done);
+        }
+
+        if max_rows > 0
+            && let Some(portal) = portal_name
+        {
+            let mut cursor = GatherPortalCursor::from_result(result);
+            let finished = cursor.emit_chunk(max_rows, out)?;
+            if let Some(bound) = self.remote_portals.get_mut(&portal) {
+                bound.cursor = if finished { None } else { Some(cursor) };
+            }
+        } else {
+            encode_wire_select_result(&result.columns, &result.rows, false, out)?;
+            if let Some(portal) = portal_name
+                && let Some(bound) = self.remote_portals.get_mut(&portal)
+            {
+                bound.cursor = None;
+            }
+        }
+        if is_extended {
+            self.pipelining = true;
+        }
+        Ok(Flow::Done)
     }
 
     fn settle_remote_gather(
@@ -14322,8 +14643,11 @@ impl Executor {
                                 && let Some(dbs) = &databases
                                 && let Some(rt) = dbs.group_runtime(group)
                             {
-                                let stmt = match &request.kind {
-                                    RemoteReqKind::ReadQuery { stmt } => stmt,
+                                let (stmt, read_ts) = match &request.kind {
+                                    RemoteReqKind::ReadQuery { stmt } => (stmt, None),
+                                    RemoteReqKind::ReadQueryAt { stmt, read_ts } => {
+                                        (stmt, *read_ts)
+                                    }
                                     _ => {
                                         next_shards.push(GatherShardSlot::Done(Err(internal(
                                             "unexpected gather request kind",
@@ -14331,6 +14655,17 @@ impl Executor {
                                         continue;
                                     }
                                 };
+                                let _ = hub.ensure_read_visibility_barrier(
+                                    self.session_database_name(),
+                                    group,
+                                    until,
+                                );
+                                if let Err(err) =
+                                    check_local_read_snapshot_ts(&rt, group, read_ts, until)
+                                {
+                                    next_shards.push(GatherShardSlot::Done(Err(err)));
+                                    continue;
+                                }
                                 let local_res = LocalGroupTxn::open(
                                     group,
                                     &rt,
@@ -14443,18 +14778,17 @@ impl Executor {
                 }
             }
         }
-        match merge_gather_results(&ctx.mode, &shard_wires) {
-            Ok((columns, rows)) => {
-                encode_wire_select_result(&columns, &rows, ctx.include_row_description, out)?;
-                if is_extended {
-                    self.pipelining = true;
-                    return Ok(Flow::Done);
-                }
-                if !self.routed_remaining.is_empty() {
-                    return self.run_routed_simple_queue(out);
-                }
-                Ok(Flow::Done)
-            }
+        match merge_shard_fanout(&ctx.plan, &shard_wires, &budget) {
+            Ok(result) => self.finish_gathered_result(
+                FinishGatherArgs {
+                    result,
+                    include_row_description: ctx.include_row_description,
+                    portal_name: ctx.portal_name,
+                    max_rows: ctx.max_rows,
+                    is_extended,
+                },
+                out,
+            ),
             Err(err) => {
                 self.record_routed_error(&err, out)?;
                 Ok(refused_flow)
@@ -14463,7 +14797,7 @@ impl Executor {
     }
 
     /// Extended Query handler when `range_epoch != 0 || !self.group_txn.is_none()`.
-    /// Evaluates routing BEFORE home-group `ReadIndex` (`AC-T1.14.3`).
+    /// Evaluates routing BEFORE home-group `ReadIndex` (`AC-T1.14.3`, `AC-T1.14.5`).
     fn run_routed_extended(
         &mut self,
         message: Message<'_>,
@@ -14477,6 +14811,35 @@ impl Executor {
                 sql,
                 types,
             } => {
+                if needs_gather_rewrite_sql(sql) {
+                    let (tree, stmts) = match gram::parse(sql.as_bytes()) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            let err = unparsed(e);
+                            self.record_routed_error(&err, out)?;
+                            return Ok(Flow::Refused);
+                        }
+                    };
+                    if let Some(&raw_id) = stmts.first()
+                        && let Ok(Node::RawStmt {
+                            stmt: Some(stmt_node),
+                            ..
+                        }) = tree.get(raw_id)
+                        && let Err(err) = validate_gather_supported(&tree, *stmt_node)
+                    {
+                        self.record_routed_error(&err, out)?;
+                        return Ok(Flow::Refused);
+                    }
+                    self.remote_prepared.insert(
+                        statement.to_owned(),
+                        RemotePreparedSource {
+                            sql: sql.to_owned(),
+                            requested_types: types,
+                        },
+                    );
+                    wire::message(out, b'1', |_| {})?;
+                    return Ok(Flow::Done);
+                }
                 let flow = self.extended_immediate(
                     Message::Parse {
                         statement,
@@ -14508,12 +14871,18 @@ impl Executor {
                 self.extended_immediate(Message::Close(object), out)
             }
             Message::Describe(Object::Portal(name)) => {
-                if let Some(bound) = self.remote_portals.get(name).cloned() {
-                    return self.describe_remote_bound_portal(&bound, out);
+                if let Some(bound) = self.remote_portals.get(name) {
+                    let spec = bound.spec.clone();
+                    return self.describe_remote_bound_portal(&spec, out);
                 }
                 self.extended_immediate(Message::Describe(Object::Portal(name)), out)
             }
             Message::Describe(Object::Statement(name)) => {
+                if let Some(source) = self.remote_prepared.get(name).cloned()
+                    && needs_gather_rewrite_sql(&source.sql)
+                {
+                    return self.describe_gather_prepared_statement(&source, out);
+                }
                 self.extended_immediate(Message::Describe(Object::Statement(name)), out)
             }
             Message::Bind {
@@ -14555,20 +14924,37 @@ impl Executor {
                 self.remote_portals.insert(
                     portal.to_owned(),
                     RemoteBoundPortal {
-                        sql: source.sql,
-                        requested_types: source.requested_types,
-                        resolved_types,
-                        raw_bind_bytes,
-                        params,
-                        result_formats,
+                        spec: RemoteBoundPortalSpec {
+                            sql: source.sql,
+                            requested_types: source.requested_types,
+                            resolved_types,
+                            raw_bind_bytes,
+                            params,
+                            result_formats,
+                        },
+                        cursor: None,
                     },
                 );
                 wire::message(out, b'2', |_| {})?;
                 Ok(Flow::Done)
             }
             Message::Execute { portal, max_rows } => {
-                if let Some(bound) = self.remote_portals.get(portal).cloned() {
-                    return self.execute_remote_bound_portal(&bound, max_rows, out);
+                if let Some(bound) = self.remote_portals.get_mut(portal) {
+                    if let Some(cursor) = bound.cursor.as_mut() {
+                        if self.block == Block::Failed {
+                            let err = aborted();
+                            wire::error_response(out, &err)?;
+                            return Ok(Flow::Refused);
+                        }
+                        let finished = cursor.emit_chunk(max_rows, out)?;
+                        if finished {
+                            bound.cursor = None;
+                        }
+                        self.pipelining = true;
+                        return Ok(Flow::Done);
+                    }
+                    let spec = bound.spec.clone();
+                    return self.execute_remote_bound_portal(portal, &spec, max_rows, out);
                 }
                 // Pre-split portal already bound in `self.portals` before `range_epoch` moved:
                 // execute through normal `extended_immediate` so `portal.rs::recheck_portal_route`
@@ -14607,6 +14993,13 @@ impl Executor {
         ) {
             return Ok(Vec::new());
         }
+        if needs_gather_rewrite(&tree, *stmt_node) {
+            return Ok(infer_gather_param_types(
+                &tree,
+                *stmt_node,
+                &source.requested_types,
+            ));
+        }
         let session = self.analysis(Some(self.began));
         if utility(&tree, raw_id, &session)
             .map_err(|e| refusal(e, &source.sql))?
@@ -14619,12 +15012,81 @@ impl Executor {
         Ok(query.params)
     }
 
-    fn describe_remote_bound_portal(
+    fn describe_gather_prepared_statement(
         &mut self,
-        bound: &RemoteBoundPortal,
+        source: &RemotePreparedSource,
         out: &mut Vec<u8>,
     ) -> Result<Flow, PgError> {
-        let (tree, stmts) = match gram::parse(bound.sql.as_bytes()) {
+        let (tree, stmts) = match gram::parse(source.sql.as_bytes()) {
+            Ok(p) => p,
+            Err(e) => {
+                let err = unparsed(e);
+                self.record_routed_error(&err, out)?;
+                return Ok(Flow::Refused);
+            }
+        };
+        let Some(&raw_id) = stmts.first() else {
+            wire::message(out, b't', |buf| buf.extend_from_slice(&0u16.to_be_bytes()))?;
+            wire::message(out, b'n', |_| {})?;
+            return Ok(Flow::Done);
+        };
+        let Ok(Node::RawStmt {
+            stmt: Some(stmt_node),
+            ..
+        }) = tree.get(raw_id)
+        else {
+            wire::message(out, b't', |buf| buf.extend_from_slice(&0u16.to_be_bytes()))?;
+            wire::message(out, b'n', |_| {})?;
+            return Ok(Flow::Done);
+        };
+        let param_oids = infer_gather_param_types(&tree, *stmt_node, &source.requested_types);
+        let count = u16::try_from(param_oids.len())
+            .map_err(|_| internal("a statement has too many parameters"))?;
+        wire::message(out, b't', |buf| {
+            buf.extend_from_slice(&count.to_be_bytes());
+            for oid in &param_oids {
+                buf.extend_from_slice(&oid.to_be_bytes());
+            }
+        })?;
+        let Some(target) = self.database_target.as_ref() else {
+            wire::message(out, b'n', |_| {})?;
+            return Ok(Flow::Done);
+        };
+        let live = target.live_ranges();
+        let home = target.home_group();
+        match describe_gather_select(GatherPlanRequest {
+            tree: &tree,
+            stmt_node: *stmt_node,
+            catalog: &self.catalog,
+            live: &live,
+            home,
+            routed_groups: None,
+            params: &[],
+            param_oids: &param_oids,
+            requested_types: &source.requested_types,
+            raw_bind_bytes: None,
+        }) {
+            Ok(cols) if !cols.is_empty() => {
+                encode_wire_row_description(&cols, out)?;
+                Ok(Flow::Done)
+            }
+            Ok(_) => {
+                wire::message(out, b'n', |_| {})?;
+                Ok(Flow::Done)
+            }
+            Err(err) => {
+                self.record_routed_error(&err, out)?;
+                Ok(Flow::Refused)
+            }
+        }
+    }
+
+    fn describe_remote_bound_portal(
+        &mut self,
+        spec: &RemoteBoundPortalSpec,
+        out: &mut Vec<u8>,
+    ) -> Result<Flow, PgError> {
+        let (tree, stmts) = match gram::parse(spec.sql.as_bytes()) {
             Ok(p) => p,
             Err(e) => {
                 let err = unparsed(e);
@@ -14636,8 +15098,46 @@ impl Executor {
             wire::message(out, b'n', |_| {})?;
             return Ok(Flow::Done);
         };
+        if let Ok(Node::RawStmt {
+            stmt: Some(stmt_node),
+            ..
+        }) = tree.get(raw_id)
+            && needs_gather_rewrite(&tree, *stmt_node)
+        {
+            let Some(target) = self.database_target.as_ref() else {
+                wire::message(out, b'n', |_| {})?;
+                return Ok(Flow::Done);
+            };
+            let live = target.live_ranges();
+            let home = target.home_group();
+            return match describe_gather_select(GatherPlanRequest {
+                tree: &tree,
+                stmt_node: *stmt_node,
+                catalog: &self.catalog,
+                live: &live,
+                home,
+                routed_groups: None,
+                params: &spec.params,
+                param_oids: &spec.resolved_types,
+                requested_types: &spec.requested_types,
+                raw_bind_bytes: Some(&spec.raw_bind_bytes),
+            }) {
+                Ok(cols) if !cols.is_empty() => {
+                    encode_wire_row_description(&cols, out)?;
+                    Ok(Flow::Done)
+                }
+                Ok(_) => {
+                    wire::message(out, b'n', |_| {})?;
+                    Ok(Flow::Done)
+                }
+                Err(err) => {
+                    self.record_routed_error(&err, out)?;
+                    Ok(Flow::Refused)
+                }
+            };
+        }
         let session = self.analysis(Some(self.began));
-        let query = match analyze(&tree, raw_id, &session, &bound.requested_types) {
+        let query = match analyze(&tree, raw_id, &session, &spec.requested_types) {
             Ok(q) => q,
             Err(_) => {
                 wire::message(out, b'n', |_| {})?;
@@ -14647,7 +15147,7 @@ impl Executor {
         let cols = match fields(&query) {
             Ok(c) => c,
             Err(e) => {
-                let err = refusal(e, &bound.sql);
+                let err = refusal(e, &spec.sql);
                 self.record_routed_error(&err, out)?;
                 return Ok(Flow::Refused);
             }
@@ -14655,18 +15155,19 @@ impl Executor {
         if cols.is_empty() {
             wire::message(out, b'n', |_| {})?;
         } else {
-            self.write_row_description(out, &cols, &bound.result_formats)?;
+            self.write_row_description(out, &cols, &spec.result_formats)?;
         }
         Ok(Flow::Done)
     }
 
     fn execute_remote_bound_portal(
         &mut self,
-        bound: &RemoteBoundPortal,
+        portal: &str,
+        spec: &RemoteBoundPortalSpec,
         max_rows: i32,
         out: &mut Vec<u8>,
     ) -> Result<Flow, PgError> {
-        let (tree, stmts) = match gram::parse(bound.sql.as_bytes()) {
+        let (tree, stmts) = match gram::parse(spec.sql.as_bytes()) {
             Ok(p) => p,
             Err(e) => {
                 let err = unparsed(e);
@@ -14727,6 +15228,35 @@ impl Executor {
             return Ok(Flow::Refused);
         }
 
+        let Some(target) = self.database_target.as_ref() else {
+            let err = internal("missing database target on routed extended execute");
+            self.record_routed_error(&err, out)?;
+            return Ok(Flow::Refused);
+        };
+        let live = target.live_ranges();
+        let home = target.home_group();
+
+        if matches!(top, Node::SelectStmt(_)) && needs_gather_rewrite(&tree, *stmt_node) {
+            return self.dispatch_multi_group_select(
+                MultiGroupSelectCall {
+                    tree: &tree,
+                    stmt_node: *stmt_node,
+                    routed_groups: None,
+                    home,
+                    live: &live,
+                    params: &spec.params,
+                    param_oids: &spec.resolved_types,
+                    requested_types: &spec.requested_types,
+                    raw_bind_bytes: Some(&spec.raw_bind_bytes),
+                    include_row_description: false,
+                    portal_name: Some(portal.to_owned()),
+                    max_rows,
+                    origin: RemoteRpcOrigin::ExtendedExecute,
+                },
+                out,
+            );
+        }
+
         let now = if self.block == Block::None {
             (self.clock)()
         } else {
@@ -14734,10 +15264,10 @@ impl Executor {
         };
         let query = {
             let session = self.analysis(Some(now));
-            match analyze(&tree, raw_id, &session, &bound.requested_types) {
+            match analyze(&tree, raw_id, &session, &spec.requested_types) {
                 Ok(q) => q,
                 Err(e) => {
-                    let err = refusal(e, &bound.sql);
+                    let err = refusal(e, &spec.sql);
                     self.record_routed_error(&err, out)?;
                     return Ok(Flow::Refused);
                 }
@@ -14748,19 +15278,12 @@ impl Executor {
             return Ok(Flow::Refused);
         }
         let range_plan = StatementKeyExtractor::extract(&query, &self.catalog);
-        let Some(target) = self.database_target.as_ref() else {
-            let err = internal("missing database target on routed extended execute");
-            self.record_routed_error(&err, out)?;
-            return Ok(Flow::Refused);
-        };
-        let live = target.live_ranges();
-        let home = target.home_group();
 
-        let mut key_params = Vec::with_capacity(bound.params.len());
+        let mut key_params = Vec::with_capacity(spec.params.len());
         let mut array_storage: Vec<Option<Vec<Option<KeyValue>>>> =
-            Vec::with_capacity(bound.params.len());
-        for (idx, param) in bound.params.iter().enumerate() {
-            let oid = bound.resolved_types.get(idx).copied().unwrap_or(0);
+            Vec::with_capacity(spec.params.len());
+        for (idx, param) in spec.params.iter().enumerate() {
+            let oid = spec.resolved_types.get(idx).copied().unwrap_or(0);
             match param {
                 None => {
                     key_params.push(None);
@@ -14800,9 +15323,9 @@ impl Executor {
         self.record_live_route(live.epoch, &decision);
 
         let stmt = RemoteStmt::Extended {
-            sql: bound.sql.clone(),
-            param_oids: bound.requested_types.clone(),
-            raw_bind_bytes: bound.raw_bind_bytes.clone(),
+            sql: spec.sql.clone(),
+            param_oids: spec.requested_types.clone(),
+            raw_bind_bytes: spec.raw_bind_bytes.clone(),
             max_rows,
         };
         match decision {
@@ -14815,11 +15338,36 @@ impl Executor {
                 Ok(Flow::Refused)
             }
             RouteDecision::Empty => {
-                self.emit_empty_route_result(&query, &bound.sql, false, out)?;
+                self.emit_empty_route_result(&query, &spec.sql, false, out)?;
                 self.pipelining = true;
                 Ok(Flow::Done)
             }
             RouteDecision::Home(group) | RouteDecision::SingleGroup { group, .. } => {
+                if query.command == Command::Select
+                    && query.locking.is_none()
+                    && max_rows > 0
+                    && validate_gather_supported(&tree, *stmt_node).is_ok()
+                {
+                    let one = [group];
+                    return self.dispatch_multi_group_select(
+                        MultiGroupSelectCall {
+                            tree: &tree,
+                            stmt_node: *stmt_node,
+                            routed_groups: Some(&one),
+                            home,
+                            live: &live,
+                            params: &spec.params,
+                            param_oids: &spec.resolved_types,
+                            requested_types: &spec.requested_types,
+                            raw_bind_bytes: Some(&spec.raw_bind_bytes),
+                            include_row_description: false,
+                            portal_name: Some(portal.to_owned()),
+                            max_rows,
+                            origin: RemoteRpcOrigin::ExtendedExecute,
+                        },
+                        out,
+                    );
+                }
                 let fences = route_fences_for_plan(&live, &range_plan, group);
                 let local_write = is_local_table_write(&range_plan, &live);
                 self.dispatch_single_group_stmt(
@@ -14853,12 +15401,16 @@ impl Executor {
                     MultiGroupSelectCall {
                         tree: &tree,
                         stmt_node: *stmt_node,
-                        query: &query,
-                        groups: &groups,
+                        routed_groups: Some(&groups),
                         home,
                         live: &live,
-                        stmt,
+                        params: &spec.params,
+                        param_oids: &spec.resolved_types,
+                        requested_types: &spec.requested_types,
+                        raw_bind_bytes: Some(&spec.raw_bind_bytes),
                         include_row_description: false,
+                        portal_name: Some(portal.to_owned()),
+                        max_rows,
                         origin: RemoteRpcOrigin::ExtendedExecute,
                     },
                     out,
@@ -14866,6 +15418,161 @@ impl Executor {
             }
         }
     }
+}
+
+struct OpenTxnGatherArgs<'a> {
+    group: GroupId,
+    stmt: &'a RemoteStmt,
+    hub_opt: Option<&'a Arc<RemotePgHub>>,
+    until: Instant,
+    tz: &'a str,
+}
+
+struct SyncShardExecArgs<'a> {
+    databases: &'a Arc<PgDatabases>,
+    hub_opt: Option<&'a Arc<RemotePgHub>>,
+    live: &'a LiveRanges,
+    home: GroupId,
+    group: GroupId,
+    stmt: &'a RemoteStmt,
+    read_ts: Option<u64>,
+    until: Instant,
+    budget: &'a Arc<Budget>,
+    tz: &'a str,
+}
+
+struct FinishGatherArgs {
+    result: GatheredResult,
+    include_row_description: bool,
+    portal_name: Option<String>,
+    max_rows: i32,
+    is_extended: bool,
+}
+
+/// Iteratively infers parameter type OIDs for a gather-rewritten prepared statement (`AVG`/`OFFSET`).
+fn infer_gather_param_types(tree: &Tree, root: NodeId, requested_types: &[u32]) -> Vec<u32> {
+    let mut max_param: usize = requested_types.len();
+    let step_limit = tree
+        .bytes()
+        .checked_div(std::mem::size_of::<Node>().max(1))
+        .unwrap_or(1)
+        .saturating_mul(4)
+        .max(16);
+    let mut stack = vec![root];
+    let mut steps = 0usize;
+    while let Some(id) = stack.pop() {
+        steps = steps.saturating_add(1);
+        if steps > step_limit {
+            break;
+        }
+        let Ok(node) = tree.get(id) else {
+            continue;
+        };
+        match node {
+            Node::ParamRef { number, .. } => {
+                if let Ok(n) = usize::try_from(*number)
+                    && n > max_param
+                {
+                    max_param = n;
+                }
+            }
+            Node::SelectStmt(s) => {
+                stack.extend(s.distinct_clause.iter().copied());
+                stack.extend(s.target_list.iter().copied());
+                stack.extend(s.from_clause.iter().copied());
+                if let Some(w) = s.where_clause {
+                    stack.push(w);
+                }
+                stack.extend(s.group_clause.iter().copied());
+                if let Some(h) = s.having_clause {
+                    stack.push(h);
+                }
+                stack.extend(s.sort_clause.iter().copied());
+                if let Some(l) = s.limit_count {
+                    stack.push(l);
+                }
+                if let Some(o) = s.limit_offset {
+                    stack.push(o);
+                }
+            }
+            Node::ResTarget { val: Some(v), .. } => {
+                stack.push(*v);
+            }
+            Node::AExpr { lexpr, rexpr, .. } => {
+                if let Some(l) = lexpr {
+                    stack.push(*l);
+                }
+                if let Some(r) = rexpr {
+                    stack.push(*r);
+                }
+            }
+            Node::BoolExpr { args, .. } | Node::AArrayExpr { elements: args, .. } => {
+                stack.extend(args.iter().copied());
+            }
+            Node::List(items) => {
+                for item in items.iter().flatten() {
+                    stack.push(*item);
+                }
+            }
+            Node::FuncCall(fc) => {
+                stack.extend(fc.args.iter().copied());
+                if let Some(f) = fc.agg_filter {
+                    stack.push(f);
+                }
+            }
+            Node::TypeCast { arg: Some(a), .. } | Node::NullTest { arg: Some(a), .. } => {
+                stack.push(*a);
+            }
+            Node::SortBy { node: Some(n), .. } => stack.push(*n),
+            Node::JoinExpr {
+                larg, rarg, quals, ..
+            } => {
+                if let Some(l) = larg {
+                    stack.push(*l);
+                }
+                if let Some(r) = rarg {
+                    stack.push(*r);
+                }
+                if let Some(q) = quals {
+                    stack.push(*q);
+                }
+            }
+            Node::CaseExpr {
+                arg,
+                args,
+                defresult,
+                ..
+            } => {
+                if let Some(a) = arg {
+                    stack.push(*a);
+                }
+                stack.extend(args.iter().copied());
+                if let Some(d) = defresult {
+                    stack.push(*d);
+                }
+            }
+            Node::CaseWhen { expr, result, .. } => {
+                if let Some(e) = expr {
+                    stack.push(*e);
+                }
+                if let Some(r) = result {
+                    stack.push(*r);
+                }
+            }
+            Node::CoalesceExpr { args, .. } => stack.extend(args.iter().copied()),
+            _ => {}
+        }
+    }
+    let mut out = Vec::with_capacity(max_param);
+    for idx in 0..max_param {
+        let oid = requested_types.get(idx).copied().unwrap_or(0);
+        out.push(if oid == 0 {
+            amphora_pg_catalog::data::type_oid::TEXT
+        } else {
+            oid
+        });
+    }
+    out
 }
 
 fn rewrite_create_index_sql(sql: &str) -> Cow<'_, str> {

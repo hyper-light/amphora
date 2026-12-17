@@ -1415,7 +1415,20 @@ fn extract_atomic_predicate(
             if op != CmpOp::Eq {
                 return None;
             }
-            let rhs = query.exprs.get(*right).ok()?;
+            let mut cur_rhs = *right;
+            let mut unwrap_steps = 0usize;
+            let unwrap_limit = query.exprs.iter().count().max(8);
+            while let Ok(node) = query.exprs.get(cur_rhs) {
+                unwrap_steps = unwrap_steps.saturating_add(1);
+                if unwrap_steps > unwrap_limit {
+                    return None;
+                }
+                match &node.kind {
+                    ExprKind::Relabel { arg, .. } => cur_rhs = *arg,
+                    _ => break,
+                }
+            }
+            let rhs = query.exprs.get(cur_rhs).ok()?;
             match &rhs.kind {
                 ExprKind::Array { elements } => {
                     let mut values = Vec::with_capacity(elements.len());
@@ -1432,6 +1445,10 @@ fn extract_atomic_predicate(
                         elem_type_oid: elem_oid,
                     })
                 }
+                ExprKind::Const(None) => Some(ColPredicate::InList {
+                    attnum,
+                    values: Vec::new(),
+                }),
                 ExprKind::Const(Some(PgValue::Array(arr))) => {
                     let mut values = Vec::with_capacity(arr.elements.len());
                     for elem in &arr.elements {
@@ -1443,11 +1460,54 @@ fn extract_atomic_predicate(
                     }
                     Some(ColPredicate::InList { attnum, values })
                 }
+                ExprKind::ViaIo { arg, .. } => {
+                    let inner = query.exprs.get(*arg).ok()?;
+                    if let ExprKind::Const(Some(PgValue::Text(literal))) = &inner.kind {
+                        let values = parse_simple_array_literal_keys(literal, elem_oid)?;
+                        Some(ColPredicate::InList { attnum, values })
+                    } else {
+                        None
+                    }
+                }
                 _ => None,
             }
         }
         _ => None,
     }
+}
+
+/// Parses a simple 1-D PostgreSQL array literal `"{1, 2, 3}"` into [`KeyExpr`]s for `ANY` pruning;
+/// returns `None` on quoted/nested/escaped syntax so the router safely falls back to `FullScan`.
+fn parse_simple_array_literal_keys(literal: &str, elem_oid: u32) -> Option<Vec<KeyExpr>> {
+    let inner = literal.trim().strip_prefix('{')?.strip_suffix('}')?.trim();
+    if inner.is_empty() {
+        return Some(Vec::new());
+    }
+    if inner.contains('{') || inner.contains('}') || inner.contains('"') || inner.contains('\\') {
+        return None;
+    }
+    let mut out = Vec::new();
+    for item in inner.split(',') {
+        let token = item.trim();
+        if token.eq_ignore_ascii_case("null") {
+            out.push(KeyExpr::Const(None));
+            continue;
+        }
+        let kv = match elem_oid {
+            type_oid::INT2 => KeyValue::Int2(token.parse::<i16>().ok()?),
+            type_oid::INT4 => KeyValue::Int4(token.parse::<i32>().ok()?),
+            type_oid::INT8 => KeyValue::Int8(token.parse::<i64>().ok()?),
+            type_oid::OID => KeyValue::Oid(token.parse::<u32>().ok()?),
+            type_oid::TEXT => KeyValue::Text(token.to_owned()),
+            type_oid::VARCHAR => KeyValue::Varchar(token.to_owned()),
+            type_oid::BPCHAR => KeyValue::Bpchar(token.to_owned()),
+            type_oid::UUID => KeyValue::Uuid(parse_uuid_str(token).ok()?),
+            type_oid::NUMERIC => KeyValue::Numeric(token.to_owned()),
+            _ => return None,
+        };
+        out.push(KeyExpr::Const(Some(kv)));
+    }
+    Some(out)
 }
 
 /// Unwraps ONLY identity/same-opfamily `Relabel` (`VARCHAR <-> TEXT`) or lossless immutable

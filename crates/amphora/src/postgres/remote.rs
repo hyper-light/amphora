@@ -28,7 +28,7 @@ use crate::postgres::wire::{self, PgError, Severity, SqlState};
 use crate::replication::{
     PG_INTENT_CONFLICT_WHAT, PG_INTENT_DECISION_MISMATCH_WHAT, PgAnchorStatus, PgIntentConflict,
     PgIntentOp, PgIntentOutcome, PgIntentParticipantState, PgIntentPriority, PgIntentTxnId,
-    Prepared as ReplicatedPrepared, RouteFence, SNAPSHOT_CHUNK_TARGET_BYTES,
+    Prepared as ReplicatedPrepared, RouteFence, SNAPSHOT_CHUNK_TARGET_BYTES, advance_hlc_ns,
     decode_pg_intent_conflict, is_stale_range_refusal,
 };
 use crate::reshard::{GroupId, NodeId};
@@ -76,6 +76,15 @@ pub enum RemoteReqKind {
         isolation: RemoteIsolation,
         read_only: bool,
     },
+    /// Like [`Self::BeginAndExec`], carrying an optional cross-group snapshot read timestamp
+    /// (`REPEATABLE READ` / `SERIALIZABLE`) so newly touched groups never leak post-snapshot writes
+    /// (`AC-T1.14.5`).
+    BeginAndExecAt {
+        stmt: RemoteStmt,
+        isolation: RemoteIsolation,
+        read_only: bool,
+        read_ts: Option<u64>,
+    },
     /// Execute a subsequent statement inside an open stateful remote transaction.
     Exec { stmt: RemoteStmt },
     /// Commit the open stateful remote transaction in one single-group Raft proposal (zero 2PC).
@@ -84,6 +93,12 @@ pub enum RemoteReqKind {
     Rollback,
     /// Execute a read-only query against a target group for multi-group scatter-gather reads.
     ReadQuery { stmt: RemoteStmt },
+    /// Like [`Self::ReadQuery`], carrying an optional cross-group snapshot read timestamp
+    /// (`REPEATABLE READ` / `SERIALIZABLE`) enforced linearly before reading (`AC-T1.14.5`).
+    ReadQueryAt {
+        stmt: RemoteStmt,
+        read_ts: Option<u64>,
+    },
     /// Stage the open stateful remote transaction's speculative capture as a durable invisible
     /// PG intent (`PgIntentOp::Stage`) in ONE Raft consensus round (`Protocol::Parallel`,
     /// `AC-T1.14.4`).
@@ -982,6 +997,87 @@ pub struct XGroupPgMetrics {
     pub async_resolves_dispatched: u64,
 }
 
+/// Distributed read (`postgres/gather.rs`) shard-pruning and join telemetry (`AC-T1.14.5`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GatherMetricsSnapshot {
+    pub queries_total: u64,
+    pub shards_queried_total: u64,
+    pub last_shard_count: u64,
+    pub colocated_joins_total: u64,
+    pub coordinator_joins_total: u64,
+}
+
+struct ReadQueryArgs {
+    database: String,
+    group: GroupId,
+    role: String,
+    superuser: bool,
+    time_zone: String,
+    stmt: RemoteStmt,
+    read_ts: Option<u64>,
+    queue_wait_ns: u64,
+    until: Instant,
+}
+
+struct BeginExecArgs {
+    txn_id: RemoteTxnId,
+    database: String,
+    group: GroupId,
+    role: String,
+    superuser: bool,
+    time_zone: String,
+    route_fences: Vec<RouteFence>,
+    stmt: RemoteStmt,
+    isolation: RemoteIsolation,
+    read_only: bool,
+    read_ts: Option<u64>,
+    queue_wait_ns: u64,
+    until: Instant,
+}
+
+/// Linearizable snapshot-timestamp barrier for newly touched range groups inside a
+/// `REPEATABLE READ` / `SERIALIZABLE` transaction (`AC-T1.14.5`).
+///
+/// Runs a Raft `ReadIndex` barrier on `runtime` and compares the group's monotonic
+/// `last_data_commit_ts` against `read_ts`: if any visible data commit occurred strictly after
+/// `read_ts`, fails closed with PostgreSQL SQLSTATE `40001` so a newly touched group never leaks a
+/// torn post-snapshot commit.
+pub(crate) fn check_local_read_snapshot_ts(
+    runtime: &PgRuntime,
+    group: GroupId,
+    read_ts: Option<u64>,
+    until: Instant,
+) -> Result<(), PgError> {
+    let Some(t0) = read_ts else {
+        return Ok(());
+    };
+    let Some(replica) = runtime.replica.as_ref() else {
+        return Ok(());
+    };
+    if let Err(refusal) = replica.read_index_pg(until) {
+        return Err(match refusal {
+            amphora_api::Refusal::NotLeader { .. } => {
+                PgError::error(SqlState::new("25006"), "replica is not leader")
+            }
+            amphora_api::Refusal::Timeout => {
+                PgError::error(SqlState::new("57014"), "replicated operation timed out")
+            }
+            other => PgError::error(SqlState::new("40001"), other.to_string()),
+        });
+    }
+    let last_commit = replica.published_read_point().last_data_commit_ts();
+    if last_commit > t0 {
+        return Err(PgError::error(
+            SqlState::new("40001"),
+            format!(
+                "could not serialize access due to concurrent write on range group {} after snapshot timestamp",
+                group.0
+            ),
+        ));
+    }
+    Ok(())
+}
+
 struct InboundJob {
     from: u64,
     wire_id: u64,
@@ -1032,6 +1128,11 @@ pub struct RemotePgHub {
     parallel_commit_rounds_total: AtomicU64,
     anchor_recoveries_total: AtomicU64,
     async_resolves_dispatched: AtomicU64,
+    gather_queries_total: AtomicU64,
+    gather_shards_queried_total: AtomicU64,
+    gather_last_shard_count: AtomicU64,
+    gather_colocated_joins_total: AtomicU64,
+    gather_coordinator_joins_total: AtomicU64,
 }
 
 fn current_epoch_nanos() -> u64 {
@@ -1088,6 +1189,11 @@ impl RemotePgHub {
             parallel_commit_rounds_total: AtomicU64::new(0),
             anchor_recoveries_total: AtomicU64::new(0),
             async_resolves_dispatched: AtomicU64::new(0),
+            gather_queries_total: AtomicU64::new(0),
+            gather_shards_queried_total: AtomicU64::new(0),
+            gather_last_shard_count: AtomicU64::new(0),
+            gather_colocated_joins_total: AtomicU64::new(0),
+            gather_coordinator_joins_total: AtomicU64::new(0),
         })
     }
 
@@ -1124,22 +1230,55 @@ impl RemotePgHub {
         }
     }
 
-    /// Allocates a strictly monotonic HLC-like commit timestamp (`u64` nanoseconds).
+    /// Allocates a strictly monotonic HLC timestamp (`u64` nanoseconds) synchronized with
+    /// [`crate::replication::advance_hlc_ns`] (`AC-T1.14.5`).
     #[must_use]
     pub fn next_commit_ts(&self) -> u64 {
-        let wall = current_epoch_nanos();
-        let mut cur = self.last_commit_ts.load(Ordering::Relaxed);
-        loop {
-            let next = cur.max(wall).saturating_add(1);
-            match self.last_commit_ts.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return next,
-                Err(actual) => cur = actual,
-            }
+        let prev = self.last_commit_ts.load(Ordering::Acquire);
+        let next = advance_hlc_ns(prev);
+        self.last_commit_ts.fetch_max(next, Ordering::Release);
+        next
+    }
+
+    /// Advances the local HLC watermark past a peer-observed timestamp (`AC-T1.14.5`).
+    pub fn observe_ts(&self, observed: u64) {
+        if observed > 0 {
+            let next = advance_hlc_ns(observed);
+            self.last_commit_ts.fetch_max(next, Ordering::Release);
+        }
+    }
+
+    /// Records one distributed read execution and its exact shard fan-out count (`AC-T1.14.5`).
+    pub fn record_gather_query(
+        &self,
+        shards: u64,
+        is_colocated_join: bool,
+        is_coordinator_join: bool,
+    ) {
+        self.gather_queries_total.fetch_add(1, Ordering::Relaxed);
+        self.gather_shards_queried_total
+            .fetch_add(shards, Ordering::Relaxed);
+        self.gather_last_shard_count
+            .store(shards, Ordering::Release);
+        if is_colocated_join {
+            self.gather_colocated_joins_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        if is_coordinator_join {
+            self.gather_coordinator_joins_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Snapshot of distributed read shard-pruning and join telemetry (`AC-T1.14.5`).
+    #[must_use]
+    pub fn gather_metrics(&self) -> GatherMetricsSnapshot {
+        GatherMetricsSnapshot {
+            queries_total: self.gather_queries_total.load(Ordering::Relaxed),
+            shards_queried_total: self.gather_shards_queried_total.load(Ordering::Relaxed),
+            last_shard_count: self.gather_last_shard_count.load(Ordering::Acquire),
+            colocated_joins_total: self.gather_colocated_joins_total.load(Ordering::Relaxed),
+            coordinator_joins_total: self.gather_coordinator_joins_total.load(Ordering::Relaxed),
         }
     }
 
@@ -1881,147 +2020,67 @@ impl RemotePgHub {
                     }
                 }
             }
-            RemoteReqKind::ReadQuery { stmt } => {
-                let runtime = match self.resolve_local_leader_runtime(req.group, true) {
-                    Ok(rt) => rt,
-                    Err(reply) => return reply,
-                };
-                let _ = self.ensure_read_visibility_barrier(&req.database, req.group, until);
-                let mut txn = match LocalGroupTxn::open(
-                    req.group,
-                    &runtime,
-                    &self.budget,
-                    &req.role,
-                    req.superuser,
-                    &req.time_zone,
-                    Vec::new(),
-                ) {
-                    Ok(txn) => txn,
-                    Err(err) => return RemotePgReply::PgError(WirePgError::from_pg(&err)),
-                };
-                match txn.exec_stmt(&stmt, until) {
-                    Ok((bytes, exec_work_ns)) => {
-                        if let Some(err) = extract_wire_error(&bytes)
-                            && is_not_leader_pg_error(&err)
-                        {
-                            RemotePgReply::NotLeader {
-                                leader: self.current_leader_hint(req.group),
-                            }
-                        } else {
-                            RemotePgReply::Wire {
-                                bytes,
-                                leader_work_ns: exec_work_ns,
-                                queue_wait_ns,
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        if is_not_leader_pg_error(&err) {
-                            RemotePgReply::NotLeader {
-                                leader: self.current_leader_hint(req.group),
-                            }
-                        } else {
-                            RemotePgReply::PgError(WirePgError::from_pg(&err))
-                        }
-                    }
-                }
-            }
+            RemoteReqKind::ReadQuery { stmt } => self.handle_read_query(ReadQueryArgs {
+                database: req.database,
+                group: req.group,
+                role: req.role,
+                superuser: req.superuser,
+                time_zone: req.time_zone,
+                stmt,
+                read_ts: None,
+                queue_wait_ns,
+                until,
+            }),
+            RemoteReqKind::ReadQueryAt { stmt, read_ts } => self.handle_read_query(ReadQueryArgs {
+                database: req.database,
+                group: req.group,
+                role: req.role,
+                superuser: req.superuser,
+                time_zone: req.time_zone,
+                stmt,
+                read_ts,
+                queue_wait_ns,
+                until,
+            }),
             RemoteReqKind::BeginAndExec {
                 stmt,
                 isolation,
                 read_only,
-            } => {
-                let runtime = match self.resolve_local_leader_runtime(req.group, !read_only) {
-                    Ok(rt) => rt,
-                    Err(reply) => return reply,
-                };
-                let _ = self.ensure_read_visibility_barrier(&req.database, req.group, until);
-                let mut txn = match LocalGroupTxn::open(
-                    req.group,
-                    &runtime,
-                    &self.budget,
-                    &req.role,
-                    req.superuser,
-                    &req.time_zone,
-                    req.route_fences,
-                ) {
-                    Ok(txn) => txn,
-                    Err(err) => return RemotePgReply::PgError(WirePgError::from_pg(&err)),
-                };
-                let begin_work = match txn.begin_explicit(isolation, read_only, until) {
-                    Ok(w) => w,
-                    Err(err) => {
-                        if is_not_leader_pg_error(&err) {
-                            return RemotePgReply::NotLeader {
-                                leader: self.current_leader_hint(req.group),
-                            };
-                        }
-                        return RemotePgReply::PgError(WirePgError::from_pg(&err));
-                    }
-                };
-                let (bytes, exec_work) = match txn.exec_stmt(&stmt, until) {
-                    Ok(pair) => pair,
-                    Err(err) => {
-                        let _ = txn.rollback(until);
-                        if is_stale_range_pg_error(&err) {
-                            return RemotePgReply::StaleRange {
-                                message: err.message,
-                            };
-                        }
-                        if is_not_leader_pg_error(&err) {
-                            return RemotePgReply::NotLeader {
-                                leader: self.current_leader_hint(req.group),
-                            };
-                        }
-                        return RemotePgReply::PgError(WirePgError::from_pg(&err));
-                    }
-                };
-                if let Some(err) = extract_wire_error(&bytes) {
-                    if is_stale_range_pg_error(&err) {
-                        let _ = txn.rollback(until);
-                        return RemotePgReply::StaleRange {
-                            message: err.message,
-                        };
-                    }
-                    if is_not_leader_pg_error(&err) {
-                        let _ = txn.rollback(until);
-                        return RemotePgReply::NotLeader {
-                            leader: self.current_leader_hint(req.group),
-                        };
-                    }
-                }
-                let slot = Arc::new(Mutex::new(ActiveRemoteSession {
-                    txn: Some(txn),
-                    expires_at: until,
-                }));
-                {
-                    let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
-                    if active.len() >= self.max_sessions && !active.contains_key(&req.txn_id) {
-                        drop(active);
-                        if let Some(txn) = slot
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .txn
-                            .take()
-                        {
-                            let _ = txn.rollback(until);
-                        }
-                        return RemotePgReply::PgError(WirePgError::from_pg(&PgError::error(
-                            SqlState::TOO_MANY_CONNECTIONS,
-                            format!(
-                                "too many active remote PG transactions on node {} (limit {})",
-                                self.node_id.0, self.max_sessions
-                            ),
-                        )));
-                    }
-                    active.insert(req.txn_id, slot);
-                }
-                RemotePgReply::Wire {
-                    bytes,
-                    leader_work_ns: begin_work.saturating_add(exec_work),
-                    queue_wait_ns,
-                }
-            }
+            } => self.handle_begin_and_exec(BeginExecArgs {
+                txn_id: req.txn_id,
+                database: req.database,
+                group: req.group,
+                role: req.role,
+                superuser: req.superuser,
+                time_zone: req.time_zone,
+                route_fences: req.route_fences,
+                stmt,
+                isolation,
+                read_only,
+                read_ts: None,
+                queue_wait_ns,
+                until,
+            }),
+            RemoteReqKind::BeginAndExecAt {
+                stmt,
+                isolation,
+                read_only,
+                read_ts,
+            } => self.handle_begin_and_exec(BeginExecArgs {
+                txn_id: req.txn_id,
+                database: req.database,
+                group: req.group,
+                role: req.role,
+                superuser: req.superuser,
+                time_zone: req.time_zone,
+                route_fences: req.route_fences,
+                stmt,
+                isolation,
+                read_only,
+                read_ts,
+                queue_wait_ns,
+                until,
+            }),
             RemoteReqKind::StageIntent {
                 pg_txn,
                 anchor_group,
@@ -2149,6 +2208,193 @@ impl RemotePgHub {
                 },
                 Err(reply) => reply,
             },
+        }
+    }
+
+    fn handle_read_query(self: &Arc<Self>, args: ReadQueryArgs) -> RemotePgReply {
+        let ReadQueryArgs {
+            database,
+            group,
+            role,
+            superuser,
+            time_zone,
+            stmt,
+            read_ts,
+            queue_wait_ns,
+            until,
+        } = args;
+        let runtime = match self.resolve_local_leader_runtime(group, true) {
+            Ok(rt) => rt,
+            Err(reply) => return reply,
+        };
+        if let Some(ts) = read_ts {
+            self.observe_ts(ts);
+        }
+        let _ = self.ensure_read_visibility_barrier(&database, group, until);
+        if let Err(err) = check_local_read_snapshot_ts(&runtime, group, read_ts, until) {
+            if is_not_leader_pg_error(&err) {
+                return RemotePgReply::NotLeader {
+                    leader: self.current_leader_hint(group),
+                };
+            }
+            return RemotePgReply::PgError(WirePgError::from_pg(&err));
+        }
+        let mut txn = match LocalGroupTxn::open(
+            group,
+            &runtime,
+            &self.budget,
+            &role,
+            superuser,
+            &time_zone,
+            Vec::new(),
+        ) {
+            Ok(txn) => txn,
+            Err(err) => return RemotePgReply::PgError(WirePgError::from_pg(&err)),
+        };
+        match txn.exec_stmt(&stmt, until) {
+            Ok((bytes, exec_work_ns)) => {
+                if let Some(err) = extract_wire_error(&bytes)
+                    && is_not_leader_pg_error(&err)
+                {
+                    RemotePgReply::NotLeader {
+                        leader: self.current_leader_hint(group),
+                    }
+                } else {
+                    RemotePgReply::Wire {
+                        bytes,
+                        leader_work_ns: exec_work_ns,
+                        queue_wait_ns,
+                    }
+                }
+            }
+            Err(err) => {
+                if is_not_leader_pg_error(&err) {
+                    RemotePgReply::NotLeader {
+                        leader: self.current_leader_hint(group),
+                    }
+                } else {
+                    RemotePgReply::PgError(WirePgError::from_pg(&err))
+                }
+            }
+        }
+    }
+
+    fn handle_begin_and_exec(self: &Arc<Self>, args: BeginExecArgs) -> RemotePgReply {
+        let BeginExecArgs {
+            txn_id,
+            database,
+            group,
+            role,
+            superuser,
+            time_zone,
+            route_fences,
+            stmt,
+            isolation,
+            read_only,
+            read_ts,
+            queue_wait_ns,
+            until,
+        } = args;
+        let runtime = match self.resolve_local_leader_runtime(group, !read_only) {
+            Ok(rt) => rt,
+            Err(reply) => return reply,
+        };
+        if let Some(ts) = read_ts {
+            self.observe_ts(ts);
+        }
+        let _ = self.ensure_read_visibility_barrier(&database, group, until);
+        if let Err(err) = check_local_read_snapshot_ts(&runtime, group, read_ts, until) {
+            if is_not_leader_pg_error(&err) {
+                return RemotePgReply::NotLeader {
+                    leader: self.current_leader_hint(group),
+                };
+            }
+            return RemotePgReply::PgError(WirePgError::from_pg(&err));
+        }
+        let mut txn = match LocalGroupTxn::open(
+            group,
+            &runtime,
+            &self.budget,
+            &role,
+            superuser,
+            &time_zone,
+            route_fences,
+        ) {
+            Ok(txn) => txn,
+            Err(err) => return RemotePgReply::PgError(WirePgError::from_pg(&err)),
+        };
+        let begin_work = match txn.begin_explicit(isolation, read_only, until) {
+            Ok(w) => w,
+            Err(err) => {
+                if is_not_leader_pg_error(&err) {
+                    return RemotePgReply::NotLeader {
+                        leader: self.current_leader_hint(group),
+                    };
+                }
+                return RemotePgReply::PgError(WirePgError::from_pg(&err));
+            }
+        };
+        let (bytes, exec_work) = match txn.exec_stmt(&stmt, until) {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = txn.rollback(until);
+                if is_stale_range_pg_error(&err) {
+                    return RemotePgReply::StaleRange {
+                        message: err.message,
+                    };
+                }
+                if is_not_leader_pg_error(&err) {
+                    return RemotePgReply::NotLeader {
+                        leader: self.current_leader_hint(group),
+                    };
+                }
+                return RemotePgReply::PgError(WirePgError::from_pg(&err));
+            }
+        };
+        if let Some(err) = extract_wire_error(&bytes) {
+            if is_stale_range_pg_error(&err) {
+                let _ = txn.rollback(until);
+                return RemotePgReply::StaleRange {
+                    message: err.message,
+                };
+            }
+            if is_not_leader_pg_error(&err) {
+                let _ = txn.rollback(until);
+                return RemotePgReply::NotLeader {
+                    leader: self.current_leader_hint(group),
+                };
+            }
+        }
+        let slot = Arc::new(Mutex::new(ActiveRemoteSession {
+            txn: Some(txn),
+            expires_at: until,
+        }));
+        {
+            let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+            if active.len() >= self.max_sessions && !active.contains_key(&txn_id) {
+                drop(active);
+                if let Some(txn) = slot
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .txn
+                    .take()
+                {
+                    let _ = txn.rollback(until);
+                }
+                return RemotePgReply::PgError(WirePgError::from_pg(&PgError::error(
+                    SqlState::TOO_MANY_CONNECTIONS,
+                    format!(
+                        "too many active remote PG transactions on node {} (limit {})",
+                        self.node_id.0, self.max_sessions
+                    ),
+                )));
+            }
+            active.insert(txn_id, slot);
+        }
+        RemotePgReply::Wire {
+            bytes,
+            leader_work_ns: begin_work.saturating_add(exec_work),
+            queue_wait_ns,
         }
     }
 
@@ -3175,44 +3421,61 @@ fn parse_data_row(body: &[u8]) -> Result<Vec<Option<String>>, PgError> {
 }
 
 /// Encodes `RowDescription`, `DataRow`s, and `CommandComplete("SELECT N")` onto `out`.
+/// Encodes a PostgreSQL `RowDescription` (`b'T'`) message onto `out`.
+pub fn encode_wire_row_description(
+    columns: &[WireColumnDesc],
+    out: &mut Vec<u8>,
+) -> Result<(), PgError> {
+    if columns.is_empty() {
+        return Ok(());
+    }
+    wire::message(out, b'T', |buf| {
+        let count = i16::try_from(columns.len()).unwrap_or(i16::MAX);
+        buf.extend_from_slice(&count.to_be_bytes());
+        for col in columns.iter().take(usize::try_from(count).unwrap_or(0)) {
+            buf.extend_from_slice(col.name.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(&col.table_oid.to_be_bytes());
+            buf.extend_from_slice(&col.attnum.to_be_bytes());
+            buf.extend_from_slice(&col.type_oid.to_be_bytes());
+            buf.extend_from_slice(&col.type_len.to_be_bytes());
+            buf.extend_from_slice(&col.type_mod.to_be_bytes());
+            buf.extend_from_slice(&col.format.to_be_bytes());
+        }
+    })
+}
+
+/// Encodes one PostgreSQL `DataRow` (`b'D'`) message (text cells) onto `out`.
+pub fn encode_wire_data_row(row: &[Option<String>], out: &mut Vec<u8>) -> Result<(), PgError> {
+    wire::message(out, b'D', |buf| {
+        let count = i16::try_from(row.len()).unwrap_or(i16::MAX);
+        buf.extend_from_slice(&count.to_be_bytes());
+        for cell in row.iter().take(usize::try_from(count).unwrap_or(0)) {
+            match cell {
+                None => buf.extend_from_slice(&(-1i32).to_be_bytes()),
+                Some(text) => {
+                    let n = i32::try_from(text.len()).unwrap_or(i32::MAX);
+                    buf.extend_from_slice(&n.to_be_bytes());
+                    let take = usize::try_from(n).unwrap_or(0);
+                    buf.extend_from_slice(text.as_bytes().get(..take).unwrap_or_default());
+                }
+            }
+        }
+    })
+}
+
+/// Encodes `RowDescription`, `DataRow`s, and `CommandComplete("SELECT N")` onto `out`.
 pub fn encode_wire_select_result(
     columns: &[WireColumnDesc],
     rows: &[Vec<Option<String>>],
     include_row_description: bool,
     out: &mut Vec<u8>,
 ) -> Result<(), PgError> {
-    if include_row_description && !columns.is_empty() {
-        wire::message(out, b'T', |buf| {
-            let count = i16::try_from(columns.len()).unwrap_or(i16::MAX);
-            buf.extend_from_slice(&count.to_be_bytes());
-            for col in columns.iter().take(usize::try_from(count).unwrap_or(0)) {
-                buf.extend_from_slice(col.name.as_bytes());
-                buf.push(0);
-                buf.extend_from_slice(&col.table_oid.to_be_bytes());
-                buf.extend_from_slice(&col.attnum.to_be_bytes());
-                buf.extend_from_slice(&col.type_oid.to_be_bytes());
-                buf.extend_from_slice(&col.type_len.to_be_bytes());
-                buf.extend_from_slice(&col.type_mod.to_be_bytes());
-                buf.extend_from_slice(&col.format.to_be_bytes());
-            }
-        })?;
+    if include_row_description {
+        encode_wire_row_description(columns, out)?;
     }
     for row in rows {
-        wire::message(out, b'D', |buf| {
-            let count = i16::try_from(row.len()).unwrap_or(i16::MAX);
-            buf.extend_from_slice(&count.to_be_bytes());
-            for cell in row.iter().take(usize::try_from(count).unwrap_or(0)) {
-                match cell {
-                    None => buf.extend_from_slice(&(-1i32).to_be_bytes()),
-                    Some(text) => {
-                        let n = i32::try_from(text.len()).unwrap_or(i32::MAX);
-                        buf.extend_from_slice(&n.to_be_bytes());
-                        let take = usize::try_from(n).unwrap_or(0);
-                        buf.extend_from_slice(text.as_bytes().get(..take).unwrap_or_default());
-                    }
-                }
-            }
-        })?;
+        encode_wire_data_row(row, out)?;
     }
     let tag = format!("SELECT {}", rows.len());
     wire::message(out, b'C', |buf| {
@@ -3220,6 +3483,32 @@ pub fn encode_wire_select_result(
         buf.push(0);
     })?;
     Ok(())
+}
+
+/// Encodes one Extended-protocol `Execute(portal, max_rows)` chunk matching `portal.rs::send_rows`
+/// (`REL_19_0 PortalRunSelect`): emits `DataRow`s plus `PortalSuspended` (`b's'`) when
+/// `max_rows > 0 && rows.len() == max_rows`, otherwise `CommandComplete("SELECT N")`.
+pub fn encode_wire_portal_chunk(
+    rows: &[Vec<Option<String>>],
+    max_rows: i32,
+    out: &mut Vec<u8>,
+) -> Result<bool, PgError> {
+    for row in rows {
+        encode_wire_data_row(row, out)?;
+    }
+    let limit = usize::try_from(max_rows).ok().filter(|l| *l > 0);
+    if let Some(lim) = limit
+        && rows.len() == lim
+    {
+        out.extend_from_slice(&wire::PORTAL_SUSPENDED);
+        return Ok(false);
+    }
+    let tag = format!("SELECT {}", rows.len());
+    wire::message(out, b'C', |buf| {
+        buf.extend_from_slice(tag.as_bytes());
+        buf.push(0);
+    })?;
+    Ok(true)
 }
 
 #[cfg(test)]
