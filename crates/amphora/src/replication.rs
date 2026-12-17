@@ -2620,18 +2620,33 @@ fn persist_range_fence_ops(db: &Db, ops: &[RangeFenceOp]) -> anyhow::Result<()> 
     Ok(())
 }
 
+fn sql_has_pg_class_oid(sql: &str, table_id: u32) -> bool {
+    let prefix = format!("/* pg_class.oid {table_id}");
+    if let Some(rest) = sql
+        .find(&prefix)
+        .and_then(|pos| sql.get(pos.saturating_add(prefix.len())..))
+    {
+        matches!(rest.as_bytes().first(), Some(b' ' | b';' | b'*'))
+    } else {
+        false
+    }
+}
+
 fn build_fenced_trees(
     db: &Db,
+    dialect: MachineDialect,
     applied_fences: &BTreeMap<u32, AppliedRangeFence>,
 ) -> BTreeMap<u64, FencedTreeInfo> {
     if applied_fences.is_empty() {
         return BTreeMap::new();
     }
     let mut map = BTreeMap::new();
-    let has_pg_class = db.root_page("pg_class").is_ok();
+    let is_pg = dialect == MachineDialect::Postgres;
     for &table_id in applied_fences.keys() {
         let mut tbl_name: Option<String> = None;
-        if has_pg_class {
+        if is_pg {
+            // `pg_class` is a virtual table (`pg_catalog_vtab`), not a BTree root in
+            // `sqlite_schema`, so query it directly without `db.root_page("pg_class")`.
             let _ = db.query(
                 "SELECT relname FROM pg_class WHERE oid = ?1",
                 [Value::from_i64(i64::from(table_id))],
@@ -2642,8 +2657,24 @@ fn build_fenced_trees(
                     Ok(false)
                 },
             );
+            if tbl_name.is_none() {
+                let _ = db.query(
+                    "SELECT tbl_name, sql FROM sqlite_schema WHERE type = 'table'",
+                    [],
+                    |row| {
+                        let sql = row.get::<String>(1).unwrap_or_default();
+                        if sql_has_pg_class_oid(&sql, table_id)
+                            && let Ok(name) = row.get::<String>(0)
+                        {
+                            tbl_name = Some(name);
+                            return Ok(false);
+                        }
+                        Ok(true)
+                    },
+                );
+            }
         }
-        if tbl_name.is_none() {
+        if tbl_name.is_none() && !is_pg {
             // Direct SQLite rootpage fallback for non-PG or pre-DDL tests.
             let _ = db.query(
                 "SELECT tbl_name FROM sqlite_schema WHERE type = 'table' AND rootpage = ?1",
@@ -2673,13 +2704,12 @@ fn build_fenced_trees(
                     }
                     if kind == "table" {
                         let sql = row.get::<String>(2).unwrap_or_default();
-                        let rowid_alias_col = if !has_pg_class
-                            && sql.to_ascii_uppercase().contains("INTEGER PRIMARY KEY")
-                        {
-                            Some(0)
-                        } else {
-                            None
-                        };
+                        let rowid_alias_col =
+                            if !is_pg && sql.to_ascii_uppercase().contains("INTEGER PRIMARY KEY") {
+                                Some(0)
+                            } else {
+                                None
+                            };
                         map.insert(
                             root,
                             FencedTreeInfo {
@@ -2711,7 +2741,7 @@ fn build_fenced_trees(
             FencedTreeInfo {
                 table_id,
                 is_primary_table: true,
-                rowid_alias_col: if has_pg_class { None } else { Some(0) },
+                rowid_alias_col: if is_pg { None } else { Some(0) },
             },
         );
     }
@@ -3397,7 +3427,7 @@ impl Machine {
             Vec::new()
         };
         let applied_fences = load_applied_fences(&db).map_err(unavailable)?;
-        let fenced_trees = build_fenced_trees(&db, &applied_fences);
+        let fenced_trees = build_fenced_trees(&db, dialect, &applied_fences);
         Ok(Self {
             db,
             storage,
@@ -4359,7 +4389,7 @@ impl Machine {
                 load_trees(&self.db, &[crate::postgres::host::CATALOG_TABLE_NAME]);
         }
         if !self.applied_fences.is_empty() {
-            self.fenced_trees = build_fenced_trees(&self.db, &self.applied_fences);
+            self.fenced_trees = build_fenced_trees(&self.db, self.dialect, &self.applied_fences);
         }
         self.changed();
     }
@@ -5325,7 +5355,8 @@ impl Machine {
                     )
                 })
             {
-                self.fenced_trees = build_fenced_trees(&self.db, &self.applied_fences);
+                self.fenced_trees =
+                    build_fenced_trees(&self.db, self.dialect, &self.applied_fences);
             }
             if publish { None } else { Some(ts) }
         } else {

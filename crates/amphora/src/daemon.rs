@@ -3069,8 +3069,14 @@ async fn run_mux_pg_remote_loop(
         return Ok(());
     };
     let conn_id = ctx.peer_link_seq.fetch_add(1, Ordering::Relaxed);
-    if let Ok(mut links) = ctx.peer_links.lock() {
-        links.insert((from, MUX_PG_REMOTE), conn_id);
+    let replaced = ctx
+        .peer_links
+        .lock()
+        .ok()
+        .and_then(|mut links| links.insert((from, MUX_PG_REMOTE), conn_id))
+        .is_some();
+    if replaced && let Some(hub) = ctx.peer_hub.get() {
+        hub.reset_pg_remote_peer(from);
     }
     struct RemotePgLinkGuard<'a> {
         ctx: &'a DaemonContext,
@@ -3089,6 +3095,9 @@ async fn run_mux_pg_remote_loop(
                 }
             });
             if is_latest {
+                if let Some(hub) = self.ctx.peer_hub.get() {
+                    hub.reset_pg_remote_peer(self.from);
+                }
                 self.remote_hub.on_peer_disconnected(self.from);
             }
         }

@@ -6754,3 +6754,24 @@ flowchart TD
 - Unmatched sealed persist MAC failure opening instead of returning `LogError::Tampered` (`fixed_half_persist.rs::w49_0_torn_sealed_mac_stage_recovers_from_authenticated_duplicate_and_fails_closed_otherwise`).
 - Physically grown 17-slot `postgres-raft.log` failing `Shape::of` at 41 or 256 groups, or 41-group defaults drifting / 256-group disk budget scaling linearly past 2 GiB on 4 KiB blocks (`database::replicated::tests::w49_0_*`).
 
+## Decision (W49-2): Full `(table_id, span, epoch)` Raft-Apply Fencing & `Holding::admit` Epoch Enforcement (2026-12-17, AC-T1.14.3, T-T1.14.3)
+
+### Decision
+
+- **Full `(span, version, conf_version)` admission in `Holding::admit` (`crates/amphora/src/reshard/holding.rs`):**
+  - `Holding` tracks explicit `version: u64` (advanced on `activate`/`release`, cleanly separated from abandoned-op `ended` so `meta_ranges_sim.rs` stays invariant) and `conf_version: u64` (`#[serde(default)]`).
+  - `Holding::admit` requires exact `(span, version, conf_version)` agreement rather than span-only matching, closing ABA reuse where a range splits and merges back onto an identical span.
+- **Durable Raft-ordered `SetRangeFence` barriers & zero-overhead optional wire extension (`crates/amphora/src/replication.rs`):**
+  - `RouteFence { table_id: u32, span: Span, epoch: TableRangeEpoch }` and `RangeFenceOp::SetRangeFence { table_id, span, epoch, key_map }` travel on `Prepared` via an optional trailing `RANGE_EXT_TAG` (`0x00`) appended to `Prepared::encode_after` / decoded by `Prepared::decode` ONLY when `!route_fences.is_empty() || !set_range_fences.is_empty()`. Unsplit databases emit `0` extra wire bytes and perform `0` heap allocations (preserving exact `42` B / `75` B delta wire lengths and stray-trailing-`0x00` decode rejection).
+  - `SetRangeFence` upserts lazily into `__amphora_range_fences` (tracked in `internal_trees`) inside the target group's Raft log, reloading `applied_fences` on open/seed/snapshot install and resolving PG `pg_class.oid` -> SQLite BTree rootpages (table + secondary/unique indexes) via `build_fenced_trees` (querying the `pg_class` virtual table directly with `sqlite_schema` `/* pg_class.oid <id>` fallback).
+- **Fail-closed Raft-apply validation (`Machine::validate_prepared_range_fences`):**
+  - Unsplit groups (`self.applied_fences.is_empty()`) pay a single branch with `0` allocations and `0` map lookups.
+  - Once any `SetRangeFence` is applied on the group, `Machine::apply_entry_inner` validates **BOTH** every explicit `RouteFence` in `prepared.route_fences` **AND** every `Op::Put`/`Op::Remove`/`Op::EscrowAdd` touching a fenced tree BEFORE installing any op. Any touched fenced table absent from `prepared.route_fences` is treated as `epoch == (0, 0)` (unsplit), closing delayed pre-first-split writes, subsequent cutovers, same-span `conf_version` placement bumps even with identical `(base_index, base_term)`, out-of-span key writes, and colocated multi-table `A + B` commits where only `B`'s descriptor moved. Rejected proposals return `Refusal::Serialization { what: "stale_range", .. }` (`STALE_RANGE_WHAT`, PG SQLSTATE `40001` with detail `stale_range`), which `Executor::again` never retries blindly on the stale group.
+
+### Falsified by
+
+- Any delayed unsplit (`epoch = 0`) write after first split, stale cutover write, out-of-span write with fresh epoch, same-span `conf_version` bump with matching `(base_index, base_term)`, or colocated two-table `A + B` write with stale/missing `B` fence applying to disk or surviving reopen (`replication::batch_tests::w49_2_raft_apply_fences_all_four_cases_and_survives_reopen` and `tests/w49_multirange_exec.rs::w49_2_delayed_pg_write_across_first_split_cutover_same_span_epoch_and_colocated_two_table_commit_is_fenced_at_raft_apply`).
+- `Holding::admit` accepting a stale `version` on an identical re-acquired span after split + merge (`reshard::holding::tests::w49_2_holding_admit_rejects_stale_version_on_identical_span_after_split_and_merge`).
+- Any extra wire byte or heap allocation on unsplit DB `Prepared` deltas (`replication::envelope_tests::*`, `postgres::ranges::tests::w49_1_unsplit_database_routing_allocates_exact_zero_heap_bytes`).
+
+

@@ -2484,7 +2484,7 @@ replication.md.
    - `PgCatalog` (`crates/amphora/src/postgres/catalog.rs`) owns the single monotonic cluster-wide `next_group_id` counter. `PgCatalog::allocate_range_group` reserves a cluster-unique `GroupId` inside `reserved_groups` and passes it into `Directory::propose_with_group`, while `Directory::with_external_root` + `Directory::begin` in `Allocation::External` mode validate `op.to.0 >= self.next_group`, refuse duplicate groups, and advance `self.next_group = op.to.0 + 1` so interleaved allocations across multiple tables/databases (e.g., `A -> 4, B -> 5, A -> 6`) validate and survive cold replay without ever colliding.
    - `TableRanges` tracks per-group preferred leaders (`leads: BTreeMap<GroupId, NodeId>`) synced across `Split`/`Merge`/`Move`/`Flip` and bumps `epoch.version` on span flips and `epoch.conf_version` on leader changes. `PgCatalog::deserialize` runs `validate_ranges()` at the decode boundary, refusing `CONTROL_GROUP_ID` reuse, broken directories, duplicate non-home groups across tables/databases, or `next_group_id` regressions.
 2. **Physical shared-WAL admission cap (`PgCatalog::distinct_physical_groups()`):**
-   - `PgCatalog::distinct_physical_groups()` unions `CONTROL_GROUP_ID`, every non-`Dropping` database `home`, every group in every `TableRanges` directory, every `DatabaseRow::local_holders` entry, and every `reserved_groups` entry into one deduplicated `BTreeSet<GroupId>`.
+   - `PgCatalog::distinct_physical_groups()` unions `CONTROL_GROUP_ID`, every cataloged database `home` (including `Creating`, `Ready`, and `Dropping` rows until teardown removes them), every group in every `TableRanges` directory, every `DatabaseRow::local_holders` entry, and every `reserved_groups` entry into one deduplicated `BTreeSet<GroupId>`.
    - Both `begin_create` and `allocate_range_group` (plus `add_local_holder`) enforce `distinct_physical_groups().len() + delta <= max_groups` BEFORE mutating, refusing overflow with typed `CatalogError::TooManyGroups` -> PG SQLSTATE `53400` (`configuration_limit_exceeded`).
 3. **Multi-column composite `PRIMARY KEY` end-to-end (`gram.rs`, `utility.rs`, `execute.rs`):**
    - Ported `TableElement: TableConstraint` (rule `497`, hash `0xfd2f_9ec2_19c8_d787`) in `crates/pg-parser/src/gram.rs`, lifted the single-column PK cap in `crates/pg-analysis/src/utility.rs` for both `CREATE TABLE ... PRIMARY KEY (c1, c2, ...)` and `ALTER TABLE ... ADD PRIMARY KEY (c1, c2, ...)` up to `INDEX_MAX_KEYS` (`32`), automatically marking all PK columns `NOT NULL` and rejecting duplicate key columns (`42701`) and second PKs (`42P16`).
@@ -2502,6 +2502,65 @@ replication.md.
 **Evidence.** Verified by `w49_1_interleaved_cluster_group_allocations_cold_replay_and_collision_refusal`, `w49_1_physical_wal_admission_enforces_cap_across_homes_ranges_and_local_holders`, `w49_1_composite_pk_ddl_and_pg_equality_hashed_routing_work_end_to_end`, `w49_1_pgbench_statements_and_local_history_route_correctly`, `w49_1_split_racing_register_and_between_bind_and_execute_reroutes_immediately`, and `w49_1_unsplit_database_routing_allocates_exact_zero_heap_bytes` (`crates/amphora/src/postgres/ranges.rs`), plus `w49_1_parse_create_table_with_composite_primary_key_constraint` (`crates/pg-parser/src/gram.rs`) and `w49_1_composite_pk_ddl_create_and_alter_accept_multi_column_keys` (`crates/pg-analysis/src/utility.rs`).
 
 **What would falsify it.** Any unsplit routing path or warm `bind_execute` allocating `> 0` heap bytes (`db::allocs::count_exact`), any split racing `register_open` or arriving between `Bind`/`FusedBatch` and `Execute`/`Sync` silently reading or writing a non-home key on `home`, any pair of PG-equal PK values hashing to distinct `u64` positions, any session-`TimeZone`-dependent predicate pruning away a matching range, or any `Directory` external group allocation colliding across interleaved tables or exceeding `max_groups`.
+
+## Decision 49-2: Stateful Single-Group Remote Execution (`MUX_PG_REMOTE`), Multi-Group Read Scatter-Gather, & Zero-2PC Routing (W49-2)
+
+**Decision.** Wire `W49-1`'s live `(RangeMap, local_holders, range_epoch)` routing to real multi-range single-group execution across nodes with **zero xgroup coordinator and zero 2PC holds**, preserving exact `0` heap allocations and `0` idle threads on unsplit Option A databases:
+
+1. **Multi-range hosting on shared infrastructure (`crates/amphora/src/postgres/{host,databases}.rs`):**
+   - `GroupHost::reconcile` and `PgDatabases` host `{row.home} ∪ row.ranges.all_groups() ∪ row.local_holders` reusing the single node-wide `SharedPgLog` (`postgres-raft.log`) and `MuxPeerHub`, spreading range leaders via `TableRanges::leader_of` while keeping home-only Option A databases 100% idle/parked.
+   - `PgDatabases::ensure_local_holder` / `host::ensure_local_holder_durable` durably record any non-home `group` in `DatabaseRow::local_holders` via Group 1 (`PgCatalog::add_local_holder`) BEFORE acknowledging the first `KeyMap::Local` write targeting that group, so `pgbench_history` rows remain visible across restarts and multi-group scans.
+2. **Multiplexed peer RPC over `MUX_PG_REMOTE = b'X'` (`serve.rs`, `daemon.rs`, `postgres/remote.rs`):**
+   - Uses stream tag `MUX_PG_REMOTE = b'X'` (avoiding `b'Q'` collision with native SQLite wire `SQL`) with lazy per-peer bounded `PgRemoteOutbound` queues and vectored `write_mux_batch` senders spawned only on first remote hop (`sender_thread_count() == 6` at idle on a 3-node cluster). On peer disconnect or reconnect replacement, `MuxPeerHub::reset_pg_remote_peer` resets stale half-closed sockets and `to_peer_pg_remote` retries once on a fresh dial so peer restarts never drop RPC frames (`CLAUDE.md §3`).
+   - `RemotePgHub` runs a lazy bounded worker pool (`0` idle threads), event-driven `RemoteRpcWaiter` (`Waker`, zero polling), bounded FIFO `(txn_id, req_id)` `CompletedCache` for idempotent `Commit` retry across link drops, session deadline reaping, `LocalGroupTxn` unified execution, and bounded `HopMetrics` (`SNAPSHOT_CHUNK_TARGET_BYTES / size_of::<HopSample>()` = `2,048` samples).
+3. **Explicit single-group `ActiveGroupTxn` & zero-overhead unsplit fast path (`postgres/execute.rs`):**
+   - When `current_range_epoch() == 0 && group_txn.is_none()`, `simple_query`, `extended`, `bind_execute`, and `sync` take the untouched unsplit path (`0` heap allocations verified by `db::allocs::count_exact`).
+   - When `current_range_epoch() != 0`, `Executor` evaluates range routing BEFORE home-group `ReadIndex` (avoiding follower-gateway `NotLeader` traps), pins explicit `BEGIN` blocks lazily on first routed statement to `ActiveGroupTxn::{HomeLocal, LocalRange, Remote}`, attaches deduplicated `RouteFence` entries onto every write commit, aborts active/in-flight remote transactions best-effort in `Drop for Executor` (leaking `0` sessions/locks on TCP disconnect), and refuses cross-group writes/transactions cleanly with `0A000` until `W49-3` Parallel Commits.
+   - Read-only multi-group `SELECT`s (`MultiGroup`/`SpanScan`/`FullScan` without `DISTINCT`/`GROUP BY`/`HAVING`/`ORDER BY`/`LIMIT`/`OFFSET`/`FOR UPDATE`/set-ops/joins) fan out in parallel via `CommitState::RemoteGather` across `{home} ∪ active_span_groups ∪ local_holders` and merge plain row unions or ungrouped `COUNT`/`SUM`/`MIN`/`MAX` via `decode_wire_select_result` / `encode_wire_select_result`.
+
+```mermaid
+sequenceDiagram
+    participant C as PG Client
+    participant GW as Gateway Node (Executor + RemotePgHub)
+    participant C1 as Control Group 1 (PgCatalog)
+    participant RL as Range Leader Node (RemotePgHub + Raft)
+
+    C->>GW: BEGIN
+    GW-->>C: CommandComplete("BEGIN") (0 hops)
+    C->>GW: UPDATE pgbench_accounts ... WHERE aid = 75000
+    GW->>RL: MUX_PG_REMOTE BeginAndExec(txn_id, req=1, RouteFence)
+    RL-->>GW: Wire(UPDATE 1) [ActiveRemoteSession pinned]
+    GW-->>C: UPDATE 1
+    C->>GW: SELECT abalance FROM pgbench_accounts WHERE aid = 75000
+    GW->>RL: MUX_PG_REMOTE Exec(txn_id, req=2)
+    RL-->>GW: Wire(RowDescription + DataRow + SELECT 1)
+    GW-->>C: abalance
+    C->>GW: INSERT INTO pgbench_history (...)
+    opt First KeyMap::Local write on non-home group
+        GW->>C1: ensure_local_holder(db, group) [durable before ack]
+        C1-->>GW: Committed
+    end
+    GW->>RL: MUX_PG_REMOTE Exec(txn_id, req=3)
+    RL-->>GW: Wire(INSERT 0 1)
+    GW-->>C: INSERT 0 1
+    C->>GW: END (COMMIT)
+    GW->>RL: MUX_PG_REMOTE Commit(txn_id, req=4, RouteFence)
+    Note over RL: Single-group Raft apply checks RouteFence (0 holds / 0 2PC), caches reply in CompletedCache
+    RL-->>GW: Wire(COMMIT)
+    GW-->>C: CommandComplete("COMMIT")
+```
+
+**Per-Hop Remote CPU Budget (`relentless-ceiling`, `R48 §5.8` budget `<= 49.26 us/hop` on `--release`):**
+- Debug unoptimized 3-node 4-range measurement (`w49_2_stock_simple_update_across_two_and_four_populated_ranges_conserves_balances`, `300` remote txns / `1,200` hops, `1,277` samples, `2026-12-17`): `hops/remote_txn = 4.00`, `gateway_work_us/hop = 17.93` (`p50 = 16.42 us`, `p99 = 51.33 us`), `queue_wait_us/hop = 18.96` (`p50 = 7.92 us`, `p99 = 74.54 us`), `leader_work_us/hop = 2,414.22` (unoptimized debug SQL execution; `rtt p50 = 8,589.58 us`). Release (`--release`) per-hop CPU measurement is collected by the landing run via `cargo test -p amphora --test w49_multirange_exec --release --locked -- w49_2_stock_simple_update_across_two_and_four_populated_ranges_conserves_balances --nocapture`.
+
+**Evidence.** Verified by:
+- `tests/w49_multirange_exec.rs::w49_2_a_one_group_transaction_sends_no_hold` (exact 1 Raft entry on target group, 0 on untouched group, 0 on Group 1 across Simple + Extended local/remote `simple-update`; `0A000` on cross-group txns/writes).
+- `tests/w49_multirange_exec.rs::w49_2_delayed_pg_write_across_first_split_cutover_same_span_epoch_and_colocated_two_table_commit_is_fenced_at_raft_apply` (all 4 Raft-apply fencing cases on real replicated PG tables over a 3-node cluster).
+- `tests/w49_multirange_exec.rs::w49_2_stock_simple_update_across_two_and_four_populated_ranges_conserves_balances` (2-range and 4-range splits strictly inside `1..=100_000`, nonzero Raft commits on all range leaders across all 3 nodes, durable `local_holders` surviving node restart, follower-gateway scatter-gather `SUM(abalance)` and `SUM(delta)` exact conservation).
+- `tests/w49_multirange_exec.rs::w49_2_remote_txn_disconnect_and_rollback_leak_zero_state` (abrupt TCP disconnect, explicit `ROLLBACK`, duplicate `Commit` `(txn_id, req_id)` idempotency, `0` leaked `active_remote_txns()` / `pending_client_rpcs()`).
+- Unit tests: `reshard::holding::tests::w49_2_*`, `replication::batch_tests::w49_2_*`, `postgres::remote::tests::w49_2_*`, `postgres::ranges::tests::w49_1_*` (exact `0` heap allocs on unsplit routing), `db::allocs::*`, and `tests/meta_ranges_sim.rs` (`22/22`).
+
+**What would falsify it.** Any single-group split-table transaction emitting `> 1` Raft commit or touching Group 1 / sibling groups (`w49_2_a_one_group_transaction_sends_no_hold`), any balance or history drift across 2-range/4-range splits or node restart, any leaked `active_remote_txns()` or `pending_client_rpcs()` after disconnect/rollback/duplicate commit, any non-zero heap allocation on unsplit `range_epoch == 0` routing (`w49_1_unsplit_database_routing_allocates_exact_zero_heap_bytes`), or `--release` per-hop CPU exceeding R48's `49.26 us/hop` budget.
 
 ## Choices for Ada
 

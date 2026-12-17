@@ -183,7 +183,7 @@ pub enum RemotePgReply {
     PgError(WirePgError),
 }
 
-/// Top-level frame carried over `MUX_PG_REMOTE` (`b'Q'`).
+/// Top-level frame carried over `MUX_PG_REMOTE` (`b'X'`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RemotePgFrame {
     Request {
@@ -653,7 +653,7 @@ fn encode_execute_body(portal: &str, max_rows: i32) -> Vec<u8> {
 }
 
 /// Scans a backend PG wire buffer for an `ErrorResponse` (`b'E'`) and converts it to [`PgError`].
-fn extract_wire_error(wire_bytes: &[u8]) -> Option<PgError> {
+pub(crate) fn extract_wire_error(wire_bytes: &[u8]) -> Option<PgError> {
     let mut off = 0usize;
     while let Some(&tag) = wire_bytes.get(off) {
         let len_end = off.checked_add(5)?;
@@ -1573,11 +1573,21 @@ impl RemotePgHub {
                 };
                 match txn.exec_stmt(&stmt, until) {
                     Ok((bytes, exec_work_ns)) => {
-                        if let Some(err) = extract_wire_error(&bytes)
-                            && is_stale_range_pg_error(&err)
-                        {
-                            RemotePgReply::StaleRange {
-                                message: err.message,
+                        if let Some(err) = extract_wire_error(&bytes) {
+                            if is_stale_range_pg_error(&err) {
+                                RemotePgReply::StaleRange {
+                                    message: err.message,
+                                }
+                            } else if is_not_leader_pg_error(&err) {
+                                RemotePgReply::NotLeader {
+                                    leader: self.current_leader_hint(req.group),
+                                }
+                            } else {
+                                RemotePgReply::Wire {
+                                    bytes,
+                                    leader_work_ns: exec_work_ns,
+                                    queue_wait_ns,
+                                }
                             }
                         } else {
                             RemotePgReply::Wire {
@@ -1592,6 +1602,10 @@ impl RemotePgHub {
                             RemotePgReply::StaleRange {
                                 message: err.message,
                             }
+                        } else if is_not_leader_pg_error(&err) {
+                            RemotePgReply::NotLeader {
+                                leader: self.current_leader_hint(req.group),
+                            }
                         } else {
                             RemotePgReply::PgError(WirePgError::from_pg(&err))
                         }
@@ -1599,7 +1613,7 @@ impl RemotePgHub {
                 }
             }
             RemoteReqKind::ReadQuery { stmt } => {
-                let runtime = match self.resolve_local_leader_runtime(req.group, false) {
+                let runtime = match self.resolve_local_leader_runtime(req.group, true) {
                     Ok(rt) => rt,
                     Err(reply) => return reply,
                 };
@@ -1616,12 +1630,30 @@ impl RemotePgHub {
                     Err(err) => return RemotePgReply::PgError(WirePgError::from_pg(&err)),
                 };
                 match txn.exec_stmt(&stmt, until) {
-                    Ok((bytes, exec_work_ns)) => RemotePgReply::Wire {
-                        bytes,
-                        leader_work_ns: exec_work_ns,
-                        queue_wait_ns,
-                    },
-                    Err(err) => RemotePgReply::PgError(WirePgError::from_pg(&err)),
+                    Ok((bytes, exec_work_ns)) => {
+                        if let Some(err) = extract_wire_error(&bytes)
+                            && is_not_leader_pg_error(&err)
+                        {
+                            RemotePgReply::NotLeader {
+                                leader: self.current_leader_hint(req.group),
+                            }
+                        } else {
+                            RemotePgReply::Wire {
+                                bytes,
+                                leader_work_ns: exec_work_ns,
+                                queue_wait_ns,
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if is_not_leader_pg_error(&err) {
+                            RemotePgReply::NotLeader {
+                                leader: self.current_leader_hint(req.group),
+                            }
+                        } else {
+                            RemotePgReply::PgError(WirePgError::from_pg(&err))
+                        }
+                    }
                 }
             }
             RemoteReqKind::BeginAndExec {
@@ -1647,15 +1679,46 @@ impl RemotePgHub {
                 };
                 let begin_work = match txn.begin_explicit(isolation, read_only, until) {
                     Ok(w) => w,
-                    Err(err) => return RemotePgReply::PgError(WirePgError::from_pg(&err)),
+                    Err(err) => {
+                        if is_not_leader_pg_error(&err) {
+                            return RemotePgReply::NotLeader {
+                                leader: self.current_leader_hint(req.group),
+                            };
+                        }
+                        return RemotePgReply::PgError(WirePgError::from_pg(&err));
+                    }
                 };
                 let (bytes, exec_work) = match txn.exec_stmt(&stmt, until) {
                     Ok(pair) => pair,
                     Err(err) => {
                         let _ = txn.rollback(until);
+                        if is_stale_range_pg_error(&err) {
+                            return RemotePgReply::StaleRange {
+                                message: err.message,
+                            };
+                        }
+                        if is_not_leader_pg_error(&err) {
+                            return RemotePgReply::NotLeader {
+                                leader: self.current_leader_hint(req.group),
+                            };
+                        }
                         return RemotePgReply::PgError(WirePgError::from_pg(&err));
                     }
                 };
+                if let Some(err) = extract_wire_error(&bytes) {
+                    if is_stale_range_pg_error(&err) {
+                        let _ = txn.rollback(until);
+                        return RemotePgReply::StaleRange {
+                            message: err.message,
+                        };
+                    }
+                    if is_not_leader_pg_error(&err) {
+                        let _ = txn.rollback(until);
+                        return RemotePgReply::NotLeader {
+                            leader: self.current_leader_hint(req.group),
+                        };
+                    }
+                }
                 let slot = Arc::new(Mutex::new(ActiveRemoteSession {
                     txn: Some(txn),
                     expires_at: until,
@@ -1688,6 +1751,17 @@ impl RemotePgHub {
                     queue_wait_ns,
                 }
             }
+        }
+    }
+
+    fn current_leader_hint(&self, group: GroupId) -> Option<u64> {
+        let dbs = self.databases.upgrade()?;
+        let rt = dbs.group_runtime(group)?;
+        let st = rt.replica.as_ref()?.status().ok()?;
+        if st.leader != 0 && st.leader != self.node_id.0 {
+            Some(st.leader)
+        } else {
+            None
         }
     }
 
@@ -1771,6 +1845,12 @@ impl Drop for RemotePgHub {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+/// Returns `true` when a [`PgError`] represents a Raft `NotLeader` refusal.
+#[must_use]
+pub(crate) fn is_not_leader_pg_error(err: &PgError) -> bool {
+    err.code.code() == "25006" && err.message == "replica is not leader"
 }
 
 /// Returns `true` when a [`PgError`] represents a Raft-apply `StaleRange` fence refusal.

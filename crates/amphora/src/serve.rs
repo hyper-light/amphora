@@ -1490,6 +1490,7 @@ struct PgRemoteOutbound {
     state: Mutex<PgRemoteQueueState>,
     cv: Condvar,
     max_bytes: usize,
+    reset_gen: AtomicU64,
 }
 
 impl PgRemoteOutbound {
@@ -1502,7 +1503,16 @@ impl PgRemoteOutbound {
             }),
             cv: Condvar::new(),
             max_bytes: max_bytes.max(amphora_api::REQUEST_MAX),
+            reset_gen: AtomicU64::new(0),
         })
+    }
+
+    fn bump_reset(&self) {
+        self.reset_gen.fetch_add(1, Ordering::Release);
+    }
+
+    fn current_reset(&self) -> u64 {
+        self.reset_gen.load(Ordering::Acquire)
     }
 
     fn push(&self, group: GroupId, payload: Vec<u8>) -> Result<(), Refusal> {
@@ -1574,10 +1584,19 @@ fn to_peer_pg_remote(
     let Ok(mut sender) = PeerSender::<BufReader<Link>>::new(deadline) else {
         return;
     };
+    let mut last_gen = outbound.current_reset();
     let mut batch: Vec<(GroupId, Vec<u8>)> = Vec::with_capacity(PEER_IOV_RECORDS);
     let mut staging: Vec<u8> = Vec::new();
     while outbound.pop_batch(&mut batch, PEER_IOV_RECORDS) {
-        let _ = sender.send_mux_batch(
+        let cur_gen = outbound.current_reset();
+        if cur_gen != last_gen {
+            last_gen = cur_gen;
+            if let Ok(fresh) = PeerSender::<BufReader<Link>>::new(deadline) {
+                sender = fresh;
+            }
+        }
+        let had_conn = sender.conn.is_some();
+        let outcome = sender.send_mux_batch(
             &batch,
             Instant::now,
             rand_u64,
@@ -1588,6 +1607,24 @@ fn to_peer_pg_remote(
             },
             |s, frames| s.get_mut().write_mux_batch(frames, &mut staging),
         );
+        // If writing onto an existing (stale/half-closed) TCP socket failed after peer restart,
+        // immediately redial once so the RPC request/reply is never silently dropped (`CLAUDE.md §3`).
+        if had_conn && matches!(outcome, PeerOutcome::Failed) {
+            if let Ok(fresh) = PeerSender::<BufReader<Link>>::new(deadline) {
+                sender = fresh;
+            }
+            let _ = sender.send_mux_batch(
+                &batch,
+                Instant::now,
+                rand_u64,
+                || {
+                    let (mut s, _) = open(addr, keys, deadline, MUX_PG_REMOTE)?;
+                    s.get_mut().write_all(&node.to_le_bytes())?;
+                    Ok(s)
+                },
+                |s, frames| s.get_mut().write_mux_batch(frames, &mut staging),
+            );
+        }
     }
 }
 
@@ -1796,6 +1833,16 @@ impl MuxPeerHub {
             .unwrap_or_default();
         for handle in handles {
             let _ = handle.peer_disconnected(from);
+        }
+    }
+
+    /// Signals the lazy `MUX_PG_REMOTE` outbound sender for `peer` to drop any cached TCP socket
+    /// and redial cleanly (invoked on peer disconnect or fresh inbound reconnect after restart).
+    pub(crate) fn reset_pg_remote_peer(&self, peer: u64) {
+        if let Ok(links) = self.pg_remote_links.lock()
+            && let Some(outbound) = links.get(&peer)
+        {
+            outbound.bump_reset();
         }
     }
 
