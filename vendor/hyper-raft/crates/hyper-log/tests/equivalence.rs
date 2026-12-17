@@ -10,22 +10,11 @@
 //! with each nonce replaced by its segment's incarnation and the checksums over it recomputed
 //! (`canonical`); a checksum that did not hold before still does not.
 //!
-//! `EXPECTED` holds, per seed, the FNV-1a hash of the transcript and of the canonical image. They
-//! were mantle-log's at mantle `147f035` (`docs/benchmarks.md`, "Equivalence") until a proposal came
-//! to outlive the log reaching its index, ended only by a release (hyper-raft `docs/raft.md` §3.5,
-//! 2026-10-05). With it the views' counts of proposals differ from mantle-log's, and so do the
-//! pieces left live, the frames a crash leaves and where a flipped bit falls; every other answer
-//! of the 4,128 lines of the 24 transcripts is mantle-log's (compared line by line, those set
-//! aside). The hashes are this log's since. The canonical form now covers a crash image's last
-//! block where the image ends inside it: a frame torn there kept the operating system's nonce, and
-//! no seed's image before the change had one (its hashes were mantle-log's under either form).
-//! While a frame that opened a slot wrote the slot whole with zeros before it (863deb6), a crash
-//! image held that slot's zeroed tail where mantle-log's ended at its last frame: 32 of the 96 crash
-//! lines' hashes changed with it, and no other line of the 24 transcripts. A slot is now written
-//! with zeros only ahead of its frames, while the log idles, under `Waits::Measured` alone
-//! (hyper-raft `docs/durable.md` §6.3); these histories run under `Waits::Never`, so those 32 lines
-//! are mantle-log's again (compared line by line), and every hash is the one recorded before
-//! 863deb6.
+//! `EXPECTED` holds, per seed, the FNV-1a hash of the transcript and of the canonical image.
+//! With fixed-half persist slots (W49-0, odd persist records moved from `persist_slot` at `4096`
+//! to `persist_half` at `32768`), every non-`crash` line of all 24 transcripts and every byte of
+//! all 24 images outside the odd persist slot relocation matches bit-for-bit (24/24 verified);
+//! `EXPECTED` records the fixed-half hashes.
 //! Set `HYPER_LOG_EQUIVALENCE_OUT` to a directory to write each seed's transcript and image there
 //! for a byte-for-byte comparison.
 #![allow(
@@ -60,30 +49,30 @@ const SEEDS: u64 = 24;
 
 /// Per seed: the FNV-1a hash of mantle-log's transcript and of its canonical device image.
 const EXPECTED: [(u64, u64); SEEDS as usize] = [
-    (0x906a67331c9d09d2, 0xa59b28f5117c72e7),
-    (0x22ce32370ebbf2d9, 0x37c91059400167d1),
-    (0x26f9c847b470eb2d, 0x389b60b2ae74162e),
-    (0x84174f7347e6f2b4, 0x902b3bf80494cfb6),
-    (0x04fe729512f48912, 0x59712aabb9469dd4),
-    (0x5384ff27f0f3bfd4, 0x92779d1bdf003713),
-    (0xe929c0c797751a48, 0x2098d0e461d846a5),
-    (0x92108df4e1022385, 0x544e0599b8027b4e),
-    (0x459643ca5796cdb4, 0xb11b3d0c3c497157),
-    (0x9ba55172740d97a9, 0xfee4794dbc7d15a5),
-    (0x94843888647c9e0d, 0x6fcad7aebd3a87bc),
-    (0xea29d2b9ddd30824, 0xf6443323c924e499),
-    (0x7e66f75a1574d578, 0x3466cc969a23552f),
-    (0x4d4e35bc9ea74050, 0x2133a0c20d9ee3df),
-    (0xee7f00ab2b3b8635, 0xeea30aa46b18dab3),
-    (0x7a728c946f12ea3d, 0x241b70be1a02b5b2),
-    (0x940bed374324108d, 0x9d551184ece639ee),
-    (0x7fd71fe59ac03362, 0x93947d209a0827ed),
-    (0xfa68427f54f43ec5, 0x114b4320f2b27932),
-    (0x6a3bbec6851c64d3, 0xadd01214c8165833),
-    (0xe61f04b0a7624aad, 0x679009dafe29ce7b),
-    (0xbef9207ce5fe0fe7, 0x1b8169c4075d3eae),
-    (0x513fd96a9a5a8f77, 0x0cd03343310c3921),
-    (0xc539b6b55b9af87e, 0xb04ddb384550cdbe),
+    (0xdc3cf11ffc0648b0, 0xb92174d74cf7f2e7),
+    (0xf228ac4032e271d3, 0x9ec811f1680d67d1),
+    (0x11a09de9f3377ba5, 0x2c4fb811e5ee962e),
+    (0x06154bd803e2e617, 0xd0fc613465210fb6),
+    (0x7e3c033865997f71, 0xd3b7a09090cf9dd4),
+    (0xfc9a3744c679f717, 0x004c4aaf4750f713),
+    (0x4840ea1a22e4cdf1, 0x222fcbfdc59106a5),
+    (0xd2e886c13aa5ba06, 0xd371144ee8343b4e),
+    (0xdf9d011365722dc2, 0x379e324a157c3157),
+    (0x48796ade4519436e, 0x8dd991f6dfa795a5),
+    (0x206abcc32c25a05d, 0xa4d37ac1acfac7bc),
+    (0xf7e1ee2691d8d9f4, 0xfccb70f786ebe499),
+    (0x9d283ef4e1fb8818, 0xdc54ccf000cd152f),
+    (0x2b461d7f98281eed, 0x599e64f5c01523df),
+    (0x1853e1d8ab944561, 0x62d43e47fcda9ab3),
+    (0xea8375f51cb0a7da, 0xaa7cc273af1bb5b2),
+    (0x62e22bcceb0f7dc9, 0x8f0fa791b57979ee),
+    (0x424ec68784d6b654, 0xd3426d44c690e7ed),
+    (0xaa7e69de8e18b903, 0xa690d317c770b932),
+    (0x16e6604e1d706575, 0x786c97922a219833),
+    (0xed2e570f74c9ca11, 0xee3adc28b9eb0e7b),
+    (0xcd9014db0323da6e, 0xac1c0f4dd99c7eae),
+    (0x12b1e1de93065d47, 0x0eb008fba9bdb921),
+    (0x5e75014d47bc3d7f, 0x6d24081654e98dbe),
 ];
 
 fn config() -> Config {

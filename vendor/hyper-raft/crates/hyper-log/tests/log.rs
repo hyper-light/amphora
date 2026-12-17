@@ -3339,10 +3339,8 @@ fn damage(file: &SimFile, offset: u64) {
 #[test]
 fn a_confirmation_outlives_a_torn_record_of_the_next_frame() {
     let (mut reopened, mut torn) = (0, 0u32);
-    // The second persist slot: a record of the log's most groups, padded to the block.
-    let slot = hyper_log::format::persist_len(64)
-        .unwrap()
-        .next_multiple_of(BLOCK);
+    // The second persist slot: fixed midpoint of the persist area (`persist_half`).
+    let slot = ((16u64 / 2) * BLOCK as u64) as usize;
     for seed in 0..64u64 {
         let (device, gate) = held(sim(seed));
         let cfg = config_now(16, 8);
@@ -4511,12 +4509,13 @@ fn d1_double_read_rescues_transient_tail_flip_and_erases_genuine_torn_tail() {
     block.as_mut_slice()[hyper_log::format::FRAME_HEADER_LEN] ^= 0xff;
     torn.write_all_at(block.as_slice(), tail_offset).unwrap();
     torn.sync_data().unwrap();
-    // Wipe persist slots so the torn frame is treated as unconfirmed tail rather than a confirmed
-    // damaged frame.
-    let zeros = AlignedBuf::zeroed(BLOCK * 2, torn.alignment()).unwrap();
-    let mut z = zeros;
-    z.set_len(BLOCK * 2).unwrap();
+    // Wipe both persist slots (0 and persist_half) so the torn frame is treated as unconfirmed
+    // tail rather than a confirmed damaged frame.
+    let mut z = AlignedBuf::zeroed(BLOCK, torn.alignment()).unwrap();
+    z.set_len(BLOCK).unwrap();
     torn.write_all_at(z.as_slice(), 0).unwrap();
+    torn.write_all_at(z.as_slice(), settings.segment_bytes / 2)
+        .unwrap();
     torn.sync_data().unwrap();
 
     let (reopened, qr) = Log::open_quarantining(torn, settings, ID).unwrap();

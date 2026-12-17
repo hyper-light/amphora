@@ -6704,3 +6704,53 @@ Raw rows, scripts and logs: `~/.astack/amphora/logging/metrics/w46b_raft_wave_ov
 - Any lost acknowledged balance transfer, sum conservation drift, or row-level ledger divergence across 4 databases under mid-load 2-leader node kill and rejoin (`tests/w48a_pg_databases.rs::w48a_5_multi_database_leader_kill_conserves_all_balances`).
 - Single-Mac 3-node UDS `simple_update` falling below `33.25k` (`>= 1.5×` 1 DB) at 2 DBs or `39.5k` at 4 DBs (`bench/w48a_multidb_bench.py`).
 
+## Decision (W49-0): Fixed-Half `hyper-log` Persist Slots, 2-Hop Disjoint Crash-Safe Upgrade, & Non-Degrading `SharedPgLog` Capacity (2026-12-17, AC-T1.14.1, T-T1.14.1)
+
+### Decision
+
+- **Fixed-half persist slot placement (`vendor/hyper-raft/crates/hyper-log/src/{recover,owner/write}.rs`, patch `0056`):**
+  - `persist_half(config, align) = (blocks / 2) * block` (`>= 2 * block` since `blocks >= 4`). `check()` verifies `align.up(persist_len(config.max_groups) + mac) <= persist_half`. Even sequences write to offset `0`; odd sequences write to `persist_half` (`33,554,432` B on a `64 MiB` PostgreSQL segment).
+  - Because slot 1 no longer depends on `config.max_groups`, raising `max_groups` past single-block capacity (`41` on 4 KiB blocks -> `256`+) across reopens never relocates slot 1.
+  - **Lazy checked multi-block read:** `probe_persist_at` reads one block first, parses the 44-byte persist header, computes exact checked `total = align.up(persist_len(count) + if sealed { MAC_LEN } else { 0 })` bounded by `persist_half`, `persist_area.min(file_len)`, and `total <= at` for legacy slots `0 < at < persist_half`, and reads all `total` bytes before CRC and MAC verification. This closes sealed persist records whose `body <= block < body + MAC_LEN` (e.g., 10 groups at 1024 B alignment: `1,018 <= 1,024 < 1,050`).
+- **Complete legacy discovery, authenticated twin tolerance, confirmation-preserving tie resolution, & 2-hop disjoint in-file migration (`recover.rs`):**
+  - On open, always probe `[0, persist_half]` first. Only when `persist_half` holds **no** authenticated persist record for `id` (covering unmigrated pre-patch logs and pre-first-odd logs, with zero rescan overhead on steady-state post-patch opens), scan `[start, persist_half)` in one window read (`start = slot0_padded_len.max(block)` when slot `0` authenticated, else `block`) so capacity changes across upgrade (e.g. `100 -> 150` on a `32 KiB` segment with `seq = 3` at `12,288`) always discover legacy odd records.
+  - Evaluate all candidate slots without aborting on the first sealed MAC failure: discard a CRC-valid, MAC-failing candidate ONLY when another discovered offset holds a fully MAC-authenticated twin with byte-for-byte identical unsealed body bytes (an interrupted Hop 1 or Hop 2 copy); fail closed (`LogError::Tampered`) otherwise.
+  - Across all authenticated copies of the highest sequence `S`, resolve `effective_confirms` as the maximum confirmation (preserving confirmed commits across interrupted legacy restores such as `(3, 3)` at `0` beside `(3, 2)` at `12,288`).
+  - When highest authenticated odd `R` is not yet installed at `persist_half` with `>= effective_confirms`:
+    - **Case 1 (Disjoint `[src, src + len)` vs `[persist_half, persist_half + len)`):** write `R` to `persist_half`, `sync_data()`, then zero superseded legacy slot headers (`0 < old < persist_half`) and `sync_data()`.
+    - **Case 2 (Overlapping, e.g., 100-group `32 KiB` `[12288, 24576)` intersecting `[16384, 28672)`):**
+      - *Dual-fault Case III pre-check (`last + 1 < R.sequence` with lost predecessor at `0`):* write & `sync_data()` the restore frame for `last + 1` into the segment ring first without touching `[0, persist_area)`, advancing `last` before staging `R`.
+      - *Hop 1:* write `R` to `[0, len)` (guaranteed disjoint from `[old_slot, old_slot + len)` since `len <= old_slot`) and `sync_data()`.
+      - *Hop 2:* write `R` to `[persist_half, persist_half + len)` (disjoint from `[0, len)`) and `sync_data()`, then zero superseded legacy slot headers (`[old_slot, old_slot + block)`, disjoint from `[persist_half, persist_half + len)`) and `sync_data()`.
+
+```mermaid
+flowchart TD
+    A["Open: probe [0, persist_half]"] --> B{"persist_half authenticated?"}
+    B -- Yes --> G["Skip legacy scan (steady state)"]
+    B -- No --> C["Scan [start, persist_half) in 1 window read"]
+    C --> D["Reconcile BadMac vs identical authenticated twin (else fail closed)"]
+    G --> E{"Highest authenticated S odd and missing/weaker at persist_half?"}
+    D --> E
+    E -- No --> Z["Normal restore & erase"]
+    E -- Yes --> F{"[src, src+len) overlaps [persist_half, persist_half+len)?"}
+    F -- No --> H["Case 1: write R to persist_half + sync"]
+    F -- Yes --> I{"Dual-fault Case III: last+1 < S and pred at 0?"}
+    I -- Yes --> J["Flush restore frame for last+1 to segment ring + sync (persist area untouched)"]
+    J --> A
+    I -- No --> K["Hop 1: stage R to [0, len) + sync"]
+    K --> L["Hop 2: install R to persist_half + sync"]
+    H --> M["Zero superseded legacy header blocks + sync"]
+    L --> M
+    M --> Z
+```
+
+- **Non-degrading `SharedPgLog` capacity separation (`database/replicated.rs`):**
+  - `SharedPgLog::open(path, node_id)` keeps default production `max_groups = single_block_group_capacity(block)` (`41` on 4 KiB blocks, `168` on 16 KiB) and byte-for-byte identical 4 KiB config (`max_segments = 22`, `group_cache = 1,636,801` B, `group_entries`, `queue_submissions = 41`).
+  - `SharedPgLog::open_with_max_groups(path, node_id, max_groups)` derives `max_segments` from `single_block_group_capacity(block)` (`22` on 4 KiB = `1.375 GiB`, `86` on 16 KiB = `5.375 GiB`) rather than scaling linearly to `256 * 32 MiB = 8.25 GiB`: it never shrinks below an existing physically grown WAL (`Shape::of`), keeps `group_bytes >= MESSAGE_BYTES` so every group admits a largest legal wire entry while `hyper-log` tail-compacts cleanly, and keeps `group_cache * max_groups <= log_memory()`.
+
+### Falsified by
+
+- Any power cut (512 B or 4 KiB) during Hop 1, Hop 2, Case III predecessor restore, or a subsequent 64-group wide even write losing an acknowledged term, vote, commit, or uncertainty mark (`vendor/hyper-raft/crates/hyper-log/tests/fixed_half_persist.rs::w49_0_*`).
+- Unmatched sealed persist MAC failure opening instead of returning `LogError::Tampered` (`fixed_half_persist.rs::w49_0_torn_sealed_mac_stage_recovers_from_authenticated_duplicate_and_fails_closed_otherwise`).
+- Physically grown 17-slot `postgres-raft.log` failing `Shape::of` at 41 or 256 groups, or 41-group defaults drifting / 256-group disk budget scaling linearly past 2 GiB on 4 KiB blocks (`database::replicated::tests::w49_0_*`).
+

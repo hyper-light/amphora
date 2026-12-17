@@ -513,10 +513,8 @@ pub(crate) fn check(config: &Config, align: Alignment, sealed: bool) -> Result<(
         ));
     }
     let slot = persist_slot(config, align, sealed)?;
-    if slot
-        .checked_mul(2)
-        .is_none_or(|area| area > config.segment_bytes)
-    {
+    let half = persist_half(config, align)?;
+    if slot > half {
         return Err(LogError::Config(
             "a segment holds two persist records of the log's groups",
         ));
@@ -530,9 +528,27 @@ pub(crate) fn persist_area(config: &Config) -> u64 {
     config.segment_bytes
 }
 
-/// Bytes of one persist slot: a record of the most groups a frame can carry, and a sealed log's
-/// MAC after it, padded to the block. The record of the frame of sequence `s` goes in slot
-/// `s mod 2`, so the record of the frame before it survives a torn write of this one.
+/// Byte offset of the second persist slot: the block-aligned midpoint of the persist area
+/// (`(blocks / 2) * block`, at least two blocks since `blocks >= 4`). Keeping odd sequences
+/// at this fixed midpoint decouples slot 1 from `config.max_groups`.
+pub(crate) fn persist_half(config: &Config, align: Alignment) -> Result<u64, LogError> {
+    let block = block_of(align)?;
+    let blocks = config
+        .segment_bytes
+        .checked_div(block)
+        .ok_or(LogError::Config("block"))?;
+    let half_blocks = blocks.checked_div(2).ok_or(LogError::Config("block"))?;
+    let min_half = block
+        .checked_mul(2)
+        .ok_or(LogError::Config("persist half past u64"))?;
+    half_blocks
+        .checked_mul(block)
+        .filter(|&half| half >= min_half)
+        .ok_or(LogError::Config("persist half past u64"))
+}
+
+/// Bytes of one persist record of `config.max_groups` groups, and a sealed log's MAC after it,
+/// padded to the block.
 pub(crate) fn persist_slot(
     config: &Config,
     align: Alignment,
@@ -545,9 +561,10 @@ pub(crate) fn persist_slot(
         .ok_or(LogError::Config("persist records past u64"))
 }
 
-/// The file offset of the persist slot of the frame of `sequence`.
-pub(crate) fn persist_at(slot: u64, sequence: u64) -> u64 {
-    if sequence.is_multiple_of(2) { 0 } else { slot }
+/// The file offset of the persist slot of the frame of `sequence`: `0` for even sequences and
+/// `half` ([`persist_half`]) for odd sequences.
+pub(crate) fn persist_at(half: u64, sequence: u64) -> u64 {
+    if sequence.is_multiple_of(2) { 0 } else { half }
 }
 
 /// Writes `record` at `at`, the start of a persist slot, padded to the block, a sealed log's MAC
@@ -1405,67 +1422,117 @@ fn open_mode<F: BlockFile>(
     quarantining: bool,
 ) -> Result<(State, QuarantineRecovery, Vec<Restore>), LogError> {
     check(config, file.layout_block(), sealer.is_some())?;
-    let shape = Shape::of(file, config, id)?;
-    let heads = headers(file, &shape, sealer.as_deref_mut())?;
-    let mac = sealer.as_deref().map(Sealer::frame_mac);
-    let mut reader = Reader::new(file, file.layout_block(), shape.segment, mac)?;
-    let last = last_frame(&mut reader, &shape, &heads)?;
-    lost_headers(&mut reader, &shape, &heads)?;
-    if last.tail > last.incarnation {
-        return Err(LogError::Damaged(
-            "a frame names a tail after its own segment",
-        ));
+    let half = persist_half(config, file.layout_block())?;
+    let mut prior_restored: Vec<u128> = Vec::new();
+    for pass in 0..2u8 {
+        if pass > 0
+            && let Some(s) = sealer.as_deref_mut()
+        {
+            s.retain(|_| false);
+        }
+        let shape = Shape::of(file, config, id)?;
+        let heads = headers(file, &shape, sealer.as_deref_mut())?;
+        let mac = sealer.as_deref().map(Sealer::frame_mac);
+        let mut reader = Reader::new(file, file.layout_block(), shape.segment, mac)?;
+        let last = last_frame(&mut reader, &shape, &heads)?;
+        lost_headers(&mut reader, &shape, &heads)?;
+        if last.tail > last.incarnation {
+            return Err(LogError::Damaged(
+                "a frame names a tail after its own segment",
+            ));
+        }
+        let mut replay = replay_live(
+            &mut reader,
+            &shape,
+            &heads,
+            &last,
+            sealer.as_deref_mut(),
+            quarantining,
+        )?;
+        let (mut groups, mut damaged, fenced) = finish(replay.groups);
+        apply_quarantined(&mut replay.quarantined, &mut groups, &fenced, &mut damaged);
+        let discovered =
+            discover_persists(file, &mut reader, config, shape.len, id, sealer.as_deref())?;
+        let plan = plan_migration(&discovered, last.sequence, half);
+        if pass == 0
+            && let MigrationPlan::FlushPredecessorFirst {
+                missing_sequence,
+                predecessor,
+                confirmed,
+            } = plan
+        {
+            let restored = flush_predecessor_restore(
+                file,
+                PredecessorFlush {
+                    config,
+                    shape: &shape,
+                    heads: &heads,
+                    last: &last,
+                    missing_sequence,
+                    predecessor,
+                    confirmed,
+                },
+                (&groups, &fenced),
+                &mut damaged,
+                sealer.as_deref_mut(),
+            )?;
+            prior_restored.extend(restored);
+            continue;
+        }
+        let current = execute_migration(
+            file,
+            config,
+            shape.len,
+            id,
+            plan,
+            discovered,
+            sealer.as_deref(),
+        )?;
+        // 4b. A frame after the last valid one may have been flushed and damaged since: its
+        // persist record, written in the same flush, says what it held (AGL+18 §3.3.3).
+        let (mut restores, copy) = restores_from(
+            &current,
+            half,
+            last.sequence,
+            (&groups, &fenced),
+            &mut damaged,
+        )?;
+        damaged.sort_unstable();
+        damaged.dedup();
+        // A group newly found damaged is fenced by a record written before the log serves
+        // anyone, so that the fence outlives what showed the damage: the frame is overwritten
+        // by the next, and a record missing may be swept away (mantle audit S16).
+        restores.extend(damaged.iter().map(|&group| Restore {
+            group,
+            update: crate::Update::default(),
+            uncertain: None,
+            damaged: true,
+        }));
+        let live = live_of(heads.incarnation.len(), &groups, &fenced, &replay.used);
+        let copy = copy.filter(|_| !restores.is_empty());
+        let head_offset = erase(file, &shape, &heads, &last, copy, sealer.as_deref())?;
+        let opened = Opened {
+            groups,
+            damaged,
+            fenced,
+            live,
+            head_offset,
+            frames: replay.frames,
+        };
+        let (state, mut recovery) = opened.into_state(heads, &last, shape.slots, &restores)?;
+        for group in prior_restored {
+            if !recovery.restored.contains(&group) && !recovery.damaged.contains(&group) {
+                recovery.restored.push(group);
+            }
+        }
+        let report = QuarantineRecovery {
+            recovery,
+            transient_reads: reader.transient_reads(),
+            quarantined: replay.quarantined,
+        };
+        return Ok((state, report, restores));
     }
-    let mut replay = replay_live(
-        &mut reader,
-        &shape,
-        &heads,
-        &last,
-        sealer.as_deref_mut(),
-        quarantining,
-    )?;
-    let (mut groups, mut damaged, fenced) = finish(replay.groups);
-    apply_quarantined(&mut replay.quarantined, &mut groups, &fenced, &mut damaged);
-    // 4b. A frame after the last valid one may have been flushed and damaged since: its
-    // persist record, written in the same flush, says what it held (AGL+18 §3.3.3).
-    let (mut restores, copy) = restores(
-        file,
-        config,
-        id,
-        last.sequence,
-        (&groups, &fenced),
-        &mut damaged,
-        sealer.as_deref(),
-    )?;
-    damaged.sort_unstable();
-    damaged.dedup();
-    // A group newly found damaged is fenced by a record written before the log serves
-    // anyone, so that the fence outlives what showed the damage: the frame is overwritten
-    // by the next, and a record missing may be swept away (mantle audit S16).
-    restores.extend(damaged.iter().map(|&group| Restore {
-        group,
-        update: crate::Update::default(),
-        uncertain: None,
-        damaged: true,
-    }));
-    let live = live_of(heads.incarnation.len(), &groups, &fenced, &replay.used);
-    let copy = copy.filter(|_| !restores.is_empty());
-    let head_offset = erase(file, &shape, &heads, &last, copy, sealer.as_deref())?;
-    let opened = Opened {
-        groups,
-        damaged,
-        fenced,
-        live,
-        head_offset,
-        frames: replay.frames,
-    };
-    let (state, recovery) = opened.into_state(heads, &last, shape.slots, &restores)?;
-    let report = QuarantineRecovery {
-        recovery,
-        transient_reads: reader.transient_reads(),
-        quarantined: replay.quarantined,
-    };
-    Ok((state, report, restores))
+    Err(LogError::Damaged("persist migration did not converge"))
 }
 
 /// What an open found, before it is the log's state.
@@ -1556,75 +1623,735 @@ impl Opened {
     }
 }
 
-/// What the frame after the last valid one held, from its persist record, as the updates that
-/// restore it. A persist record is written in its frame's flush, so it may survive a frame
-/// torn by a crash as well as one damaged since its flush; what tells the two apart is a
-/// confirmation that the frame was flushed: the next frame's record, which is written only
-/// after that flush, or the one the writer writes when no frame follows at once. A frame's
-/// updates are answered only once it is confirmed.
-///
-/// A confirmed frame was acknowledged, and damaged since (AGL+18 §3.3.3). Each of its groups
-/// gets back the start and hard state the frame left, its entries cut back to where the
-/// frame's began, and, where the frame wrote entries, the mark that the log may lack them; a
-/// group whose frame held proposals, which a persist record does not carry, is damaged and
-/// recovers from its peers. An unconfirmed frame was never acknowledged, and is the torn tail,
-/// but for its term and vote, which are kept, since raising a term or keeping a vote is always
-/// safe. Its commit is not kept, since it may name an entry only the frame held. A fence the
-/// frame put on a damaged group is kept, confirmed or not.
-///
-/// The frame's record is the one in its own slot or, where that one no longer reads, the copy
-/// in the other slot that an open restoring the frame made before the restore's frame took the
-/// lost frame's sequence, and so its slot (§6). Where the restore's frame tore after its record
-/// landed, that record is the one read: it holds the restore, and restoring from it leaves
-/// each group as restoring from the lost frame's record does. Also returns the copy to make
-/// before a restore is written, when the record read is in its own slot: where the copy goes,
-/// and the record saying whether the frame was confirmed.
-fn restores<F: BlockFile>(
-    file: &F,
-    config: &Config,
-    id: u128,
-    last: u64,
-    (groups, fenced): (&HashMap<u128, state::Group>, &HashMap<u128, Place>),
-    damaged: &mut Vec<u128>,
-    sealer: Option<&Sealer>,
-) -> Result<(Vec<Restore>, Option<RecordCopy>), LogError> {
-    let Some(sequence) = last.checked_add(1) else {
-        return Ok((Vec::new(), None));
+/// A valid, authenticated persist record discovered in the persist area.
+struct PersistCandidate {
+    at: u64,
+    padded_len: u64,
+    record: format::Persist,
+    body: Vec<u8>,
+}
+
+/// A CRC-valid sealed persist record whose MAC failed verification.
+struct BadMacPersist {
+    body: Vec<u8>,
+    msg: &'static str,
+}
+
+/// Outcome of probing one aligned offset in the persist area.
+enum PersistProbe {
+    Empty,
+    Authenticated(PersistCandidate),
+    BadMac(BadMacPersist),
+}
+
+/// Persist-slot migration action required before `open()` restores or admits post-patch writes.
+enum MigrationPlan {
+    None,
+    /// Dual-fault Case III: earlier even frame `missing_sequence` at `0` was lost and
+    /// overlapping odd record `R` at `old_slot` confirms it; flush its restore frame into the
+    /// segment ring first without touching `[0, persist_area)`.
+    FlushPredecessorFirst {
+        missing_sequence: u64,
+        predecessor: format::Persist,
+        confirmed: bool,
+    },
+    /// Disjoint install (`[src, src + len)` does not intersect `[half, half + len)`):
+    /// write `record` to `half`, flush, then zero superseded legacy slot headers.
+    DirectInstall {
+        record: format::Persist,
+        legacy_slots: Vec<u64>,
+    },
+    /// Overlapping install (`[old_slot, old_slot + len)` intersects `[half, half + len)`):
+    /// Hop 1 stages `record` to `0` + flush, Hop 2 installs `record` to `half` + flush,
+    /// then zeroes superseded legacy slot headers + flush.
+    TwoHopInstall {
+        record: format::Persist,
+        legacy_slots: Vec<u64>,
+    },
+}
+
+/// Parses a persist record's fixed header from its first block: `(log, group_count, sealed)`.
+fn parse_persist_header(bytes: &[u8]) -> Option<(u128, usize, bool)> {
+    let mut r = crate::codec::Reader::new(bytes.get(..format::PERSIST_HEADER_LEN)?);
+    if r.take(4)? != format::PERSIST_MAGIC {
+        return None;
+    }
+    let sealed = match r.u8()? {
+        format::FORMAT => false,
+        format::FORMAT_SEALED => true,
+        _ => return None,
     };
-    let align = file.layout_block();
-    let slot = persist_slot(config, align, sealer.is_some())?;
-    let size = usize::try_from(slot).map_err(|_| LogError::Config("a persist slot"))?;
-    let mut records = Vec::with_capacity(2);
-    for at in [0, slot] {
-        let mut bytes = AlignedBuf::zeroed(size, align).map_err(|e| LogError::Disk(e.into()))?;
-        bytes.set_len(size).map_err(|e| LogError::Disk(e.into()))?;
-        file.read_exact_at(bytes.as_mut_slice(), at)?;
-        if let Some(p) = format::Persist::decode(bytes.as_slice()).filter(|p| p.log == id) {
-            check_record(&p, bytes.as_slice(), sealer)?;
-            records.push((at, p));
+    r.take(3)?;
+    let log = r.u128()?;
+    let _sequence = r.u64()?;
+    let _confirms = r.u64()?;
+    let count = usize::try_from(r.u32()?).ok()?;
+    Some((log, count, sealed))
+}
+
+/// Immutable bounds for probing persist slots in one log file.
+#[derive(Clone, Copy)]
+struct PersistBounds {
+    align: Alignment,
+    half: u64,
+    limit: u64,
+    id: u128,
+}
+
+/// Target frame metadata for encoding a Case III predecessor restore frame.
+#[derive(Clone, Copy)]
+struct RestoreTarget {
+    log: u128,
+    incarnation: u64,
+    nonce: u64,
+    sequence: u64,
+    tail: u64,
+}
+
+/// Bounds a persist record's aligned byte length (including sealed MAC) at `at`.
+fn checked_persist_total(
+    bounds: PersistBounds,
+    at: u64,
+    count: usize,
+    sealed: bool,
+) -> Option<(usize, u64)> {
+    let body_len = format::persist_len(count)?;
+    let raw_len = body_len.checked_add(if sealed { MAC_LEN } else { 0 })?;
+    let total = bounds.align.up_u64(u64::try_from(raw_len).ok()?)?;
+    if total > bounds.half || at.checked_add(total).is_none_or(|end| end > bounds.limit) {
+        return None;
+    }
+    // Every valid legacy odd record at `0 < at < half` satisfied `total <= old_slot == at`,
+    // guaranteeing `[0, total)` is disjoint from `[at, at + total)` during Hop 1.
+    if at > 0 && at < bounds.half && total > at {
+        return None;
+    }
+    Some((body_len, total))
+}
+
+/// Lazy checked multi-block read of one persist candidate at `at`: reads one block first,
+/// computes exact aligned length including sealed `MAC_LEN`, then reads the full span before
+/// CRC and MAC verification.
+fn probe_persist_at<F: BlockFile>(
+    file: &F,
+    bounds: PersistBounds,
+    at: u64,
+    sealer: Option<&Sealer>,
+) -> Result<PersistProbe, LogError> {
+    let block = block_of(bounds.align)?;
+    if at.checked_add(block).is_none_or(|end| end > bounds.limit) {
+        return Ok(PersistProbe::Empty);
+    }
+    let mut first = AlignedBuf::zeroed(bounds.align.get(), bounds.align)
+        .map_err(|e| LogError::Disk(e.into()))?;
+    first
+        .set_len(bounds.align.get())
+        .map_err(|e| LogError::Disk(e.into()))?;
+    file.read_exact_at(first.as_mut_slice(), at)?;
+    let Some((log, count, header_sealed)) = parse_persist_header(first.as_slice()) else {
+        return Ok(PersistProbe::Empty);
+    };
+    if log != bounds.id {
+        return Ok(PersistProbe::Empty);
+    }
+    let Some((body_len, total)) = checked_persist_total(bounds, at, count, header_sealed) else {
+        return Ok(PersistProbe::Empty);
+    };
+    let buf = if total == block {
+        first
+    } else {
+        let size = usize::try_from(total).map_err(|_| LogError::Config("a persist slot"))?;
+        let mut full =
+            AlignedBuf::zeroed(size, bounds.align).map_err(|e| LogError::Disk(e.into()))?;
+        full.set_len(size).map_err(|e| LogError::Disk(e.into()))?;
+        file.read_exact_at(full.as_mut_slice(), at)?;
+        full
+    };
+    let Some(record) = format::Persist::decode(buf.as_slice()).filter(|p| p.log == bounds.id)
+    else {
+        return Ok(PersistProbe::Empty);
+    };
+    let Some(body) = buf.as_slice().get(..body_len) else {
+        return Ok(PersistProbe::Empty);
+    };
+    match check_record(&record, buf.as_slice(), sealer) {
+        Ok(()) => Ok(PersistProbe::Authenticated(PersistCandidate {
+            at,
+            padded_len: total,
+            record,
+            body: body.to_vec(),
+        })),
+        Err(LogError::Tampered(msg)) if sealer.is_some() && record.sealed => {
+            Ok(PersistProbe::BadMac(BadMacPersist {
+                body: body.to_vec(),
+                msg,
+            }))
+        }
+        Err(other) => Err(other),
+    }
+}
+
+/// Scans `[start, half)` in one window read for block-aligned offsets carrying `id`'s persist
+/// magic and log ID.
+fn scan_legacy_offsets<F: BlockFile>(
+    reader: &mut Reader<'_, F>,
+    align: Alignment,
+    start: u64,
+    half: u64,
+    id: u128,
+) -> Result<Vec<u64>, LogError> {
+    let block = block_of(align)?;
+    let block_usize = align.get();
+    let Some(span) = half.checked_sub(start).filter(|&s| s >= block) else {
+        return Ok(Vec::new());
+    };
+    let Some(slice) = reader.bytes(start, span)? else {
+        return Ok(Vec::new());
+    };
+    let mut hits = Vec::new();
+    let mut rel = 0usize;
+    while let Some(chunk) = slice.get(rel..rel.saturating_add(block_usize)) {
+        if let Some((log, _, _)) = parse_persist_header(chunk)
+            && log == id
+            && let Ok(rel_u64) = u64::try_from(rel)
+            && let Some(at) = start.checked_add(rel_u64)
+        {
+            hits.push(at);
+        }
+        rel = match rel.checked_add(block_usize) {
+            Some(next) => next,
+            None => break,
+        };
+    }
+    Ok(hits)
+}
+
+/// Discards a `BadMac` candidate only when another discovered offset holds a fully
+/// MAC-authenticated twin with byte-for-byte identical unsealed body bytes; fails closed
+/// otherwise.
+fn reconcile_bad_macs(
+    authenticated: &[PersistCandidate],
+    bad_macs: Vec<BadMacPersist>,
+) -> Result<(), LogError> {
+    for bad in bad_macs {
+        if !authenticated.iter().any(|good| good.body == bad.body) {
+            return Err(LogError::Tampered(bad.msg));
         }
     }
-    let confirmed = records.iter().any(|(_, p)| p.confirms >= sequence);
-    let own = persist_at(slot, sequence);
-    let other = if own == 0 { slot } else { 0 };
-    let chosen = [own, other].into_iter().find_map(|from| {
-        records
-            .iter()
-            .find(|(at, p)| *at == from && p.sequence == sequence)
-            .map(|(_, p)| (from, p.clone()))
-    });
-    let Some((from, record)) = chosen else {
-        return Ok((Vec::new(), None));
+    Ok(())
+}
+
+/// Probes `[0, half]` first; only when `half` holds no authenticated persist record for `id`,
+/// scans `[start, half)` for pre-patch legacy odd slots regardless of prior `max_groups`.
+fn discover_persists<F: BlockFile>(
+    file: &F,
+    reader: &mut Reader<'_, F>,
+    config: &Config,
+    file_len: u64,
+    id: u128,
+    sealer: Option<&Sealer>,
+) -> Result<Vec<PersistCandidate>, LogError> {
+    let align = file.layout_block();
+    let block = block_of(align)?;
+    let half = persist_half(config, align)?;
+    let bounds = PersistBounds {
+        align,
+        half,
+        limit: persist_area(config).min(file_len),
+        id,
     };
-    let copy = (from == own).then(|| {
-        (
-            other,
-            format::Persist {
-                confirms: if confirmed { sequence } else { record.confirms },
-                ..record.clone()
-            },
-        )
+    let mut authenticated = Vec::new();
+    let mut bad_macs = Vec::new();
+    let mut slot0_auth_len: Option<u64> = None;
+    let mut half_authenticated = false;
+    for at in [0, half] {
+        match probe_persist_at(file, bounds, at, sealer)? {
+            PersistProbe::Empty => {}
+            PersistProbe::Authenticated(c) => {
+                if at == 0 {
+                    slot0_auth_len = Some(c.padded_len);
+                } else {
+                    half_authenticated = true;
+                }
+                authenticated.push(c);
+            }
+            PersistProbe::BadMac(bad) => bad_macs.push(bad),
+        }
+    }
+    if !half_authenticated {
+        let start = slot0_auth_len.map_or(block, |len| len.max(block));
+        let offsets = scan_legacy_offsets(reader, align, start, half, id)?;
+        for at in offsets {
+            match probe_persist_at(file, bounds, at, sealer)? {
+                PersistProbe::Empty => {}
+                PersistProbe::Authenticated(c) => authenticated.push(c),
+                PersistProbe::BadMac(bad) => bad_macs.push(bad),
+            }
+        }
+    }
+    reconcile_bad_macs(&authenticated, bad_macs)?;
+    Ok(authenticated)
+}
+
+/// Probes only the two canonical fixed-half slots `[0, half]` after migration completes.
+fn probe_canonical_slots<F: BlockFile>(
+    file: &F,
+    config: &Config,
+    file_len: u64,
+    id: u128,
+    sealer: Option<&Sealer>,
+) -> Result<Vec<PersistCandidate>, LogError> {
+    let align = file.layout_block();
+    let half = persist_half(config, align)?;
+    let bounds = PersistBounds {
+        align,
+        half,
+        limit: persist_area(config).min(file_len),
+        id,
+    };
+    let mut authenticated = Vec::new();
+    let mut bad_macs = Vec::new();
+    for at in [0, half] {
+        match probe_persist_at(file, bounds, at, sealer)? {
+            PersistProbe::Empty => {}
+            PersistProbe::Authenticated(c) => authenticated.push(c),
+            PersistProbe::BadMac(bad) => bad_macs.push(bad),
+        }
+    }
+    reconcile_bad_macs(&authenticated, bad_macs)?;
+    Ok(authenticated)
+}
+
+/// Selects the best authenticated candidate for `seq`: prefers `confirms >= effective_confirms`,
+/// then `at == 0` (skips Hop 1), then disjoint from `[half, half + len)`.
+fn pick_best_source(
+    candidates: &[PersistCandidate],
+    seq: u64,
+    effective_confirms: u64,
+    half: u64,
+) -> Option<&PersistCandidate> {
+    candidates
+        .iter()
+        .filter(|c| c.record.sequence == seq)
+        .max_by_key(|c| {
+            let has_confirms = c.record.confirms >= effective_confirms;
+            let at_zero = c.at == 0;
+            let disjoint = c.at.checked_add(c.padded_len).is_some_and(|e| e <= half);
+            (has_confirms, at_zero, disjoint, c.record.confirms)
+        })
+}
+
+/// Computes the exact crash-safe migration plan from discovered authenticated persist records.
+fn plan_migration(candidates: &[PersistCandidate], last: u64, half: u64) -> MigrationPlan {
+    let Some(max_seq) = candidates.iter().map(|c| c.record.sequence).max() else {
+        return MigrationPlan::None;
+    };
+    if max_seq.is_multiple_of(2) {
+        return MigrationPlan::None;
+    }
+    let self_confirms = candidates
+        .iter()
+        .filter(|c| c.record.sequence == max_seq)
+        .map(|c| c.record.confirms)
+        .max()
+        .unwrap_or(0);
+    let effective_confirms = if candidates.iter().any(|c| c.record.confirms >= max_seq) {
+        self_confirms.max(max_seq)
+    } else {
+        self_confirms
+    };
+    let installed_at_half = candidates.iter().any(|c| {
+        c.at == half && c.record.sequence == max_seq && c.record.confirms >= effective_confirms
     });
+    if installed_at_half {
+        return MigrationPlan::None;
+    }
+    let Some(src) = pick_best_source(candidates, max_seq, effective_confirms, half) else {
+        return MigrationPlan::None;
+    };
+    let legacy_slots: Vec<u64> = candidates
+        .iter()
+        .filter(|c| c.at > 0 && c.at < half)
+        .map(|c| c.at)
+        .collect();
+    let target = format::Persist {
+        confirms: effective_confirms,
+        ..src.record.clone()
+    };
+    let overlaps = src.at.checked_add(src.padded_len).is_none_or(|e| e > half);
+    if !overlaps {
+        return MigrationPlan::DirectInstall {
+            record: target,
+            legacy_slots,
+        };
+    }
+    if let Some(missing) = last.checked_add(1).filter(|&m| m < max_seq)
+        && let Some(pred) = candidates
+            .iter()
+            .find(|c| c.at == 0 && c.record.sequence == missing)
+    {
+        let pred_confirmed = candidates.iter().any(|c| c.record.confirms >= missing);
+        return MigrationPlan::FlushPredecessorFirst {
+            missing_sequence: missing,
+            predecessor: pred.record.clone(),
+            confirmed: pred_confirmed,
+        };
+    }
+    MigrationPlan::TwoHopInstall {
+        record: target,
+        legacy_slots,
+    }
+}
+
+/// Zeroes the first block of every superseded legacy slot (`0 < at < half`) and flushes.
+fn zero_legacy_headers<F: BlockFile>(file: &F, legacy_slots: &[u64]) -> Result<(), LogError> {
+    if legacy_slots.is_empty() {
+        return Ok(());
+    }
+    let align = file.layout_block();
+    let mut zeros = AlignedBuf::zeroed(align.get(), align).map_err(|e| LogError::Disk(e.into()))?;
+    zeros
+        .set_len(align.get())
+        .map_err(|e| LogError::Disk(e.into()))?;
+    for &at in legacy_slots {
+        file.write_all_at(zeros.as_slice(), at)?;
+    }
+    file.sync_data()?;
+    Ok(())
+}
+
+/// Executes Case 1 (`DirectInstall`) or Case 2 (`TwoHopInstall`) and returns post-migration
+/// canonical slot records `[0, half]`.
+fn execute_migration<F: BlockFile>(
+    file: &F,
+    config: &Config,
+    file_len: u64,
+    id: u128,
+    plan: MigrationPlan,
+    candidates: Vec<PersistCandidate>,
+    sealer: Option<&Sealer>,
+) -> Result<Vec<PersistCandidate>, LogError> {
+    let half = persist_half(config, file.layout_block())?;
+    match plan {
+        MigrationPlan::None | MigrationPlan::FlushPredecessorFirst { .. } => Ok(candidates),
+        MigrationPlan::DirectInstall {
+            record,
+            legacy_slots,
+        } => {
+            write_record(file, &record, half, sealer)?;
+            file.sync_data()?;
+            zero_legacy_headers(file, &legacy_slots)?;
+            probe_canonical_slots(file, config, file_len, id, sealer)
+        }
+        MigrationPlan::TwoHopInstall {
+            record,
+            legacy_slots,
+        } => {
+            // Hop 1: stage disjointly into [0, len) and flush.
+            write_record(file, &record, 0, sealer)?;
+            file.sync_data()?;
+            // Hop 2: install disjointly from [0, len) into [half, half + len) and flush.
+            write_record(file, &record, half, sealer)?;
+            file.sync_data()?;
+            zero_legacy_headers(file, &legacy_slots)?;
+            probe_canonical_slots(file, config, file_len, id, sealer)
+        }
+    }
+}
+
+/// Encodes restore updates into a frame payload and record count, matching `writer.rs` layout.
+fn encode_restore_payload(restores: &[Restore]) -> Result<(Vec<u8>, u32), LogError> {
+    let mut w = crate::codec::Writer::with_capacity(0);
+    let mut count = 0u32;
+    let mut put = |rec: &format::Record<'_>| -> Result<(), LogError> {
+        format::put(&mut w, rec, 0).ok_or(LogError::TooLarge(w.len()))?;
+        count = count
+            .checked_add(1)
+            .ok_or(LogError::Damaged("restore record count past u32"))?;
+        Ok(())
+    };
+    for r in restores {
+        if r.damaged {
+            put(&format::Record::Damaged { group: r.group })?;
+            continue;
+        }
+        if r.update.remove {
+            put(&format::Record::Removed { group: r.group })?;
+            continue;
+        }
+        if let Some(start) = r.update.start {
+            put(&format::Record::Start {
+                group: r.group,
+                start,
+            })?;
+        }
+        if let Some(entries) = &r.update.entries {
+            put(&format::Record::Entries {
+                group: r.group,
+                first: entries.first,
+                entries: &[],
+            })?;
+        }
+        if let Some(state) = r.update.hard_state {
+            put(&format::Record::HardState {
+                group: r.group,
+                state,
+            })?;
+        }
+        if let Some(mark) = r.uncertain {
+            put(&format::Record::Uncertain {
+                group: r.group,
+                mark,
+            })?;
+        }
+    }
+    Ok((w.into_vec(), count))
+}
+
+/// Context needed to flush a Case III predecessor restore frame into the segment ring.
+struct PredecessorFlush<'a> {
+    config: &'a Config,
+    shape: &'a Shape,
+    heads: &'a Headers,
+    last: &'a Last,
+    missing_sequence: u64,
+    predecessor: format::Persist,
+    confirmed: bool,
+}
+
+/// Encodes a restore frame (with MAC when sealed), padded to `align`.
+fn build_restore_frame(
+    align: Alignment,
+    target: RestoreTarget,
+    records: u32,
+    payload: &[u8],
+    sealer: Option<&Sealer>,
+) -> Result<AlignedBuf, LogError> {
+    let header = format::Frame {
+        log: target.log,
+        incarnation: target.incarnation,
+        nonce: target.nonce,
+        sequence: target.sequence,
+        tail: target.tail,
+        records,
+        sealed: sealer.is_some(),
+    }
+    .header(payload)
+    .ok_or(LogError::TooLarge(payload.len()))?;
+    let mut raw = Vec::with_capacity(
+        header
+            .len()
+            .saturating_add(payload.len())
+            .saturating_add(if sealer.is_some() { MAC_LEN } else { 0 }),
+    );
+    raw.extend_from_slice(&header);
+    raw.extend_from_slice(payload);
+    if let Some(sealer) = sealer {
+        let mac = sealer.mac_frame(&raw, records)?;
+        raw.extend_from_slice(&mac);
+    }
+    let padded = align.up(raw.len()).ok_or(LogError::TooLarge(raw.len()))?;
+    let mut buf = AlignedBuf::zeroed(padded, align).map_err(|e| LogError::Disk(e.into()))?;
+    buf.extend_from_slice(&raw)
+        .map_err(|e| LogError::Disk(e.into()))?;
+    buf.extend_zeros(padded.saturating_sub(raw.len()))
+        .map_err(|e| LogError::Disk(e.into()))?;
+    Ok(buf)
+}
+
+/// Picks a free segment slot (`incarnation < tail`) or grows a new slot if `< max_segments`.
+fn pick_segment_slot(
+    shape: &Shape,
+    heads: &Headers,
+    tail: u64,
+    max_segments: u32,
+) -> Result<(u32, bool), LogError> {
+    for slot in 0..shape.slots {
+        let inc = usize::try_from(slot)
+            .ok()
+            .and_then(|i| heads.incarnation.get(i))
+            .copied()
+            .unwrap_or(0);
+        if inc < tail {
+            return Ok((slot, false));
+        }
+    }
+    if shape.slots < max_segments {
+        Ok((shape.slots, true))
+    } else {
+        Err(LogError::Full)
+    }
+}
+
+/// Writes a restore frame into a newly opened segment when the current head segment is full.
+fn write_restore_in_new_segment<F: BlockFile>(
+    file: &F,
+    ctx: &PredecessorFlush<'_>,
+    head_offset: u64,
+    head_end: u64,
+    records: u32,
+    payload: &[u8],
+    mut sealer: Option<&mut Sealer>,
+) -> Result<(), LogError> {
+    let align = file.layout_block();
+    let (new_slot, grown) =
+        pick_segment_slot(ctx.shape, ctx.heads, ctx.last.tail, ctx.config.max_segments)?;
+    let new_inc = ctx
+        .heads
+        .highest
+        .checked_add(1)
+        .ok_or(LogError::Damaged("incarnations past u64"))?;
+    let new_nonce = random_nonce()?;
+    let seg_at = ctx.shape.start_of(new_slot)?;
+    let first_frame = ctx.shape.first_frame(new_slot)?;
+    let key = match sealer.as_deref_mut() {
+        Some(s) => Some(s.begin(new_inc, first_frame)?),
+        None => None,
+    };
+    let mut seg_header = SegmentHeader {
+        log: ctx.shape.id,
+        incarnation: new_inc,
+        nonce: new_nonce,
+        segment_bytes: ctx.config.segment_bytes,
+        key,
+    }
+    .encode();
+    if let Some(s) = sealer.as_deref() {
+        let mac = s.mac(&seg_header)?;
+        seg_header.extend_from_slice(&mac);
+    }
+    let target = RestoreTarget {
+        log: ctx.shape.id,
+        incarnation: new_inc,
+        nonce: new_nonce,
+        sequence: ctx.missing_sequence,
+        tail: ctx.last.tail,
+    };
+    let new_frame = build_restore_frame(align, target, records, payload, sealer.as_deref())?;
+    if grown && file.fills_new_space() {
+        let seg_len =
+            usize::try_from(ctx.config.segment_bytes).map_err(|_| LogError::Config("segment"))?;
+        let mut fill = AlignedBuf::zeroed(seg_len, align).map_err(|e| LogError::Disk(e.into()))?;
+        fill.set_len(seg_len)
+            .map_err(|e| LogError::Disk(e.into()))?;
+        file.write_all_at(fill.as_slice(), seg_at)?;
+    }
+    let total = align
+        .get()
+        .checked_add(new_frame.len())
+        .ok_or(LogError::Config("frame"))?;
+    let mut combined = AlignedBuf::zeroed(total, align).map_err(|e| LogError::Disk(e.into()))?;
+    combined
+        .extend_from_slice(&seg_header)
+        .map_err(|e| LogError::Disk(e.into()))?;
+    combined
+        .extend_zeros(align.get().saturating_sub(combined.len()))
+        .map_err(|e| LogError::Disk(e.into()))?;
+    combined
+        .extend_from_slice(new_frame.as_slice())
+        .map_err(|e| LogError::Disk(e.into()))?;
+    let bytes = combined.padded().map_err(|e| LogError::Disk(e.into()))?;
+    let mut zeros = AlignedBuf::zeroed(align.get(), align).map_err(|e| LogError::Disk(e.into()))?;
+    zeros
+        .set_len(align.get())
+        .map_err(|e| LogError::Disk(e.into()))?;
+    if head_offset
+        .checked_add(ctx.shape.block)
+        .is_some_and(|e| e <= head_end)
+    {
+        file.write_all_at(zeros.as_slice(), head_offset)?;
+    }
+    file.write_all_at(bytes, seg_at)?;
+    file.sync_data()?;
+    Ok(())
+}
+
+/// Dual-fault Case III pre-check: writes and flushes the restore frame for lost predecessor
+/// `ctx.missing_sequence` directly into the segment ring without touching `[0, persist_area)`.
+fn flush_predecessor_restore<F: BlockFile>(
+    file: &F,
+    ctx: PredecessorFlush<'_>,
+    state_maps: (&HashMap<u128, state::Group>, &HashMap<u128, Place>),
+    damaged: &mut Vec<u128>,
+    sealer: Option<&mut Sealer>,
+) -> Result<Vec<u128>, LogError> {
+    let align = file.layout_block();
+    let mut out = build_restores(ctx.predecessor.clone(), ctx.confirmed, state_maps, damaged)?;
+    damaged.sort_unstable();
+    damaged.dedup();
+    let restored_ids: Vec<u128> = out.iter().map(|r| r.group).collect();
+    out.extend(damaged.iter().map(|&group| Restore {
+        group,
+        update: crate::Update::default(),
+        uncertain: None,
+        damaged: true,
+    }));
+    let (payload, records) = encode_restore_payload(&out)?;
+    if payload.len() > crate::frame_room(ctx.config, align, sealer.is_some())? {
+        return Err(LogError::TooLarge(payload.len()));
+    }
+    let head_slot = ctx.heads.slot(ctx.heads.highest)?;
+    let head_offset = if ctx.heads.highest == ctx.last.incarnation {
+        ctx.last.after
+    } else {
+        ctx.shape.first_frame(head_slot)?
+    };
+    let head_end = ctx.shape.end_of(head_slot)?;
+    let head_nonce = ctx
+        .heads
+        .segment(ctx.shape.id, head_slot, ctx.heads.highest)
+        .nonce;
+    let target = RestoreTarget {
+        log: ctx.shape.id,
+        incarnation: ctx.heads.highest,
+        nonce: head_nonce,
+        sequence: ctx.missing_sequence,
+        tail: ctx.last.tail,
+    };
+    let frame = build_restore_frame(align, target, records, &payload, sealer.as_deref())?;
+    let padded = u64::try_from(frame.len()).map_err(|_| LogError::Config("frame"))?;
+    if head_offset
+        .checked_add(padded)
+        .is_some_and(|after| after <= head_end)
+    {
+        let mut zeros =
+            AlignedBuf::zeroed(align.get(), align).map_err(|e| LogError::Disk(e.into()))?;
+        zeros
+            .set_len(align.get())
+            .map_err(|e| LogError::Disk(e.into()))?;
+        if ctx.heads.highest != ctx.last.incarnation {
+            let last_end = ctx.shape.end_of(ctx.heads.slot(ctx.last.incarnation)?)?;
+            if ctx
+                .last
+                .after
+                .checked_add(ctx.shape.block)
+                .is_some_and(|e| e <= last_end)
+            {
+                file.write_all_at(zeros.as_slice(), ctx.last.after)?;
+            }
+        }
+        file.write_all_at(frame.as_slice(), head_offset)?;
+        if let Some(next_at) = head_offset.checked_add(padded)
+            && next_at
+                .checked_add(ctx.shape.block)
+                .is_some_and(|e| e <= head_end)
+        {
+            file.write_all_at(zeros.as_slice(), next_at)?;
+        }
+        file.sync_data()?;
+        return Ok(restored_ids);
+    }
+    write_restore_in_new_segment(file, &ctx, head_offset, head_end, records, &payload, sealer)?;
+    Ok(restored_ids)
+}
+
+/// Builds per-group `Restore` entries from a lost frame's persist record.
+fn build_restores(
+    record: format::Persist,
+    confirmed: bool,
+    (groups, fenced): (&HashMap<u128, state::Group>, &HashMap<u128, Place>),
+    damaged: &mut Vec<u128>,
+) -> Result<Vec<Restore>, LogError> {
     let empty = state::Group::default();
     let mut out = Vec::new();
     for p in record.groups {
@@ -1645,6 +2372,43 @@ fn restores<F: BlockFile>(
         };
         out.extend(restore);
     }
+    Ok(out)
+}
+
+/// Resolves restores and any required pre-restore persist copy from post-migration canonical
+/// slots `[0, half]`.
+fn restores_from(
+    candidates: &[PersistCandidate],
+    half: u64,
+    last: u64,
+    (groups, fenced): (&HashMap<u128, state::Group>, &HashMap<u128, Place>),
+    damaged: &mut Vec<u128>,
+) -> Result<(Vec<Restore>, Option<RecordCopy>), LogError> {
+    let Some(sequence) = last.checked_add(1) else {
+        return Ok((Vec::new(), None));
+    };
+    let confirmed = candidates.iter().any(|c| c.record.confirms >= sequence);
+    let own = persist_at(half, sequence);
+    let other = if own == 0 { half } else { 0 };
+    let chosen = [own, other].into_iter().find_map(|from| {
+        candidates
+            .iter()
+            .find(|c| c.at == from && c.record.sequence == sequence)
+            .map(|c| (from, c.record.clone()))
+    });
+    let Some((from, record)) = chosen else {
+        return Ok((Vec::new(), None));
+    };
+    let copy = (from == own).then(|| {
+        (
+            other,
+            format::Persist {
+                confirms: if confirmed { sequence } else { record.confirms },
+                ..record.clone()
+            },
+        )
+    });
+    let out = build_restores(record, confirmed, (groups, fenced), damaged)?;
     Ok((out, copy))
 }
 

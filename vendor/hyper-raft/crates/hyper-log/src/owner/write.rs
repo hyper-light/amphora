@@ -1093,8 +1093,8 @@ impl<F: BlockFile + 'static> Owner<F> {
 
     /// The file offset of the persist slot of the frame of `sequence`.
     fn record_at(&self, sequence: u64) -> Result<u64, LogError> {
-        let slot = crate::recover::persist_slot(&self.p.config, self.p.align, self.seal.is_some())?;
-        Ok(crate::recover::persist_at(slot, sequence))
+        let half = crate::recover::persist_half(&self.p.config, self.p.align)?;
+        Ok(crate::recover::persist_at(half, sequence))
     }
 
     /// The frame is on the device: published, the frame before answered, and the loop goes on,

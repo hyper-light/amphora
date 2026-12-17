@@ -5638,31 +5638,42 @@ pub(crate) fn single_block_group_capacity(block_bytes: usize) -> Result<usize, R
     Ok(capacity)
 }
 
-/// Replication log configuration shared by `open_own_log` (`max_groups = 1`) and
-/// [`SharedPgLog`] (`max_groups = single_block_group_capacity(block)`).
+/// Replication log configuration shared by `open_own_log` (`max_groups = 1`),
+/// [`SharedPgLog::open`] (`max_groups = single_block_group_capacity(block)`), and
+/// [`SharedPgLog::open_with_max_groups`] (any `max_groups >= 1` up to fixed-half persist
+/// capacity).
 ///
-/// For `max_groups == 1` this keeps single-group settings (`512 MiB` byte bound, `log_memory()`
-/// cache/index). For `max_groups > 1` (`R48 §4.4`, `REV-MAIN-L149-L151` P3 #6,
-/// `no-picked-constants`), per-group byte, cache, and entry caps are derived from the shared
-/// 1 GiB segment ring (`(max_segments - 1) * segment_bytes`), `log_memory()`, `MESSAGE_BYTES`,
-/// and `max_groups` so multi-group caches never overcommit RAM and per-group compaction triggers
-/// before the shared ring saturates.
-fn pg_raft_log_config(max_groups: usize) -> Result<hyper_log::Config, Refusal> {
+/// For `max_groups == 1` this keeps single-group settings (`16 x 64 MiB` ring, `512 MiB` byte
+/// bound, `log_memory()` cache/index). For `max_groups > 1` (`R48 §4.4`, `W49-0`,
+/// `no-picked-constants`), the shared segment ring (`max_segments`) is derived from the device
+/// block's single-block persist capacity (`single_block_group_capacity(block_bytes)`):
+/// - Preserves byte-for-byte identical defaults (`41` on 4 KiB -> `max_segments = 22`,
+///   `group_cache = 1,636,801`; `168` on 16 KiB -> `max_segments = 86`) and never shrinks
+///   `max_segments` below an existing grown WAL (`Shape::of` non-shrink).
+/// - Caps the shared disk ring when `max_groups` exceeds single-block capacity (e.g. `256` on
+///   4 KiB stays at `22` segments = `1.375 GiB` instead of scaling linearly to `8.25 GiB`),
+///   keeps `group_bytes >= MESSAGE_BYTES` so every group admits a largest legal wire entry while
+///   `hyper-log` tail-compacts cleanly, and bounds total cache RAM by `log_memory()`.
+fn pg_raft_log_config(block_bytes: usize, max_groups: usize) -> Result<hyper_log::Config, Refusal> {
+    if max_groups == 0 {
+        return Err(fenced(
+            "shared PostgreSQL replication log requires at least one group",
+        ));
+    }
     let segment_bytes: u64 = 64 << 20;
     let base_segments: u32 = 16;
-    let (max_segments, group_bytes, group_cache, group_entries) = if max_groups <= 1 {
+    let (max_segments, group_bytes, group_cache, group_entries) = if max_groups == 1 {
         let cache = log_memory();
         // A 256 MiB seed needs its chunk envelopes and election/configuration entries too.
         // 512 MiB payload admission stays below the 16 x 64 MiB segment ring (plus fixed
         // persist metadata).
         (base_segments, 512 << 20, cache, retained_entries(cache)?)
     } else {
+        let ring_cap = single_block_group_capacity(block_bytes)?;
+        let ring_groups = u64::try_from(ring_cap).unwrap_or(1).max(1);
         let groups_u64 = u64::try_from(max_groups).unwrap_or(1).max(1);
         let min_entry = u64::try_from(MESSAGE_BYTES).unwrap_or(1).max(1);
-        // Size the lazy segment ring so every group can admit at least one max wire-size record
-        // while keeping `max_groups * group_bytes <= (max_segments - 1) * segment_bytes`
-        // (`R48 §4.4`, `REV-MAIN-L149-L151` P3 #6, `no-picked-constants`).
-        let needed_usable = groups_u64.saturating_mul(min_entry);
+        let needed_usable = ring_groups.saturating_mul(min_entry);
         let needed_usable_segs = needed_usable
             .saturating_add(segment_bytes.saturating_sub(1))
             .checked_div(segment_bytes)
@@ -5732,12 +5743,24 @@ pub(crate) struct SharedPgLog {
 }
 
 impl SharedPgLog {
-    /// Opens or creates the shared PostgreSQL Raft log at `log_path` for `node_id`.
+    /// Opens or creates the shared PostgreSQL Raft log at `log_path` for `node_id` at the
+    /// device block's single-block persist capacity (`41` on 4 KiB blocks, `168` on 16 KiB).
     ///
     /// Damage on the control group (`GroupId(1)`, `postgres`) refuses the open; damage on any
     /// other database group (`GroupId(2+)`) is quarantined per group (`R48 §4.4`) so healthy
     /// databases keep serving uninterrupted while only the damaged database refuses `57P03`.
     pub(crate) fn open(log_path: &Path, node_id: u64) -> Result<Self, Refusal> {
+        Self::open_with_max_groups(log_path, node_id, None)
+    }
+
+    /// Opens or creates the shared PostgreSQL Raft log at `log_path` for `node_id` with an
+    /// explicit logical group admission limit (`Some(max_groups)`) or the device block's
+    /// single-block persist capacity (`None`).
+    pub(crate) fn open_with_max_groups(
+        log_path: &Path,
+        node_id: u64,
+        max_groups: Option<usize>,
+    ) -> Result<Self, Refusal> {
         struct RemoveOnErr {
             path: Option<PathBuf>,
         }
@@ -5759,8 +5782,11 @@ impl SharedPgLog {
         };
         let file = log_device(&path, false)?;
         let block = BlockFile::layout_block(&file).get();
-        let max_groups = single_block_group_capacity(block)?;
-        let log_config = pg_raft_log_config(max_groups)?;
+        let max_groups = match max_groups {
+            Some(cap) => cap,
+            None => single_block_group_capacity(block)?,
+        };
+        let log_config = pg_raft_log_config(block, max_groups)?;
         let len = file.len().map_err(unavailable)?;
         let mut damaged_groups = std::collections::BTreeSet::new();
         let log = if len == 0 {
@@ -5910,7 +5936,8 @@ fn open_own_log<F: BlockFile + 'static>(
     node_id: u64,
     durable_index: u64,
 ) -> Result<(hyper_log::Log<F>, GroupStore<F>), Refusal> {
-    let log_config = pg_raft_log_config(1)?;
+    let block = BlockFile::layout_block(&file).get();
+    let log_config = pg_raft_log_config(block, 1)?;
     let log = if file.len().map_err(unavailable)? == 0 {
         if durable_index != 0 {
             return Err(fenced("state exists but its replication log is missing"));
@@ -37012,9 +37039,9 @@ mod tests {
     /// cleanly while keeping `CONTROL_GROUP_ID` intact.
     #[test]
     fn w48a_3_shared_pg_log_multi_group_caps_and_remove_group() {
-        let one = pg_raft_log_config(1).unwrap();
-        let multi41 = pg_raft_log_config(41).unwrap();
-        let multi168 = pg_raft_log_config(168).unwrap();
+        let one = pg_raft_log_config(4096, 1).unwrap();
+        let multi41 = pg_raft_log_config(4096, 41).unwrap();
+        let multi168 = pg_raft_log_config(16384, 168).unwrap();
         let ring_usable_41 = multi41.segment_bytes * u64::from(multi41.max_segments - 1);
         let ring_usable_168 = multi168.segment_bytes * u64::from(multi168.max_segments - 1);
         let min_entry = u64::try_from(MESSAGE_BYTES).unwrap();
@@ -37202,5 +37229,191 @@ mod tests {
             "background transfer must converge cleanly once transient refusal clears"
         );
         pump.finish();
+    }
+
+    /// W49-0 (`AC-T1.14.1` / `T-T1.14.1`): default 4 KiB 41-group config stays byte-for-byte
+    /// identical to `278e3f6fe` (`max_segments = 22`, `group_cache = 1,636,801`, `queue_submissions = 41`),
+    /// while 256-group config never shrinks `max_segments` below 22, caps total disk budget well
+    /// below 8 GiB, keeps `group_bytes >= MESSAGE_BYTES`, and bounds total cache RAM by `log_memory()`.
+    #[test]
+    fn w49_0_default_1db_pg_raft_log_config_unchanged_and_256_group_budget_bounded() {
+        let min_entry = u64::try_from(MESSAGE_BYTES).unwrap();
+        let expected_segment = 64u64 << 20;
+        let expected_cache_41 = log_memory() / 41;
+        assert_eq!(expected_cache_41, 1_636_801);
+
+        assert!(pg_raft_log_config(4096, 0).is_err());
+
+        let one = pg_raft_log_config(4096, 1).unwrap();
+        assert_eq!(one.segment_bytes, expected_segment);
+        assert_eq!(one.max_segments, 16);
+        assert_eq!(one.group_bytes, 512 << 20);
+        assert_eq!(one.group_cache, log_memory());
+        assert_eq!(one.queue_submissions, 16);
+
+        let cfg41 = pg_raft_log_config(4096, 41).unwrap();
+        assert_eq!(cfg41.segment_bytes, expected_segment);
+        assert_eq!(cfg41.max_segments, 22);
+        assert_eq!(cfg41.max_groups, 41);
+        assert_eq!(cfg41.group_bytes, (expected_segment * 21) / 41);
+        assert_eq!(cfg41.group_cache, expected_cache_41);
+        assert_eq!(
+            cfg41.group_entries,
+            retained_entries(expected_cache_41).unwrap()
+        );
+        assert_eq!(cfg41.queue_submissions, 41);
+        assert_eq!(cfg41.waits, hyper_log::Waits::Never);
+
+        let cfg256 = pg_raft_log_config(4096, 256).unwrap();
+        assert_eq!(cfg256.segment_bytes, expected_segment);
+        assert_eq!(cfg256.max_segments, 22);
+        let total_disk_256 = u64::from(cfg256.max_segments + 1) * cfg256.segment_bytes;
+        assert!(
+            total_disk_256 < (2u64 << 30),
+            "256-group shared WAL disk budget must stay well below 8 GiB, got {} B ({} segments)",
+            total_disk_256,
+            cfg256.max_segments
+        );
+        assert!(cfg256.group_bytes >= min_entry);
+        assert!(cfg256.group_cache * 256 <= log_memory());
+        assert_eq!(
+            cfg256.group_entries,
+            retained_entries(cfg256.group_cache).unwrap()
+        );
+        assert_eq!(cfg256.queue_submissions, 256);
+
+        // On 16 KiB blocks, 256 groups also never shrinks below the 168-group ring (86 segments)
+        // and stays strictly below 8 GiB.
+        let cfg16k_168 = pg_raft_log_config(16384, 168).unwrap();
+        let cfg16k_256 = pg_raft_log_config(16384, 256).unwrap();
+        assert_eq!(cfg16k_168.max_segments, 86);
+        assert_eq!(cfg16k_256.max_segments, 86);
+        assert!(u64::from(cfg16k_256.max_segments + 1) * cfg16k_256.segment_bytes < (6u64 << 30));
+        assert!(cfg16k_256.group_bytes >= min_entry);
+        assert!(cfg16k_256.group_cache * 256 <= log_memory());
+    }
+
+    /// W49-0 (`AC-T1.14.1` / `T-T1.14.1`): physically grows `postgres-raft.log` to `17` segment
+    /// slots (`> base_segments = 16`, proving `Shape::of` non-shrink!), reopens at default `41`
+    /// groups and at `256` groups, persists a `>41`-group multi-block persist workload (`48` groups)
+    /// and a largest legal `MESSAGE_BYTES` entry, and verifies everything survives reopen.
+    #[test]
+    fn w49_0_shared_pg_log_reopens_physically_grown_17_slot_wal_at_41_and_256_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("postgres-raft.log");
+
+        // Zero groups must be refused with a typed error.
+        assert!(SharedPgLog::open_with_max_groups(&log_path, 1, Some(0)).is_err());
+
+        // 1. Create default SharedPgLog (41 on 4 KiB) and commit durable updates to groups 1 & 2.
+        {
+            let shared = SharedPgLog::open(&log_path, 1).unwrap();
+            assert!(shared.max_groups() >= 41);
+            for g in [1u128, 2u128] {
+                shared
+                    .opener
+                    .write_waiting(
+                        g,
+                        hyper_log::Update {
+                            hard_state: Some(hyper_log::HardState {
+                                term: 1,
+                                vote: 1,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+            }
+        }
+
+        // 2. Physically grow the WAL file on disk to 17 segment slots (+ 1 segment persist area = 18 * 64 MiB),
+        // exercising `Shape::of`'s `existing_slots <= max_segments` check past `base_segments = 16`.
+        let segment_bytes: u64 = 64 << 20;
+        let grown_len = segment_bytes * 18;
+        {
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&log_path)
+                .unwrap();
+            f.set_len(grown_len).unwrap();
+            f.sync_data().unwrap();
+        }
+        assert_eq!(std::fs::metadata(&log_path).unwrap().len(), grown_len);
+
+        // 3. Reopen at default single-block capacity (41 on 4 KiB): must NOT fail Shape::of.
+        {
+            let shared41 = SharedPgLog::open(&log_path, 1).unwrap();
+            assert!(shared41.max_groups() >= 41);
+            let groups = shared41.groups().unwrap();
+            assert!(groups.contains(&crate::reshard::GroupId(1)));
+            assert!(groups.contains(&crate::reshard::GroupId(2)));
+        }
+
+        // 4. Reopen at 256 groups: must NOT fail Shape::of, must admit >41 groups (48 groups),
+        // and must admit a largest legal MESSAGE_BYTES wire entry cleanly.
+        let big_payload = vec![0x5au8; MESSAGE_BYTES];
+        {
+            let shared256 = SharedPgLog::open_with_max_groups(&log_path, 1, Some(256)).unwrap();
+            assert_eq!(shared256.max_groups(), 256);
+            let log = shared256.log.as_ref().unwrap();
+            let pending: Vec<_> = (1..=48u128)
+                .map(|g| {
+                    log.submit_waiting(
+                        g,
+                        hyper_log::Update {
+                            hard_state: Some(hyper_log::HardState {
+                                term: 2,
+                                vote: u64::try_from(g).unwrap(),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap()
+                })
+                .collect();
+            for p in pending {
+                p.wait().unwrap();
+            }
+            let groups = shared256.groups().unwrap();
+            assert_eq!(groups.len(), 48);
+
+            // Largest legal entry (`MESSAGE_BYTES`) must be admitted without Backlog/TooLarge.
+            log.write_waiting(
+                1,
+                hyper_log::Update {
+                    entries: Some(hyper_log::Entries {
+                        first: 1,
+                        entries: vec![hyper_log::Entry {
+                            term: 2,
+                            bytes: big_payload.clone(),
+                        }],
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+
+        // 5. Reopen at 256 groups again and verify all 48 groups AND the MESSAGE_BYTES entry survived.
+        {
+            let reopened = SharedPgLog::open_with_max_groups(&log_path, 1, Some(256)).unwrap();
+            let groups = reopened.groups().unwrap();
+            assert_eq!(groups.len(), 48);
+            let log = reopened.log.as_ref().unwrap();
+            for g in 1..=48u128 {
+                let view = log.view(g).unwrap().unwrap();
+                assert_eq!(
+                    view.hard_state.map(|h| (h.term, h.vote)),
+                    Some((2, u64::try_from(g).unwrap()))
+                );
+            }
+            let fetched = log.entries(1, 1, 2, u64::MAX).unwrap();
+            assert_eq!(fetched.len(), 1);
+            assert_eq!(fetched[0].term, 2);
+            assert_eq!(fetched[0].bytes.len(), MESSAGE_BYTES);
+            assert_eq!(fetched[0].bytes, big_payload);
+        }
     }
 }
