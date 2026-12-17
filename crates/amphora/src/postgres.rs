@@ -26,6 +26,7 @@ pub mod extended;
 pub mod host;
 pub mod listener;
 mod portal;
+pub mod ranges;
 pub mod runtime;
 pub mod scram;
 pub mod session;

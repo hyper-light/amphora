@@ -65,8 +65,10 @@ protocol 3.0 and 3.2 as PostgreSQL 19 does:
 - **The database a session names.** `PgCatalog` (`postgres/catalog.rs`) keeps the control group's committed
   database list (`epoch`, `BTreeMap<String, Arc<DatabaseRow>>`), where each `DatabaseRow` pairs a PostgreSQL
   OID (`postgres` is OID `5`, `home: GroupId(1)`) with its home Raft `GroupId`, preferred leader `NodeId`,
-  explicit `DatabaseState` (`Creating`, `Ready`, `Dropping`), and an Option-B-ready `RangeMap` (empty in
-  Option A, meaning all tables reside at `home`). Node-side `PgDatabases` (`postgres/databases.rs`) holds the
+  explicit `DatabaseState` (`Creating`, `Ready`, `Dropping`), a `RangeMap` (`table_oid -> TableRanges`
+  carrying `KeyMap`, `Directory`, `leads`, and `Epoch`), and `local_holders: BTreeSet<GroupId>` (non-home
+  groups holding `KeyMap::Local` rows; when both `ranges` and `local_holders` are empty, all tables reside
+  at `home` with `range_epoch == 0`). Node-side `PgDatabases` (`postgres/databases.rs`) holds the
   `postgres` control database directly and tracks live sessions per database via RAII `DatabaseTarget` handles
   (incrementing on login bind and decrementing on `Drop`). One unified path (`listener::open_pg_executor`,
   shared by standalone `amphora postgres`, standalone `amphora start`, and replicated `amphora start` across
@@ -510,10 +512,13 @@ portals (`portal.rs`), and each message does what REL_19_0's `src/backend/tcop/p
   every table refuse `0A000`. Checked by `t_pg_9_3_analyze_and_vacuum_analyze_lower_to_the_engines_analyze`
   (`crates/pg-analysis/src/utility.rs`) and `analyze_and_vacuum_analyze_write_the_engines_statistics`
   (`crates/amphora/tests/pg_olap_joins.rs`).
-- ALTER TABLE ADD PRIMARY KEY of one column (NOT NULL or nullable: a nullable column is first rewritten via
-  `ALTER TABLE ... ALTER COLUMN ... NOT NULL`, raising `23502` if existing rows contain NULLs) creates a unique index
-  named `<table>_pkey`, refused as 19's on a duplicate (`23505`), a second key (`42P16`), a missing table (`42P01`) or
-  column (`42703`). `CREATE [UNIQUE] INDEX [IF NOT EXISTS]` lowers btree column indexes (with optional `ASC`/`DESC`),
+- `CREATE TABLE ... PRIMARY KEY (c1, c2, ...)` (via ported `TableElement: TableConstraint`, rule `497` in
+  `crates/pg-parser/src/gram.rs`) and `ALTER TABLE ADD PRIMARY KEY` over one or more columns (up to PG 19
+  `INDEX_MAX_KEYS = 32`, raising `54011` above 32, `42701` on duplicate key columns, `42P16` on a second key,
+  `42P01` on a missing table, `42703` on a missing column, `23505` on duplicate rows; nullable columns are
+  rewritten `NOT NULL`, raising `23502` if existing rows contain NULLs) create a unique index named
+  `<table>_pkey` in exact key order (`Catalog::read_primary_key` parses multi-column lists via quote- and
+  paren-safe `parse_index_key_columns`). `CREATE [UNIQUE] INDEX [IF NOT EXISTS]` lowers btree column indexes (with optional `ASC`/`DESC`),
   checking table (`42P01`), system catalogs (`42501`), PG 19 `INDEX_MAX_KEYS` (`32`, raising `54011` before column
   validation or creation), columns (`42703`), duplicate relations (`42P07`, or NOTICE with SQLSTATE `42P07` and no-op
   when `IF NOT EXISTS`) across both `Catalog::index_in_namespace` (wired in `crates/amphora/src/postgres/execute.rs`)
@@ -2469,6 +2474,34 @@ replication.md.
    - On one 18-core Mac, 4 active databases saturate CPU (`~53k` UDS `simple_update` TPS across 3 co-located nodes + 128 `pgbench` clients), matching `R48 §5.8`'s modeled `~54k` single-host ceiling. Across 3 dedicated hosts (`3 × 18` cores with real NICs eliminating single-host CPU & `lo0` sharing), Option A projects `~140k–155k` aggregate `simple_update` TPS over 6–8 databases (clearing the `R48 §4.7` `100k` 3-host bar) and `~13.5M` aggregate `--pg-shm` `select_only` QPS.
 
 **What would falsify it.** 2-DB UDS `simple_update` dropping below `33.25k` or `< 1.5×` 1 DB, 4-DB UDS `simple_update` dropping below `39.5k`, per-node shared WAL (`postgres-raft.log`) flush rate scaling with database count instead of staying flat with rising commits/flush (`w48a_flushes_do_not_grow_with_databases`), or any lost acknowledged transaction / balance mismatch across 4 databases during mid-load 2-leader node kill and rejoin (`w48a_5_multi_database_leader_kill_conserves_all_balances`).
+
+## Decision 49-1: Cluster-Wide `RangeMap`, Composite PKs, PG-Equality Routing, and Lock-Free `range_epoch` Publication (W49-1)
+
+**Decision.** Option B intra-database multi-Raft splitting starts from one authoritative catalog and one pure sans-IO routing core so unsplit Option A databases pay zero heap allocations while split databases route every statement cleanly across `Ordered`, `Hashed`, and `Local` tables:
+
+1. **Cluster-wide external group allocation in `Directory` (`crates/amphora/src/reshard/directory.rs`):**
+   - `Directory` now persists `Allocation::{Sequential, External}` (`#[serde(default)]` defaults to `Sequential`, keeping all existing single-table directories unchanged).
+   - `PgCatalog` (`crates/amphora/src/postgres/catalog.rs`) owns the single monotonic cluster-wide `next_group_id` counter. `PgCatalog::allocate_range_group` reserves a cluster-unique `GroupId` inside `reserved_groups` and passes it into `Directory::propose_with_group`, while `Directory::with_external_root` + `Directory::begin` in `Allocation::External` mode validate `op.to.0 >= self.next_group`, refuse duplicate groups, and advance `self.next_group = op.to.0 + 1` so interleaved allocations across multiple tables/databases (e.g., `A -> 4, B -> 5, A -> 6`) validate and survive cold replay without ever colliding.
+   - `TableRanges` tracks per-group preferred leaders (`leads: BTreeMap<GroupId, NodeId>`) synced across `Split`/`Merge`/`Move`/`Flip` and bumps `epoch.version` on span flips and `epoch.conf_version` on leader changes. `PgCatalog::deserialize` runs `validate_ranges()` at the decode boundary, refusing `CONTROL_GROUP_ID` reuse, broken directories, duplicate non-home groups across tables/databases, or `next_group_id` regressions.
+2. **Physical shared-WAL admission cap (`PgCatalog::distinct_physical_groups()`):**
+   - `PgCatalog::distinct_physical_groups()` unions `CONTROL_GROUP_ID`, every non-`Dropping` database `home`, every group in every `TableRanges` directory, every `DatabaseRow::local_holders` entry, and every `reserved_groups` entry into one deduplicated `BTreeSet<GroupId>`.
+   - Both `begin_create` and `allocate_range_group` (plus `add_local_holder`) enforce `distinct_physical_groups().len() + delta <= max_groups` BEFORE mutating, refusing overflow with typed `CatalogError::TooManyGroups` -> PG SQLSTATE `53400` (`configuration_limit_exceeded`).
+3. **Multi-column composite `PRIMARY KEY` end-to-end (`gram.rs`, `utility.rs`, `execute.rs`):**
+   - Ported `TableElement: TableConstraint` (rule `497`, hash `0xfd2f_9ec2_19c8_d787`) in `crates/pg-parser/src/gram.rs`, lifted the single-column PK cap in `crates/pg-analysis/src/utility.rs` for both `CREATE TABLE ... PRIMARY KEY (c1, c2, ...)` and `ALTER TABLE ... ADD PRIMARY KEY (c1, c2, ...)` up to `INDEX_MAX_KEYS` (`32`), automatically marking all PK columns `NOT NULL` and rejecting duplicate key columns (`42701`) and second PKs (`42P16`).
+   - `Catalog::read_primary_key` in `crates/amphora/src/postgres/execute.rs` reads all PK columns in exact key order via quote- and paren-safe `parse_index_key_columns`.
+4. **Pure PG-equality `KeyMap` encoding and sans-IO statement router (`crates/amphora/src/postgres/ranges.rs`):**
+   - `KeyMap::derive_for_pk` maps single-column integer/OID PKs (`int2`/`int4`/`int8`/`oid`) to `KeyMap::Ordered`, all other single-column or composite PKs (including `text`/`varchar`/`bpchar`/`uuid`/`numeric`/`float4`/`float8`/`date`/`timestamp`/`timestamptz`/`bytea`/`bool`) to `KeyMap::Hashed { columns: Vec<HashedColumn> }` (storing each PK column's `(attnum, type_oid)`), and keyless tables (e.g., `pgbench_history`) to `KeyMap::Local`.
+   - `encode_key_pos` canonicalizes values to PostgreSQL equality before hashing (blake3) so values equal under PG `=` always hash identically: exact integer promotion across `int2`/`int4`/`int8`, canonical `numeric` (stripping leading/trailing fractional zeros and unifying `-0` to `0`, preserving `NaN`/`±Infinity`), IEEE-754 float canonicalization (`-0.0 -> +0.0`, canonical `NaN`, lossless `float4 <-> float8` cross-checks without `as` casts), `bpchar` trailing-space trimming, canonical 16-byte `uuid`, and `text`/`varchar` byte identity. Session-`TimeZone`-dependent `STABLE` cross-type comparisons (such as `timestamptz = timestamp` / `date`, marked `volatile == b's'` in vendored PG 19 `pg_proc.dat`) are rejected by `classify_btree_op` and fall back to `RouteDecision::FullScan`.
+   - `StatementKeyExtractor::extract` uses an iterative bounded DNF pass (zero recursion, zero `unsafe`, zero `#[allow]`) over `SELECT`/`INSERT`/`UPDATE`/`DELETE`, classifying omitted/dynamic PK `INSERT`s and PK-modifying `UPDATE`s as `RouteDecision::UnsupportedSplit` so future Option B waves never silently misroute them.
+   - `route_statement` short-circuits to `RouteDecision::Home(home)` with exact `0` heap allocations when `ranges.is_empty() && local_holders.is_empty()`. For `KeyMap::Local` tables, `INSERT` pins to `txn_group.unwrap_or(home)` while reads/updates/deletes scan `{home} ∪ active_span_groups ∪ local_holders` even when `ranges` is empty (`local_holders` non-empty).
+5. **Lock-free `range_epoch` publication across `PgDatabases`, `Prepared`, `Portal`, and `FusedBatch` (`databases.rs`, `portal.rs`, `execute.rs`):**
+   - `PgDatabase` holds an `AtomicU64` `range_epoch` (`0` iff both `ranges` and `local_holders` are empty; strictly monotonic on any `TableRanges` or `local_holders` change) paired with `RwLock<Arc<LiveRanges>>`.
+   - `PgDatabases::register_open` takes `self.catalog.read()` under the same `RwLock` as `PgDatabases::set_catalog` (`self.catalog.write()`), initializing newly registered handles from the authoritative catalog row so a split racing `register_open` is never overwritten by a stale `DatabaseSpec.row`.
+   - Every `Prepared`, `Portal` (`Run::Rows`, `Run::ChangeTemplate`, materialized `Run::FusedInsert`), and buffered `FusedBatch` stamps `range_epoch`. On `range_epoch == 0`, `Executor::current_range_epoch()` is one `Acquire` atomic load (`0` heap allocations, keeping warm `bind_execute` at exact `0` allocations). As soon as `range_epoch != 0` (including mid-transaction between `Bind` and `Execute`, or between buffered `FusedBatch` append and `Sync` flush), `bind_execute` yields `Ok(None)` immediately, `run_portal` and `flush_fused` detect the epoch mismatch, refresh routing against live `LiveRanges`, and refuse non-home routes cleanly with `0A000` (until Wave 2/3 remote dispatch lands) with zero rows leaked onto `home`.
+
+**Evidence.** Verified by `w49_1_interleaved_cluster_group_allocations_cold_replay_and_collision_refusal`, `w49_1_physical_wal_admission_enforces_cap_across_homes_ranges_and_local_holders`, `w49_1_composite_pk_ddl_and_pg_equality_hashed_routing_work_end_to_end`, `w49_1_pgbench_statements_and_local_history_route_correctly`, `w49_1_split_racing_register_and_between_bind_and_execute_reroutes_immediately`, and `w49_1_unsplit_database_routing_allocates_exact_zero_heap_bytes` (`crates/amphora/src/postgres/ranges.rs`), plus `w49_1_parse_create_table_with_composite_primary_key_constraint` (`crates/pg-parser/src/gram.rs`) and `w49_1_composite_pk_ddl_create_and_alter_accept_multi_column_keys` (`crates/pg-analysis/src/utility.rs`).
+
+**What would falsify it.** Any unsplit routing path or warm `bind_execute` allocating `> 0` heap bytes (`db::allocs::count_exact`), any split racing `register_open` or arriving between `Bind`/`FusedBatch` and `Execute`/`Sync` silently reading or writing a non-home key on `home`, any pair of PG-equal PK values hashing to distinct `u64` positions, any session-`TimeZone`-dependent predicate pruning away a matching range, or any `Directory` external group allocation colliding across interleaved tables or exceeding `max_groups`.
 
 ## Choices for Ada
 

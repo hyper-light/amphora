@@ -38,6 +38,9 @@ const ACTION_SET_DEFAULT: char = 'd';
 /// The longest name, in bytes: `NAMEDATALEN - 1` (src/include/pg_config_manual.h:39).
 const NAME_MAX: usize = 63;
 
+/// `INDEX_MAX_KEYS` (`REL_19_0 src/include/pg_config_manual.h:79`).
+const INDEX_MAX_KEYS: usize = 32;
+
 /// What a utility statement leaves of the tables it is about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
@@ -157,18 +160,33 @@ fn create_table(tree: &Tree, s: &CreateStmt, session: &Session<'_>) -> Result<Ut
         .relations
         .namespace("public")
         .ok_or_else(|| Error::unsupported("a database with no public schema"))?;
-    let mut columns: Vec<(&str, String)> = Vec::with_capacity(s.table_elts.len());
+    let mut columns: Vec<(&str, String, bool)> = Vec::with_capacity(s.table_elts.len());
+    let mut primary_key: Option<&Constraint> = None;
     for element in &s.table_elts {
-        let Node::ColumnDef(column) = tree.get(*element)? else {
-            return Err(Error::unsupported("a table constraint"));
-        };
-        columns.push(self::column(tree, column)?);
+        match tree.get(*element)? {
+            Node::ColumnDef(column) => columns.push(self::column(tree, column)?),
+            Node::Constraint(constraint) if constraint.contype == PRIMARY => {
+                if primary_key.is_some() {
+                    return Err(Error::new(
+                        sqlstate::INVALID_TABLE_DEFINITION,
+                        format!("multiple primary keys for table \"{table}\" are not allowed"),
+                    )
+                    .at(constraint.location));
+                }
+                primary_key = Some(constraint);
+            }
+            _ => return Err(Error::unsupported("a table constraint")),
+        }
     }
     if columns.is_empty() {
         return Err(Error::unsupported("a table of no columns"));
     }
-    for (at, (name, _)) in columns.iter().enumerate() {
-        if columns.iter().take(at).any(|(earlier, _)| earlier == name) {
+    for (at, (name, _, _)) in columns.iter().enumerate() {
+        if columns
+            .iter()
+            .take(at)
+            .any(|(earlier, _, _)| earlier == name)
+        {
             return Err(Error::new(
                 sqlstate::DUPLICATE_COLUMN,
                 format!("column \"{name}\" specified more than once"),
@@ -181,16 +199,53 @@ fn create_table(tree: &Tree, s: &CreateStmt, session: &Session<'_>) -> Result<Ut
             format!("relation \"{table}\" already exists"),
         ));
     }
-    let definitions: Vec<&str> = columns.iter().map(|(_, text)| text.as_str()).collect();
-    Ok(Utility::of(
-        format!("CREATE TABLE {}({})", quoted(table), definitions.join(", ")),
-        "CREATE TABLE",
-        Effect::Created(table.to_owned()),
-    ))
+    let pk_index_sql = if let Some(pk) = primary_key {
+        let (index, key_names) = extract_primary_key_columns(tree, table, pk)?;
+        for key in &key_names {
+            let Some(col) = columns.iter_mut().find(|(name, _, _)| name == key) else {
+                return Err(Error::new(
+                    sqlstate::UNDEFINED_COLUMN,
+                    format!("column \"{key}\" named in key does not exist"),
+                )
+                .at(pk.location));
+            };
+            col.2 = true;
+        }
+        let quoted_keys: Vec<String> = key_names.iter().map(|k| quoted(k)).collect();
+        Some(format!(
+            "CREATE UNIQUE INDEX {} ON {}({})",
+            quoted(&index),
+            quoted(table),
+            quoted_keys.join(", ")
+        ))
+    } else {
+        None
+    };
+    let definitions: Vec<String> = columns
+        .iter()
+        .map(|(name, ty_sql, not_null)| {
+            if *not_null {
+                format!("{} {ty_sql} NOT NULL", quoted(name))
+            } else {
+                format!("{} {ty_sql}", quoted(name))
+            }
+        })
+        .collect();
+    let create_sql = format!("CREATE TABLE {}({})", quoted(table), definitions.join(", "));
+    let mut sql = vec![create_sql];
+    if let Some(index_sql) = pk_index_sql {
+        sql.push(index_sql);
+    }
+    Ok(Utility {
+        sql,
+        notices: Vec::new(),
+        tag: "CREATE TABLE",
+        effect: Effect::Created(table.to_owned()),
+    })
 }
 
-/// A column's name, and its definition in the engine's text.
-fn column<'a>(tree: &'a Tree, c: &'a ColumnDef) -> Result<(&'a str, String), Error> {
+/// A column's name, its engine type SQL, and whether `NOT NULL` was declared.
+fn column<'a>(tree: &'a Tree, c: &'a ColumnDef) -> Result<(&'a str, String, bool), Error> {
     let plain = ColumnDef {
         colname: c.colname.clone(),
         type_name: c.type_name,
@@ -205,9 +260,10 @@ fn column<'a>(tree: &'a Tree, c: &'a ColumnDef) -> Result<(&'a str, String), Err
     if plain != *c {
         return Err(Error::unsupported("a clause of this column").at(c.location));
     }
-    let mut text = format!("{} {}", quoted(name), type_text(tree, type_name)?);
+    let ty_sql = type_text(tree, type_name)?;
+    let mut not_null = false;
     for id in &c.constraints {
-        let not_null = match tree.get(*id)? {
+        let is_not_null = match tree.get(*id)? {
             Node::Constraint(k) => {
                 **k == Constraint {
                     contype: NOT_NULL,
@@ -219,12 +275,12 @@ fn column<'a>(tree: &'a Tree, c: &'a ColumnDef) -> Result<(&'a str, String), Err
             }
             _ => false,
         };
-        if !not_null {
+        if !is_not_null {
             return Err(Error::unsupported("this column constraint").at(c.location));
         }
-        text.push_str(" NOT NULL");
+        not_null = true;
     }
-    Ok((name, text))
+    Ok((name, ty_sql, not_null))
 }
 
 /// A column type's name in `pg_catalog` with its modifiers, which the engine's dialect reads as 19's
@@ -336,13 +392,13 @@ fn add_constraint(
     }
 }
 
-fn add_primary_key(
-    tree: &Tree,
+/// Validates a `PRIMARY KEY (...)` constraint for `CREATE TABLE` or `ALTER TABLE ADD PRIMARY KEY`
+/// and returns `(index_name, ordered_column_names)` in exact PK key order (`AC-T1.14.2`).
+fn extract_primary_key_columns<'a>(
+    tree: &'a Tree,
     table: &str,
-    oid: u32,
     constraint: &Constraint,
-    session: &Session<'_>,
-) -> Result<Utility, Error> {
+) -> Result<(String, Vec<&'a str>), Error> {
     let plain = Constraint {
         contype: PRIMARY,
         conname: constraint.conname.clone(),
@@ -367,24 +423,55 @@ fn add_primary_key(
                 .at(constraint.location),
         );
     }
-    // The engine reads a table's key back as its index's one column (crates/amphora/src/postgres/
-    // execute.rs `primary_key`).
-    let [key] = constraint.keys.as_slice() else {
-        return Err(Error::unsupported("a primary key of several columns"));
-    };
-    let Node::String(key) = tree.get(*key)? else {
-        return Err(Error::unsupported("this key"));
-    };
-    let columns = session.relations.columns(oid);
-    // ATPrepAddPrimaryKey, before the key's own checks (src/backend/commands/tablecmds.c).
-    let Some(column) = columns.iter().find(|c| c.name == *key) else {
+    if constraint.keys.is_empty() {
+        return Err(Error::unsupported("a primary key with no columns").at(constraint.location));
+    }
+    if constraint.keys.len() > INDEX_MAX_KEYS {
         return Err(Error::new(
-            sqlstate::UNDEFINED_COLUMN,
-            format!("column \"{key}\" of relation \"{table}\" does not exist"),
-        ));
-    };
+            sqlstate::TOO_MANY_COLUMNS,
+            format!("cannot use more than {INDEX_MAX_KEYS} columns in an index"),
+        )
+        .at(constraint.location));
+    }
+    let mut key_names = Vec::with_capacity(constraint.keys.len());
+    for key_id in &constraint.keys {
+        let Node::String(key) = tree.get(*key_id)? else {
+            return Err(Error::unsupported("this key").at(constraint.location));
+        };
+        if key_names.contains(&key.as_str()) {
+            return Err(Error::new(
+                sqlstate::DUPLICATE_COLUMN,
+                format!("column \"{key}\" appears twice in primary key constraint"),
+            )
+            .at(constraint.location));
+        }
+        key_names.push(key.as_str());
+    }
     if index.len() > NAME_MAX {
         return Err(Error::unsupported("a primary key's name this long"));
+    }
+    Ok((index, key_names))
+}
+
+fn add_primary_key(
+    tree: &Tree,
+    table: &str,
+    oid: u32,
+    constraint: &Constraint,
+    session: &Session<'_>,
+) -> Result<Utility, Error> {
+    let (index, key_names) = extract_primary_key_columns(tree, table, constraint)?;
+    let columns = session.relations.columns(oid);
+    // ATPrepAddPrimaryKey, before the key's own checks (src/backend/commands/tablecmds.c).
+    let mut resolved = Vec::with_capacity(key_names.len());
+    for key in &key_names {
+        let Some(column) = columns.iter().find(|c| c.name == *key) else {
+            return Err(Error::new(
+                sqlstate::UNDEFINED_COLUMN,
+                format!("column \"{key}\" of relation \"{table}\" does not exist"),
+            ));
+        };
+        resolved.push((*key, column));
     }
     // index_check_primary_key (src/backend/catalog/index.c): a key's index is the one the key named.
     if session.relations.index(oid, &index) {
@@ -393,24 +480,28 @@ fn add_primary_key(
             format!("multiple primary keys for table \"{table}\" are not allowed"),
         ));
     }
-    let create_idx = format!(
+    let mut sql = Vec::with_capacity(resolved.len().saturating_add(1));
+    let mut quoted_keys = Vec::with_capacity(resolved.len());
+    for (key, column) in resolved {
+        if !column.not_null {
+            let col_type = stored_column_type(column.type_oid, column.typmod)?;
+            sql.push(format!(
+                "ALTER TABLE {} ALTER COLUMN {} TO {} {col_type} NOT NULL",
+                quoted(table),
+                quoted(key),
+                quoted(key),
+            ));
+        }
+        quoted_keys.push(quoted(key));
+    }
+    sql.push(format!(
         "CREATE UNIQUE INDEX {} ON {}({})",
         quoted(&index),
         quoted(table),
-        quoted(key)
-    );
-    if column.not_null {
-        return Ok(Utility::of(create_idx, "ALTER TABLE", Effect::Keyed(index)));
-    }
-    let col_type = stored_column_type(column.type_oid, column.typmod)?;
-    let alter_not_null = format!(
-        "ALTER TABLE {} ALTER COLUMN {} TO {} {col_type} NOT NULL",
-        quoted(table),
-        quoted(key),
-        quoted(key),
-    );
+        quoted_keys.join(", ")
+    ));
     Ok(Utility {
-        sql: vec![alter_not_null, create_idx],
+        sql,
         notices: Vec::new(),
         tag: "ALTER TABLE",
         effect: Effect::Keyed(index),
@@ -472,9 +563,7 @@ fn create_index(tree: &Tree, s: &IndexStmt, session: &Session<'_>) -> Result<Uti
     if s.index_params.is_empty() {
         return Err(Error::unsupported("an index with no columns"));
     }
-    // REL_19_0 `src/include/pg_config_manual.h:79` (`INDEX_MAX_KEYS`) and
     // `src/backend/commands/indexcmds.c:691` (`DefineIndex`).
-    const INDEX_MAX_KEYS: usize = 32;
     if s.index_params.len() > INDEX_MAX_KEYS {
         return Err(Error::new(
             sqlstate::TOO_MANY_COLUMNS,
@@ -1209,10 +1298,6 @@ mod tests {
                 "alter table t add primary key (nope)",
                 sqlstate::UNDEFINED_COLUMN,
             ),
-            (
-                "alter table t add primary key (aid, bid)",
-                sqlstate::FEATURE_NOT_SUPPORTED,
-            ),
             ("create index i1 on u(aid)", sqlstate::UNDEFINED_TABLE),
             ("create index i1 on t(nope)", sqlstate::UNDEFINED_COLUMN),
             ("create index t on t(aid)", sqlstate::DUPLICATE_TABLE),
@@ -1239,6 +1324,19 @@ mod tests {
                 sql: vec![
                     "ALTER TABLE \"t\" ALTER COLUMN \"bid\" TO \"bid\" int4 NOT NULL".to_owned(),
                     "CREATE UNIQUE INDEX \"t_pkey\" ON \"t\"(\"bid\")".to_owned(),
+                ],
+                notices: Vec::new(),
+                tag: "ALTER TABLE",
+                effect: Effect::Keyed("t_pkey".to_owned()),
+            })
+        );
+        // Multi-column composite ADD PRIMARY KEY preserves exact PK column order (`AC-T1.14.2`).
+        assert_eq!(
+            lowered("alter table t add primary key (aid, bid)").unwrap(),
+            Some(Utility {
+                sql: vec![
+                    "ALTER TABLE \"t\" ALTER COLUMN \"bid\" TO \"bid\" int4 NOT NULL".to_owned(),
+                    "CREATE UNIQUE INDEX \"t_pkey\" ON \"t\"(\"aid\", \"bid\")".to_owned(),
                 ],
                 notices: Vec::new(),
                 tag: "ALTER TABLE",
@@ -2043,6 +2141,60 @@ mod tests {
                 .unwrap_err()
                 .sqlstate,
             sqlstate::UNDEFINED_TABLE
+        );
+    }
+
+    /// AC-T1.14.2 / T-T1.14.2: CREATE TABLE ... PRIMARY KEY (b, a) and ALTER TABLE ... ADD PRIMARY
+    /// KEY (b, a) accept multi-column composite PKs in exact PK column order (even when PK order
+    /// differs from table column order) and refuse duplicate key columns or multiple PKs.
+    #[test]
+    fn w49_1_composite_pk_ddl_create_and_alter_accept_multi_column_keys() {
+        let created = lowered(
+            "CREATE TABLE comp (a int NOT NULL, b text NOT NULL, v int, PRIMARY KEY (b, a))",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(created.tag, "CREATE TABLE");
+        assert_eq!(created.effect, Effect::Created("comp".to_owned()));
+        assert_eq!(
+            created.sql,
+            vec![
+                "CREATE TABLE \"comp\"(\"a\" int4 NOT NULL, \"b\" text NOT NULL, \"v\" int4)"
+                    .to_owned(),
+                "CREATE UNIQUE INDEX \"comp_pkey\" ON \"comp\"(\"b\", \"a\")".to_owned(),
+            ]
+        );
+
+        let altered = lowered("ALTER TABLE t ADD PRIMARY KEY (bid, aid)")
+            .unwrap()
+            .unwrap();
+        assert_eq!(altered.tag, "ALTER TABLE");
+        assert_eq!(altered.effect, Effect::Keyed("t_pkey".to_owned()));
+        assert_eq!(
+            altered.sql,
+            vec![
+                "ALTER TABLE \"t\" ALTER COLUMN \"bid\" TO \"bid\" int4 NOT NULL".to_owned(),
+                "CREATE UNIQUE INDEX \"t_pkey\" ON \"t\"(\"bid\", \"aid\")".to_owned(),
+            ]
+        );
+
+        assert_eq!(
+            lowered("CREATE TABLE bad_dup (a int NOT NULL, b int NOT NULL, PRIMARY KEY (a, a))")
+                .unwrap_err()
+                .sqlstate,
+            sqlstate::DUPLICATE_COLUMN
+        );
+        assert_eq!(
+            lowered("CREATE TABLE bad_two (a int NOT NULL, b int NOT NULL, PRIMARY KEY (a), PRIMARY KEY (b))")
+                .unwrap_err()
+                .sqlstate,
+            sqlstate::INVALID_TABLE_DEFINITION
+        );
+        assert_eq!(
+            lowered("ALTER TABLE t ADD PRIMARY KEY (aid, aid)")
+                .unwrap_err()
+                .sqlstate,
+            sqlstate::DUPLICATE_COLUMN
         );
     }
 }

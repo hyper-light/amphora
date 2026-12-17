@@ -39,6 +39,33 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOC: Counting = Counting;
 
+/// Exact heap allocation count performed on the current thread during a single invocation of `f`
+/// (zero integer-division rounding; restores thread-local counter state cleanly on unwind).
+pub(crate) fn count_exact<R>(f: impl FnOnce() -> R) -> (R, u64) {
+    struct ResetGuard {
+        prev_counting: bool,
+        prev_count: u64,
+    }
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            COUNTING.with(|on| on.set(self.prev_counting));
+            COUNT.with(|n| n.set(self.prev_count));
+        }
+    }
+    let prev_counting = COUNTING.with(Cell::get);
+    let prev_count = COUNT.with(Cell::get);
+    COUNT.with(|n| n.set(0));
+    COUNTING.with(|on| on.set(true));
+    let _guard = ResetGuard {
+        prev_counting,
+        prev_count,
+    };
+    let result = f();
+    COUNTING.with(|on| on.set(false));
+    let allocs = COUNT.with(Cell::get);
+    (result, allocs)
+}
+
 /// Allocations `work` made on this thread, per run of `runs`.
 fn per_run(runs: u64, mut work: impl FnMut()) -> u64 {
     COUNT.with(|n| n.set(0));

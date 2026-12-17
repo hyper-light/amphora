@@ -66,6 +66,10 @@ use super::portal::{
     PreparedId, PreparedStore, RowLockStmt, SelectBatchScratch, StmtSource, TxnControl,
     TxnPlanScratch, bind_lowered, collect, setting_field, stored_row_bytes,
 };
+use super::ranges::{
+    KeyValue, RangePlan, RouteDecision, RouteInputs, StatementKeyExtractor,
+    route_statement_with_inputs,
+};
 use super::session::{Copy, Flow, Statements, TxStatus, WaitLimits};
 use super::settings::{Settings, Transactional, level_name, level_named};
 use super::wire::{self, PgError, Severity, SqlState};
@@ -1669,7 +1673,7 @@ impl Database {
 
 /// The session's `search_path` (its role's schema, then `public`), its catalogs read from the engine's
 /// schema through `pg_class` and `pg_attribute` (section 9).
-struct Catalog {
+pub(super) struct Catalog {
     conn: Option<Arc<Connection>>,
     /// What the kept answers are charged to, as caches ([`Use::Caches`]): 19 keeps its relcache in
     /// `CacheMemoryContext`, apart from its sessions' portals and statements
@@ -2059,7 +2063,6 @@ impl Catalog {
         let Some((_, table)) = self.name(relation) else {
             return Vec::new();
         };
-        // The key's index and its one column (amphora_pg_analysis's `utility`).
         let pkey = engine_index_name(&format!("{table}_pkey"));
         let found = self.first(
             "SELECT sql FROM sqlite_schema WHERE type = 'index' AND name = ?1 AND tbl_name = ?2",
@@ -2068,14 +2071,46 @@ impl Catalog {
         let Some(sql) = found.as_ref().and_then(|row| text_of(row.first())) else {
             return Vec::new();
         };
-        let column = self.columns(relation).into_iter().position(|c| {
-            sql.ends_with(&format!("(\"{}\")", c.name.replace('"', "\"\"")))
-                || sql.ends_with(&format!("({})", c.name))
-        });
-        column
-            .and_then(|at| at.checked_add(1))
-            .into_iter()
-            .collect()
+        let key_names = parse_index_key_columns(&sql);
+        if key_names.is_empty() {
+            return Vec::new();
+        }
+        let columns = self.columns(relation);
+        let mut attnums = Vec::with_capacity(key_names.len());
+        for key_name in key_names {
+            let Some(at) = columns.iter().position(|c| c.name == key_name) else {
+                return Vec::new();
+            };
+            let Some(attnum) = at.checked_add(1) else {
+                return Vec::new();
+            };
+            attnums.push(attnum);
+        }
+        attnums
+    }
+
+    /// Typed primary-key columns `(attnum, type_oid)` in exact primary-key order (`AC-T1.14.2`).
+    #[cfg(test)]
+    pub(crate) fn primary_key_columns(&self, relation: u32) -> Vec<(u16, u32)> {
+        let attnums = self.read_primary_key(relation);
+        if attnums.is_empty() {
+            return Vec::new();
+        }
+        let columns = self.columns(relation);
+        let mut out = Vec::with_capacity(attnums.len());
+        for attnum in attnums {
+            let Some(idx) = attnum.checked_sub(1) else {
+                return Vec::new();
+            };
+            let Some(col) = columns.get(idx) else {
+                return Vec::new();
+            };
+            let Ok(att_u16) = u16::try_from(attnum) else {
+                return Vec::new();
+            };
+            out.push((att_u16, col.type_oid));
+        }
+        out
     }
 
     fn read_index(&self, relation: u32, name: &str) -> bool {
@@ -2964,6 +2999,8 @@ struct PendingBound {
 struct FusedBatch {
     prepared: PreparedId,
     plan: Arc<FusedInsertPlan>,
+    /// Live database `range_epoch` observed when this batch started buffering (`AC-T1.14.2`).
+    range_epoch: u64,
     rows: Vec<FusedRow>,
     bound: Option<PendingBound>,
     named_portals: BTreeSet<String>,
@@ -3114,7 +3151,7 @@ impl ReplicatedDeferredOut {
 /// the statement's start, in microseconds from 2000-01-01 UTC.
 pub struct Executor {
     conn: Option<Arc<Connection>>,
-    catalog: Catalog,
+    pub(super) catalog: Catalog,
     role: String,
     path: SearchPath,
     pub(super) time_zone: TimeZone,
@@ -3241,6 +3278,11 @@ pub struct Executor {
     database_target: Option<DatabaseTarget>,
     /// Node-wide database registry for dynamic `pg_catalog.pg_database` snapshots (`R48 §4.6`).
     databases: Option<Arc<PgDatabases>>,
+    /// Latest non-trivial live routing decision `(range_epoch, RouteDecision)` evaluated on a
+    /// split / local-holder database (`AC-T1.14.2`).
+    last_route: RefCell<Option<(u64, RouteDecision)>>,
+    /// Count of live range-route evaluations / re-routings triggered on `range_epoch != 0`.
+    route_reroutes: Cell<u64>,
 }
 
 /// A Query's statements, the next one to run at `at`.
@@ -3446,6 +3488,8 @@ impl Executor {
             replicated_lone: None,
             database_target: None,
             databases: None,
+            last_route: RefCell::new(None),
+            route_reroutes: Cell::new(0),
         }
         .at_level(Level::ReadCommitted)
     }
@@ -3477,6 +3521,149 @@ impl Executor {
         self.database_target
             .as_ref()
             .is_some_and(DatabaseTarget::is_evicted)
+    }
+
+    /// Lock-free live routing epoch of this session's bound database (`0` when standalone or when
+    /// both `ranges` and `local_holders` are empty: 1 `AtomicU64::load(Acquire)`, 0 locks, 0 allocs;
+    /// `AC-T1.14.2`).
+    #[inline]
+    pub(super) fn current_range_epoch(&self) -> u64 {
+        self.database_target
+            .as_ref()
+            .map_or(0, DatabaseTarget::range_epoch)
+    }
+
+    /// Whether this executor is bound to a hosted [`PgDatabase`] whose ranges can split live.
+    #[inline]
+    pub(super) fn has_database_target(&self) -> bool {
+        self.database_target.is_some()
+    }
+
+    /// Evaluates `plan` against the bound database's live `(RangeMap, local_holders)`, records the
+    /// live decision, and refuses unsupported or non-home split targets before touching local home
+    /// storage (`AC-T1.14.2`).
+    pub(super) fn enforce_live_route(
+        &self,
+        plan: &RangePlan,
+        param_oids: &[u32],
+        params: &[Option<PgValue>],
+        _now_range_epoch: u64,
+    ) -> Result<(), PgError> {
+        let Some(target) = self.database_target.as_ref() else {
+            return Ok(());
+        };
+        let live = target.live_ranges();
+        let home = target.home_group();
+        let mut key_params = Vec::with_capacity(params.len());
+        let mut array_storage: Vec<Option<Vec<Option<KeyValue>>>> =
+            Vec::with_capacity(params.len());
+        for (idx, param) in params.iter().enumerate() {
+            let oid = param_oids.get(idx).copied().unwrap_or(0);
+            match param {
+                None => {
+                    key_params.push(None);
+                    array_storage.push(None);
+                }
+                Some(PgValue::Array(arr)) => {
+                    key_params.push(None);
+                    let mut elems = Vec::with_capacity(arr.elements.len());
+                    for elem in &arr.elements {
+                        elems.push(
+                            elem.as_ref()
+                                .and_then(|v| KeyValue::from_analysis(arr.element, v)),
+                        );
+                    }
+                    array_storage.push(Some(elems));
+                }
+                Some(val) => {
+                    key_params.push(KeyValue::from_analysis(oid, val));
+                    array_storage.push(None);
+                }
+            }
+        }
+        let array_slices: Vec<Option<&[Option<KeyValue>]>> =
+            array_storage.iter().map(|opt| opt.as_deref()).collect();
+        let decision = route_statement_with_inputs(
+            &live.ranges,
+            &live.local_holders,
+            home,
+            plan,
+            &RouteInputs {
+                txn_group: None,
+                params: &key_params,
+                array_params: &array_slices,
+                tz: &self.time_zone,
+            },
+        );
+        self.record_live_route(live.epoch, &decision);
+        check_local_route_allowed(home, &decision)
+    }
+
+    /// Evaluates a buffered/materialized `FusedInsert` row against live `(RangeMap, local_holders)`.
+    pub(super) fn enforce_fused_insert_route(
+        &self,
+        range_plan: &RangePlan,
+        fused_plan: &FusedInsertPlan,
+        values: &[Value],
+        _now_range_epoch: u64,
+    ) -> Result<(), PgError> {
+        let Some(target) = self.database_target.as_ref() else {
+            return Ok(());
+        };
+        let live = target.live_ranges();
+        let home = target.home_group();
+        let mut key_params = Vec::with_capacity(values.len());
+        for (idx, stored) in values.iter().enumerate() {
+            let oid = fused_plan.cells.get(idx).map_or(0, |(oid, _)| *oid);
+            if matches!(stored, Value::Null) {
+                key_params.push(None);
+            } else {
+                key_params.push(KeyValue::from_engine(oid, stored));
+            }
+        }
+        let decision = route_statement_with_inputs(
+            &live.ranges,
+            &live.local_holders,
+            home,
+            range_plan,
+            &RouteInputs {
+                txn_group: None,
+                params: &key_params,
+                array_params: &[],
+                tz: &self.time_zone,
+            },
+        );
+        self.record_live_route(live.epoch, &decision);
+        check_local_route_allowed(home, &decision)
+    }
+
+    fn record_live_route(&self, epoch: u64, decision: &RouteDecision) {
+        self.route_reroutes
+            .set(self.route_reroutes.get().saturating_add(1));
+        if let Ok(mut slot) = self.last_route.try_borrow_mut() {
+            *slot = Some((epoch, decision.clone()));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_route(&self) -> Option<(u64, RouteDecision)> {
+        self.last_route.try_borrow().ok().and_then(|r| r.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn route_reroutes(&self) -> u64 {
+        self.route_reroutes.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn catalog_primary_key_columns(&self, table: &str) -> Vec<(u16, u32)> {
+        let Some(public) = self.catalog.namespace("public") else {
+            return Vec::new();
+        };
+        let Some(oid) = self.catalog.relation(public, table) else {
+            return Vec::new();
+        };
+        self.catalog.primary_key_columns(oid)
     }
 
     /// Live [`PgCatalog`] snapshot for `pg_catalog.pg_database` queries.
@@ -4909,6 +5096,11 @@ impl Executor {
                 return Err(
                     PgError::error(SqlState::new("42P02"), "there is no parameter $1").into(),
                 );
+            }
+            let now_range_epoch = self.current_range_epoch();
+            if now_range_epoch != 0 {
+                let range_plan = StatementKeyExtractor::extract(&query, &self.catalog);
+                self.enforce_live_route(&range_plan, &[], &[], now_range_epoch)?;
             }
             let lowered = match self.lower_direct(&query, &session, &[], true) {
                 Ok(lowered) => lowered,
@@ -7222,6 +7414,7 @@ impl Executor {
     fn materialize_pending_bound(
         &mut self,
         plan: Arc<FusedInsertPlan>,
+        range_epoch: u64,
         pending: PendingBound,
         mut carried_held: HeldBytes,
         out: &mut Vec<u8>,
@@ -7253,7 +7446,10 @@ impl Executor {
                 }
             }
             carried_held.add(portal_charge);
-            self.insert_portal(&portal, Portal::fused_insert(plan, values, carried_held));
+            self.insert_portal(
+                &portal,
+                Portal::fused_insert(plan, values, range_epoch, None, carried_held),
+            );
         } else {
             drop(values);
             drop(portal);
@@ -7265,7 +7461,8 @@ impl Executor {
     }
 
     /// Flushes any buffered homogeneous `INSERT` pipeline via `Connection::bulk_insert_rows`
-    /// (`FkCheckMode::PerRow`), falling back cleanly to sequential replay on error or `RowTaken`.
+    /// (`FkCheckMode::PerRow`), re-checking live `range_epoch` BEFORE writing so a split arriving
+    /// while rows were buffered immediately re-routes (`AC-T1.14.2`).
     fn flush_fused(&mut self, out: &mut Vec<u8>) -> Result<FlushOutcome, PgError> {
         let Some(mut batch) = self.fused.take() else {
             return Ok(FlushOutcome::Done);
@@ -7274,6 +7471,7 @@ impl Executor {
             let FusedBatch {
                 prepared,
                 plan,
+                range_epoch,
                 bound,
                 fallback_charge,
                 held,
@@ -7286,7 +7484,9 @@ impl Executor {
             drop(fallback_charge);
             self.unpin_prepared(prepared);
             if let Some(pending) = bound {
-                if let Err(error) = self.materialize_pending_bound(plan, pending, held, out) {
+                if let Err(error) =
+                    self.materialize_pending_bound(plan, range_epoch, pending, held, out)
+                {
                     self.refused(&error, out)?;
                     return Ok(FlushOutcome::Refused);
                 }
@@ -7294,6 +7494,28 @@ impl Executor {
                 self.refund(held);
             }
             return Ok(FlushOutcome::Done);
+        }
+
+        let now_range_epoch = self.current_range_epoch();
+        if now_range_epoch != 0 || batch.range_epoch != now_range_epoch {
+            let range_plan = StatementKeyExtractor::extract_fused_insert(
+                batch.plan.table_oid,
+                &self.catalog,
+                &batch.plan.col_attnums,
+            );
+            for row in &batch.rows {
+                if let Err(error) = self.enforce_fused_insert_route(
+                    &range_plan,
+                    &batch.plan,
+                    &row.values,
+                    now_range_epoch,
+                ) {
+                    self.drop_fused(batch);
+                    self.refused(&error, out)?;
+                    return Ok(FlushOutcome::Refused);
+                }
+            }
+            batch.range_epoch = now_range_epoch;
         }
 
         let Some(conn) = self.conn.as_ref().map(Arc::clone) else {
@@ -7354,6 +7576,7 @@ impl Executor {
                 let FusedBatch {
                     prepared,
                     plan,
+                    range_epoch,
                     rows,
                     bound,
                     named_portals,
@@ -7368,8 +7591,13 @@ impl Executor {
                 self.refund(held);
                 self.unpin_prepared(prepared);
                 if let Some(pending) = bound
-                    && let Err(error) =
-                        self.materialize_pending_bound(plan, pending, HeldBytes::ZERO, out)
+                    && let Err(error) = self.materialize_pending_bound(
+                        plan,
+                        range_epoch,
+                        pending,
+                        HeldBytes::ZERO,
+                        out,
+                    )
                 {
                     self.refused(&error, out)?;
                     return Ok(FlushOutcome::Refused);
@@ -7536,7 +7764,13 @@ impl Executor {
         drop(fallback_charge);
         self.refund(held);
         if let Some(pending) = bound
-            && let Err(error) = self.materialize_pending_bound(plan, pending, HeldBytes::ZERO, out)
+            && let Err(error) = self.materialize_pending_bound(
+                plan,
+                self.current_range_epoch(),
+                pending,
+                HeldBytes::ZERO,
+                out,
+            )
         {
             self.drop_deferred_barrier(after);
             self.refused(&error, out)?;
@@ -8511,9 +8745,15 @@ impl Executor {
         out: &mut Vec<u8>,
     ) -> Result<Flow, PgError> {
         let raw = values.into_bytes();
+        let now_range_epoch = self.current_range_epoch();
         // A READ ONLY transaction's INSERT goes through Bind, which refuses it.
-        // In replicated mode skip local `FusedBatch` so all writes commit uniformly via Raft.
-        let candidate = if self.block == Block::Failed || self.read_only || self.replica.is_some() {
+        // In replicated mode or once ranges/local_holders are active (`range_epoch != 0`), skip
+        // local `FusedBatch` buffering so every write routes live.
+        let candidate = if self.block == Block::Failed
+            || self.read_only
+            || self.replica.is_some()
+            || now_range_epoch != 0
+        {
             None
         } else {
             self.fetched_id(statement).ok().and_then(|prepared_id| {
@@ -8537,6 +8777,7 @@ impl Executor {
             (Some(batch), Some((prepared_id, _))) => {
                 batch.bound.is_some()
                     || batch.prepared != *prepared_id
+                    || batch.range_epoch != now_range_epoch
                     || (!portal.is_empty()
                         && (self.portals.contains_key(portal)
                             || batch.named_portals.contains(portal)))
@@ -8677,6 +8918,7 @@ impl Executor {
             self.fused = Some(FusedBatch {
                 prepared: prepared_id,
                 plan,
+                range_epoch: now_range_epoch,
                 rows: Vec::new(),
                 bound: Some(PendingBound {
                     portal: portal.to_owned(),
@@ -9516,15 +9758,29 @@ impl Statements for Executor {
             return Ok(None);
         }
         self.sync_replicated_catalog();
+        // Lock-free unsplit fast path: 1 `AtomicU64::load(Acquire)` (0 locks, 0 heap allocs).
+        // As soon as any table splits or `local_holders` changes (`range_epoch != 0`), fall back
+        // immediately to live-routed `Bind + Execute`.
+        let now_range_epoch = self.current_range_epoch();
+        if now_range_epoch != 0 {
+            return Ok(None);
+        }
         let Some(prepared_id) = self.prepared.lookup_cached(unit.statement) else {
             return Ok(None);
         };
-        let (has_fused, kind) = {
+        let (has_fused, kind, range_stale) = {
             let Some(prepared) = self.prepared.get(prepared_id) else {
                 return Ok(None);
             };
-            (prepared.fused.is_some(), prepared.paired_kind())
+            (
+                prepared.fused.is_some(),
+                prepared.paired_kind(),
+                prepared.range_epoch.get() != now_range_epoch,
+            )
         };
+        if range_stale {
+            return Ok(None);
+        }
         // Preserve multi-row `FusedBatch` / `Coalescer` pipelining for `Bind+Execute` INSERTs
         // without `Describe`; libpq's `Bind+Describe+Execute` runs through the unified `WireTemplate`.
         if has_fused && !unit.describe {
@@ -10002,6 +10258,141 @@ fn parse_leading_quoted_ident(text: &str) -> Option<(String, &str)> {
         name.push(ch);
     }
     None
+}
+
+/// Parses the ordered column names inside `CREATE UNIQUE INDEX ... ON <table>(<cols>)`, handling
+/// multi-column composite PKs, escaped double quotes (`""`), and table/column names containing
+/// parentheses (`AC-T1.14.2`, zero panics / zero slice indexing).
+fn parse_index_key_columns(sql: &str) -> Vec<String> {
+    let mut in_quotes = false;
+    let mut depth: usize = 0;
+    let mut last_open: Option<usize> = None;
+    let mut last_close: Option<usize> = None;
+    let mut chars = sql.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if let Some(&(_, '"')) = chars.peek() {
+                    let _ = chars.next();
+                } else {
+                    in_quotes = false;
+                }
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_quotes = true,
+            '(' => {
+                if depth == 0 {
+                    last_open = Some(idx);
+                    last_close = None;
+                }
+                depth = depth.saturating_add(1);
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && last_open.is_some() {
+                    last_close = Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    let (Some(open), Some(close)) = (last_open, last_close) else {
+        return Vec::new();
+    };
+    let Some(inner) = sql.get(open.saturating_add(1)..close) else {
+        return Vec::new();
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    let mut seg_start = 0usize;
+    let mut quoted = false;
+    let mut sub_depth: usize = 0;
+    let mut iter = inner.char_indices().peekable();
+    while let Some((idx, ch)) = iter.next() {
+        if quoted {
+            if ch == '"' {
+                if let Some(&(_, '"')) = iter.peek() {
+                    let _ = iter.next();
+                } else {
+                    quoted = false;
+                }
+            }
+            continue;
+        }
+        match ch {
+            '"' => quoted = true,
+            '(' => sub_depth = sub_depth.saturating_add(1),
+            ')' => sub_depth = sub_depth.saturating_sub(1),
+            ',' if sub_depth == 0 => {
+                if let Some(seg) = inner.get(seg_start..idx) {
+                    parts.push(seg);
+                }
+                seg_start = idx.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    if let Some(seg) = inner.get(seg_start..) {
+        parts.push(seg);
+    }
+    let mut cols = Vec::with_capacity(parts.len());
+    for part in parts {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        if trimmed.starts_with('"') {
+            let Some((name, _rest)) = parse_leading_quoted_ident(trimmed) else {
+                return Vec::new();
+            };
+            cols.push(name);
+        } else {
+            let name = trimmed.split_whitespace().next().unwrap_or("");
+            if name.is_empty() {
+                return Vec::new();
+            }
+            cols.push(name.to_owned());
+        }
+    }
+    cols
+}
+
+/// Checks whether a live [`RouteDecision`] can run strictly locally on `home`; refuses
+/// unsupported shapes or statements routed to non-home groups with `0A000` before touching local
+/// storage (`AC-T1.14.2`, `R48 §5.5`).
+fn check_local_route_allowed(
+    home: crate::reshard::GroupId,
+    decision: &RouteDecision,
+) -> Result<(), PgError> {
+    if decision.is_local_to(home) {
+        return Ok(());
+    }
+    match decision {
+        RouteDecision::UnsupportedSplit { reason } => Err(PgError::error(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            format!("{reason} is not supported yet"),
+        )),
+        RouteDecision::SingleGroup { group, .. } => Err(PgError::error(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            format!(
+                "statement routed to non-home range group {}; remote execution is not enabled yet",
+                group.0
+            ),
+        )),
+        RouteDecision::MultiGroup { groups }
+        | RouteDecision::SpanScan { groups, .. }
+        | RouteDecision::FullScan { groups } => {
+            let ids: Vec<u64> = groups.iter().map(|g| g.0).collect();
+            Err(PgError::error(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                format!(
+                    "statement routed across range groups {ids:?}; distributed execution is not enabled yet"
+                ),
+            ))
+        }
+        RouteDecision::Home(_) | RouteDecision::Empty => Ok(()),
+    }
 }
 
 fn rewrite_create_index_sql(sql: &str) -> Cow<'_, str> {
@@ -12441,6 +12832,7 @@ mod tests {
             home: GroupId(2),
             lead: NodeId(1),
             ranges: RangeMap::default(),
+            local_holders: BTreeSet::new(),
         });
         next.databases
             .insert("app".to_owned(), Arc::clone(&app_row));
@@ -12457,6 +12849,7 @@ mod tests {
                 home: GroupId(3),
                 lead: NodeId(1),
                 ranges: RangeMap::default(),
+                local_holders: BTreeSet::new(),
             }),
         );
         dbs.set_catalog(Arc::new(next));
@@ -13012,6 +13405,7 @@ ORDER BY 1";
                 home: GroupId(2),
                 lead: NodeId(1),
                 ranges: RangeMap::default(),
+                local_holders: BTreeSet::new(),
             }),
         );
         dbs.set_catalog(Arc::new(next));

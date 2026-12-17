@@ -7,7 +7,7 @@
 //! `shared_log` owns the node-shared multi-group `postgres-raft.log` (dropped last, after all
 //! open replicas release their group handles).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use crate::database::replicated::{SharedPgLog, SharedPgLogStats};
 use crate::postgres::catalog::{
     ADMIN_SHUTDOWN, CANNOT_CONNECT_NOW, CONFIGURATION_LIMIT_EXCEEDED, DatabaseRow, DatabaseState,
-    PgCatalog,
+    PgCatalog, RangeMap,
 };
 use crate::postgres::host::{DatabaseOpDone, run_create_database, run_drop_database};
 use crate::postgres::runtime::{PgRuntime, ReplicatedPgOpen};
@@ -96,12 +96,26 @@ impl Drop for EvictionFuture {
     }
 }
 
-/// One hosted PostgreSQL database on this node: its catalog row, its home [`PgRuntime`], and an
-/// exact atomic count of live client sessions bound to it (`R48 §4.2`).
+/// Authoritative live range/holder routing snapshot for one open [`PgDatabase`] (`AC-T1.14.2`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveRanges {
+    pub epoch: u64,
+    pub ranges: RangeMap,
+    pub local_holders: BTreeSet<GroupId>,
+}
+
+/// One hosted PostgreSQL database on this node: its catalog row, its home [`PgRuntime`], live
+/// routing snapshot (`range_epoch` / `live_ranges`), and an exact atomic count of live client
+/// sessions bound to it (`R48 §4.2`, `AC-T1.14.2`).
 pub struct PgDatabase {
     pub row: Arc<DatabaseRow>,
     pub home: PgRuntime,
     sessions: AtomicUsize,
+    /// Lock-free monotonic routing epoch: `0` ONLY when both `ranges` and `local_holders` are
+    /// empty; strictly incremented on every change to `ranges` OR `local_holders`.
+    range_epoch: AtomicU64,
+    /// Live `(epoch, RangeMap, local_holders)` synced atomically under `PgDatabases::catalog`.
+    live_ranges: RwLock<Arc<LiveRanges>>,
     /// Set when `DROP DATABASE ... WITH (FORCE)` or isolated group failure retires this runtime so
     /// already-bound sessions immediately terminate cleanly (`57P01` / `57P03`).
     evicted: AtomicBool,
@@ -119,14 +133,60 @@ impl PgDatabase {
     /// Wraps a database row and its opened home [`PgRuntime`] with zero live sessions.
     #[must_use]
     pub fn new(row: Arc<DatabaseRow>, home: PgRuntime) -> Arc<Self> {
+        let initial_epoch = u64::from(!row.is_home_only());
+        let live = Arc::new(LiveRanges {
+            epoch: initial_epoch,
+            ranges: row.ranges.clone(),
+            local_holders: row.local_holders.clone(),
+        });
         Arc::new(Self {
             row,
             home,
             sessions: AtomicUsize::new(0),
+            range_epoch: AtomicU64::new(initial_epoch),
+            live_ranges: RwLock::new(live),
             evicted: AtomicBool::new(false),
             terminate_gen: AtomicU64::new(0),
             evict_waiters: Mutex::new(EvictWaiters::default()),
         })
+    }
+
+    /// Lock-free monotonic routing epoch (`0` only when both `ranges` and `local_holders` are
+    /// empty; `0` locks, `0` heap allocations on the unsplit fast path).
+    #[must_use]
+    pub fn range_epoch(&self) -> u64 {
+        self.range_epoch.load(Ordering::Acquire)
+    }
+
+    /// Current live `(epoch, RangeMap, local_holders)` snapshot for this database.
+    #[must_use]
+    pub fn live_ranges(&self) -> Arc<LiveRanges> {
+        Arc::clone(
+            &self
+                .live_ranges
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
+    /// Synchronizes live `(range_epoch, RangeMap, local_holders)` from authoritative `row`.
+    /// Advances `range_epoch` monotonically whenever EITHER `row.ranges` OR `row.local_holders`
+    /// changed (`AC-T1.14.2`).
+    pub(crate) fn sync_row_routing(&self, row: &DatabaseRow) {
+        let mut guard = self
+            .live_ranges
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.ranges == row.ranges && guard.local_holders == row.local_holders {
+            return;
+        }
+        let next_epoch = guard.epoch.saturating_add(1).max(1);
+        *guard = Arc::new(LiveRanges {
+            epoch: next_epoch,
+            ranges: row.ranges.clone(),
+            local_holders: row.local_holders.clone(),
+        });
+        self.range_epoch.store(next_epoch, Ordering::Release);
     }
 
     fn wake_evict_waiters(&self) {
@@ -248,6 +308,25 @@ impl DatabaseTarget {
     #[must_use]
     pub fn home(&self) -> &PgRuntime {
         &self.db.home
+    }
+
+    /// Home Raft [`GroupId`] for this session's database.
+    #[must_use]
+    pub fn home_group(&self) -> GroupId {
+        self.db.row.home
+    }
+
+    /// Lock-free monotonic routing epoch (`0` only when both `ranges` and `local_holders` are
+    /// empty; `0` locks, `0` heap allocations).
+    #[must_use]
+    pub fn range_epoch(&self) -> u64 {
+        self.db.range_epoch()
+    }
+
+    /// Authoritative live `(epoch, RangeMap, local_holders)` snapshot for this session's database.
+    #[must_use]
+    pub fn live_ranges(&self) -> Arc<LiveRanges> {
+        self.db.live_ranges()
     }
 }
 
@@ -680,14 +759,28 @@ impl PgDatabases {
         Arc::clone(&self.catalog.read().unwrap_or_else(PoisonError::into_inner))
     }
 
-    /// Replaces the live [`PgCatalog`] snapshot monotonically (never regressing to an older epoch)
-    /// and notifies any waiting `CREATE`/`DROP` sessions.
+    /// Replaces the live [`PgCatalog`] snapshot monotonically (never regressing to an older epoch),
+    /// synchronizes live `(range_epoch, RangeMap, local_holders)` on every open [`PgDatabase`]
+    /// under the SAME catalog lock as [`Self::register_open`], and notifies any waiting
+    /// `CREATE`/`DROP` sessions (`AC-T1.14.2`).
     pub fn set_catalog(&self, catalog: Arc<PgCatalog>) {
+        let mut to_evict = Vec::new();
         let updated = {
             let mut guard = self.catalog.write().unwrap_or_else(PoisonError::into_inner);
             if catalog.epoch > guard.epoch || (catalog.epoch == guard.epoch && *catalog != **guard)
             {
                 *guard = Arc::clone(&catalog);
+                let open = self.open.read().unwrap_or_else(PoisonError::into_inner);
+                for row in catalog.databases.values() {
+                    if row.home == self.control.row.home {
+                        self.control.sync_row_routing(row);
+                    } else if let Some(db) = open.get(&row.home) {
+                        db.sync_row_routing(row);
+                        if matches!(row.state, DatabaseState::Dropping { force: true, .. }) {
+                            to_evict.push(Arc::clone(db));
+                        }
+                    }
+                }
                 true
             } else {
                 false
@@ -696,24 +789,6 @@ impl PgDatabases {
         if updated {
             // Establish Dekker store-load ordering against `bind_login`'s increment-then-recheck.
             std::sync::atomic::fence(Ordering::SeqCst);
-            // Evict bound sessions immediately once a database enters `Dropping { force: true }`
-            // so pipelined queries terminate on the very next turn before GroupHost closes files.
-            let to_evict: Vec<Arc<PgDatabase>> = {
-                let open = self.open.read().unwrap_or_else(PoisonError::into_inner);
-                catalog
-                    .databases
-                    .values()
-                    .filter_map(|row| {
-                        if matches!(row.state, DatabaseState::Dropping { force: true, .. })
-                            && row.home != self.control.row.home
-                        {
-                            open.get(&row.home).cloned()
-                        } else {
-                            None
-                        }
-                    })
-                    .collect()
-            };
             for db in to_evict {
                 db.evict();
             }
@@ -757,13 +832,34 @@ impl PgDatabases {
             .remove(&group)
     }
 
-    /// Registers an opened database group on this node and notifies waiters.
+    /// Registers an opened database group on this node under the SAME catalog lock as
+    /// [`Self::set_catalog`], initializing its live `(range_epoch, RangeMap, local_holders)` from
+    /// the current authoritative catalog row rather than a stale pre-open `spec.row` snapshot
+    /// (`AC-T1.14.2`).
     pub fn register_open(&self, db: Arc<PgDatabase>) {
         self.clear_group_open_failure(db.row.home);
-        self.open
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(db.row.home, db);
+        let evict_now = {
+            let cat = self.catalog.read().unwrap_or_else(PoisonError::into_inner);
+            let mut evict = false;
+            if let Some(current_row) = cat.row_by_group(db.row.home) {
+                db.sync_row_routing(current_row);
+                if matches!(
+                    current_row.state,
+                    DatabaseState::Dropping { force: true, .. }
+                ) && current_row.home != self.control.row.home
+                {
+                    evict = true;
+                }
+            }
+            self.open
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(db.row.home, Arc::clone(&db));
+            evict
+        };
+        if evict_now {
+            db.evict();
+        }
         self.notify_catalog_waiters();
     }
 
@@ -1084,6 +1180,7 @@ mod tests {
             home: GroupId(2),
             lead: NodeId(1),
             ranges: RangeMap::default(),
+            local_holders: BTreeSet::new(),
         });
         next.databases
             .insert("app".to_owned(), Arc::clone(&app_row));
@@ -1097,6 +1194,7 @@ mod tests {
                 home: GroupId(3),
                 lead: NodeId(1),
                 ranges: RangeMap::default(),
+                local_holders: BTreeSet::new(),
             }),
         );
         next.databases.insert(
@@ -1112,6 +1210,7 @@ mod tests {
                 home: GroupId(4),
                 lead: NodeId(1),
                 ranges: RangeMap::default(),
+                local_holders: BTreeSet::new(),
             }),
         );
         dbs.set_catalog(Arc::new(next));

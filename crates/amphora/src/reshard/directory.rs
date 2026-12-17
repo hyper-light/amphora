@@ -89,6 +89,17 @@ pub enum Change {
     End(OpId),
 }
 
+/// How a [`Directory`] allocates new group IDs (`AC-T1.14.2`, `no-implicit-states`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Allocation {
+    /// Standalone sequential allocation: every created group takes `GroupId(next_group)` exactly.
+    #[default]
+    Sequential,
+    /// Cluster-wide external allocation: a cluster allocator (e.g., `PgCatalog`) supplies
+    /// monotonic group IDs `>= GroupId(next_group)`, allowing interleaved gaps across tables.
+    External,
+}
+
 /// The directory.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Directory {
@@ -99,6 +110,8 @@ pub struct Directory {
     ops: BTreeMap<OpId, Op>,
     next_group: u64,
     next_op: u64,
+    #[serde(default)]
+    allocation: Allocation,
 }
 
 fn next(n: u64) -> Result<u64, Refused> {
@@ -118,7 +131,43 @@ impl Directory {
             ops: BTreeMap::new(),
             next_group: 1,
             next_op: 1,
+            allocation: Allocation::Sequential,
         }
+    }
+
+    /// One cluster-allocated root group (`root_group`) holding every position on `node`, using
+    /// external monotonic group allocation starting at `next_group` (`AC-T1.14.2`).
+    pub fn with_external_root(
+        root_group: GroupId,
+        next_group: u64,
+        node: NodeId,
+    ) -> Result<Self, Refused> {
+        if next_group <= root_group.0 {
+            return Err(Refused::Invalid(
+                "external directory next_group must exceed root_group",
+            ));
+        }
+        Ok(Self {
+            generation: 0,
+            spans: vec![(Span::ALL, root_group)],
+            groups: BTreeMap::from([(root_group, node)]),
+            ops: BTreeMap::new(),
+            next_group,
+            next_op: 1,
+            allocation: Allocation::External,
+        })
+    }
+
+    /// How new group IDs are validated and advanced by this directory.
+    #[must_use]
+    pub fn allocation(&self) -> Allocation {
+        self.allocation
+    }
+
+    /// Monotonic lower bound on the next group ID this directory will accept.
+    #[must_use]
+    pub fn next_group(&self) -> u64 {
+        self.next_group
     }
 
     /// Raised by every change: a router holding an older one may be routing by a stale map.
@@ -201,8 +250,40 @@ impl Directory {
     /// The change that begins `proposal`, with the ids it takes; refused if it doesn't fit the
     /// directory as it is.
     pub fn propose(&self, proposal: &Proposal) -> Result<Change, Refused> {
+        self.propose_with_group(proposal, None)
+    }
+
+    /// The change that begins `proposal`, optionally supplying an externally allocated group ID
+    /// for `Split` / `Move` when this directory runs in [`Allocation::External`] mode
+    /// (`AC-T1.14.2`).
+    pub fn propose_with_group(
+        &self,
+        proposal: &Proposal,
+        made: Option<GroupId>,
+    ) -> Result<Change, Refused> {
         let id = OpId(self.next_op);
-        let made = GroupId(self.next_group);
+        let resolve_made = || -> Result<GroupId, Refused> {
+            match (self.allocation, made) {
+                (Allocation::Sequential, None) => Ok(GroupId(self.next_group)),
+                (Allocation::Sequential, Some(group)) if group == GroupId(self.next_group) => {
+                    Ok(group)
+                }
+                (Allocation::Sequential, Some(_)) => {
+                    Err(Refused::Invalid("a new group takes the next id"))
+                }
+                (Allocation::External, Some(group)) => {
+                    if group.0 < self.next_group || self.groups.contains_key(&group) {
+                        return Err(Refused::Invalid(
+                            "an external group id must be at least next_group and unused",
+                        ));
+                    }
+                    Ok(group)
+                }
+                (Allocation::External, None) => Err(Refused::Invalid(
+                    "external allocation requires an explicit group id",
+                )),
+            }
+        };
         let (op, place) = match *proposal {
             Proposal::Split { group, at } => {
                 self.free(group)?;
@@ -211,9 +292,13 @@ impl Directory {
                     .cut(at)
                     .ok_or(Refused::Invalid("a split's cut leaves a side empty"))?;
                 let node = self.node_of(group).ok_or(Refused::NoGroup(group))?;
-                (op(id, Kind::Split, upper, group, made), Some(node))
+                let target = resolve_made()?;
+                (op(id, Kind::Split, upper, group, target), Some(node))
             }
             Proposal::Merge { from, into } => {
+                if made.is_some() {
+                    return Err(Refused::Invalid("a merge does not allocate a group id"));
+                }
                 self.free(from)?;
                 self.free(into)?;
                 let span = self.span_of(from).ok_or(Refused::NoGroup(from))?;
@@ -231,7 +316,8 @@ impl Directory {
                 if self.node_of(group) == Some(to) {
                     return Err(Refused::Invalid("a move to the node the group is on"));
                 }
-                (op(id, Kind::Move, span, group, made), Some(to))
+                let target = resolve_made()?;
+                (op(id, Kind::Move, span, group, target), Some(to))
             }
         };
         Ok(Change::Begin { op, place })
@@ -283,10 +369,23 @@ impl Directory {
         let next_op = next(self.next_op)?;
         let made = if op.kind.makes() {
             let node = place.ok_or(Refused::Invalid("a new group needs a node"))?;
-            if op.to != GroupId(self.next_group) {
-                return Err(Refused::Invalid("a new group takes the next id"));
-            }
-            Some((node, next(self.next_group)?))
+            let next_group = match self.allocation {
+                Allocation::Sequential => {
+                    if op.to != GroupId(self.next_group) {
+                        return Err(Refused::Invalid("a new group takes the next id"));
+                    }
+                    next(self.next_group)?
+                }
+                Allocation::External => {
+                    if op.to.0 < self.next_group || self.groups.contains_key(&op.to) {
+                        return Err(Refused::Invalid(
+                            "an external group id must be at least next_group and unused",
+                        ));
+                    }
+                    next(op.to.0)?
+                }
+            };
+            Some((node, next_group))
         } else {
             if place.is_some() || op.to == op.from {
                 return Err(Refused::Invalid(
@@ -391,9 +490,16 @@ impl Directory {
         Ok(())
     }
 
-    /// Every position in exactly one span, each span's group placed, and no group with two spans.
+    /// Every position in exactly one span, each span's group placed, no group with two spans,
+    /// and every placed group strictly below `next_group`.
     pub fn check(&self) -> Result<(), Refused> {
-        check(&self.spans, &self.groups)
+        check(&self.spans, &self.groups)?;
+        for group in self.groups.keys() {
+            if group.0 >= self.next_group {
+                return Err(Refused::Broken("a placed group exceeds next_group"));
+            }
+        }
+        Ok(())
     }
 }
 

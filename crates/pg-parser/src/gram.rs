@@ -549,6 +549,8 @@ fn ported(rule: i32) -> Option<(u64, Action)> {
         492 => (0x3f88_1f70_44bd_239a, append),
         // TableElement: columnDef
         495 => (0x9113_5026_c13a_e4a7, top),
+        // TableElement: TableConstraint
+        497 => (0xfd2f_9ec2_19c8_d787, top),
         // columnDef: ColId Typename opt_column_storage opt_column_compression create_generic_options ColQualList
         500 => (0x08a1_38f2_aa0b_2a11, column_def),
         // opt_column_compression: /* EMPTY */
@@ -4308,7 +4310,7 @@ mod tests {
                 n += 1;
             }
         }
-        assert_eq!(n, 601);
+        assert_eq!(n, 602);
     }
 
     /// T-PG.6.3: DELETE parses to 19's DeleteStmt (parsenodes.h field order, outfuncs' text, byte
@@ -5198,5 +5200,22 @@ mod tests {
                 "unexpected parse for `{sql}`:\n  got:  {printed}\n  want: {expected}"
             );
         }
+    }
+
+    #[test]
+    fn w49_1_parse_create_table_with_composite_primary_key_constraint() {
+        let printed =
+            text("CREATE TABLE comp (a int NOT NULL, b text NOT NULL, v int, PRIMARY KEY (b, a))");
+        assert!(
+            printed.contains(":contype 6") && printed.contains(":keys (\"b\" \"a\")"),
+            "unexpected composite PK parse: {printed}"
+        );
+        let named = text(
+            "CREATE TABLE comp (a int NOT NULL, b text NOT NULL, CONSTRAINT comp_pkey PRIMARY KEY (b, a))",
+        );
+        assert!(
+            named.contains(":conname comp_pkey") && named.contains(":keys (\"b\" \"a\")"),
+            "unexpected named composite PK parse: {named}"
+        );
     }
 }

@@ -481,6 +481,7 @@ mod w48a_pg_databases_tests {
                 home: GroupId(2),
                 lead: NodeId(1),
                 ranges: RangeMap::default(),
+                local_holders: std::collections::BTreeSet::new(),
             }),
         );
         dbs.set_catalog(Arc::new(next));
@@ -1044,6 +1045,7 @@ mod w48a_pg_databases_tests {
                 home: GroupId(999),
                 lead: NodeId(1),
                 ranges: RangeMap::default(),
+                local_holders: std::collections::BTreeSet::new(),
             }),
         );
         dbs.set_catalog(Arc::new(creating_snap));

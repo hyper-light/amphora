@@ -2485,6 +2485,7 @@ mod tests {
             home: GroupId(group),
             lead: NodeId(1),
             ranges: RangeMap::default(),
+            local_holders: BTreeSet::new(),
         })
     }
 
@@ -3198,6 +3199,7 @@ mod tests {
             home: GroupId(2),
             lead: NodeId(2),
             ranges: RangeMap::default(),
+            local_holders: BTreeSet::new(),
         });
         cat.databases.insert("db1".to_owned(), Arc::clone(&db1_row));
 

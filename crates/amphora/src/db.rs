@@ -28,7 +28,7 @@ use amphora_engine::{
 use crate::store::{Checkpointed, Config, Flush, Opener};
 
 #[cfg(test)]
-mod allocs;
+pub(crate) mod allocs;
 mod cache;
 
 /// The pages a process's databases share (docs/design/store.md, decision 20).

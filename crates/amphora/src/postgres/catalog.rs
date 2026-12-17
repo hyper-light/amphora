@@ -22,7 +22,7 @@ use crate::placement::shard_manager::{
     rebalance as shard_rebalance,
 };
 use crate::postgres::wire::{PgError, SqlState};
-use crate::reshard::directory::Directory;
+use crate::reshard::directory::{Change, Directory};
 use crate::reshard::{GroupId, NodeId};
 
 /// Built-in default database name created in every PostgreSQL cluster.
@@ -199,13 +199,24 @@ pub enum KeyType {
     Timestamptz,
 }
 
-/// How a split table maps row keys to 64-bit directory positions (`R48 §5.2`).
+/// One primary-key column descriptor inside [`KeyMap::Hashed`] in exact PK key order
+/// (`AC-T1.14.2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HashedColumn {
+    /// 1-based PostgreSQL `attnum`.
+    pub attnum: u16,
+    /// PostgreSQL `pg_type.oid` governing btree-equality normalization.
+    pub type_oid: u32,
+}
+
+/// How a split table maps row keys to 64-bit directory positions (`R48 §5.2`, `AC-T1.14.2`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum KeyMap {
     /// First key column in its native order where it fits 8 bytes.
     Ordered { column: u16, ty: KeyType },
-    /// Hash of the key's columns (text, uuid, numeric, composite keys).
-    Hashed { columns: Vec<u16> },
+    /// Hash of the key's columns in exact PK key order, each normalized under PostgreSQL btree
+    /// equality (`a =_pg b => pos(a) == pos(b)`).
+    Hashed { columns: Vec<HashedColumn> },
     /// No primary key: rows stay in the group that inserted them.
     Local,
 }
@@ -235,15 +246,212 @@ impl From<TableRangeEpoch> for RangeEpoch {
     }
 }
 
-/// Range placement of one split PostgreSQL table (`R48 §5.2`).
+/// Range placement of one split PostgreSQL table (`R48 §5.2`, `AC-T1.14.2`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableRanges {
     pub key: KeyMap,
     pub directory: Directory,
+    /// Authoritative per-range leader placement synced with `directory`.
+    #[serde(default)]
+    pub leads: BTreeMap<GroupId, NodeId>,
+    /// Single authoritative monotonic staleness counter synced on every directory flip / placement
+    /// transition.
     pub epoch: TableRangeEpoch,
 }
 
-/// Where a database's rows live (`R48 §4.1`, `§5.2`).
+impl TableRanges {
+    /// Constructs a validated [`TableRanges`] with `leads` initialized from `directory` and
+    /// `epoch` initialized monotonically from `directory.generation()`.
+    pub fn new(key: KeyMap, directory: Directory) -> Result<Self, CatalogError> {
+        validate_key_map(&key)?;
+        directory
+            .check()
+            .map_err(|err| CatalogError::InvalidRange {
+                reason: format!("invalid range directory: {err}"),
+            })?;
+        let leads: BTreeMap<GroupId, NodeId> = directory.groups().collect();
+        let epoch = TableRangeEpoch {
+            version: directory.generation(),
+            conf_version: 0,
+        };
+        Ok(Self {
+            key,
+            directory,
+            leads,
+            epoch,
+        })
+    }
+
+    /// Applies one directory [`Change`], keeping `leads` and authoritative `epoch` synced on
+    /// every flip and group lifecycle transition (`AC-T1.14.2`).
+    pub fn apply_change(&mut self, change: &Change) -> Result<(), CatalogError> {
+        let mut next_dir = self.directory.clone();
+        next_dir
+            .apply(change)
+            .map_err(|err| CatalogError::InvalidRange {
+                reason: format!("applying range change: {err}"),
+            })?;
+        next_dir.check().map_err(|err| CatalogError::InvalidRange {
+            reason: format!("post-change directory invariant violated: {err}"),
+        })?;
+        let mut next_leads = self.leads.clone();
+        let mut next_epoch = self.epoch;
+        match change {
+            Change::Begin { op, place } => {
+                if op.kind.makes()
+                    && let Some(node) = *place
+                {
+                    next_leads.insert(op.to, node);
+                }
+            }
+            Change::Flip(_) => {
+                next_epoch.version =
+                    next_epoch
+                        .version
+                        .checked_add(1)
+                        .ok_or(CatalogError::Overflow {
+                            what: "table_range_epoch.version",
+                        })?;
+            }
+            Change::End(_) => {
+                let active: BTreeSet<GroupId> = next_dir.groups().map(|(g, _)| g).collect();
+                next_leads.retain(|g, _| active.contains(g));
+            }
+            Change::Cutover(_) | Change::Abort(_) => {}
+        }
+        for (group, node) in next_dir.groups() {
+            next_leads.entry(group).or_insert(node);
+        }
+        self.directory = next_dir;
+        self.leads = next_leads;
+        self.epoch = next_epoch;
+        Ok(())
+    }
+
+    /// Updates the leader placement for `group` and bumps `epoch.conf_version` monotonically.
+    pub fn set_lead(&mut self, group: GroupId, lead: NodeId) -> Result<(), CatalogError> {
+        if self.directory.node_of(group).is_none() {
+            return Err(CatalogError::InvalidRange {
+                reason: format!("group {} is not placed in table directory", group.0),
+            });
+        }
+        if self.leads.get(&group) == Some(&lead) {
+            return Ok(());
+        }
+        let next_conf = self
+            .epoch
+            .conf_version
+            .checked_add(1)
+            .ok_or(CatalogError::Overflow {
+                what: "table_range_epoch.conf_version",
+            })?;
+        self.leads.insert(group, lead);
+        self.epoch.conf_version = next_conf;
+        Ok(())
+    }
+
+    /// Authoritative leader for `group`, falling back to `directory.node_of(group)`.
+    #[must_use]
+    pub fn leader_of(&self, group: GroupId) -> Option<NodeId> {
+        self.leads
+            .get(&group)
+            .copied()
+            .or_else(|| self.directory.node_of(group))
+    }
+
+    /// Every physical group referenced by this table (active spans, placed groups, in-flight
+    /// split/move targets, and `leads`).
+    #[must_use]
+    pub fn all_groups(&self) -> BTreeSet<GroupId> {
+        let mut groups = BTreeSet::new();
+        for (_, group) in self.directory.spans() {
+            groups.insert(*group);
+        }
+        for (group, _) in self.directory.groups() {
+            groups.insert(group);
+        }
+        groups.extend(self.leads.keys().copied());
+        groups
+    }
+
+    /// Every physical group currently owning at least one span in `self.directory`.
+    #[must_use]
+    pub fn active_span_groups(&self) -> BTreeSet<GroupId> {
+        self.directory.spans().iter().map(|(_, g)| *g).collect()
+    }
+}
+
+fn validate_key_map(key: &KeyMap) -> Result<(), CatalogError> {
+    match key {
+        KeyMap::Ordered { column, .. } => {
+            if *column == 0 {
+                return Err(CatalogError::InvalidRange {
+                    reason: "ordered KeyMap column attnum must be >= 1".to_owned(),
+                });
+            }
+            Ok(())
+        }
+        KeyMap::Hashed { columns } => {
+            if columns.is_empty() {
+                return Err(CatalogError::InvalidRange {
+                    reason: "hashed KeyMap must list at least one column".to_owned(),
+                });
+            }
+            let mut seen = BTreeSet::new();
+            for col in columns {
+                if col.attnum == 0 {
+                    return Err(CatalogError::InvalidRange {
+                        reason: "hashed KeyMap column attnum must be >= 1".to_owned(),
+                    });
+                }
+                if !seen.insert(col.attnum) {
+                    return Err(CatalogError::InvalidRange {
+                        reason: format!("duplicate attnum {} in hashed KeyMap", col.attnum),
+                    });
+                }
+            }
+            Ok(())
+        }
+        KeyMap::Local => Ok(()),
+    }
+}
+
+fn validate_table_ranges_entry(
+    home: GroupId,
+    table_oid: u32,
+    ranges: &TableRanges,
+) -> Result<(), CatalogError> {
+    validate_key_map(&ranges.key)?;
+    ranges
+        .directory
+        .check()
+        .map_err(|err| CatalogError::InvalidRange {
+            reason: format!("table {table_oid} directory check failed: {err}"),
+        })?;
+    for &group in ranges.leads.keys() {
+        if ranges.directory.node_of(group).is_none() {
+            return Err(CatalogError::InvalidRange {
+                reason: format!(
+                    "table {table_oid} lead entry references unplaced group {}",
+                    group.0
+                ),
+            });
+        }
+    }
+    for group in ranges.all_groups() {
+        if group != home && group == CONTROL_GROUP_ID {
+            return Err(CatalogError::InvalidRange {
+                reason: format!(
+                    "table {table_oid} range group {} collides with CONTROL_GROUP_ID",
+                    group.0
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Where a database's rows live (`R48 §4.1`, `§5.2`, `AC-T1.14.2`).
 ///
 /// Empty in Option A, meaning every table resides at the database's `home` group.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -257,6 +465,60 @@ impl RangeMap {
     pub fn is_empty(&self) -> bool {
         self.tables.is_empty()
     }
+
+    /// Every physical group referenced by any table in this map.
+    #[must_use]
+    pub fn all_groups(&self) -> BTreeSet<GroupId> {
+        let mut groups = BTreeSet::new();
+        for table in self.tables.values() {
+            groups.extend(table.all_groups());
+        }
+        groups
+    }
+
+    /// Every physical group currently owning a live span across any table in this map.
+    #[must_use]
+    pub fn active_span_groups(&self) -> BTreeSet<GroupId> {
+        let mut groups = BTreeSet::new();
+        for table in self.tables.values() {
+            groups.extend(table.active_span_groups());
+        }
+        groups
+    }
+
+    /// Validates and installs `ranges` for `table_oid` in a database rooted at `home`
+    /// (`check-your-boundaries`, `AC-T1.14.2`).
+    pub fn set_table(
+        &mut self,
+        home: GroupId,
+        table_oid: u32,
+        ranges: TableRanges,
+    ) -> Result<(), CatalogError> {
+        validate_table_ranges_entry(home, table_oid, &ranges)?;
+        let new_groups = ranges.all_groups();
+        for (&other_oid, other) in &self.tables {
+            if other_oid == table_oid {
+                continue;
+            }
+            for group in other.all_groups() {
+                if group != home && new_groups.contains(&group) {
+                    return Err(CatalogError::InvalidRange {
+                        reason: format!(
+                            "table {table_oid} non-home group {} collides with table {other_oid}",
+                            group.0
+                        ),
+                    });
+                }
+            }
+        }
+        self.tables.insert(table_oid, ranges);
+        Ok(())
+    }
+
+    /// Removes `table_oid` from the range map (returning it if present).
+    pub fn remove_table(&mut self, table_oid: u32) -> Option<TableRanges> {
+        self.tables.remove(&table_oid)
+    }
 }
 
 /// Explicit lifecycle state of a database in [`PgCatalog`] (`R48 §4.2–4.3`, `no-implicit-states`).
@@ -267,7 +529,7 @@ pub enum DatabaseState {
     Dropping { op: u64, force: bool },
 }
 
-/// One database entry committed in the control group's [`PgCatalog`] (`R48 §4.2`).
+/// One database entry committed in the control group's [`PgCatalog`] (`R48 §4.2`, `AC-T1.14.2`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DatabaseRow {
     pub oid: u32,
@@ -277,6 +539,10 @@ pub struct DatabaseRow {
     pub home: GroupId,
     pub lead: NodeId,
     pub ranges: RangeMap,
+    /// Non-home physical groups that hold committed `KeyMap::Local` rows for this database
+    /// (retained even if keyed ranges later move/merge away until drained).
+    #[serde(default)]
+    pub local_holders: BTreeSet<GroupId>,
 }
 
 impl DatabaseRow {
@@ -291,7 +557,14 @@ impl DatabaseRow {
             home: CONTROL_GROUP_ID,
             lead,
             ranges: RangeMap::default(),
+            local_holders: BTreeSet::new(),
         }
+    }
+
+    /// Whether this database has any split table or non-home `KeyMap::Local` holder groups.
+    #[must_use]
+    pub fn is_home_only(&self) -> bool {
+        self.ranges.is_empty() && self.local_holders.is_empty()
     }
 
     /// Whether new sessions may connect to this database (`pg_database.datallowconn`).
@@ -389,6 +662,14 @@ pub enum CatalogError {
     ReservedName { name: String },
     /// `XX000`: monotonic ID allocator overflow.
     Overflow { what: &'static str },
+    /// `XX000`: range map or physical group boundary invariant violated.
+    InvalidRange { reason: String },
+}
+
+impl std::fmt::Display for CatalogError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.to_pg_error().message)
+    }
 }
 
 impl CatalogError {
@@ -408,7 +689,7 @@ impl CatalogError {
             Self::TooManyGroups { name, limit } => PgError::error(
                 CONFIGURATION_LIMIT_EXCEEDED,
                 format!(
-                    "cannot create database \"{name}\": shared replication log group capacity ({limit}) reached"
+                    "cannot allocate group for database \"{name}\": shared replication log group capacity ({limit}) reached"
                 ),
             ),
             Self::ReservedName { name } => PgError::error(
@@ -418,6 +699,10 @@ impl CatalogError {
             Self::Overflow { what } => PgError::error(
                 SqlState::INTERNAL_ERROR,
                 format!("database catalog {what} allocator overflow"),
+            ),
+            Self::InvalidRange { reason } => PgError::error(
+                SqlState::INTERNAL_ERROR,
+                format!("invalid range map: {reason}"),
             ),
         }
     }
@@ -436,6 +721,14 @@ pub enum DropStart {
     },
 }
 
+/// Physical Raft group reserved for an in-flight table split or move (`AC-T1.14.2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReservedGroup {
+    pub database: String,
+    pub table_oid: u32,
+    pub lead: NodeId,
+}
+
 /// Immutable snapshot of all PostgreSQL databases committed by the control group (`R48 §4.2`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgCatalog {
@@ -449,6 +742,9 @@ pub struct PgCatalog {
     pub databases: BTreeMap<String, Arc<DatabaseRow>>,
     /// Per-op member reports for currently `Dropping` databases (removed when drop ends/aborts).
     pub drop_reports: BTreeMap<u64, BTreeMap<NodeId, DropMemberReport>>,
+    /// Reserved physical group IDs allocated by [`PgCatalog::allocate_range_group`] before they
+    /// are installed into a table's [`TableRanges`].
+    pub reserved_groups: BTreeMap<GroupId, ReservedGroup>,
 }
 
 #[derive(Serialize)]
@@ -459,6 +755,7 @@ struct PgCatalogWireRef<'a> {
     next_op: u64,
     databases: BTreeMap<&'a str, &'a DatabaseRow>,
     drop_reports: &'a BTreeMap<u64, BTreeMap<NodeId, DropMemberReport>>,
+    reserved_groups: &'a BTreeMap<GroupId, ReservedGroup>,
 }
 
 #[derive(Deserialize)]
@@ -469,6 +766,8 @@ struct PgCatalogWireOwned {
     next_op: u64,
     databases: BTreeMap<String, DatabaseRow>,
     drop_reports: BTreeMap<u64, BTreeMap<NodeId, DropMemberReport>>,
+    #[serde(default)]
+    reserved_groups: BTreeMap<GroupId, ReservedGroup>,
 }
 
 impl Serialize for PgCatalog {
@@ -485,6 +784,7 @@ impl Serialize for PgCatalog {
             next_op: self.next_op,
             databases,
             drop_reports: &self.drop_reports,
+            reserved_groups: &self.reserved_groups,
         }
         .serialize(serializer)
     }
@@ -498,14 +798,19 @@ impl<'de> Deserialize<'de> for PgCatalog {
             .into_iter()
             .map(|(name, row)| (name, Arc::new(row)))
             .collect();
-        Ok(Self {
+        let catalog = Self {
             epoch: wire.epoch,
             next_group_id: wire.next_group_id,
             next_db_oid: wire.next_db_oid,
             next_op: wire.next_op,
             databases,
             drop_reports: wire.drop_reports,
-        })
+            reserved_groups: wire.reserved_groups,
+        };
+        catalog
+            .validate_ranges()
+            .map_err(serde::de::Error::custom)?;
+        Ok(catalog)
     }
 }
 
@@ -526,17 +831,158 @@ impl PgCatalog {
             next_op: 1,
             databases,
             drop_reports: BTreeMap::new(),
+            reserved_groups: BTreeMap::new(),
         }
     }
 
-    /// Number of distinct Raft groups referenced by live databases (`>= 1` for `postgres`).
+    /// Deduplicated set of every distinct physical Raft group currently consuming a slot in the
+    /// shared WAL (`AC-T1.14.2`): `CONTROL_GROUP_ID`, every non-dropped database's `home`
+    /// (including `Creating` and `Dropping`), every `TableRanges` group, every
+    /// `DatabaseRow::local_holders` group, and every reserved split/move target group.
     #[must_use]
-    pub fn group_count(&self) -> usize {
+    pub fn distinct_physical_groups(&self) -> BTreeSet<GroupId> {
         let mut groups = BTreeSet::new();
+        groups.insert(CONTROL_GROUP_ID);
         for row in self.databases.values() {
             groups.insert(row.home);
+            groups.extend(row.ranges.all_groups());
+            groups.extend(row.local_holders.iter().copied());
         }
-        groups.len()
+        groups.extend(self.reserved_groups.keys().copied());
+        groups
+    }
+
+    /// Number of distinct physical Raft groups referenced by the catalog (`>= 1` for `postgres`).
+    #[must_use]
+    pub fn group_count(&self) -> usize {
+        self.distinct_physical_groups().len()
+    }
+
+    /// Strict boundary validator enforced on [`PgCatalog::decode`] and range mutations
+    /// (`check-your-boundaries`, `AC-T1.14.2`):
+    /// - Every `TableRanges` passes [`Directory::check`] and key-map / leader validation.
+    /// - Every non-home physical `GroupId` is distinct from `CONTROL_GROUP_ID`, and no non-control
+    ///   database uses `CONTROL_GROUP_ID` as `home`, range group, `local_holders`, or reserved target.
+    /// - No two databases share any physical group, and no two tables inside one database share a
+    ///   non-home range group.
+    pub fn validate_ranges(&self) -> Result<(), CatalogError> {
+        let mut group_owner: BTreeMap<GroupId, &str> = BTreeMap::new();
+        for (name, row) in &self.databases {
+            if name != POSTGRES_DB_NAME && row.home == CONTROL_GROUP_ID {
+                return Err(CatalogError::InvalidRange {
+                    reason: format!(
+                        "non-control database \"{name}\" cannot use CONTROL_GROUP_ID as home"
+                    ),
+                });
+            }
+            if let Some(other) = group_owner.insert(row.home, name.as_str())
+                && other != name.as_str()
+            {
+                return Err(CatalogError::InvalidRange {
+                    reason: format!(
+                        "database \"{name}\" home group {} collides with database \"{other}\"",
+                        row.home.0
+                    ),
+                });
+            }
+            for &holder in &row.local_holders {
+                if holder == CONTROL_GROUP_ID {
+                    return Err(CatalogError::InvalidRange {
+                        reason: format!(
+                            "database \"{name}\" local_holders cannot contain CONTROL_GROUP_ID"
+                        ),
+                    });
+                }
+                if holder == row.home {
+                    return Err(CatalogError::InvalidRange {
+                        reason: format!(
+                            "database \"{name}\" local_holders cannot duplicate home group {}",
+                            row.home.0
+                        ),
+                    });
+                }
+                if let Some(other) = group_owner.insert(holder, name.as_str())
+                    && other != name.as_str()
+                {
+                    return Err(CatalogError::InvalidRange {
+                        reason: format!(
+                            "database \"{name}\" local_holder {} collides with database \"{other}\"",
+                            holder.0
+                        ),
+                    });
+                }
+            }
+            let mut non_home_table_owner: BTreeMap<GroupId, u32> = BTreeMap::new();
+            for (&table_oid, ranges) in &row.ranges.tables {
+                validate_table_ranges_entry(row.home, table_oid, ranges)?;
+                for group in ranges.all_groups() {
+                    if group != row.home {
+                        if let Some(other_table) = non_home_table_owner.insert(group, table_oid) {
+                            return Err(CatalogError::InvalidRange {
+                                reason: format!(
+                                    "database \"{name}\" table {table_oid} non-home group {} collides with table {other_table}",
+                                    group.0
+                                ),
+                            });
+                        }
+                        if let Some(other_db) = group_owner.insert(group, name.as_str())
+                            && other_db != name.as_str()
+                        {
+                            return Err(CatalogError::InvalidRange {
+                                reason: format!(
+                                    "database \"{name}\" table {table_oid} group {} collides with database \"{other_db}\"",
+                                    group.0
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        for (&group, reserved) in &self.reserved_groups {
+            if group == CONTROL_GROUP_ID {
+                return Err(CatalogError::InvalidRange {
+                    reason: "reserved range group cannot be CONTROL_GROUP_ID".to_owned(),
+                });
+            }
+            let Some(row) = self.databases.get(&reserved.database) else {
+                return Err(CatalogError::InvalidRange {
+                    reason: format!(
+                        "reserved group {} references unknown database \"{}\"",
+                        group.0, reserved.database
+                    ),
+                });
+            };
+            if group == row.home {
+                return Err(CatalogError::InvalidRange {
+                    reason: format!(
+                        "reserved group {} collides with database \"{}\" home group",
+                        group.0, reserved.database
+                    ),
+                });
+            }
+            if let Some(other_db) = group_owner.get(&group)
+                && *other_db != reserved.database.as_str()
+            {
+                return Err(CatalogError::InvalidRange {
+                    reason: format!(
+                        "reserved group {} for \"{}\" collides with database \"{other_db}\"",
+                        group.0, reserved.database
+                    ),
+                });
+            }
+            for (&other_oid, other_ranges) in &row.ranges.tables {
+                if other_oid != reserved.table_oid && other_ranges.all_groups().contains(&group) {
+                    return Err(CatalogError::InvalidRange {
+                        reason: format!(
+                            "reserved group {} for table {} collides with table {other_oid}",
+                            group.0, reserved.table_oid
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Looks up a database row by its home [`GroupId`].
@@ -606,6 +1052,7 @@ impl PgCatalog {
             home: GroupId(self.next_group_id),
             lead,
             ranges: RangeMap::default(),
+            local_holders: BTreeSet::new(),
         });
         let mut next = self.clone();
         next.epoch = epoch;
@@ -614,6 +1061,166 @@ impl PgCatalog {
         next.next_op = next_op;
         next.databases.insert(name.to_owned(), Arc::clone(&row));
         Ok((next, row))
+    }
+
+    /// Pure atomic allocation of a cluster-wide physical [`GroupId`] for a table split/move
+    /// (`AC-T1.14.2`): enforces `max_groups` against [`Self::distinct_physical_groups`] BEFORE
+    /// mutating anything, advances `next_group_id` monotonically inside the same transition, and
+    /// records the group in `reserved_groups` until installed in `TableRanges` or released.
+    pub fn allocate_range_group(
+        &self,
+        database: &str,
+        table_oid: u32,
+        lead: NodeId,
+        max_groups: Option<usize>,
+    ) -> Result<(Self, GroupId), CatalogError> {
+        let Some(row) = self.databases.get(database) else {
+            return Err(CatalogError::DoesNotExist {
+                name: database.to_owned(),
+            });
+        };
+        if row.state != DatabaseState::Ready {
+            return Err(CatalogError::ObjectInUse {
+                message: format!("database \"{database}\" is not ready for range allocation"),
+            });
+        }
+        if let Some(limit) = max_groups
+            && self.distinct_physical_groups().len() >= limit
+        {
+            return Err(CatalogError::TooManyGroups {
+                name: database.to_owned(),
+                limit,
+            });
+        }
+        let allocated = GroupId(self.next_group_id);
+        let next_group_id = self
+            .next_group_id
+            .checked_add(1)
+            .ok_or(CatalogError::Overflow { what: "group_id" })?;
+        let epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or(CatalogError::Overflow { what: "epoch" })?;
+        let mut next = self.clone();
+        next.epoch = epoch;
+        next.next_group_id = next_group_id;
+        next.reserved_groups.insert(
+            allocated,
+            ReservedGroup {
+                database: database.to_owned(),
+                table_oid,
+                lead,
+            },
+        );
+        next.validate_ranges()?;
+        Ok((next, allocated))
+    }
+
+    /// Releases a previously reserved range group (e.g. on aborted split/move) without ever
+    /// reusing `next_group_id`.
+    #[must_use]
+    pub fn release_reserved_range_group(&self, group: GroupId) -> Option<Self> {
+        if !self.reserved_groups.contains_key(&group) {
+            return None;
+        }
+        let epoch = self.epoch.checked_add(1)?;
+        let mut next = self.clone();
+        next.epoch = epoch;
+        next.reserved_groups.remove(&group);
+        Some(next)
+    }
+
+    /// Validates and commits updated [`TableRanges`] for `(database, table_oid)` (`AC-T1.14.2`).
+    pub fn set_table_ranges(
+        &self,
+        database: &str,
+        table_oid: u32,
+        ranges: TableRanges,
+    ) -> Result<Self, CatalogError> {
+        let Some(row) = self.databases.get(database) else {
+            return Err(CatalogError::DoesNotExist {
+                name: database.to_owned(),
+            });
+        };
+        let epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or(CatalogError::Overflow { what: "epoch" })?;
+        let mut updated = (**row).clone();
+        let placed_groups = ranges.all_groups();
+        updated.ranges.set_table(updated.home, table_oid, ranges)?;
+        let mut next = self.clone();
+        next.epoch = epoch;
+        next.databases
+            .insert(database.to_owned(), Arc::new(updated));
+        next.reserved_groups.retain(|group, res| {
+            !(res.database == database
+                && res.table_oid == table_oid
+                && placed_groups.contains(group))
+        });
+        next.validate_ranges()?;
+        Ok(next)
+    }
+
+    /// Durably records a non-home physical group as holding committed `KeyMap::Local` rows for
+    /// `database` (`AC-T1.14.2`), enforcing `max_groups` if `group` is newly consuming a WAL slot.
+    pub fn add_local_holder(
+        &self,
+        database: &str,
+        group: GroupId,
+        max_groups: Option<usize>,
+    ) -> Result<Self, CatalogError> {
+        let Some(row) = self.databases.get(database) else {
+            return Err(CatalogError::DoesNotExist {
+                name: database.to_owned(),
+            });
+        };
+        if group == CONTROL_GROUP_ID {
+            return Err(CatalogError::InvalidRange {
+                reason: "CONTROL_GROUP_ID cannot be recorded in local_holders".to_owned(),
+            });
+        }
+        if group == row.home || row.local_holders.contains(&group) {
+            return Ok(self.clone());
+        }
+        if let Some(limit) = max_groups {
+            let existing = self.distinct_physical_groups();
+            if !existing.contains(&group) && existing.len() >= limit {
+                return Err(CatalogError::TooManyGroups {
+                    name: database.to_owned(),
+                    limit,
+                });
+            }
+        }
+        let epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or(CatalogError::Overflow { what: "epoch" })?;
+        let mut updated = (**row).clone();
+        updated.local_holders.insert(group);
+        let mut next = self.clone();
+        next.epoch = epoch;
+        next.databases
+            .insert(database.to_owned(), Arc::new(updated));
+        next.validate_ranges()?;
+        Ok(next)
+    }
+
+    /// Removes `group` from `database`'s durable `local_holders` once drained (`AC-T1.14.2`).
+    #[must_use]
+    pub fn remove_local_holder(&self, database: &str, group: GroupId) -> Option<Self> {
+        let row = self.databases.get(database)?;
+        if !row.local_holders.contains(&group) {
+            return None;
+        }
+        let epoch = self.epoch.checked_add(1)?;
+        let mut updated = (**row).clone();
+        updated.local_holders.remove(&group);
+        let mut next = self.clone();
+        next.epoch = epoch;
+        next.databases
+            .insert(database.to_owned(), Arc::new(updated));
+        Some(next)
     }
 
     /// Pure idempotent transition: `Creating { op } -> Ready` once the new group has elected and
@@ -646,6 +1253,7 @@ impl PgCatalog {
         let mut next = self.clone();
         next.epoch = epoch;
         next.databases.remove(name);
+        next.reserved_groups.retain(|_, res| res.database != name);
         Some(next)
     }
 
@@ -845,6 +1453,7 @@ impl PgCatalog {
         } else {
             self.databases.remove(name);
             self.drop_reports.remove(&op);
+            self.reserved_groups.retain(|_, res| res.database != name);
         }
         true
     }
@@ -2630,6 +3239,7 @@ mod tests {
             home: GroupId(group),
             lead: NodeId(1),
             ranges: RangeMap::default(),
+            local_holders: BTreeSet::new(),
         }
     }
 
@@ -2736,6 +3346,7 @@ mod tests {
                     ty: KeyType::Int4,
                 },
                 directory: Directory::new(NodeId(2)),
+                leads: BTreeMap::from([(GroupId(0), NodeId(2))]),
                 epoch: TableRangeEpoch {
                     version: 3,
                     conf_version: 1,
@@ -2752,6 +3363,7 @@ mod tests {
                 home: GroupId(2),
                 lead: NodeId(3),
                 ranges: split_ranges,
+                local_holders: BTreeSet::new(),
             }),
         );
 

@@ -42,6 +42,7 @@ use super::execute::{
     unparsed,
 };
 use super::extended::{FormatSpec, Object, Paired, Values, text};
+use super::ranges::{RangePlan, StatementKeyExtractor};
 use super::session::{Flow, whole};
 use super::wire::{self, PgError, SqlState};
 use crate::memory::{Charge, Lease};
@@ -135,7 +136,9 @@ pub(super) struct LoweredStmt {
 /// eligible for PG v3 pipeline fusion onto `Connection::bulk_insert_rows`.
 pub(super) struct FusedInsertPlan {
     pub(super) table: String,
+    pub(super) table_oid: u32,
     pub(super) columns: Vec<String>,
+    pub(super) col_attnums: Vec<u16>,
     pub(super) cells: Vec<(u32, FusedCell)>,
     pub(super) insert_source: StmtSource,
     pub(super) schema_version: u32,
@@ -209,6 +212,7 @@ impl FusedInsertPlan {
             .saturating_add(self.table.len())
             .saturating_add(self.insert_source.held_bytes())
             .saturating_add(cols_bytes)
+            .saturating_add(copy_buffer_bytes(&self.col_attnums))
             .saturating_add(cells_bytes)
     }
 }
@@ -1306,6 +1310,10 @@ pub(super) struct Prepared {
     analyzed: RefCell<Option<Analyzed>>,
     /// The engine program the last of its runs to end ran (`CachedPlan`): none until one ends.
     compiled: RefCell<Option<Compiled>>,
+    /// Live database `range_epoch` observed when `range_plan` was stamped (`0` when unsplit).
+    pub(super) range_epoch: Cell<u64>,
+    /// Extracted pure [`RangePlan`] cached for live routing (`None` while `range_epoch == 0`).
+    pub(super) range_plan: RefCell<Option<Arc<RangePlan>>>,
     held: HeldBytes,
 }
 
@@ -1530,6 +1538,7 @@ impl Prepared {
             drop(analyzed);
         }
         drop(self.compiled);
+        drop(self.range_plan);
         drop(self.tree);
         drop(self.sql);
         drop(self.requested_types);
@@ -1598,6 +1607,10 @@ impl Prepared {
         }
         if let Ok(mut compiled) = self.compiled.try_borrow_mut() {
             let _ = compiled.take();
+        }
+        self.range_epoch.set(0);
+        if let Ok(mut rp) = self.range_plan.try_borrow_mut() {
+            let _ = rp.take();
         }
     }
 
@@ -1688,11 +1701,24 @@ impl What {
 /// A result's columns, one allocation a statement, its kept analysis and its portals share.
 type Columns = Arc<[Field]>;
 
+/// Bound parameter snapshot retained on a [`Portal`] bound to a live [`PgDatabase`] so an
+/// `Execute` arriving after a concurrent split immediately re-derives and re-routes (`AC-T1.14.2`).
+pub(super) struct PortalRouteParams {
+    pub(super) prepared: PreparedId,
+    pub(super) params: Box<[Option<Value>]>,
+}
+
 /// A portal (src/include/utils/portal.h).
 pub(super) struct Portal {
     meta: Option<Arc<WireResultMeta>>,
     formats: FormatSpec,
     run: Run,
+    /// Live database `range_epoch` observed when this portal was bound (`0` when unsplit).
+    pub(super) range_epoch: u64,
+    /// Cached [`RangePlan`] derived at `range_epoch` (`None` when unsplit).
+    pub(super) range_plan: Option<Arc<RangePlan>>,
+    /// Bound parameters retained for live re-routing if a split lands between `Bind` and `Execute`.
+    pub(super) route_params: Option<Box<PortalRouteParams>>,
     held: HeldBytes,
 }
 
@@ -1705,6 +1731,9 @@ enum Run {
         rows: std::vec::IntoIter<Vec<Stored>>,
         refused: Option<PgError>,
         tag: Tag,
+        /// Pinned statement kept when bound to a live [`PgDatabase`] so a split between `Bind` and
+        /// `Execute` re-routes before returning stale pre-split rows.
+        prepared: Option<PreparedId>,
     },
     Show(String),
     /// A statement that changes rows, lowered dynamically, and its prepared statement.
@@ -1742,9 +1771,9 @@ impl Run {
                 Self::Change(_, _, id, _)
                 | Self::ChangeTemplate { prepared: id, .. }
                 | Self::Utility(id) => return Some(*id),
+                Self::Rows { prepared, .. } => return *prepared,
                 Self::Ran(inner) => cur = inner,
                 Self::Empty
-                | Self::Rows { .. }
                 | Self::Show(_)
                 | Self::FusedInsert { .. }
                 | Self::Txn(_)
@@ -1871,6 +1900,9 @@ impl Portal {
             meta: None,
             formats: FormatSpec::default(),
             run: Run::Done,
+            range_epoch: 0,
+            range_plan: None,
+            route_params: None,
             held: HeldBytes::ZERO,
         }
     }
@@ -1881,20 +1913,29 @@ impl Portal {
             meta: None,
             formats: FormatSpec::default(),
             run: Run::Done,
+            range_epoch: 0,
+            range_plan: None,
+            route_params: None,
             held,
         }
     }
 
-    /// A materialized fused `INSERT` portal ready to execute via normal `Execute`.
+    /// A materialized fused `INSERT` portal stamped with `range_epoch` ready to execute via normal
+    /// `Execute` (re-checking `range_epoch` before touching local storage; `AC-T1.14.2`).
     pub(super) fn fused_insert(
         plan: Arc<FusedInsertPlan>,
         values: Vec<Stored>,
+        range_epoch: u64,
+        range_plan: Option<Arc<RangePlan>>,
         held: HeldBytes,
     ) -> Self {
         Self {
             meta: None,
             formats: FormatSpec::default(),
             run: Run::FusedInsert { plan, values },
+            range_epoch,
+            range_plan,
+            route_params: None,
             held,
         }
     }
@@ -1906,9 +1947,14 @@ impl Portal {
             meta,
             formats,
             run,
+            range_epoch: _,
+            range_plan,
+            route_params,
             held,
         } = self;
         let unpin = run.prepared_id();
+        drop(route_params);
+        drop(range_plan);
         drop(run);
         drop(formats);
         drop(meta);
@@ -1954,6 +2000,8 @@ impl Portal {
         let old = std::mem::replace(&mut self.run, Run::Done);
         let unpin = old.prepared_id();
         drop(old);
+        self.range_plan = None;
+        self.route_params = None;
         self.formats = FormatSpec::default();
         let held = self.held.take();
         (unpin, held)
@@ -3130,6 +3178,7 @@ impl Executor {
             self.prepared.clear_unnamed(self.lease.as_ref());
         }
         if !super::catalog::may_need_catalog_rewrite(sql)
+            && self.current_range_epoch() == 0
             && let Some((existing_id, what, parsed_gen)) = self.prepared.lookup_spec(sql, types)
         {
             if self.block == Block::Failed && !what.is_exit() {
@@ -3353,6 +3402,14 @@ impl Executor {
             fused.as_deref().map_or(0, FusedInsertPlan::held_bytes),
         ];
         let held = self.lease_scoped(held_bytes.into_iter().fold(0, usize::saturating_add))?;
+        let now_range_epoch = self.current_range_epoch();
+        let initial_range_plan = if now_range_epoch != 0 {
+            pending_analyzed
+                .as_ref()
+                .map(|(_, query, _)| Arc::new(StatementKeyExtractor::extract(query, &self.catalog)))
+        } else {
+            None
+        };
         let analyzed = match pending_analyzed {
             Some((generation, query, id)) => {
                 let eval_tree = rewritten_tree.as_ref().unwrap_or(&tree);
@@ -3381,6 +3438,8 @@ impl Executor {
                 fused,
                 analyzed: RefCell::new(analyzed),
                 compiled: RefCell::new(None),
+                range_epoch: Cell::new(now_range_epoch),
+                range_plan: RefCell::new(initial_range_plan),
                 held: held.into_held(),
             },
             parsed_generation,
@@ -3426,11 +3485,13 @@ impl Executor {
         let index_count = schema.get_indices(&relname).count();
 
         let mut columns = Vec::with_capacity(query.targets.len());
+        let mut col_attnums = Vec::with_capacity(query.targets.len());
         let mut cells = Vec::with_capacity(query.targets.len());
         for target in &query.targets {
             if target.junk {
                 return None;
             }
+            let att_u16 = u16::try_from(target.attnum).ok()?;
             let col = target
                 .attnum
                 .checked_sub(1)
@@ -3460,6 +3521,7 @@ impl Executor {
                 _ => return None,
             };
             columns.push(col.name.clone());
+            col_attnums.push(att_u16);
             cells.push((col.type_oid, cell));
         }
 
@@ -3499,7 +3561,9 @@ impl Executor {
         let insert_ast = Connection::pg_ir_to_ast(&insert_ir).ok()?;
         Some(FusedInsertPlan {
             table: relname,
+            table_oid: table.oid,
             columns,
+            col_attnums,
             cells,
             insert_source: StmtSource::bridged(insert_ast),
             schema_version,
@@ -4117,7 +4181,11 @@ impl Executor {
                                 rows: Vec::new().into_iter(),
                                 refused: None,
                                 tag: Tag::Select,
+                                prepared: None,
                             },
+                            range_epoch: 0,
+                            range_plan: None,
+                            route_params: None,
                             held: held.into_held(),
                         })
                     } else {
@@ -4134,7 +4202,11 @@ impl Executor {
                                 rows: Vec::new().into_iter(),
                                 refused: None,
                                 tag: Tag::Select,
+                                prepared: None,
                             },
+                            range_epoch: 0,
+                            range_plan: None,
+                            route_params: None,
                             held: held.into_held(),
                         })
                     } else {
@@ -4627,6 +4699,9 @@ impl Executor {
                                 meta: None,
                                 formats: FormatSpec::default(),
                                 run: Run::Change(command, lowered, prepared_id, catalog_epoch),
+                                range_epoch: self.current_range_epoch(),
+                                range_plan: None,
+                                route_params: None,
                                 held,
                             },
                         );
@@ -4700,6 +4775,9 @@ impl Executor {
                     prepared: prepared_id,
                     catalog_epoch,
                 },
+                range_epoch: self.current_range_epoch(),
+                range_plan: None,
+                route_params: None,
                 held,
             },
         );
@@ -4753,6 +4831,9 @@ impl Executor {
                             prepared: prepared_id,
                             catalog_epoch,
                         },
+                        range_epoch: self.current_range_epoch(),
+                        range_plan: None,
+                        route_params: None,
                         held,
                     },
                 );
@@ -4781,6 +4862,9 @@ impl Executor {
                         meta: None,
                         formats: FormatSpec::default(),
                         run: Run::Change(command, lowered, prepared_id, catalog_epoch),
+                        range_epoch: self.current_range_epoch(),
+                        range_plan: None,
+                        route_params: None,
                         held,
                     },
                 );
@@ -4800,6 +4884,9 @@ impl Executor {
                         meta: None,
                         formats: FormatSpec::default(),
                         run: Run::FusedInsert { plan, values },
+                        range_epoch: self.current_range_epoch(),
+                        range_plan: None,
+                        route_params: None,
                         held,
                     },
                 );
@@ -5653,6 +5740,9 @@ impl Executor {
         let mut pre_charged = ScopedLease::empty();
         let mut analyzed_meta = None;
         let mut pinned = false;
+        let bind_range_epoch = self.current_range_epoch();
+        let mut portal_range_plan: Option<Arc<RangePlan>> = None;
+        let mut portal_route_params: Option<Box<PortalRouteParams>> = None;
         let run = match (prepared.what, prepared.statement) {
             (What::Empty, _) | (_, None) => Run::Empty,
             (What::Show, Some(id)) => {
@@ -5686,7 +5776,35 @@ impl Executor {
                     ));
                 }
                 analyzed_meta = Some(analyzed.meta.clone());
-                if !self.is_replicated()
+                let keep_route_params = self.has_database_target();
+                if keep_route_params {
+                    portal_route_params = Some(Box::new(PortalRouteParams {
+                        prepared: prepared_id,
+                        params: params.to_vec().into_boxed_slice(),
+                    }));
+                }
+                let mut split_refused: Option<PgError> = None;
+                if bind_range_epoch != 0 || prepared.range_epoch.get() != bind_range_epoch {
+                    let plan = self.refresh_prepared_range_plan(
+                        prepared,
+                        &analyzed.query,
+                        bind_range_epoch,
+                    );
+                    portal_range_plan = Some(Arc::clone(&plan));
+                    if analyzed.query.command == Command::Select
+                        && let Err(err) = self.enforce_live_route(
+                            &plan,
+                            &prepared.params,
+                            params,
+                            bind_range_epoch,
+                        )
+                    {
+                        split_refused = Some(err);
+                    }
+                }
+                if let Some(err) = split_refused {
+                    Run::Refused(err)
+                } else if !self.is_replicated()
                     && let Some(any) = analyzed
                         .any_point
                         .as_ref()
@@ -5701,10 +5819,19 @@ impl Executor {
                     )?
                 {
                     pre_charged = ScopedLease::from_held(self.lease.as_ref(), rows_charge);
+                    let row_pin = if keep_route_params {
+                        Some(prepared_id)
+                    } else {
+                        None
+                    };
+                    if row_pin.is_some() {
+                        pinned = true;
+                    }
                     Run::Rows {
                         rows: rows.into_iter(),
                         refused,
                         tag: Tag::Select,
+                        prepared: row_pin,
                     }
                 } else if let Some(tpl) = analyzed
                     .template
@@ -5730,10 +5857,19 @@ impl Executor {
                             .iter()
                             .map(|row| stored_row_bytes(row))
                             .fold(0, usize::saturating_add);
+                        let row_pin = if keep_route_params {
+                            Some(prepared_id)
+                        } else {
+                            None
+                        };
+                        if row_pin.is_some() {
+                            pinned = true;
+                        }
                         Run::Rows {
                             rows: rows.into_iter(),
                             refused: refused.map(engine),
                             tag: Tag::Select,
+                            prepared: row_pin,
                         }
                     } else {
                         let source = tpl.source.clone();
@@ -5770,10 +5906,19 @@ impl Executor {
                                 .iter()
                                 .map(|row| stored_row_bytes(row))
                                 .fold(0, usize::saturating_add);
+                            let row_pin = if keep_route_params {
+                                Some(prepared_id)
+                            } else {
+                                None
+                            };
+                            if row_pin.is_some() {
+                                pinned = true;
+                            }
                             Run::Rows {
                                 rows: rows.into_iter(),
                                 refused: refused.map(engine),
                                 tag: Tag::Select,
+                                prepared: row_pin,
                             }
                         }
                         Planned::Change(command, lowered) => {
@@ -5786,12 +5931,17 @@ impl Executor {
             }
         };
         let meta = analyzed_meta.unwrap_or_else(|| prepared.meta.clone());
+        let route_params_bytes = portal_route_params.as_deref().map_or(0, |rp| {
+            std::mem::size_of::<PortalRouteParams>()
+                .saturating_add(std::mem::size_of_val(rp.params.as_ref()))
+        });
         // The portal under its name, its columns, and what it runs or sends.
         let base_held = [
             std::mem::size_of::<Portal>(),
             name.len(),
             meta.as_deref().map_or(0, WireResultMeta::held_bytes),
             held,
+            route_params_bytes,
         ];
         let mut portal_held =
             self.lease_scoped(base_held.into_iter().fold(0, usize::saturating_add))?;
@@ -5803,6 +5953,9 @@ impl Executor {
             meta,
             formats: FormatSpec::default(),
             run,
+            range_epoch: bind_range_epoch,
+            range_plan: portal_range_plan,
+            route_params: portal_route_params,
             held: portal_held.into_held(),
         })
     }
@@ -5959,6 +6112,109 @@ impl Executor {
         ran
     }
 
+    /// Refreshes a [`Prepared`]'s stamped `(range_epoch, range_plan)` when the bound database's
+    /// live routing epoch advanced (`AC-T1.14.2`).
+    pub(super) fn refresh_prepared_range_plan(
+        &self,
+        prepared: &Prepared,
+        query: &Query,
+        now_range_epoch: u64,
+    ) -> Arc<RangePlan> {
+        if prepared.range_epoch.get() == now_range_epoch
+            && let Ok(slot) = prepared.range_plan.try_borrow()
+            && let Some(plan) = slot.as_ref()
+        {
+            return Arc::clone(plan);
+        }
+        let plan = Arc::new(StatementKeyExtractor::extract(query, &self.catalog));
+        prepared.range_epoch.set(now_range_epoch);
+        if let Ok(mut slot) = prepared.range_plan.try_borrow_mut() {
+            *slot = Some(Arc::clone(&plan));
+        }
+        plan
+    }
+
+    /// Re-checks live `range_epoch` for a bound `Portal` (including materialized `Run::FusedInsert`
+    /// and pre-split `Run::Rows` / `Run::Change` / `Run::ChangeTemplate`) immediately before
+    /// execution so a split arriving between `Bind` and `Execute` re-derives and re-routes on the
+    /// very next execution (`AC-T1.14.2`).
+    fn recheck_portal_route(
+        &self,
+        portal: &mut Portal,
+        now_range_epoch: u64,
+    ) -> Result<(), PgError> {
+        match &portal.run {
+            Run::FusedInsert { plan, values } => {
+                let range_plan = if portal.range_epoch == now_range_epoch
+                    && let Some(rp) = portal.range_plan.as_ref()
+                {
+                    Arc::clone(rp)
+                } else {
+                    Arc::new(StatementKeyExtractor::extract_fused_insert(
+                        plan.table_oid,
+                        &self.catalog,
+                        &plan.col_attnums,
+                    ))
+                };
+                self.enforce_fused_insert_route(&range_plan, plan, values, now_range_epoch)?;
+                portal.range_epoch = now_range_epoch;
+                portal.range_plan = Some(range_plan);
+                Ok(())
+            }
+            Run::Rows {
+                prepared: Some(_), ..
+            }
+            | Run::Change(..)
+            | Run::ChangeTemplate { .. } => {
+                let Some(rp) = portal.route_params.as_deref() else {
+                    portal.range_epoch = now_range_epoch;
+                    return Ok(());
+                };
+                let prepared_id = rp.prepared;
+                let prepared = self.prepared_entry(prepared_id)?;
+                let range_plan = if portal.range_epoch == now_range_epoch
+                    && let Some(existing) = portal.range_plan.as_ref()
+                {
+                    Arc::clone(existing)
+                } else if prepared.range_epoch.get() == now_range_epoch
+                    && let Ok(slot) = prepared.range_plan.try_borrow()
+                    && let Some(existing) = slot.as_ref()
+                {
+                    Arc::clone(existing)
+                } else {
+                    let Some(stmt_id) = prepared.statement else {
+                        portal.range_epoch = now_range_epoch;
+                        return Ok(());
+                    };
+                    let session = self.analysis(Some(self.began));
+                    let transient = self.ensure_analyzed(prepared_id, stmt_id, &session)?;
+                    let analyzed = self.borrow_analyzed(prepared, &transient)?;
+                    self.refresh_prepared_range_plan(prepared, &analyzed.query, now_range_epoch)
+                };
+                self.enforce_live_route(
+                    &range_plan,
+                    &prepared.params,
+                    &rp.params,
+                    now_range_epoch,
+                )?;
+                portal.range_epoch = now_range_epoch;
+                portal.range_plan = Some(range_plan);
+                Ok(())
+            }
+            Run::Empty
+            | Run::Rows { prepared: None, .. }
+            | Run::Show(_)
+            | Run::Txn(_)
+            | Run::Refused(_)
+            | Run::Utility(_)
+            | Run::Done
+            | Run::Ran(_) => {
+                portal.range_epoch = now_range_epoch;
+                Ok(())
+            }
+        }
+    }
+
     /// `PortalRun` (pquery.c): a SELECT's or SHOW's next rows, anything else once.
     fn run_portal(
         &mut self,
@@ -5967,12 +6223,17 @@ impl Executor {
         max_rows: i32,
         out: &mut Vec<u8>,
     ) -> Result<(), Stop> {
+        let now_range_epoch = self.current_range_epoch();
+        if now_range_epoch != 0 || portal.range_epoch != now_range_epoch {
+            self.recheck_portal_route(portal, now_range_epoch)?;
+        }
         if let Run::Show(setting) = &portal.run {
             let (_, value) = self.shown(setting)?;
             portal.run = Run::Rows {
                 rows: vec![vec![Stored::build_text(value)]].into_iter(),
                 refused: None,
                 tag: Tag::Show,
+                prepared: None,
             };
         }
         if let Run::Rows { .. } = portal.run {
@@ -6135,7 +6396,10 @@ impl Executor {
             .meta
             .as_deref()
             .map_or(&[][..], WireResultMeta::fields);
-        let Run::Rows { rows, refused, tag } = &mut portal.run else {
+        let Run::Rows {
+            rows, refused, tag, ..
+        } = &mut portal.run
+        else {
             return Ok(());
         };
         let limit = usize::try_from(max_rows).ok().filter(|limit| *limit > 0);
@@ -6685,7 +6949,11 @@ impl Executor {
                                 rows: Vec::new().into_iter(),
                                 refused: None,
                                 tag: Tag::Select,
+                                prepared: None,
                             },
+                            range_epoch: 0,
+                            range_plan: None,
+                            route_params: None,
                             held: portal_held.take(),
                         },
                     );
@@ -7362,7 +7630,11 @@ impl Executor {
                                     rows: Vec::new().into_iter(),
                                     refused: None,
                                     tag: Tag::Select,
+                                    prepared: None,
                                 },
+                                range_epoch: 0,
+                                range_plan: None,
+                                route_params: None,
                                 held,
                             },
                         );
@@ -8206,6 +8478,9 @@ impl Executor {
                                 meta: None,
                                 formats: FormatSpec::default(),
                                 run: Run::Change(command, lowered, prepared_id, catalog_epoch),
+                                range_epoch: self.current_range_epoch(),
+                                range_plan: None,
+                                route_params: None,
                                 held,
                             },
                         );
