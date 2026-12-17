@@ -22,9 +22,9 @@ use crate::postgres::catalog::{
     PgCatalog, RangeMap, SchemaF1State, SqlReshardJob,
 };
 use crate::postgres::host::{
-    DatabaseOpDone, TriggerRangeSplitArgs, drive_sql_reshard_job, ensure_local_holder_durable,
-    run_create_database, run_drain_local_holder_to_home, run_drop_database,
-    run_trigger_range_merge, run_trigger_range_move, run_trigger_range_split,
+    DatabaseOpDone, ReshardDriverClaim, TriggerRangeSplitArgs, drive_sql_reshard_job,
+    ensure_local_holder_durable, run_create_database, run_drain_local_holder_to_home,
+    run_drop_database, run_trigger_range_merge, run_trigger_range_move, run_trigger_range_split,
 };
 use crate::postgres::remote::RemotePgHub;
 use crate::postgres::runtime::{PgRuntime, ReplicatedPgOpen};
@@ -354,19 +354,45 @@ impl RangeWeightTracker {
     }
 }
 
+#[derive(Default)]
+struct ReshardDriverRegistry {
+    active: BTreeSet<(String, u32)>,
+    paused: BTreeMap<(String, u32), OpId>,
+}
+
 /// RAII deduplication guard ensuring at most one background driver executes a given
-/// `(database, table_oid, op_id)` reshard job on this node (`no-shared-writes`).
+/// `(database, table_oid)` reshard job on this node and waking waiting resumers via `Condvar`
+/// upon drop (`no-shared-writes`, `event-driven`).
 pub(crate) struct ReshardDriverGuard {
-    key: (String, u32, u64),
-    active: Arc<Mutex<BTreeSet<(String, u32, u64)>>>,
+    key: (String, u32),
+    registry: Arc<(Mutex<ReshardDriverRegistry>, Condvar)>,
+}
+
+impl ReshardDriverGuard {
+    /// Marks `op_id` as intentionally paused on this node (e.g. `ReshardHookAction::StopDriver`)
+    /// BEFORE releasing active driver ownership so local `HostRunner` wakeups do not spuriously
+    /// auto-resume past an explicit test pause while failover to another node recovers immediately.
+    pub(crate) fn mark_paused(&self, op_id: OpId) {
+        let mut guard = self
+            .registry
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.paused.insert(self.key.clone(), op_id);
+    }
 }
 
 impl Drop for ReshardDriverGuard {
     fn drop(&mut self) {
-        self.active
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.key);
+        {
+            let mut guard = self
+                .registry
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.active.remove(&self.key);
+        }
+        self.registry.1.notify_all();
     }
 }
 
@@ -1193,9 +1219,9 @@ pub struct PgDatabases {
     db_ops: DatabaseOpPool,
     /// Optional deterministic reshard phase hook for integration & crash testing (`AC-T1.14.6`).
     reshard_phase_hook: RwLock<Option<ReshardPhaseHook>>,
-    /// Deduplication set of `(database, table_oid, op_id)` reshard jobs currently being driven
-    /// on this node (`no-shared-writes`).
-    active_reshard_drivers: Arc<Mutex<BTreeSet<(String, u32, u64)>>>,
+    /// Deduplication registry + condition variable for `(database, table_oid)` reshard drivers
+    /// currently running or intentionally paused on this node (`no-shared-writes`, `event-driven`).
+    active_reshard_drivers: Arc<(Mutex<ReshardDriverRegistry>, Condvar)>,
     /// Shared multi-group `postgres-raft.log` in replicated mode (`None` in standalone mode).
     /// Declared last so `control` and `open` release their group handles before the log closes.
     shared_log: Option<SharedPgLog>,
@@ -1280,7 +1306,10 @@ impl PgDatabases {
             open_failures: Mutex::new(BTreeMap::new()),
             db_ops: DatabaseOpPool::new(max_db_ops),
             reshard_phase_hook: RwLock::new(None),
-            active_reshard_drivers: Arc::new(Mutex::new(BTreeSet::new())),
+            active_reshard_drivers: Arc::new((
+                Mutex::new(ReshardDriverRegistry::default()),
+                Condvar::new(),
+            )),
             shared_log,
         })
     }
@@ -1782,25 +1811,111 @@ impl PgDatabases {
         }
     }
 
-    /// Claims exclusive local driver ownership for `(database, table_oid, op_id)` on this node.
-    pub(crate) fn try_claim_reshard_driver(
+    /// Returns `true` when `database`'s `table_oid` currently has an active local reshard driver.
+    #[must_use]
+    pub(crate) fn is_reshard_driver_active(&self, database: &str, table_oid: u32) -> bool {
+        let guard = self
+            .active_reshard_drivers
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.active.contains(&(database.to_owned(), table_oid))
+    }
+
+    /// Returns `true` when `op_id` on `(database, table_oid)` was explicitly paused on this node
+    /// via `ReshardHookAction::StopDriver`.
+    #[must_use]
+    pub(crate) fn is_reshard_driver_paused(
         &self,
         database: &str,
         table_oid: u32,
         op_id: OpId,
-    ) -> Option<ReshardDriverGuard> {
-        let key = (database.to_owned(), table_oid, op_id.0);
-        let mut guard = self
+    ) -> bool {
+        let guard = self
             .active_reshard_drivers
+            .0
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if !guard.insert(key.clone()) {
+        guard
+            .paused
+            .get(&(database.to_owned(), table_oid))
+            .is_some_and(|&paused_op| paused_op == op_id)
+    }
+
+    /// Prunes local paused-driver markers for jobs that have finished or advanced to a new `OpId`.
+    pub(crate) fn prune_paused_reshard_drivers(&self, active_jobs: &BTreeMap<(String, u32), OpId>) {
+        let mut guard = self
+            .active_reshard_drivers
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard
+            .paused
+            .retain(|k, op_id| active_jobs.get(k) == Some(op_id));
+    }
+
+    /// Claims exclusive local driver ownership for `(database, table_oid)` on this node without
+    /// blocking (`None` when another driver is already active).
+    pub(crate) fn try_claim_reshard_driver(
+        &self,
+        database: &str,
+        table_oid: u32,
+    ) -> Option<ReshardDriverGuard> {
+        let key = (database.to_owned(), table_oid);
+        let mut guard = self
+            .active_reshard_drivers
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !guard.active.insert(key.clone()) {
             return None;
         }
+        guard.paused.remove(&key);
         Some(ReshardDriverGuard {
             key,
-            active: Arc::clone(&self.active_reshard_drivers),
+            registry: Arc::clone(&self.active_reshard_drivers),
         })
+    }
+
+    /// Event-driven claim of exclusive local driver ownership for `(database, table_oid)`: waits
+    /// on the registry `Condvar` until any stopping driver drops its [`ReshardDriverGuard`],
+    /// clears any local pause marker, and returns the new guard (`event-driven`).
+    pub(crate) fn claim_reshard_driver_wait(
+        &self,
+        database: &str,
+        table_oid: u32,
+        until: Instant,
+    ) -> Result<ReshardDriverGuard, PgError> {
+        let key = (database.to_owned(), table_oid);
+        let (lock, cv) = &*self.active_reshard_drivers;
+        let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if self.is_db_ops_stopped() {
+                return Err(PgError::error(
+                    ADMIN_SHUTDOWN,
+                    "database operations are shutting down",
+                ));
+            }
+            if guard.active.insert(key.clone()) {
+                guard.paused.remove(&key);
+                return Ok(ReshardDriverGuard {
+                    key,
+                    registry: Arc::clone(&self.active_reshard_drivers),
+                });
+            }
+            let Some(rem) = until.checked_duration_since(Instant::now()) else {
+                return Err(PgError::error(
+                    SqlState::new("57014"),
+                    format!(
+                        "timed out waiting for active reshard driver on {database}.{table_oid}"
+                    ),
+                ));
+            };
+            let (next_guard, _) = cv
+                .wait_timeout(guard, rem)
+                .unwrap_or_else(PoisonError::into_inner);
+            guard = next_guard;
+        }
     }
 
     /// Triggers an online SQL range `Split` of `table_name` on `source_group` (`AC-T1.14.6`):
@@ -1881,7 +1996,16 @@ impl PgDatabases {
         let until = Instant::now()
             .checked_add(self.deadline)
             .unwrap_or_else(Instant::now);
-        drive_sql_reshard_job(self, database, table_oid, job.op_id, None, until).map(Some)
+        drive_sql_reshard_job(
+            self,
+            database,
+            table_oid,
+            job.op_id,
+            None,
+            ReshardDriverClaim::WaitUntil,
+            until,
+        )
+        .map(Some)
     }
 
     /// Triggers an online SQL range `Move` of `table_name`'s span on `from_group` to a new or
@@ -1978,9 +2102,17 @@ impl PgDatabases {
         reps
     }
 
-    /// Marks catalog operation workers stopping and wakes any parked `wait_catalog_until` waits.
+    /// Returns `true` once [`Self::stop_db_ops`] has initiated shutdown for background ops.
+    #[must_use]
+    pub(crate) fn is_db_ops_stopped(&self) -> bool {
+        self.db_ops.stopped.load(Ordering::Acquire)
+    }
+
+    /// Marks catalog operation workers stopping and wakes any parked `wait_catalog_until` or
+    /// reshard-driver waits.
     pub(crate) fn stop_db_ops(&self) {
         self.db_ops.stop();
+        self.active_reshard_drivers.1.notify_all();
         self.notify_catalog_waiters();
     }
 

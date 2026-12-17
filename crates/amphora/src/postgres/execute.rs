@@ -6149,7 +6149,7 @@ impl Executor {
         let q_tbl = quote_sql_ident(table_name);
         let page_bytes = amphora_engine::storage::versioned::page::PAGE_SIZE;
         let reservoir_cap = crate::reshard::plan::weight_reservoir_bound(page_bytes);
-        let batch_limit = i64::try_from(reservoir_cap.max(64)).unwrap_or(256);
+        let batch_limit = i64::try_from(reservoir_cap).unwrap_or(i64::MAX).max(1);
 
         let mut weights = crate::reshard::plan::Weights::default();
         let mut row_count: u64 = 0;
@@ -6185,7 +6185,7 @@ impl Executor {
                 };
                 after_rowid = Some(*rid);
                 let vals = row.get(1..).unwrap_or_default();
-                let mut row_bytes = 16u64;
+                let mut row_bytes = u64::try_from(std::mem::size_of::<ExportRow>()).unwrap_or(1);
                 for v in vals {
                     row_bytes = row_bytes.saturating_add(
                         u64::try_from(ExportCell::from_engine(v).approx_bytes()).unwrap_or(0),
@@ -6510,8 +6510,12 @@ impl Executor {
         let q_tbl = quote_sql_ident(&args.table_name);
         let target_bytes = args.max_bytes.max(1);
         let page_bytes = amphora_engine::storage::versioned::page::PAGE_SIZE;
-        let batch_rows = (target_bytes / 64).clamp(64, page_bytes);
-        let batch_limit = i64::try_from(batch_rows).unwrap_or(256);
+        let row_bytes = std::mem::size_of::<ExportRow>().max(1);
+        let batch_rows = target_bytes
+            .checked_div(row_bytes)
+            .unwrap_or(1)
+            .clamp(1, page_bytes);
+        let batch_limit = i64::try_from(batch_rows).unwrap_or(i64::MAX).max(1);
 
         let mut out_rows = Vec::new();
         let mut out_bytes = 0usize;
@@ -21110,8 +21114,12 @@ fn compress_weight_samples(mut points: Vec<(Pos, u64)>, cap: usize) -> Vec<(Pos,
     let mut out = Vec::with_capacity(bound);
     let n = points.len();
     for bucket in 0..bound {
-        let start = bucket.saturating_mul(n) / bound;
-        let end = bucket.saturating_add(1).saturating_mul(n) / bound;
+        let start = bucket.saturating_mul(n).checked_div(bound).unwrap_or(0);
+        let end = bucket
+            .saturating_add(1)
+            .saturating_mul(n)
+            .checked_div(bound)
+            .unwrap_or(n);
         if start >= end {
             continue;
         }
@@ -21121,7 +21129,7 @@ fn compress_weight_samples(mut points: Vec<(Pos, u64)>, cap: usize) -> Vec<(Pos,
             for &(_, w) in slice {
                 total = total.saturating_add(w);
             }
-            if let Some(&(p, _)) = slice.get(slice.len() / 2) {
+            if let Some(&(p, _)) = slice.get(slice.len().checked_div(2).unwrap_or(0)) {
                 mid_pos = p;
             }
         }

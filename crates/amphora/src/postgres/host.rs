@@ -21,21 +21,24 @@ use anyhow::{Context as _, anyhow};
 
 use crate::memory::Budget;
 use crate::postgres::catalog::{
-    AbortSchemaJobArgs, AdvanceSchemaJobArgs, BeginSqlReshardArgs, CONTROL_GROUP_ID, CatalogError,
-    CommitSchemaStepArgs, DatabaseRow, DatabaseState, DropMemberReport, DropStart,
-    FIRST_USER_GROUP_ID, FinishSchemaJobArgs, GlobalUniqueIndexSpec, GrantSchemaLeaseArgs, KeyMap,
-    OnlineDdlSpec, PgCatalog, RangeBackfillProgress, RecordBackfillCursorArgs, ReshardJobPhase,
-    SqlReshardJob, SqlReshardProgressUpdate, choose_initial_lead,
+    ADMIN_SHUTDOWN, AbortSchemaJobArgs, AdvanceSchemaJobArgs, BeginSqlReshardArgs,
+    CONTROL_GROUP_ID, CatalogError, CommitSchemaStepArgs, DatabaseRow, DatabaseState,
+    DropMemberReport, DropStart, FIRST_USER_GROUP_ID, FinishSchemaJobArgs, GlobalUniqueIndexSpec,
+    GrantSchemaLeaseArgs, KeyMap, OnlineDdlSpec, PgCatalog, RangeBackfillProgress,
+    RecordBackfillCursorArgs, ReshardJobPhase, SqlReshardJob, SqlReshardProgressUpdate,
+    choose_initial_lead,
 };
-use crate::postgres::databases::{PgDatabase, PgDatabases, ReshardHookAction, ReshardPhaseEvent};
+use crate::postgres::databases::{
+    PgDatabase, PgDatabases, ReshardDriverGuard, ReshardHookAction, ReshardPhaseEvent,
+};
 use crate::postgres::execute::Database as PgExecDatabase;
 use crate::postgres::ranges::{
     KeyValue, encode_unique_key, hex_encode_lower, key_value_from_pg_text, unique_index_id,
     unique_index_key, unique_key_owner_group_from_groups, unique_key_slot,
 };
 use crate::postgres::remote::{
-    ApplySchemaPhaseArgs, BackfillBatchAction, BackfillBatchArgs, ExportCell, RemotePgHub,
-    ReshardExportChunkArgs, ReshardFenceControlOp, ReshardImportChunkArgs,
+    ApplySchemaPhaseArgs, BackfillBatchAction, BackfillBatchArgs, ExportCell, ExportRow,
+    RemotePgHub, ReshardExportChunkArgs, ReshardFenceControlOp, ReshardImportChunkArgs,
     ReshardPrepareTargetArgs, ReshardSweepChunkArgs, ReshardTableInfo, UniqueKeyOp,
 };
 use crate::postgres::runtime::{PgRuntime, ReplicatedPgGroupOpen};
@@ -955,6 +958,26 @@ pub(crate) fn ensure_local_holder_durable(
     Ok(())
 }
 
+/// Explicit ownership-claim mode for [`drive_sql_reshard_job`] (`no-implicit-states`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReshardDriverClaim {
+    /// Non-blocking claim for background `HostRunner` failover recovery: skip if already active.
+    TryOnce,
+    /// Event-driven blocking claim for explicit `resume_sql_reshard` / `trigger_range_*`: wait
+    /// on `PgDatabases`'s driver `Condvar` until any stopping driver drops its guard.
+    WaitUntil,
+}
+
+/// Derives the bounded post-flip / abort garbage sweep batch size strictly from
+/// `SNAPSHOT_CHUNK_TARGET_BYTES` divided by `size_of::<ExportRow>()` (`no-picked-constants`).
+fn reshard_sweep_batch_rows() -> usize {
+    let row_bytes = std::mem::size_of::<ExportRow>().max(1);
+    SNAPSHOT_CHUNK_TARGET_BYTES
+        .checked_div(row_bytes)
+        .unwrap_or(1)
+        .max(1)
+}
+
 /// Parameters for [`run_trigger_range_split`].
 pub(crate) struct TriggerRangeSplitArgs<'a> {
     pub database: &'a str,
@@ -986,6 +1009,12 @@ fn wait_group_ready_on_cluster(
 ) -> Result<(), PgError> {
     databases.wake_host();
     loop {
+        if databases.is_db_ops_stopped() {
+            return Err(PgError::error(
+                ADMIN_SHUTDOWN,
+                "database operations are shutting down",
+            ));
+        }
         if Instant::now() >= until {
             return Err(PgError::error(
                 SqlState::new("57014"),
@@ -1054,6 +1083,12 @@ where
     F: FnMut() -> Result<T, PgError>,
 {
     loop {
+        if databases.is_db_ops_stopped() {
+            return Err(PgError::error(
+                ADMIN_SHUTDOWN,
+                "database operations are shutting down",
+            ));
+        }
         if Instant::now() >= until {
             return Err(PgError::error(
                 SqlState::new("57014"),
@@ -1112,12 +1147,18 @@ fn extract_pk_cells(cells: &[ExportCell], pk_indices: &[usize]) -> Option<Vec<Ex
     Some(pk)
 }
 
+struct PostFlipSpans {
+    dst_span: Option<Span>,
+    src_span: Option<Span>,
+    active_groups: Vec<GroupId>,
+}
+
 /// Computes the exact post-`Flip` owned spans for `(job.to, job.from)` by applying `Change::Flip`
 /// to a clone of `tbl.directory` (`no-implicit-states`).
 fn preview_post_flip_spans(
     row: &DatabaseRow,
     job: &SqlReshardJob,
-) -> Result<(Option<Span>, Option<Span>, Vec<GroupId>), PgError> {
+) -> Result<PostFlipSpans, PgError> {
     let Some(tbl) = row.ranges.tables.get(&job.table_oid) else {
         return Err(PgError::error(
             SqlState::INTERNAL_ERROR,
@@ -1149,7 +1190,11 @@ fn preview_post_flip_spans(
     let mut active_groups: Vec<GroupId> = dir_after.spans().iter().map(|&(_, g)| g).collect();
     active_groups.sort_unstable();
     active_groups.dedup();
-    Ok((dst_span, src_span, active_groups))
+    Ok(PostFlipSpans {
+        dst_span,
+        src_span,
+        active_groups,
+    })
 }
 
 /// Resolves every active xgroup/PG intent on `group` via its Parallel Commits anchor until zero
@@ -1164,6 +1209,12 @@ fn resolve_all_active_intents(
 ) -> Result<u64, PgError> {
     let mut pending = initial_intents;
     loop {
+        if databases.is_db_ops_stopped() {
+            return Err(PgError::error(
+                ADMIN_SHUTDOWN,
+                "database operations are shutting down",
+            ));
+        }
         if Instant::now() >= until {
             return Err(PgError::error(
                 SqlState::new("57014"),
@@ -1333,8 +1384,8 @@ fn sync_span_exact(
 }
 
 fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
-    let bytes = hex.as_bytes();
-    if bytes.len() % 2 != 0 {
+    let (pairs, rem) = hex.as_bytes().as_chunks::<2>();
+    if !rem.is_empty() {
         return None;
     }
     let nibble = |b: u8| -> Option<u8> {
@@ -1345,10 +1396,10 @@ fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
             _ => None,
         }
     };
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
-        let hi = nibble(*pair.first()?)?;
-        let lo = nibble(*pair.get(1)?)?;
+    let mut out = Vec::with_capacity(pairs.len());
+    for &[hi_b, lo_b] in pairs {
+        let hi = nibble(hi_b)?;
+        let lo = nibble(lo_b)?;
         out.push((hi << 4) | lo);
     }
     Some(out)
@@ -1575,6 +1626,7 @@ pub(crate) fn run_trigger_range_split(
         }
     };
 
+    let driver_guard = databases.claim_reshard_driver_wait(database, info.table_oid, until)?;
     let (live_voters, control_leader) = live_voters_for_placement(databases);
     let max_groups = databases.shared_log_capacity();
     let (_, job) = mutate_persisted_catalog(databases, until, |cur| {
@@ -1597,8 +1649,9 @@ pub(crate) fn run_trigger_range_split(
     })
     .map_err(|e| e.to_pg_error())?;
 
-    drive_sql_reshard_job(
+    drive_sql_reshard_job_with_guard(
         databases,
+        driver_guard,
         database,
         job.table_oid,
         job.op_id,
@@ -1654,6 +1707,7 @@ pub(crate) fn run_trigger_range_move(
         ));
     }
 
+    let driver_guard = databases.claim_reshard_driver_wait(database, info.table_oid, until)?;
     let (live_voters, control_leader) = live_voters_for_placement(databases);
     let max_groups = databases.shared_log_capacity();
     let (_, job) = mutate_persisted_catalog(databases, until, |cur| {
@@ -1676,8 +1730,9 @@ pub(crate) fn run_trigger_range_move(
     })
     .map_err(|e| e.to_pg_error())?;
 
-    drive_sql_reshard_job(
+    drive_sql_reshard_job_with_guard(
         databases,
+        driver_guard,
         database,
         job.table_oid,
         job.op_id,
@@ -1725,6 +1780,7 @@ pub(crate) fn run_trigger_range_merge(
             until,
         )
     })?;
+    let driver_guard = databases.claim_reshard_driver_wait(database, info.table_oid, until)?;
     let max_groups = databases.shared_log_capacity();
     let (_, job) = mutate_persisted_catalog(databases, until, |cur| {
         let (next, job) = cur.begin_sql_reshard(BeginSqlReshardArgs {
@@ -1744,8 +1800,9 @@ pub(crate) fn run_trigger_range_merge(
     })
     .map_err(|e| e.to_pg_error())?;
 
-    drive_sql_reshard_job(
+    drive_sql_reshard_job_with_guard(
         databases,
+        driver_guard,
         database,
         job.table_oid,
         job.op_id,
@@ -1761,6 +1818,50 @@ pub(crate) fn drive_sql_reshard_job(
     database: &str,
     table_oid: u32,
     op_id: OpId,
+    cached_info: Option<ReshardTableInfo>,
+    claim_mode: ReshardDriverClaim,
+    until: Instant,
+) -> Result<SqlReshardJob, PgError> {
+    let driver_guard = match claim_mode {
+        ReshardDriverClaim::TryOnce => {
+            let Some(guard) = databases.try_claim_reshard_driver(database, table_oid) else {
+                let cat = databases.catalog();
+                if let Some(job) = cat
+                    .databases
+                    .get(database)
+                    .and_then(|r| r.ranges.active_reshard_jobs.get(&table_oid))
+                    .cloned()
+                {
+                    return Ok(job);
+                }
+                return Err(PgError::error(
+                    SqlState::INTERNAL_ERROR,
+                    "reshard driver already active and job not visible",
+                ));
+            };
+            guard
+        }
+        ReshardDriverClaim::WaitUntil => {
+            databases.claim_reshard_driver_wait(database, table_oid, until)?
+        }
+    };
+    drive_sql_reshard_job_with_guard(
+        databases,
+        driver_guard,
+        database,
+        table_oid,
+        op_id,
+        cached_info,
+        until,
+    )
+}
+
+fn drive_sql_reshard_job_with_guard(
+    databases: &Arc<PgDatabases>,
+    driver_guard: ReshardDriverGuard,
+    database: &str,
+    table_oid: u32,
+    op_id: OpId,
     mut cached_info: Option<ReshardTableInfo>,
     until: Instant,
 ) -> Result<SqlReshardJob, PgError> {
@@ -1770,21 +1871,6 @@ pub(crate) fn drive_sql_reshard_job(
             "online SQL reshard driver requires a replicated remote PG hub",
         )
     })?;
-    let Some(_driver_guard) = databases.try_claim_reshard_driver(database, table_oid, op_id) else {
-        let cat = databases.catalog();
-        if let Some(job) = cat
-            .databases
-            .get(database)
-            .and_then(|r| r.ranges.active_reshard_jobs.get(&table_oid))
-            .cloned()
-        {
-            return Ok(job);
-        }
-        return Err(PgError::error(
-            SqlState::INTERNAL_ERROR,
-            "reshard driver already active and job not visible",
-        ));
-    };
 
     let mut last_job: Option<SqlReshardJob> = None;
     let mut copy_chunk_idx = 0u64;
@@ -1792,6 +1878,12 @@ pub(crate) fn drive_sql_reshard_job(
     let mut prev_lag: Option<u64> = None;
 
     loop {
+        if databases.is_db_ops_stopped() {
+            return Err(PgError::error(
+                ADMIN_SHUTDOWN,
+                "database operations are shutting down",
+            ));
+        }
         if Instant::now() >= until {
             return Err(PgError::error(
                 SqlState::new("57014"),
@@ -1911,7 +2003,10 @@ pub(crate) fn drive_sql_reshard_job(
                     to: job.to,
                 }) {
                     ReshardHookAction::Continue => {}
-                    ReshardHookAction::StopDriver => return Ok(job),
+                    ReshardHookAction::StopDriver => {
+                        driver_guard.mark_paused(op_id);
+                        return Ok(job);
+                    }
                     ReshardHookAction::Fail(reason) => {
                         let _ = mutate_persisted_catalog(databases, until, |cur| {
                             let (next, j) =
@@ -2013,7 +2108,10 @@ pub(crate) fn drive_sql_reshard_job(
                     rows_copied,
                 }) {
                     ReshardHookAction::Continue => {}
-                    ReshardHookAction::StopDriver => return Ok(updated_job),
+                    ReshardHookAction::StopDriver => {
+                        driver_guard.mark_paused(op_id);
+                        return Ok(updated_job);
+                    }
                     ReshardHookAction::Fail(reason) => {
                         let _ = mutate_persisted_catalog(databases, until, |cur| {
                             let (next, j) =
@@ -2061,7 +2159,10 @@ pub(crate) fn drive_sql_reshard_job(
                     round: catchup_round,
                 }) {
                     ReshardHookAction::Continue => {}
-                    ReshardHookAction::StopDriver => return Ok(updated_job),
+                    ReshardHookAction::StopDriver => {
+                        driver_guard.mark_paused(op_id);
+                        return Ok(updated_job);
+                    }
                     ReshardHookAction::Fail(reason) => {
                         let _ = mutate_persisted_catalog(databases, until, |cur| {
                             let (next, j) =
@@ -2125,8 +2226,11 @@ pub(crate) fn drive_sql_reshard_job(
                     )?
                 };
                 let (tail_seq, _) = sync_span_exact(databases, &hub, database, &job, &info, until)?;
-                let (dst_new_span, src_new_span, post_flip_groups) =
-                    preview_post_flip_spans(&row, &job)?;
+                let PostFlipSpans {
+                    dst_span: dst_new_span,
+                    src_span: src_new_span,
+                    active_groups: post_flip_groups,
+                } = preview_post_flip_spans(&row, &job)?;
                 if !job.unique_keys_migrated {
                     migrate_unique_keys_pre_flip(
                         databases,
@@ -2161,7 +2265,10 @@ pub(crate) fn drive_sql_reshard_job(
                     fence_seq: drained_seq,
                 }) {
                     ReshardHookAction::Continue => {}
-                    ReshardHookAction::StopDriver => return Ok(job),
+                    ReshardHookAction::StopDriver => {
+                        driver_guard.mark_paused(op_id);
+                        return Ok(job);
+                    }
                     ReshardHookAction::Fail(reason) => {
                         let _ = mutate_persisted_catalog(databases, until, |cur| {
                             let (next, j) =
@@ -2217,10 +2324,15 @@ pub(crate) fn drive_sql_reshard_job(
                     to: job.to,
                 }) {
                     ReshardHookAction::Continue | ReshardHookAction::Fail(_) => {}
-                    ReshardHookAction::StopDriver => return Ok(job),
+                    ReshardHookAction::StopDriver => {
+                        driver_guard.mark_paused(op_id);
+                        return Ok(job);
+                    }
                 }
 
-                let (dst_span, src_span, _) = preview_post_flip_spans(&row, &job)?;
+                let PostFlipSpans {
+                    dst_span, src_span, ..
+                } = preview_post_flip_spans(&row, &job)?;
                 call_control_with_leader_wait(databases, job.to, until, || {
                     hub.reshard_fence_control_on_group(
                         database,
@@ -2248,7 +2360,7 @@ pub(crate) fn drive_sql_reshard_job(
                     )
                 })?;
 
-                let max_rows = (SNAPSHOT_CHUNK_TARGET_BYTES / 64).max(64);
+                let max_rows = reshard_sweep_batch_rows();
                 let mut sweep_after = job.sweep_last_rowid;
                 loop {
                     if Instant::now() >= until {
@@ -2345,7 +2457,7 @@ pub(crate) fn drive_sql_reshard_job(
                     )
                 });
                 if job.target_was_existing {
-                    let max_rows = (SNAPSHOT_CHUNK_TARGET_BYTES / 64).max(64);
+                    let max_rows = reshard_sweep_batch_rows();
                     let mut sweep_after = job.sweep_last_rowid;
                     loop {
                         if Instant::now() >= until {
@@ -4668,9 +4780,11 @@ struct HostRunner {
     next_instance_id: u64,
     last_catalog_epoch: u64,
     last_loaded_control_changes: Option<u64>,
-    /// Last control-catalog epoch at which each `(database, table_oid)` active reshard job was
+    /// Last `(op_id, control_term)` at which each `(database, table_oid)` active reshard job was
     /// dispatched for crash recovery on this Group 1 leader.
-    reshard_recovery_dispatched: BTreeMap<(String, u32), u64>,
+    reshard_recovery_dispatched: BTreeMap<(String, u32), (OpId, u64)>,
+    /// Active reshard jobs whose background recovery returned a retryable error and need re-dispatch.
+    reshard_retry_needed: Arc<Mutex<BTreeSet<(String, u32)>>>,
 }
 
 /// Builds the per-database `MuxGroupSink::on_ended` callback for non-control groups (`GroupId(2+)`,
@@ -4728,6 +4842,7 @@ impl HostRunner {
             last_catalog_epoch: 0,
             last_loaded_control_changes: None,
             reshard_recovery_dispatched: BTreeMap::new(),
+            reshard_retry_needed: Arc::new(Mutex::new(BTreeSet::new())),
         }
     }
 
@@ -5006,51 +5121,117 @@ impl HostRunner {
     /// On the Group 1 leader, spawns off-loop crash-recovery drivers for any durably persisted
     /// [`SqlReshardJob`]s in `want` (`AC-T1.14.6`). Runs asynchronously on `db_ops` so
     /// `HostRunner::reconcile_once` NEVER blocks opening newly allocated target groups.
-    fn maybe_drive_active_reshards_on_leader(&mut self, want: &PgCatalog) {
+    /// Returns a bounded wakeup derived from `control_replica.election_timeout()` whenever active
+    /// reshard jobs await leader election or retry (`no-picked-constants`, `event-driven`).
+    fn maybe_drive_active_reshards_on_leader(&mut self, want: &PgCatalog) -> Option<Instant> {
         let Some(control_replica) = &self.databases.control().home().replica else {
-            return;
+            return None;
         };
+        let active = want.active_sql_reshard_jobs();
+        let active_ops: BTreeMap<(String, u32), OpId> = active
+            .iter()
+            .map(|(db, oid, job)| ((db.clone(), *oid), job.op_id))
+            .collect();
+        self.databases.prune_paused_reshard_drivers(&active_ops);
+
+        if active.is_empty() {
+            self.reshard_recovery_dispatched.clear();
+            self.reshard_retry_needed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
+            return None;
+        }
         let Ok(st) = control_replica.status() else {
-            return;
+            self.reshard_recovery_dispatched.clear();
+            return Instant::now().checked_add(control_replica.election_timeout());
         };
         if st.fenced.is_some() || st.leader != self.databases.node_id().0 {
             self.reshard_recovery_dispatched.clear();
-            return;
+            return Instant::now().checked_add(control_replica.election_timeout());
         }
-        if self.databases.remote_hub().is_none() {
-            return;
-        }
-        let active = want.active_sql_reshard_jobs();
-        if active.is_empty() {
-            self.reshard_recovery_dispatched.clear();
-            return;
-        }
-        let active_keys: BTreeSet<(String, u32)> = active
-            .iter()
-            .map(|(db, oid, _)| (db.clone(), *oid))
-            .collect();
-        self.reshard_recovery_dispatched
-            .retain(|k, _| active_keys.contains(k));
+        self.databases.remote_hub()?;
 
+        let retries: BTreeSet<(String, u32)> = {
+            let mut guard = self
+                .reshard_retry_needed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut *guard)
+        };
+        for retry_key in &retries {
+            self.reshard_recovery_dispatched.remove(retry_key);
+        }
+        self.reshard_recovery_dispatched
+            .retain(|k, _| active_ops.contains_key(k));
+
+        let mut needs_bounded_wake = !retries.is_empty();
         for (db_name, table_oid, job) in active {
             let key = (db_name.clone(), table_oid);
-            if self.reshard_recovery_dispatched.get(&key) == Some(&want.epoch) {
+            if self.databases.is_reshard_driver_active(&db_name, table_oid)
+                || self
+                    .databases
+                    .is_reshard_driver_paused(&db_name, table_oid, job.op_id)
+            {
                 continue;
             }
-            self.reshard_recovery_dispatched.insert(key, want.epoch);
+            if self.reshard_recovery_dispatched.get(&key) == Some(&(job.op_id, st.term)) {
+                continue;
+            }
             let databases = Arc::clone(&self.databases);
+            let retry_set = Arc::clone(&self.reshard_retry_needed);
             let deadline = self.deadline;
             let op_id = job.op_id;
-            let _ = self.databases.spawn_online_ddl(move || {
+            let retry_key = key.clone();
+            let spawned = self.databases.spawn_online_ddl(move || {
                 let until = Instant::now()
                     .checked_add(deadline)
                     .unwrap_or_else(Instant::now);
-                let _ = drive_sql_reshard_job(&databases, &db_name, table_oid, op_id, None, until);
+                match drive_sql_reshard_job(
+                    &databases,
+                    &db_name,
+                    table_oid,
+                    op_id,
+                    None,
+                    ReshardDriverClaim::TryOnce,
+                    until,
+                ) {
+                    Ok(_) => {}
+                    Err(err) => {
+                        if !databases.is_db_ops_stopped() {
+                            tracing::warn!(
+                                target: TARGET,
+                                event = "reshard.recovery_retry",
+                                database = %db_name,
+                                table_oid,
+                                op_id = op_id.0,
+                                error = %err.message,
+                                "background SQL reshard recovery failed; scheduling retry"
+                            );
+                            retry_set
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .insert(retry_key);
+                            databases.wake_host();
+                        }
+                    }
+                }
                 Ok(DatabaseOpDone::OnlineDdl {
                     tag: "RESHARD",
                     notice: None,
                 })
             });
+            if spawned.is_ok() {
+                self.reshard_recovery_dispatched
+                    .insert(key, (job.op_id, st.term));
+            } else {
+                needs_bounded_wake = true;
+            }
+        }
+        if needs_bounded_wake {
+            Instant::now().checked_add(control_replica.election_timeout())
+        } else {
+            None
         }
     }
 
@@ -5300,10 +5481,15 @@ impl HostRunner {
             let want = self.databases.catalog();
             self.maybe_rebalance_leaders_on_leader(&want);
             let want = self.databases.catalog();
-            self.maybe_drive_active_reshards_on_leader(&want);
+            let reshard_wake = self.maybe_drive_active_reshards_on_leader(&want);
             self.maybe_auto_split_on_leader(&want);
             let (have, wake_at) = self.snapshot_have(&want);
-            next_wake = wake_at;
+            next_wake = match (wake_at, reshard_wake) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
             let actions = reconcile(&want, &have);
             if actions.is_empty() {
                 // Prune completed tracking entries for groups absent from `want`.

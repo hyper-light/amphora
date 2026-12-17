@@ -240,7 +240,9 @@ impl ExportRow {
     pub fn approx_bytes(&self) -> usize {
         self.cells
             .iter()
-            .fold(16usize, |acc, c| acc.saturating_add(c.approx_bytes()))
+            .fold(std::mem::size_of::<Self>(), |acc, c| {
+                acc.saturating_add(c.approx_bytes())
+            })
     }
 }
 
@@ -3886,6 +3888,116 @@ impl RemotePgHub {
         }
     }
 
+    fn live_remote_voters(&self, group: GroupId) -> Option<Vec<u64>> {
+        let dbs = self.databases.upgrade()?;
+        if let Some(rt) = dbs.group_runtime(group)
+            && let Some(rep) = rt.replica.as_ref()
+            && let Some(live) = rep.live_voters()
+            && !live.is_empty()
+        {
+            return Some(live);
+        }
+        dbs.control()
+            .home()
+            .replica
+            .as_ref()
+            .and_then(crate::replication::ReplicaHandle::live_voters)
+            .filter(|v| !v.is_empty())
+    }
+
+    fn control_election_timeout(&self, group: GroupId) -> Option<Duration> {
+        let dbs = self.databases.upgrade()?;
+        if let Some(rt) = dbs.group_runtime(group)
+            && let Some(rep) = rt.replica.as_ref()
+        {
+            return Some(rep.election_timeout());
+        }
+        dbs.control()
+            .home()
+            .replica
+            .as_ref()
+            .map(crate::replication::ReplicaHandle::election_timeout)
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        if self.stopped.load(Ordering::Acquire) {
+            return true;
+        }
+        self.databases
+            .upgrade()
+            .is_some_and(|dbs| dbs.is_db_ops_stopped())
+    }
+
+    /// Waits event-driven for a control RPC reply from `target`, aborting promptly after an
+    /// `election_timeout` slice if `target` drops out of Raft's `live_voters`, `group` elects a
+    /// new leader, or shutdown begins (`event-driven`, `fail-safely`, `no-picked-constants`).
+    fn wait_control_reply(
+        &self,
+        mut waiter: RemoteRpcWaiter,
+        target: NodeId,
+        group: GroupId,
+        until: Instant,
+    ) -> Result<RemotePgReply, PgError> {
+        let wake = CondWake::new();
+        let waker = Waker::from(Arc::clone(&wake));
+        let mut cx = Context::from_waker(&waker);
+        let check_interval = self.control_election_timeout(group);
+        let initial_leader = self.current_leader_hint(group);
+        loop {
+            match waiter.poll(&mut cx) {
+                Poll::Ready(res) => return res,
+                Poll::Pending => {}
+            }
+            if self.is_shutting_down() {
+                return Err(PgError::error(
+                    ADMIN_SHUTDOWN,
+                    "remote PG execution hub is shutting down",
+                ));
+            }
+            let now = Instant::now();
+            if now >= until {
+                return Err(PgError::error(
+                    SqlState::new("57014"),
+                    "remote PG RPC timed out waiting for peer reply",
+                ));
+            }
+            let slice_until = match check_interval {
+                Some(d) => now.checked_add(d).map_or(until, |t| t.min(until)),
+                None => until,
+            };
+            if wake.wait_until(slice_until) {
+                continue;
+            }
+            if self.is_shutting_down() {
+                return Err(PgError::error(
+                    ADMIN_SHUTDOWN,
+                    "remote PG execution hub is shutting down",
+                ));
+            }
+            if let Some(live) = self.live_remote_voters(group)
+                && !live.contains(&target.0)
+            {
+                return Err(PgError::error(
+                    SqlState::new("08006"),
+                    format!("remote PG peer {} no longer in live voters", target.0),
+                ));
+            }
+            if let Some(dbs) = self.databases.upgrade()
+                && let Some(rt) = dbs.group_runtime(group)
+                && let Some(rep) = rt.replica.as_ref()
+                && let Ok(st) = rep.status()
+                && st.fenced.is_none()
+                && st.leader != 0
+                && st.leader != target.0
+                && Some(st.leader) != initial_leader
+            {
+                return Ok(RemotePgReply::NotLeader {
+                    leader: Some(st.leader),
+                });
+            }
+        }
+    }
+
     fn send_control_to_group(
         self: &Arc<Self>,
         database: &str,
@@ -3893,14 +4005,23 @@ impl RemotePgHub {
         kind: RemoteReqKind,
         until: Instant,
     ) -> Result<RemotePgReply, PgError> {
+        if self.is_shutting_down() {
+            return Err(PgError::error(
+                ADMIN_SHUTDOWN,
+                "remote PG execution hub is shutting down",
+            ));
+        }
+        let live_voters = self.live_remote_voters(group);
+        let peer_is_live = |peer: u64| live_voters.as_ref().is_none_or(|live| live.contains(&peer));
         let mut candidates = Vec::new();
         if let Some(hint) = self.current_leader_hint(group)
             && hint != self.node_id.0
+            && peer_is_live(hint)
         {
             candidates.push(NodeId(hint));
         }
         for peer in self.peer_ids() {
-            if peer != self.node_id && !candidates.contains(&peer) {
+            if peer != self.node_id && peer_is_live(peer.0) && !candidates.contains(&peer) {
                 candidates.push(peer);
             }
         }
@@ -3909,13 +4030,21 @@ impl RemotePgHub {
         let mut preferred: Option<NodeId> = None;
         let mut last_err: Option<PgError> = None;
         for _ in 0..max_attempts {
+            if self.is_shutting_down() {
+                return Err(PgError::error(
+                    ADMIN_SHUTDOWN,
+                    "remote PG execution hub is shutting down",
+                ));
+            }
             if Instant::now() >= until {
                 break;
             }
             if let Ok(local_reply) = self.try_control_local(database, group, &kind, until) {
                 return Ok(local_reply);
             }
-            let target = if let Some(p) = preferred.take() {
+            let target = if let Some(p) = preferred.take()
+                && peer_is_live(p.0)
+            {
                 p
             } else if let Some(&p) = candidates.get(next_idx) {
                 next_idx = next_idx.saturating_add(1);
@@ -3938,7 +4067,7 @@ impl RemotePgHub {
                 kind: kind.clone(),
             };
             match self.send_request(target, request) {
-                Ok(waiter) => match waiter.wait_until(until) {
+                Ok(waiter) => match self.wait_control_reply(waiter, target, group, until) {
                     Ok(RemotePgReply::NotLeader { leader }) => {
                         if let Some(id) = leader
                             && id != 0
@@ -3949,7 +4078,7 @@ impl RemotePgHub {
                                 {
                                     return Ok(local_reply);
                                 }
-                            } else {
+                            } else if peer_is_live(id) {
                                 preferred = Some(NodeId(id));
                             }
                         }

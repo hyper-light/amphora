@@ -2882,7 +2882,11 @@ sequenceDiagram
     G1->>Src: Bounded garbage sweep ([cut, hi)) + Change::End -> B8 retire check
 ```
 
-**Evidence.** `crates/amphora/tests/w49_autosplit.rs` (`w49_6_a_split_under_writes_loses_none`, `w49_6_move_and_merge_preserve_second_table_and_committed_local_history_rows_across_restart`, `w49_6_split_move_merge_crash_at_every_phase_recovers_cleanly`), `host::tests::reconcile_holds_group_with_active_intents_until_resolved`, and `db::allocs::` confirming `0` heap allocations on unsplit routing.
+**Evidence.**
+- `cargo test -p amphora --test w49_autosplit --locked -- --test-threads=1` (**3/3 PASS**: `w49_6_a_split_under_writes_loses_none`, `w49_6_move_and_merge_preserve_second_table_and_committed_local_history_rows_across_restart`, `w49_6_split_move_merge_crash_at_every_phase_recovers_cleanly`).
+- `cargo test -p amphora --test meta_ranges_sim --test w49_multirange_exec --test w49_xgroup_pg --test w49_gather --test w49_schema_f1 --test w49_unique_seq_suite --locked -- --test-threads=1` (**42/42 PASS**: `meta_ranges_sim` 22/22, `w49_gather` 3/3, `w49_multirange_exec` 4/4, `w49_schema_f1` 2/2, `w49_unique_seq_suite` 4/4, `w49_xgroup_pg` 7/7).
+- `cargo test -p amphora --lib --locked -- reshard:: postgres::ranges:: postgres::gather:: postgres::remote:: postgres::host:: postgres::catalog:: replication:: schema_f1:: db::allocs:: --test-threads=4` (**141/141 PASS**, including `host::tests::reconcile_holds_group_with_active_intents_until_resolved` and `db::allocs::` confirming exact `0` heap allocations on unsplit routing).
+- `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` (0 warnings, 0 `#[allow]`), `bash scripts/check-production.sh` (PASS), `python3 scripts/vendor.py check` (`0` differences), `cross-check.sh` across `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-pc-windows-gnullvm` (3/3 PASS), and `astack-check-gates 3632915b23f7299c5af71d0068c93af037834754..HEAD` (`GATES CLEAN`).
 
 **What would falsify it.** Any acknowledged write lost or duplicated across online `Split`/`Move`/`Merge` or crash/restart at any phase boundary; any stuck fence after crash recovery or pre-flip abort; any sibling table or `KeyMap::Local` (`pgbench_history`) row lost when `row.ranges` empties or across cold restart; any physical group retired while violating any of the 4 B8 invariants; or any unsplit `range_epoch == 0` query allocating extra heap bytes.
 
