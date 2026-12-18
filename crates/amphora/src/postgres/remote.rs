@@ -1108,7 +1108,7 @@ impl LocalGroupTxn {
         };
         let mut scratch = Vec::new();
         let t0 = Instant::now();
-        let flow = self.exec.simple_query(sql, &mut scratch)?;
+        let flow = self.exec.simple_query_raw(sql, &mut scratch)?;
         let mut work_ns = duration_ns(t0.elapsed());
         let (_, wait_work) = drive_executor_flow(&mut self.exec, flow, &mut scratch, until)?;
         work_ns = work_ns.saturating_add(wait_work);
@@ -1130,7 +1130,7 @@ impl LocalGroupTxn {
         match stmt {
             RemoteStmt::Simple { sql } => {
                 let t0 = Instant::now();
-                let flow = self.exec.simple_query(sql, &mut out)?;
+                let flow = self.exec.simple_query_raw(sql, &mut out)?;
                 let mut work_ns = duration_ns(t0.elapsed());
                 let (_, wait_work) = drive_executor_flow(&mut self.exec, flow, &mut out, until)?;
                 work_ns = work_ns.saturating_add(wait_work);
@@ -1225,7 +1225,7 @@ impl LocalGroupTxn {
     pub(crate) fn commit(mut self, until: Instant) -> Result<(Vec<u8>, u64), PgError> {
         let mut out = Vec::new();
         let t0 = Instant::now();
-        let flow = self.exec.simple_query("COMMIT", &mut out)?;
+        let flow = self.exec.simple_query_raw("COMMIT", &mut out)?;
         let mut work_ns = duration_ns(t0.elapsed());
         let (_, wait_work) = drive_executor_flow(&mut self.exec, flow, &mut out, until)?;
         work_ns = work_ns.saturating_add(wait_work);
@@ -1237,7 +1237,7 @@ impl LocalGroupTxn {
     pub(crate) fn rollback(mut self, until: Instant) -> Result<(Vec<u8>, u64), PgError> {
         let mut out = Vec::new();
         let t0 = Instant::now();
-        let flow = self.exec.simple_query("ROLLBACK", &mut out)?;
+        let flow = self.exec.simple_query_raw("ROLLBACK", &mut out)?;
         let mut work_ns = duration_ns(t0.elapsed());
         let (_, wait_work) = drive_executor_flow(&mut self.exec, flow, &mut out, until)?;
         work_ns = work_ns.saturating_add(wait_work);

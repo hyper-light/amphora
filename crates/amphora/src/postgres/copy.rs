@@ -28,6 +28,7 @@ use amphora_pg_analysis::copy::{
     CopyFormat, CopyIn as Spec, Event, HeaderMode, Reader, Refused, copy_in,
 };
 use amphora_pg_catalog::data::type_oid;
+use amphora_pg_parser::gram::{self, Parsed};
 use amphora_pg_parser::tree::{Node, NodeId, Tree, Val};
 
 use super::catalog::{GlobalUniqueIndexSpec, KeyMap, TableRanges};
@@ -2708,7 +2709,7 @@ impl Executor {
             pk_text_parts.push(text.to_owned());
         }
         let owner_pk = if pk_text_parts.is_empty() {
-            format!("copy:{line_number}")
+            self.next_keyless_owner_pk("copy", line_number)
         } else {
             pk_text_parts.join("\0")
         };
@@ -2962,7 +2963,66 @@ impl Executor {
             (sel, Some(oid), selected_names)
         };
 
-        let (resolved_cols, rows) = self.collect_rows_for_copy_out(&select_sql, table_oid)?;
+        self.emit_copy_to_stdout(&select_sql, table_oid, col_names, &opts, out)
+    }
+
+    /// Handles `COPY (<query>) TO STDOUT [WITH (...)]` when `pg-parser` returns `Parsed::Unported`
+    /// because the parenthesized-query grammar rule is not ported yet (`W49-5c` B12).
+    pub(super) fn try_exec_copy_query_to_stdout(
+        &mut self,
+        sql: &str,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<Flow>, PgError> {
+        let Some((inner_sql, tail)) = extract_copy_query_sql_and_tail(sql)? else {
+            return Ok(None);
+        };
+        let stub_sql = format!("COPY _copy_query_stub {tail}");
+        let Ok(Parsed::Tree { tree, statements }) = gram::parse_tree(stub_sql.as_bytes()) else {
+            return Ok(None);
+        };
+        if statements.len() != 1 {
+            return Ok(None);
+        }
+        let Some(&raw_id) = statements.first() else {
+            return Ok(None);
+        };
+        let Ok(Node::RawStmt {
+            stmt: Some(stmt_node),
+            ..
+        }) = tree.get(raw_id)
+        else {
+            return Ok(None);
+        };
+        let Ok(Node::CopyStmt {
+            is_from: false,
+            is_program,
+            filename,
+            options,
+            ..
+        }) = tree.get(*stmt_node)
+        else {
+            return Ok(None);
+        };
+        if *is_program || filename.is_some() {
+            return Err(PgError::error(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                "COPY to a file or a program is not supported",
+            ));
+        }
+        let opts = parse_copy_out_options(&tree, options)?;
+        self.emit_copy_to_stdout(&inner_sql, None, Vec::new(), &opts, out)
+            .map(Some)
+    }
+
+    fn emit_copy_to_stdout(
+        &mut self,
+        select_sql: &str,
+        table_oid: Option<u32>,
+        col_names: Vec<String>,
+        opts: &CopyOutOptions,
+        out: &mut Vec<u8>,
+    ) -> Result<Flow, PgError> {
+        let (resolved_cols, rows) = self.collect_rows_for_copy_out(select_sql, table_oid)?;
         let header_cols = if col_names.is_empty() {
             resolved_cols
         } else {
@@ -2979,12 +3039,12 @@ impl Executor {
         })?;
         if opts.header {
             let hdr_cells: Vec<Option<String>> = header_cols.iter().cloned().map(Some).collect();
-            let line = format_copy_out_row(&hdr_cells, &opts);
+            let line = format_copy_out_row(&hdr_cells, opts);
             wire::message(out, b'd', |body| body.extend_from_slice(line.as_bytes()))?;
         }
         let row_count = rows.len();
         for row in &rows {
-            let line = format_copy_out_row(row, &opts);
+            let line = format_copy_out_row(row, opts);
             wire::message(out, b'd', |body| body.extend_from_slice(line.as_bytes()))?;
         }
         wire::message(out, b'c', |_| {})?;
@@ -3147,22 +3207,38 @@ fn parse_copy_out_options(tree: &Tree, options: &[NodeId]) -> Result<CopyOutOpti
     })
 }
 
-fn extract_copy_query_sql(sql: &str) -> Result<String, PgError> {
-    let Some(open) = sql.find('(') else {
-        return Err(PgError::error(
-            SqlState::SYNTAX_ERROR,
-            "missing parenthesized query in COPY TO",
-        ));
+fn extract_copy_query_sql_and_tail(sql: &str) -> Result<Option<(String, String)>, PgError> {
+    let trimmed = sql.trim();
+    let Some(prefix) = trimmed.get(..4) else {
+        return Ok(None);
     };
+    if !prefix.eq_ignore_ascii_case("copy") {
+        return Ok(None);
+    }
+    let after_kw = trimmed.get(4..).unwrap_or_default();
+    if !after_kw
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_whitespace)
+    {
+        return Ok(None);
+    }
+    let after_ws = after_kw.trim_start();
+    if !after_ws.starts_with('(') {
+        return Ok(None);
+    }
     let mut depth = 0usize;
     let mut in_single = false;
+    let mut in_double = false;
     let mut end_idx = None;
-    let bytes = sql.as_bytes();
-    let mut i = open;
+    let bytes = after_ws.as_bytes();
+    let mut i = 0usize;
     while let Some(&b) = bytes.get(i) {
-        if b == b'\'' {
+        if b == b'\'' && !in_double {
             in_single = !in_single;
-        } else if !in_single {
+        } else if b == b'"' && !in_single {
+            in_double = !in_double;
+        } else if !in_single && !in_double {
             if b == b'(' {
                 depth = depth.saturating_add(1);
             } else if b == b')' {
@@ -3181,10 +3257,26 @@ fn extract_copy_query_sql(sql: &str) -> Result<String, PgError> {
             "unterminated parenthesized query in COPY TO",
         ));
     };
-    let start = open.saturating_add(1);
-    sql.get(start..close)
+    let inner = after_ws
+        .get(1..close)
         .map(|s| s.trim().to_owned())
-        .ok_or_else(|| PgError::error(SqlState::SYNTAX_ERROR, "invalid COPY query slice"))
+        .ok_or_else(|| PgError::error(SqlState::SYNTAX_ERROR, "invalid COPY query slice"))?;
+    let tail = after_ws
+        .get(close.saturating_add(1)..)
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
+    Ok(Some((inner, tail)))
+}
+
+fn extract_copy_query_sql(sql: &str) -> Result<String, PgError> {
+    extract_copy_query_sql_and_tail(sql)?
+        .map(|(inner, _)| inner)
+        .ok_or_else(|| {
+            PgError::error(
+                SqlState::SYNTAX_ERROR,
+                "missing parenthesized query in COPY TO",
+            )
+        })
 }
 
 fn format_copy_out_row(cells: &[Option<String>], opts: &CopyOutOptions) -> String {

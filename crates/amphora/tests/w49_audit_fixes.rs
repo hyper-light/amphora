@@ -842,6 +842,28 @@ mod w49_audit_fixes_tests {
                 let want = if g == home { None } else { tr.leader_of(g) };
                 let _ = self.wait_group_ready(g, want);
             }
+            let ranges = self
+                .daemon(ctrl_idx)
+                .pg_databases()
+                .unwrap()
+                .catalog()
+                .databases
+                .get(db_name)
+                .unwrap()
+                .ranges
+                .clone();
+            if ranges.schema_version > 0 {
+                for &g in groups.iter().skip(1) {
+                    self.install_fence(
+                        g,
+                        vec![RangeFenceOp::SetSchemaFence {
+                            schema_version: ranges.schema_version,
+                            lease_horizon_hlc: ranges.schema_f1.lease_horizon_hlc,
+                            prior_lease_horizon_hlc: ranges.schema_f1.prior_lease_horizon_hlc,
+                        }],
+                    );
+                }
+            }
             for &g in groups.iter().skip(1) {
                 for ddl in shard_ddl {
                     self.exec_on_group_leader(db_name, g, ddl);

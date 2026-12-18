@@ -4026,6 +4026,16 @@ struct RemoteGatherCtx {
     observed_range_epoch: u64,
 }
 
+/// Distinguishes top-level client Simple Queries (which run W49-5b/5c sequence, `RETURNING`,
+/// global-`UNIQUE`, and `COPY` interceptors once) from already-intercepted single-group
+/// participant sub-statements (which execute directly on the engine with zero re-interception,
+/// preventing mutual recursion per `CLAUDE.md §11`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum SimpleQueryMode {
+    Frontend,
+    Participant,
+}
+
 enum AfterCommit {
     /// Statement-level commit inside a Simple Query (explicit `COMMIT`, autocommit DML/utility).
     QueryStatement {
@@ -4063,7 +4073,11 @@ enum AfterCommit {
     /// initiated from a Simple Query (`AC-T1.14.5`).
     OnlineDdlSimple,
     /// Simple Query waiting for Raft `ReadIndex` before execution.
-    ReplicatedSimpleQuery { sql: String, held: HeldBytes },
+    ReplicatedSimpleQuery {
+        sql: String,
+        mode: SimpleQueryMode,
+        held: HeldBytes,
+    },
     /// Extended Query message waiting for Raft `ReadIndex` before execution.
     ReplicatedExtended {
         msg: Box<OwnedExtendedMessage>,
@@ -4152,6 +4166,7 @@ enum DeferredBarrier {
     Sync,
     SimpleQuery {
         sql: String,
+        mode: SimpleQueryMode,
         held: HeldBytes,
     },
     Parse {
@@ -5495,7 +5510,7 @@ impl Executor {
     fn drop_deferred_barrier(&self, barrier: DeferredBarrier) {
         let held = match barrier {
             DeferredBarrier::None | DeferredBarrier::Sync => HeldBytes::ZERO,
-            DeferredBarrier::SimpleQuery { sql, held } => {
+            DeferredBarrier::SimpleQuery { sql, held, .. } => {
                 drop(sql);
                 held
             }
@@ -5595,7 +5610,7 @@ impl Executor {
                 }
                 self.drop_fused(*batch);
             }
-            AfterCommit::ReplicatedSimpleQuery { sql, held } => {
+            AfterCommit::ReplicatedSimpleQuery { sql, held, .. } => {
                 drop(sql);
                 self.refund(held);
             }
@@ -10741,7 +10756,7 @@ impl Executor {
                 wire::error_response(out, &refused)?;
                 Ok(Flow::Done)
             }
-            AfterCommit::ReplicatedSimpleQuery { sql, held } => {
+            AfterCommit::ReplicatedSimpleQuery { sql, held, .. } => {
                 drop(sql);
                 self.refund(held);
                 self.refuse_or_replicate_oid(&error, Flow::Done, out)
@@ -10933,8 +10948,11 @@ impl Executor {
                 complete(out, "INSERT 0 1")?;
                 Ok(Flow::Done)
             }
-            AfterCommit::ReplicatedSimpleQuery { sql, held } => {
-                let flow = self.run_simple_query_body(&sql, out);
+            AfterCommit::ReplicatedSimpleQuery { sql, mode, held } => {
+                let flow = match mode {
+                    SimpleQueryMode::Frontend => self.run_simple_query_body(&sql, out),
+                    SimpleQueryMode::Participant => self.run_simple_query_raw(&sql, out),
+                };
                 drop(sql);
                 self.refund(held);
                 let flow = flow?;
@@ -10975,9 +10993,12 @@ impl Executor {
             | AfterCommit::RemoteRpc(_)
             | AfterCommit::RemoteGather(_) => Ok(Flow::Done),
             AfterCommit::ReplicatedRoutedHome { stmt_sql, fences } => {
+                if !self.prepare_home_local_schema_fence(out)? {
+                    return Ok(Flow::Done);
+                }
                 self.set_route_fences(fences);
                 let flow = self.in_order(out, |executor, out| {
-                    let flow = executor.run_simple_query_body(&stmt_sql, out)?;
+                    let flow = executor.run_simple_query_raw(&stmt_sql, out)?;
                     executor.launch_commit(flow, out)
                 })?;
                 if flow == Flow::Done && !self.routed_remaining.is_empty() {
@@ -11517,8 +11538,11 @@ impl Executor {
         match after {
             DeferredBarrier::None => Ok(Flow::Done),
             DeferredBarrier::Sync => self.finish_sync(out),
-            DeferredBarrier::SimpleQuery { sql, held } => {
-                let res = self.run_simple_query_body(&sql, out);
+            DeferredBarrier::SimpleQuery { sql, mode, held } => {
+                let res = match mode {
+                    SimpleQueryMode::Frontend => self.run_simple_query_body(&sql, out),
+                    SimpleQueryMode::Participant => self.run_simple_query_raw(&sql, out),
+                };
                 drop(sql);
                 self.refund(held);
                 self.release_idle_lease();
@@ -11712,24 +11736,25 @@ impl Executor {
                         };
                     }
                 }
-                let query = Query {
-                    sql: effective_sql.to_owned(),
-                    tree,
-                    statements,
-                    at: 0,
-                    began: None,
-                    until: None,
-                };
-                match self.try_coalesce_simple_query(query, out)? {
-                    Ok(flow) => flow,
-                    Err(query) => self.run_query(query, None, out)?,
-                }
+                self.run_parsed_simple_query(effective_sql, tree, statements, out)?
             }
             Ok(Parsed::Unported) => {
                 if self.block == Block::Failed {
                     let err = aborted();
                     wire::error_response(out, &err)?;
                     return Ok(Flow::Done);
+                }
+                if leading_ascii_word(effective_sql).eq_ignore_ascii_case("copy")
+                    && let Some(flow) = match self.try_exec_copy_query_to_stdout(effective_sql, out)
+                    {
+                        Ok(flow) => flow,
+                        Err(err) => {
+                            self.record_routed_error(&err, out)?;
+                            Some(Flow::Done)
+                        }
+                    }
+                {
+                    return Ok(flow);
                 }
                 if let Some(flow) = self.try_dispatch_online_ddl(effective_sql, out)? {
                     return Ok(flow);
@@ -11743,6 +11768,176 @@ impl Executor {
             Err(refused) => self.refuse_or_replicate_oid(&unparsed(refused), Flow::Done, out)?,
         };
         Ok(flow)
+    }
+
+    fn run_parsed_simple_query(
+        &mut self,
+        sql: &str,
+        tree: Tree,
+        statements: Vec<NodeId>,
+        out: &mut Vec<u8>,
+    ) -> Result<Flow, PgError> {
+        let query = Query {
+            sql: sql.to_owned(),
+            tree,
+            statements,
+            at: 0,
+            began: None,
+            until: None,
+        };
+        match self.try_coalesce_simple_query(query, out)? {
+            Ok(flow) => Ok(flow),
+            Err(query) => self.run_query(query, None, out),
+        }
+    }
+
+    /// Executes an already-intercepted participant or internal Simple Query directly on the
+    /// engine without re-running frontend sequence/`RETURNING`/global-`UNIQUE`/`COPY` interceptors.
+    fn run_simple_query_raw(&mut self, sql: &str, out: &mut Vec<u8>) -> Result<Flow, PgError> {
+        self.prepared.clear_unnamed(self.lease.as_ref());
+        if self.block == Block::Started {
+            self.start_command()?;
+        }
+        let flow = match gram::parse_tree(sql.as_bytes()) {
+            Ok(Parsed::Tree { tree, statements }) => {
+                if statements.is_empty() {
+                    wire::message(out, b'I', |_| {})?;
+                }
+                self.run_parsed_simple_query(sql, tree, statements, out)?
+            }
+            Ok(Parsed::Unported) => {
+                if self.block == Block::Failed {
+                    let err = aborted();
+                    wire::error_response(out, &err)?;
+                    return Ok(Flow::Done);
+                }
+                let err = PgError::error(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    "a rule this statement needs has no ported action yet",
+                );
+                self.refuse_or_replicate_oid(&err, Flow::Done, out)?
+            }
+            Err(refused) => self.refuse_or_replicate_oid(&unparsed(refused), Flow::Done, out)?,
+        };
+        Ok(flow)
+    }
+
+    /// Entry point for single-group shard participant statements (`LocalGroupTxn`), bypassing
+    /// frontend routing and W49-5b/5c interceptors so sub-statements never double-intercept.
+    pub(crate) fn simple_query_raw(
+        &mut self,
+        sql: &str,
+        out: &mut Vec<u8>,
+    ) -> Result<Flow, PgError> {
+        self.run_simple_query_entry(sql, SimpleQueryMode::Participant, out)
+    }
+
+    fn run_simple_query_entry(
+        &mut self,
+        sql: &str,
+        mode: SimpleQueryMode,
+        out: &mut Vec<u8>,
+    ) -> Result<Flow, PgError> {
+        if self.conn.is_none() {
+            wire::error_response(out, &retired_connection_error())?;
+            return Ok(Flow::Fatal);
+        }
+        if self.is_database_evicted() {
+            wire::error_response(
+                out,
+                &PgError::fatal(
+                    ADMIN_SHUTDOWN,
+                    "terminating connection due to administrator command",
+                ),
+            )?;
+            return Ok(Flow::Fatal);
+        }
+        // Zero-overhead unsplit fast path: 2 `AtomicU64::load(Acquire)`, 0 locks, 0 allocs.
+        // When any table has split, `local_holders` is non-empty, or F1 `schema_version != 0`,
+        // evaluate range + F1 routing BEFORE home-group `ReadIndex` (`AC-T1.14.3`, `AC-T1.14.5`).
+        if mode == SimpleQueryMode::Frontend
+            && ((self.current_range_epoch() | self.current_schema_version()) != 0
+                || !self.group_txn.is_none())
+        {
+            return self.run_routed_simple_query(sql, out);
+        }
+        if let Some(rep) = self.replica.clone() {
+            if rep.published.has_active_pg_intents()
+                && let Some(hub) = self
+                    .databases
+                    .as_ref()
+                    .and_then(|dbs| dbs.remote_hub().cloned())
+                && let Some(home) = self
+                    .database_target
+                    .as_ref()
+                    .map(DatabaseTarget::home_group)
+                && let Err(err) = hub.ensure_read_visibility_barrier(
+                    self.session_database_name(),
+                    home,
+                    self.txn_read_ts,
+                    self.effective_deadline(),
+                )
+            {
+                return self.refuse_or_replicate_oid(&err, Flow::Done, out);
+            }
+            self.sync_replicated_catalog();
+            if self.block != Block::Failed
+                && !is_pure_tx_control(sql)
+                && (self.replicated_spec.is_none() || (self.renews_in_block() && !ends_block(sql)))
+            {
+                let held = match self.lease_charge(sql.len()) {
+                    Ok(held) => held,
+                    Err(error) => return self.refuse_or_replicate_oid(&error, Flow::Done, out),
+                };
+                match rep.handle.read_index_async(self.replicated_deadline()) {
+                    Ok(waiter) => {
+                        self.committing = Some(Box::new(Committing {
+                            state: CommitState::RaftReadIndex {
+                                waiter,
+                                settled: None,
+                            },
+                            then: AfterCommit::ReplicatedSimpleQuery {
+                                sql: sql.to_owned(),
+                                mode,
+                                held,
+                            },
+                        }));
+                        return Ok(Flow::Committing);
+                    }
+                    Err(refusal) => {
+                        self.refund(held);
+                        let mapped = refusal_to_pg_error(refusal);
+                        return self.refuse_or_replicate_oid(&mapped, Flow::Done, out);
+                    }
+                }
+            }
+        }
+        match self.flush_fused(out)? {
+            FlushOutcome::Done => {}
+            FlushOutcome::Refused => return Ok(Flow::Refused),
+            FlushOutcome::Fatal => return Ok(Flow::Fatal),
+            FlushOutcome::Waiting {
+                holder,
+                replay,
+                running,
+            } => {
+                let barrier =
+                    self.lease_charge(sql.len())
+                        .map(|held| DeferredBarrier::SimpleQuery {
+                            sql: sql.to_owned(),
+                            mode,
+                            held,
+                        });
+                return self.suspend_fused(holder, replay, running, barrier, out);
+            }
+        }
+        self.in_order(out, |executor, out| {
+            let flow = match mode {
+                SimpleQueryMode::Frontend => executor.run_simple_query_body(sql, out)?,
+                SimpleQueryMode::Participant => executor.run_simple_query_raw(sql, out)?,
+            };
+            executor.launch_commit(flow, out)
+        })
     }
 
     fn sync_coalesce_cache(&mut self, conn: &Arc<Connection>) -> u32 {
@@ -13491,100 +13686,7 @@ impl Statements for Executor {
     }
 
     fn simple_query(&mut self, sql: &str, out: &mut Vec<u8>) -> Result<Flow, PgError> {
-        if self.conn.is_none() {
-            wire::error_response(out, &retired_connection_error())?;
-            return Ok(Flow::Fatal);
-        }
-        if self.is_database_evicted() {
-            wire::error_response(
-                out,
-                &PgError::fatal(
-                    ADMIN_SHUTDOWN,
-                    "terminating connection due to administrator command",
-                ),
-            )?;
-            return Ok(Flow::Fatal);
-        }
-        // Zero-overhead unsplit fast path: 2 `AtomicU64::load(Acquire)`, 0 locks, 0 allocs.
-        // When any table has split, `local_holders` is non-empty, or F1 `schema_version != 0`,
-        // evaluate range + F1 routing BEFORE home-group `ReadIndex` (`AC-T1.14.3`, `AC-T1.14.5`).
-        if (self.current_range_epoch() | self.current_schema_version()) != 0
-            || !self.group_txn.is_none()
-        {
-            return self.run_routed_simple_query(sql, out);
-        }
-        if let Some(rep) = self.replica.clone() {
-            if rep.published.has_active_pg_intents()
-                && let Some(hub) = self
-                    .databases
-                    .as_ref()
-                    .and_then(|dbs| dbs.remote_hub().cloned())
-                && let Some(home) = self
-                    .database_target
-                    .as_ref()
-                    .map(DatabaseTarget::home_group)
-                && let Err(err) = hub.ensure_read_visibility_barrier(
-                    self.session_database_name(),
-                    home,
-                    self.txn_read_ts,
-                    self.effective_deadline(),
-                )
-            {
-                return self.refuse_or_replicate_oid(&err, Flow::Done, out);
-            }
-            self.sync_replicated_catalog();
-            if self.block != Block::Failed
-                && !is_pure_tx_control(sql)
-                && (self.replicated_spec.is_none() || (self.renews_in_block() && !ends_block(sql)))
-            {
-                let held = match self.lease_charge(sql.len()) {
-                    Ok(held) => held,
-                    Err(error) => return self.refuse_or_replicate_oid(&error, Flow::Done, out),
-                };
-                match rep.handle.read_index_async(self.replicated_deadline()) {
-                    Ok(waiter) => {
-                        self.committing = Some(Box::new(Committing {
-                            state: CommitState::RaftReadIndex {
-                                waiter,
-                                settled: None,
-                            },
-                            then: AfterCommit::ReplicatedSimpleQuery {
-                                sql: sql.to_owned(),
-                                held,
-                            },
-                        }));
-                        return Ok(Flow::Committing);
-                    }
-                    Err(refusal) => {
-                        self.refund(held);
-                        let mapped = refusal_to_pg_error(refusal);
-                        return self.refuse_or_replicate_oid(&mapped, Flow::Done, out);
-                    }
-                }
-            }
-        }
-        match self.flush_fused(out)? {
-            FlushOutcome::Done => {}
-            FlushOutcome::Refused => return Ok(Flow::Refused),
-            FlushOutcome::Fatal => return Ok(Flow::Fatal),
-            FlushOutcome::Waiting {
-                holder,
-                replay,
-                running,
-            } => {
-                let barrier =
-                    self.lease_charge(sql.len())
-                        .map(|held| DeferredBarrier::SimpleQuery {
-                            sql: sql.to_owned(),
-                            held,
-                        });
-                return self.suspend_fused(holder, replay, running, barrier, out);
-            }
-        }
-        self.in_order(out, |executor, out| {
-            let flow = executor.run_simple_query_body(sql, out)?;
-            executor.launch_commit(flow, out)
-        })
+        self.run_simple_query_entry(sql, SimpleQueryMode::Frontend, out)
     }
 
     fn extended(&mut self, message: Message<'_>, out: &mut Vec<u8>) -> Result<Flow, PgError> {
@@ -15371,6 +15473,7 @@ impl Executor {
                     self.lease_charge(sql.len())
                         .map(|held| DeferredBarrier::SimpleQuery {
                             sql: sql.to_owned(),
+                            mode: SimpleQueryMode::Frontend,
                             held,
                         });
                 return self.suspend_fused(holder, replay, running, barrier, out);
@@ -15896,6 +15999,17 @@ impl Executor {
                     wire::error_response(out, &err)?;
                     return Ok(RoutedStepOutcome::Done(Flow::Done));
                 }
+                if leading_ascii_word(stmt_sql).eq_ignore_ascii_case("copy")
+                    && let Some(flow) = match self.try_exec_copy_query_to_stdout(stmt_sql, out) {
+                        Ok(flow) => flow,
+                        Err(err) => {
+                            self.record_routed_error(&err, out)?;
+                            Some(Flow::Done)
+                        }
+                    }
+                {
+                    return Ok(RoutedStepOutcome::Done(flow));
+                }
                 if let Some(flow) = self.try_dispatch_online_ddl(stmt_sql, out)? {
                     return Ok(RoutedStepOutcome::Done(flow));
                 }
@@ -16313,7 +16427,7 @@ impl Executor {
                     ActiveGroupTxn::HomeLocal { fences, .. } => {
                         self.set_route_fences(fences);
                         let flow = self.in_order(out, |executor, out| {
-                            let flow = executor.run_simple_query_body("COMMIT", out)?;
+                            let flow = executor.run_simple_query_raw("COMMIT", out)?;
                             executor.launch_commit(flow, out)
                         })?;
                         if flow == Flow::Done && is_extended {
@@ -16565,6 +16679,36 @@ impl Executor {
         }
     }
 
+    /// Syncs the live F1 schema barrier, validates the local home shard fence, and stamps
+    /// `expected_schema_version` onto the executor before executing a home-local statement.
+    /// Returns `Ok(false)` when a fence error was written to `out`.
+    fn prepare_home_local_schema_fence(&mut self, out: &mut Vec<u8>) -> Result<bool, PgError> {
+        self.sync_live_schema_barrier();
+        let (expected_schema_version, lease_expiry_hlc) = self.current_schema_fence();
+        if expected_schema_version.is_some()
+            && let Some(dbs) = &self.databases
+            && let Some(home) = self
+                .database_target
+                .as_ref()
+                .map(DatabaseTarget::home_group)
+            && let Some(rt) = dbs.group_runtime(home)
+        {
+            let db_opt = dbs.open_database_by_name(self.session_database_name());
+            if let Err(err) = Self::check_local_shard_schema_fence(
+                db_opt.as_deref(),
+                &rt,
+                home,
+                expected_schema_version,
+                lease_expiry_hlc,
+            ) {
+                self.record_routed_error(&err, out)?;
+                return Ok(false);
+            }
+        }
+        self.set_expected_schema_version(expected_schema_version);
+        Ok(true)
+    }
+
     /// Runs a single statement locally on `self.conn` (home group), ensuring a home `ReadIndex`
     /// when replicated and attaching `fences` onto the speculative Raft proposal.
     fn run_home_local_simple_stmt(
@@ -16635,29 +16779,9 @@ impl Executor {
                 }
             }
         }
-        self.sync_live_schema_barrier();
-        let (expected_schema_version, lease_expiry_hlc) = self.current_schema_fence();
-        if expected_schema_version.is_some()
-            && let Some(dbs) = &self.databases
-            && let Some(home) = self
-                .database_target
-                .as_ref()
-                .map(DatabaseTarget::home_group)
-            && let Some(rt) = dbs.group_runtime(home)
-        {
-            let db_opt = dbs.open_database_by_name(self.session_database_name());
-            if let Err(err) = Self::check_local_shard_schema_fence(
-                db_opt.as_deref(),
-                &rt,
-                home,
-                expected_schema_version,
-                lease_expiry_hlc,
-            ) {
-                self.record_routed_error(&err, out)?;
-                return Ok(Flow::Done);
-            }
+        if !self.prepare_home_local_schema_fence(out)? {
+            return Ok(Flow::Done);
         }
-        self.set_expected_schema_version(expected_schema_version);
         if self.block == Block::Explicit {
             if let Some(home) = self
                 .database_target
@@ -16699,7 +16823,7 @@ impl Executor {
             self.set_route_fences(fences);
         }
         self.in_order(out, |executor, out| {
-            let flow = executor.run_simple_query_body(stmt_sql, out)?;
+            let flow = executor.run_simple_query_raw(stmt_sql, out)?;
             executor.launch_commit(flow, out)
         })
     }
@@ -24295,7 +24419,11 @@ impl Executor {
             began: None,
             until: None,
         };
-        self.run_query(query, None, out)
+        let flow = self.run_query(query, None, out)?;
+        let flow = self.launch_commit(flow, out)?;
+        let until = self.effective_deadline();
+        let (flow, _) = drive_executor_flow(self, flow, out, until)?;
+        Ok(flow)
     }
 
     fn is_home_local_leader(&self) -> bool {
@@ -24415,7 +24543,7 @@ impl Executor {
                 // Local unsplit execution: capture matching engine `_rowid_`s BEFORE the UPDATE
                 // so mutating columns referenced by `WHERE` still returns every mutated row
                 // (works for both keyed and keyless tables, `W49-5c` B7).
-                let was_autocommit = self.block == Block::None;
+                let was_autocommit = matches!(self.block, Block::None | Block::Started);
                 if was_autocommit {
                     let mut b_out = Vec::new();
                     self.exec_local_pg_sql("BEGIN", &mut b_out)?;
@@ -24510,7 +24638,7 @@ impl Executor {
                 _ => return Ok(None),
             };
             let fences = Self::fences_for_table_on_group(&live, table_oid, target_group);
-            let was_autocommit = self.block == Block::None;
+            let was_autocommit = matches!(self.block, Block::None | Block::Started);
             let unique_indexes = self.resolve_table_global_unique_indexes(table_oid, &table_name);
             let table_cols = self.catalog.columns(table_oid);
             let pk_attnums = self.catalog.read_primary_key(table_oid);
@@ -24583,10 +24711,11 @@ impl Executor {
                 if touches_unique {
                     let mut u_out = Vec::new();
                     let prev = self.block;
-                    if self.block == Block::None {
+                    let elevated = prev != Block::Explicit;
+                    if elevated {
                         self.block = Block::Explicit;
                     }
-                    let _ = self.exec_unique_update(
+                    let upd_res = self.exec_unique_update(
                         UniqueMutateArgs {
                             table_oid,
                             table_name: &table_name,
@@ -24597,10 +24726,11 @@ impl Executor {
                             unique_indexes: &unique_indexes,
                         },
                         &mut u_out,
-                    )?;
-                    if prev == Block::None {
-                        self.block = Block::None;
+                    );
+                    if elevated {
+                        self.block = prev;
                     }
+                    let _ = upd_res?;
                     if let Some(err) = extract_wire_error(&u_out) {
                         return Err(err);
                     }
@@ -24850,10 +24980,11 @@ impl Executor {
     ) -> Result<Vec<u8>, PgError> {
         let mut scratch = Vec::new();
         let prev_block = self.block;
-        if self.block == Block::None {
+        let elevated = prev_block != Block::Explicit;
+        if elevated {
             self.block = Block::Explicit;
         }
-        let flow = self.dispatch_multi_group_stmt(
+        let dispatch_res = self.dispatch_multi_group_stmt(
             SingleGroupCall {
                 group,
                 home,
@@ -24867,16 +24998,13 @@ impl Executor {
                 range_retries: 0,
             },
             &mut scratch,
-        )?;
-        let _ = flow;
-        if let Some(err) = extract_wire_error(&scratch) {
-            if prev_block == Block::None {
-                self.block = Block::None;
-            }
-            return Err(err);
+        );
+        if elevated {
+            self.block = prev_block;
         }
-        if prev_block == Block::None {
-            self.block = Block::None;
+        let _ = dispatch_res?;
+        if let Some(err) = extract_wire_error(&scratch) {
+            return Err(err);
         }
         Ok(scratch)
     }
@@ -24897,6 +25025,13 @@ impl Executor {
             span,
             epoch: tr.epoch,
         }]
+    }
+
+    pub(super) fn next_keyless_owner_pk(&self, prefix: &str, idx: u64) -> String {
+        static KEYLESS_OWNER_PK_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = KEYLESS_OWNER_PK_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+        let ts = (self.clock)();
+        format!("{prefix}:{ts}:{seq}:{idx}")
     }
 
     fn exec_unique_or_multirow_insert(
@@ -24988,7 +25123,7 @@ impl Executor {
                 pk_parts.push(text.to_owned());
             }
             let owner_pk = if pk_parts.is_empty() {
-                format!("ins:{row_idx}")
+                self.next_keyless_owner_pk("ins", u64::try_from(row_idx).unwrap_or(0))
             } else {
                 pk_parts.join("\0")
             };
@@ -25074,7 +25209,7 @@ impl Executor {
             self.ensure_unique_keys_table_on_group(g_uniq, home, until)?;
         }
 
-        let was_autocommit = self.block == Block::None;
+        let was_autocommit = matches!(self.block, Block::None | Block::Started);
         let q_tbl = quote_sql_ident(table_name);
         let q_cols = parsed
             .target_col_names
@@ -25092,7 +25227,7 @@ impl Executor {
             && rows_by_group.len() == 1
             && rows_by_group.contains_key(&home)
             && (unique_ops_by_group.is_empty()
-                || (self.database_target.is_none()
+                || (self.replica.is_none()
                     && unique_ops_by_group.len() == 1
                     && unique_ops_by_group.contains_key(&home)));
 
@@ -25273,7 +25408,7 @@ impl Executor {
         } else {
             self.ensure_unique_keys_table_on_group(home, home, until)?;
         }
-        let was_autocommit = self.block == Block::None;
+        let was_autocommit = matches!(self.block, Block::None | Block::Started);
         let fences = Self::fences_for_table_on_group(live, table_oid, target_group);
         let mut upd_wire = Vec::new();
 
@@ -25519,7 +25654,7 @@ impl Executor {
 
         let table_ranges = live.ranges.tables.get(&table_oid);
         let until = self.effective_deadline();
-        let was_autocommit = self.block == Block::None;
+        let was_autocommit = matches!(self.block, Block::None | Block::Started);
         let fences = Self::fences_for_table_on_group(live, table_oid, target_group);
         let mut del_wire = Vec::new();
 
@@ -26191,9 +26326,16 @@ impl Executor {
             None
         };
         let effective_sql = rewritten_owned.as_deref().unwrap_or(&materialized);
+        let out_start = out.len();
         if has_top_level_returning_kw(effective_sql) {
             match self.try_exec_returning_dml(effective_sql, false, out) {
                 Ok(Some(flow)) => {
+                    if out
+                        .get(out_start..)
+                        .is_some_and(|b| extract_wire_error(b).is_some())
+                    {
+                        return Ok(Some(Flow::Refused));
+                    }
                     self.pipelining = true;
                     return Ok(Some(flow));
                 }
@@ -26206,6 +26348,12 @@ impl Executor {
         }
         match self.try_exec_unique_or_multirow_dml_raw(effective_sql, live, home, out) {
             Ok(Some(flow)) => {
+                if out
+                    .get(out_start..)
+                    .is_some_and(|b| extract_wire_error(b).is_some())
+                {
+                    return Ok(Some(Flow::Refused));
+                }
                 self.pipelining = true;
                 return Ok(Some(flow));
             }
@@ -26219,9 +26367,7 @@ impl Executor {
         // execute on the single owning shard (split) or locally (unsplit).
         if live.ranges.tables.is_empty() && self.is_home_local_leader() {
             let mut local_out = Vec::new();
-            let flow = self.exec_local_pg_sql(effective_sql, &mut local_out)?;
-            let until = self.effective_deadline();
-            let _ = drive_executor_flow(self, flow, &mut local_out, until)?;
+            let _ = self.exec_local_pg_sql(effective_sql, &mut local_out)?;
             if let Some(err) = extract_wire_error(&local_out) {
                 self.record_routed_error(&err, out)?;
                 return Ok(Some(Flow::Refused));
