@@ -3963,6 +3963,7 @@ enum RoutedStepOutcome {
     RetryRange {
         sql: String,
         observed_epoch: u64,
+        observed_escrow_epoch: u64,
         schema_retries: u32,
         next_range_retries: u32,
     },
@@ -4092,6 +4093,7 @@ struct RemoteRpcCtx {
     schema_retries: u32,
     range_retries: u32,
     observed_range_epoch: u64,
+    observed_escrow_epoch: u64,
 }
 
 struct GatherPendingShard {
@@ -4120,6 +4122,7 @@ struct RemoteGatherCtx {
     schema_retries: u32,
     range_retries: u32,
     observed_range_epoch: u64,
+    observed_escrow_epoch: u64,
 }
 
 type WireTextRow = Vec<Option<String>>;
@@ -4912,23 +4915,66 @@ impl Executor {
         ok
     }
 
+    /// Current authoritative Group 1 `escrow_next_epoch` observed by this node (`0` locks, `0` allocs).
+    fn current_catalog_escrow_epoch(&self) -> u64 {
+        self.database_target
+            .as_ref()
+            .map_or(0, DatabaseTarget::catalog_escrow_epoch)
+    }
+
+    /// If this node's local `home` replica already applied an active owner-group Doppel escrow
+    /// grant newer than our cached Group 1 catalog, linearly refreshes the catalog before routing
+    /// (`AC-T1.14.7`; single `AtomicU64::load(Acquire)` on unsplit/non-escrow DBs).
+    fn sync_local_owner_escrow_if_needed(&mut self) {
+        let Some(target) = self.database_target.as_ref() else {
+            return;
+        };
+        if target.range_epoch() == 0 {
+            return;
+        }
+        let Some(rep) = self.replica.as_ref() else {
+            return;
+        };
+        let owner_ep = rep.published.max_active_owner_escrow_epoch();
+        if owner_ep > target.catalog_escrow_epoch()
+            && let Some(databases) = self.databases.clone()
+        {
+            let until = self.effective_deadline();
+            let _ = refresh_linearizable_catalog(&databases, until);
+        }
+    }
+
     /// Waits event-driven on [`PgDatabases::wait_catalog_until`] for this database's authoritative
-    /// `range_epoch` to advance past `observed_epoch` (bounded by `self.effective_deadline()`)
-    /// before retrying an autocommit statement refused with `StaleRange` (`AC-T1.14.6`).
-    fn wait_for_range_refresh(&mut self, observed_epoch: u64) -> bool {
+    /// `range_epoch` or `catalog_escrow_epoch` to advance past the observed values (bounded by
+    /// `self.effective_deadline()`) before retrying an autocommit statement refused with
+    /// `StaleRange` (`AC-T1.14.6`, `AC-T1.14.7`).
+    fn wait_for_range_refresh(&mut self, observed_epoch: u64, observed_escrow_epoch: u64) -> bool {
         let Some(databases) = self.databases.clone() else {
             return false;
         };
         let db_name = self.session_database_name().to_owned();
         let until = self.effective_deadline();
-        if self.current_range_epoch() > observed_epoch {
+        if self.current_range_epoch() > observed_epoch
+            || self.current_catalog_escrow_epoch() > observed_escrow_epoch
+        {
+            self.sync_replicated_catalog();
+            return true;
+        }
+        let _ = refresh_linearizable_catalog(&databases, until);
+        if self.current_range_epoch() > observed_epoch
+            || self.current_catalog_escrow_epoch() > observed_escrow_epoch
+        {
+            self.sync_replicated_catalog();
             return true;
         }
         let ok = databases
             .wait_catalog_until(until, |_cat| {
                 databases
                     .open_database_by_name(&db_name)
-                    .filter(|db| db.range_epoch() > observed_epoch)
+                    .filter(|db| {
+                        db.range_epoch() > observed_epoch
+                            || db.catalog_escrow_epoch() > observed_escrow_epoch
+                    })
                     .map(|_| Ok(()))
             })
             .is_ok();
@@ -7479,11 +7525,23 @@ impl Executor {
         let guard_op = RangeFenceOp::CheckEscrowFence {
             table_id: args.table_oid,
             pk_key: args.pk_key.clone(),
-            col_name: col_lower,
+            col_name: col_lower.clone(),
             epoch: args.epoch,
         };
         if !self.escrow_fences.contains(&guard_op) {
             self.escrow_fences.push(guard_op);
+        }
+        if args.expected_owner_base.is_some() {
+            let owner_op = RangeFenceOp::SetOwnerEscrow {
+                table_id: args.table_oid,
+                pk_key: args.pk_key.clone(),
+                col_name: col_lower,
+                epoch: args.epoch,
+                active: true,
+            };
+            if !self.escrow_fences.contains(&owner_op) {
+                self.escrow_fences.push(owner_op);
+            }
         }
         Ok(())
     }
@@ -7712,6 +7770,16 @@ impl Executor {
             .map_err(engine)?;
             let _ = del.run_collect_rows().map_err(engine)?;
         }
+        let clear_owner = RangeFenceOp::SetOwnerEscrow {
+            table_id: args.table_oid,
+            pk_key: args.pk_key.clone(),
+            col_name: col_lower,
+            epoch: args.epoch,
+            active: false,
+        };
+        if !self.escrow_fences.contains(&clear_owner) {
+            self.escrow_fences.push(clear_owner);
+        }
         Ok(new_val)
     }
 
@@ -7810,6 +7878,22 @@ impl Executor {
         )
         .map_err(engine)?;
         let _ = del.run_collect_rows().map_err(engine)?;
+        if self
+            .replica
+            .as_ref()
+            .is_some_and(|rep| rep.published.max_active_owner_escrow_epoch() > 0)
+        {
+            let clear_owner = RangeFenceOp::SetOwnerEscrow {
+                table_id: args.table_oid,
+                pk_key: args.pk_key.clone(),
+                col_name: col_lower,
+                epoch: args.epoch,
+                active: false,
+            };
+            if !self.escrow_fences.contains(&clear_owner) {
+                self.escrow_fences.push(clear_owner);
+            }
+        }
         Ok(())
     }
 
@@ -13595,7 +13679,8 @@ impl Executor {
             self.end();
             self.route_fences.clear();
             let observed = self.current_range_epoch();
-            let _ = self.wait_for_range_refresh(observed);
+            let observed_escrow = self.current_catalog_escrow_epoch();
+            let _ = self.wait_for_range_refresh(observed, observed_escrow);
             self.routed_remaining.push_front(PendingRoutedStmt {
                 sql,
                 schema_retries: 0,
@@ -15824,6 +15909,7 @@ struct RemoteRpcLaunch {
     schema_retries: u32,
     range_retries: u32,
     observed_range_epoch: u64,
+    observed_escrow_epoch: u64,
 }
 
 struct MultiGroupSelectCall<'a> {
@@ -16595,10 +16681,11 @@ impl Executor {
                     RoutedStepOutcome::RetryRange {
                         sql,
                         observed_epoch,
+                        observed_escrow_epoch,
                         schema_retries,
                         next_range_retries,
                     } => {
-                        let _ = self.wait_for_range_refresh(observed_epoch);
+                        let _ = self.wait_for_range_refresh(observed_epoch, observed_escrow_epoch);
                         next_stmt = PendingRoutedStmt {
                             sql,
                             schema_retries,
@@ -17187,6 +17274,7 @@ impl Executor {
 
         // 2a. Live Doppel escrow `SELECT` folding (`AC-T1.14.7`): zero work when no active grants
         //     or uncommitted escrow deltas exist (`AtomicU64::load(Acquire)`).
+        self.sync_local_owner_escrow_if_needed();
         if matches!(top, Node::SelectStmt(_))
             && let Some(target) = self.database_target.as_ref()
             && (target.escrow_active_count() > 0 || !self.uncommitted_escrow_deltas.is_empty())
@@ -17596,7 +17684,8 @@ impl Executor {
                             route_fences: fences,
                             kind: RemoteReqKind::Commit,
                         }
-                        .with_schema_fence(expected_schema_version, lease_expiry_hlc);
+                        .with_schema_fence(expected_schema_version, lease_expiry_hlc)
+                        .with_escrow_fence(self.current_catalog_escrow_epoch());
                         let attempts = hub.peer_ids().len().saturating_add(1);
                         let commit_origin = if is_extended {
                             RemoteRpcOrigin::ExtendedCommit
@@ -17616,6 +17705,7 @@ impl Executor {
                                 schema_retries: 0,
                                 range_retries: 0,
                                 observed_range_epoch: self.current_range_epoch(),
+                                observed_escrow_epoch: self.current_catalog_escrow_epoch(),
                             },
                             out,
                         )
@@ -17766,6 +17856,7 @@ impl Executor {
                                 schema_retries: 0,
                                 range_retries: 0,
                                 observed_range_epoch: self.current_range_epoch(),
+                                observed_escrow_epoch: self.current_catalog_escrow_epoch(),
                             },
                             out,
                         )
@@ -18110,7 +18201,8 @@ impl Executor {
                     route_fences: all_fences.clone(),
                     kind,
                 }
-                .with_schema_fence(expected_schema_version, lease_expiry_hlc);
+                .with_schema_fence(expected_schema_version, lease_expiry_hlc)
+                .with_escrow_fence(self.current_catalog_escrow_epoch());
                 let op = if started {
                     RemoteRpcOp::Exec
                 } else {
@@ -18133,6 +18225,7 @@ impl Executor {
                             schema_retries: 0,
                             range_retries: 0,
                             observed_range_epoch: live.epoch,
+                            observed_escrow_epoch: self.current_catalog_escrow_epoch(),
                         },
                         out,
                     )
@@ -18371,6 +18464,7 @@ impl Executor {
                                 return Ok(RoutedStepOutcome::RetryRange {
                                     sql,
                                     observed_epoch: live.epoch,
+                                    observed_escrow_epoch: self.current_catalog_escrow_epoch(),
                                     schema_retries,
                                     next_range_retries: range_retries.saturating_add(1),
                                 });
@@ -18432,6 +18526,7 @@ impl Executor {
                             return Ok(RoutedStepOutcome::RetryRange {
                                 sql,
                                 observed_epoch: live.epoch,
+                                observed_escrow_epoch: self.current_catalog_escrow_epoch(),
                                 schema_retries,
                                 next_range_retries: range_retries.saturating_add(1),
                             });
@@ -18506,7 +18601,8 @@ impl Executor {
                 route_fences: fences,
                 kind,
             }
-            .with_schema_fence(expected_schema_version, lease_expiry_hlc);
+            .with_schema_fence(expected_schema_version, lease_expiry_hlc)
+            .with_escrow_fence(self.current_catalog_escrow_epoch());
             return self
                 .launch_remote_rpc(
                     &hub,
@@ -18521,6 +18617,7 @@ impl Executor {
                         schema_retries,
                         range_retries,
                         observed_range_epoch: live.epoch,
+                        observed_escrow_epoch: self.current_catalog_escrow_epoch(),
                     },
                     out,
                 )
@@ -18791,7 +18888,8 @@ impl Executor {
                     route_fences: all_fences,
                     kind: RemoteReqKind::Exec { stmt },
                 }
-                .with_schema_fence(expected_schema_version, lease_expiry_hlc);
+                .with_schema_fence(expected_schema_version, lease_expiry_hlc)
+                .with_escrow_fence(self.current_catalog_escrow_epoch());
                 return match hub
                     .send_request(peer, request)
                     .and_then(|w| w.wait_until(until))
@@ -18979,7 +19077,8 @@ impl Executor {
                 read_ts,
             },
         }
-        .with_schema_fence(expected_schema_version, lease_expiry_hlc);
+        .with_schema_fence(expected_schema_version, lease_expiry_hlc)
+        .with_escrow_fence(self.current_catalog_escrow_epoch());
         match self.send_multi_group_remote_sync(&hub, &candidates, request, until) {
             Ok((peer, RemotePgReply::Wire { bytes, .. })) => {
                 let has_err = extract_wire_error(&bytes).is_some();
@@ -19177,7 +19276,8 @@ impl Executor {
                                 validate_reads,
                             },
                         }
-                        .with_schema_fence(expected_schema_version, lease_expiry_hlc);
+                        .with_schema_fence(expected_schema_version, lease_expiry_hlc)
+                        .with_escrow_fence(self.current_catalog_escrow_epoch());
                         match hub.send_request(*peer, req) {
                             Ok(waiter) => pending_remote.push((g, waiter)),
                             Err(err) => {
@@ -19906,6 +20006,7 @@ impl Executor {
             schema_retries,
             range_retries,
             observed_range_epoch,
+            observed_escrow_epoch,
         } = launch;
         let is_extended = !matches!(origin, RemoteRpcOrigin::Simple);
         let refused_flow = if is_extended {
@@ -19931,6 +20032,7 @@ impl Executor {
                         schema_retries,
                         range_retries,
                         observed_range_epoch,
+                        observed_escrow_epoch,
                     })),
                 }));
                 Ok(Flow::Committing)
@@ -19989,6 +20091,7 @@ impl Executor {
                     schema_retries: ctx.schema_retries,
                     range_retries: ctx.range_retries,
                     observed_range_epoch: ctx.observed_range_epoch,
+                    observed_escrow_epoch: ctx.observed_escrow_epoch,
                 },
                 out,
             );
@@ -20012,10 +20115,19 @@ impl Executor {
                 let home = target.home_group();
                 let group = ctx.request.group;
                 let fences = ctx.request.route_fences;
-                let inner_kind = match ctx.request.kind {
-                    RemoteReqKind::SchemaFenced { inner, .. } => *inner,
-                    other => other,
-                };
+                let mut inner_kind = ctx.request.kind;
+                for _ in 0..3 {
+                    match inner_kind {
+                        RemoteReqKind::SchemaFenced { inner, .. }
+                        | RemoteReqKind::EscrowFenced { inner, .. } => {
+                            inner_kind = *inner;
+                        }
+                        other => {
+                            inner_kind = other;
+                            break;
+                        }
+                    }
+                }
                 let stmt = match inner_kind {
                     RemoteReqKind::Autocommit { stmt }
                     | RemoteReqKind::BeginAndExec { stmt, .. }
@@ -20063,10 +20175,11 @@ impl Executor {
                     RoutedStepOutcome::RetryRange {
                         sql,
                         observed_epoch,
+                        observed_escrow_epoch,
                         schema_retries,
                         next_range_retries,
                     } => {
-                        let _ = self.wait_for_range_refresh(observed_epoch);
+                        let _ = self.wait_for_range_refresh(observed_epoch, observed_escrow_epoch);
                         self.routed_remaining.push_front(PendingRoutedStmt {
                             sql,
                             schema_retries,
@@ -20099,6 +20212,7 @@ impl Executor {
                         schema_retries: ctx.schema_retries,
                         range_retries: ctx.range_retries,
                         observed_range_epoch: ctx.observed_range_epoch,
+                        observed_escrow_epoch: ctx.observed_escrow_epoch,
                     },
                     out,
                 );
@@ -20120,7 +20234,10 @@ impl Executor {
                             && Instant::now() < self.effective_deadline()
                             && let Some(sql) = ctx.retry_sql
                         {
-                            let _ = self.wait_for_range_refresh(ctx.observed_range_epoch);
+                            let _ = self.wait_for_range_refresh(
+                                ctx.observed_range_epoch,
+                                ctx.observed_escrow_epoch,
+                            );
                             self.routed_remaining.push_front(PendingRoutedStmt {
                                 sql,
                                 schema_retries: ctx.schema_retries,
@@ -20223,7 +20340,10 @@ impl Executor {
                     && Instant::now() < self.effective_deadline()
                     && let Some(sql) = ctx.retry_sql
                 {
-                    let _ = self.wait_for_range_refresh(ctx.observed_range_epoch);
+                    let _ = self.wait_for_range_refresh(
+                        ctx.observed_range_epoch,
+                        ctx.observed_escrow_epoch,
+                    );
                     self.routed_remaining.push_front(PendingRoutedStmt {
                         sql,
                         schema_retries: ctx.schema_retries,
@@ -20635,7 +20755,8 @@ impl Executor {
                             route_fences: Vec::new(),
                             kind,
                         }
-                        .with_schema_fence(expected_schema_version, lease_expiry_hlc);
+                        .with_schema_fence(expected_schema_version, lease_expiry_hlc)
+                        .with_escrow_fence(self.current_catalog_escrow_epoch());
                         let attempts = candidates.len().saturating_add(1);
                         match hub.send_request(first_peer, request.clone()) {
                             Ok(waiter) => {
@@ -20670,6 +20791,7 @@ impl Executor {
                     schema_retries,
                     range_retries,
                     observed_range_epoch: live.epoch,
+                    observed_escrow_epoch: self.current_catalog_escrow_epoch(),
                 };
                 if any_pending {
                     self.committing = Some(Box::new(Committing {
@@ -20702,6 +20824,7 @@ impl Executor {
         let role = self.role.clone();
         let superuser = self.superuser;
         let has_home_writes = self.replicated_spec.is_some();
+        let caller_escrow_epoch = self.current_catalog_escrow_epoch();
 
         match &mut self.group_txn {
             ActiveGroupTxn::None => Ok(None),
@@ -20754,7 +20877,8 @@ impl Executor {
                     route_fences: fences.clone(),
                     kind: RemoteReqKind::Exec { stmt: stmt.clone() },
                 }
-                .with_schema_fence(expected_schema_version, lease_expiry_hlc);
+                .with_schema_fence(expected_schema_version, lease_expiry_hlc)
+                .with_escrow_fence(caller_escrow_epoch);
                 match hub.send_request(*peer, request.clone()) {
                     Ok(waiter) => {
                         *any_pending = true;
@@ -20823,7 +20947,8 @@ impl Executor {
                         route_fences: fences.clone(),
                         kind: RemoteReqKind::Exec { stmt: stmt.clone() },
                     }
-                    .with_schema_fence(expected_schema_version, lease_expiry_hlc);
+                    .with_schema_fence(expected_schema_version, lease_expiry_hlc)
+                    .with_escrow_fence(caller_escrow_epoch);
                     match hub.send_request(*peer, request.clone()) {
                         Ok(waiter) => {
                             *any_pending = true;
@@ -20967,7 +21092,8 @@ impl Executor {
             route_fences: Vec::new(),
             kind,
         }
-        .with_schema_fence(expected_schema_version, lease_expiry_hlc);
+        .with_schema_fence(expected_schema_version, lease_expiry_hlc)
+        .with_escrow_fence(self.current_catalog_escrow_epoch());
         let mut peer = first_peer;
         let mut attempts_left = candidates.len().saturating_add(1);
         loop {
@@ -21122,10 +21248,11 @@ impl Executor {
             RoutedStepOutcome::RetryRange {
                 sql,
                 observed_epoch,
+                observed_escrow_epoch,
                 schema_retries,
                 next_range_retries,
             } => {
-                let _ = self.wait_for_range_refresh(observed_epoch);
+                let _ = self.wait_for_range_refresh(observed_epoch, observed_escrow_epoch);
                 self.routed_remaining.push_front(PendingRoutedStmt {
                     sql,
                     schema_retries,
@@ -21416,6 +21543,7 @@ impl Executor {
                 return Ok(RoutedStepOutcome::RetryRange {
                     sql,
                     observed_epoch: ctx.observed_range_epoch,
+                    observed_escrow_epoch: ctx.observed_escrow_epoch,
                     schema_retries: ctx.schema_retries,
                     next_range_retries: ctx.range_retries.saturating_add(1),
                 });
@@ -21893,6 +22021,7 @@ impl Executor {
             return Ok(Flow::Refused);
         }
 
+        self.sync_local_owner_escrow_if_needed();
         let (live, home, has_escrow) = {
             let Some(target) = self.database_target.as_ref() else {
                 let err = internal("missing database target on routed extended execute");
@@ -22748,7 +22877,9 @@ fn is_w49_5b_special_candidate(sql: &str) -> bool {
             || has_ascii_substr_ci(sql, "identity")
             || has_ascii_substr_ci(sql, "unique")
             || has_ascii_substr_ci(sql, "check")
-            || has_ascii_substr_ci(sql, "nextval");
+            || has_ascii_substr_ci(sql, "nextval")
+            || has_ascii_substr_ci(sql, "smallint")
+            || has_ascii_substr_ci(sql, "int2");
     }
     if word.eq_ignore_ascii_case("alter") {
         return has_ascii_substr_ci(sql, "sequence")
@@ -23842,6 +23973,13 @@ fn parse_extended_create_table(sql: &str) -> Result<Option<ParsedExtendedCreateT
         let mut extra_col_sql = String::new();
 
         let (mut engine_type_sql, col_type_oid) = match first_type_lower.as_str() {
+            "smallint" | "int2" => {
+                has_extended_feature = true;
+                (
+                    "smallint".to_owned(),
+                    amphora_pg_catalog::data::type_oid::INT2,
+                )
+            }
             "smallserial" | "serial2" => {
                 has_extended_feature = true;
                 not_null = true;
@@ -27124,7 +27262,8 @@ impl Executor {
                             route_fences: fences,
                             kind: RemoteReqKind::Commit,
                         }
-                        .with_schema_fence(expected_schema_version, lease_expiry_hlc);
+                        .with_schema_fence(expected_schema_version, lease_expiry_hlc)
+                        .with_escrow_fence(self.current_catalog_escrow_epoch());
                         let reply = hub
                             .send_request(peer, req)
                             .and_then(|w| w.wait_until(until));
@@ -28077,7 +28216,8 @@ impl Executor {
                         read_ts,
                     },
                 }
-                .with_schema_fence(expected_schema_version, lease_expiry_hlc);
+                .with_schema_fence(expected_schema_version, lease_expiry_hlc)
+                .with_escrow_fence(self.current_catalog_escrow_epoch());
                 match self.send_multi_group_remote_sync(hub, &candidates, req, until)? {
                     (_, RemotePgReply::Wire { bytes, .. }) => bytes,
                     (_, RemotePgReply::PgError(e)) => return Err(e.into_pg()),
@@ -29321,6 +29461,7 @@ impl Executor {
         let db_name = self.session_database_name().to_owned();
         let remote_iso = self.remote_isolation();
         let tz_name = self.time_zone_name();
+        let caller_escrow_epoch = self.current_catalog_escrow_epoch();
 
         // Case 1: Explicit transaction already pinned to a group (`LocalRange`, `Remote`, `HomeLocal`, `MultiGroup`).
         if self.block == Block::Explicit {
@@ -29398,7 +29539,8 @@ impl Executor {
                         route_fences: fences.clone(),
                         kind,
                     }
-                    .with_schema_fence(expected_schema_version, lease_expiry_hlc);
+                    .with_schema_fence(expected_schema_version, lease_expiry_hlc)
+                    .with_escrow_fence(caller_escrow_epoch);
                     let reply = match hub.send_request(*peer, request)?.wait_until(until) {
                         Ok(r) => r,
                         Err(err) => {
@@ -29561,7 +29703,8 @@ impl Executor {
                                     route_fences: fences.clone(),
                                     kind: RemoteReqKind::Exec { stmt },
                                 }
-                                .with_schema_fence(expected_schema_version, lease_expiry_hlc);
+                                .with_schema_fence(expected_schema_version, lease_expiry_hlc)
+                                .with_escrow_fence(caller_escrow_epoch);
                                 let reply = hub.send_request(*peer, req)?.wait_until(until)?;
                                 return match reply {
                                     RemotePgReply::Wire { bytes, .. } => {
@@ -29711,7 +29854,8 @@ impl Executor {
                             read_ts: self.txn_read_ts,
                         },
                     }
-                    .with_schema_fence(expected_schema_version, lease_expiry_hlc);
+                    .with_schema_fence(expected_schema_version, lease_expiry_hlc)
+                    .with_escrow_fence(self.current_catalog_escrow_epoch());
                     let (peer, reply) =
                         self.send_multi_group_remote_sync(&hub, &candidates, req, until)?;
                     return match reply {
@@ -29828,7 +29972,8 @@ impl Executor {
             route_fences: Vec::new(),
             kind: RemoteReqKind::Autocommit { stmt },
         }
-        .with_schema_fence(expected_schema_version, lease_expiry_hlc);
+        .with_schema_fence(expected_schema_version, lease_expiry_hlc)
+        .with_escrow_fence(self.current_catalog_escrow_epoch());
         let (_, reply) = self.send_multi_group_remote_sync(&hub, &candidates, req, until)?;
         match reply {
             RemotePgReply::Wire { bytes, .. } => {
@@ -30189,6 +30334,10 @@ impl Executor {
 
             let result = match join_res {
                 Ok(r) => r,
+                Err(err) if is_stale_range_pg_error(&err) => {
+                    let _ = refresh_linearizable_catalog(&databases, until);
+                    continue;
+                }
                 Err(err) => {
                     self.record_routed_error(&err, out)?;
                     return Ok(Some(if is_extended {

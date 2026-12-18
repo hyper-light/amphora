@@ -569,13 +569,16 @@ impl ThreeNodeCluster {
 
     fn exec_on_group_leader(&self, database: &str, group: GroupId, sql: &str) {
         let leader_idx = self.wait_group_ready(group, None);
-        let hub = self.daemon(leader_idx).remote_pg_hub().unwrap().clone();
+        let gateway_idx = (0..3)
+            .find(|&idx| idx != leader_idx && self.daemons[idx].is_some())
+            .expect("need a live peer gateway to send remote PG request");
+        let hub = self.daemon(gateway_idx).remote_pg_hub().unwrap().clone();
         let req = RemotePgRequest {
             txn_id: hub.next_txn_id(),
             req_id: 1,
             database: database.to_owned(),
             group,
-            role: "postgres".to_owned(),
+            role: PG_USER.to_owned(),
             superuser: true,
             time_zone: "UTC".to_owned(),
             route_fences: Vec::new(),
@@ -587,13 +590,25 @@ impl ThreeNodeCluster {
         };
         let peer = NodeId(u64::try_from(leader_idx + 1).unwrap());
         let until = Instant::now() + Duration::from_secs(20);
-        let reply = hub
-            .send_request(peer, req)
-            .unwrap()
-            .wait_until(until)
-            .unwrap();
+        let reply = hub.send_idempotent_sync(peer, req, until).unwrap();
         match reply {
-            RemotePgReply::Wire { .. } | RemotePgReply::Ok { .. } => {}
+            RemotePgReply::Wire { bytes, .. } => {
+                let mut p = 0usize;
+                while p + 5 <= bytes.len() {
+                    let tag = bytes[p];
+                    let len = u32::from_be_bytes(bytes[p + 1..p + 5].try_into().unwrap()) as usize;
+                    let body = &bytes[p + 5..p + 1 + len];
+                    if tag == b'E' {
+                        panic!(
+                            "exec_on_group_leader({group:?}, `{sql}`) PG error {}: {}",
+                            sqlstate(body),
+                            error_message(body)
+                        );
+                    }
+                    p += 1 + len;
+                }
+            }
+            RemotePgReply::Ok { .. } => {}
             other => panic!("exec_on_group_leader({group:?}, `{sql}`) failed: {other:?}"),
         }
     }
@@ -882,8 +897,10 @@ fn w49_7_an_unmodified_tpcb_like_stays_in_one_group() {
 
     // 1. Warmup: run unmodified stock `tpcb_like` transactions targeting `g1` (50000) and `g2`
     //    (80000) until escrow auto-activates on `pgbench_tellers(1, tbalance)` and
-    //    `pgbench_branches(1, bbalance)` with ZERO user hints/DDL.
-    for step in 1..=6i64 {
+    //    `pgbench_branches(1, bbalance)` with ZERO user hints/DDL. Each shard leader tracks its
+    //    local cross-group add traffic against ski-rental setup cost `K = 3`, so 4 txns on each
+    //    node (8 total) crosses `adds > reads + K` automatically.
+    for step in 1..=8i64 {
         let delta = 5i64;
         let (cli, aid) = if step % 2 == 1 {
             (&mut client_b, 50_000i64)
@@ -956,7 +973,7 @@ fn w49_7_an_unmodified_tpcb_like_stays_in_one_group() {
     let before_local_adds = cluster.total_local_escrow_adds();
 
     // 15 Simple Query steady-state `tpcb_like` transactions.
-    for step in 7..=21i64 {
+    for step in 9..=23i64 {
         let delta = if step % 3 == 0 { -3 } else { 7 };
         let (cli, aid) = if step % 2 == 1 {
             (&mut client_b, 50_000i64)
@@ -992,7 +1009,7 @@ fn w49_7_an_unmodified_tpcb_like_stays_in_one_group() {
     }
 
     // 15 Extended Query steady-state `tpcb_like` transactions (`$1`, `$2` params).
-    for step in 22..=36i64 {
+    for step in 24..=38i64 {
         let delta = if step % 4 == 0 { -4 } else { 9 };
         let (cli, aid) = if step % 2 == 0 {
             (&mut client_b, 50_000i64)

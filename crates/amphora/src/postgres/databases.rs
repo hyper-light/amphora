@@ -639,8 +639,11 @@ pub struct PgDatabase {
     /// Lock-free count of active/revoking Doppel local escrow grants (`0` on unsplit or
     /// non-escrow DBs -> ONE atomic load, `0` locks, `0` heap allocs; `AC-T1.14.7`).
     escrow_active_count: AtomicU64,
-    /// Lock-free monotonic escrow catalog epoch (`0` until first escrow grant activates).
+    /// Lock-free monotonic escrow catalog change counter (`0` until first escrow grant activates).
     escrow_epoch: AtomicU64,
+    /// Exact authoritative Group 1 `row.ranges.escrow_next_epoch` (`0` until first grant activates;
+    /// compared against `owner_group`'s `max_active_owner_escrow_epoch` for linearizable reads/writes).
+    catalog_escrow_epoch: AtomicU64,
     /// Live Doppel local escrow grant snapshot synced under `PgDatabases::catalog`.
     live_escrow: RwLock<Arc<LiveEscrowGrants>>,
     /// Lazily allocated bounded hot-row cross-group add vs read counter (`0` heap bytes until
@@ -699,6 +702,7 @@ impl PgDatabase {
             range_weights: OnceLock::new(),
             escrow_active_count: AtomicU64::new(initial_escrow_count),
             escrow_epoch: AtomicU64::new(initial_escrow_epoch),
+            catalog_escrow_epoch: AtomicU64::new(initial_escrow_epoch),
             live_escrow: RwLock::new(live_escrow),
             escrow_traffic: OnceLock::new(),
             evicted: AtomicBool::new(false),
@@ -728,10 +732,16 @@ impl PgDatabase {
         self.escrow_active_count.load(Ordering::Acquire)
     }
 
-    /// Lock-free monotonic Doppel escrow epoch (`0` when no grant has ever activated).
+    /// Lock-free monotonic Doppel escrow change counter (`0` when no grant has ever activated).
     #[must_use]
     pub fn escrow_epoch(&self) -> u64 {
         self.escrow_epoch.load(Ordering::Acquire)
+    }
+
+    /// Authoritative Group 1 `escrow_next_epoch` observed by this node (`0` locks, `0` allocs).
+    #[must_use]
+    pub fn catalog_escrow_epoch(&self) -> u64 {
+        self.catalog_escrow_epoch.load(Ordering::Acquire)
     }
 
     /// Current live Doppel local escrow grant snapshot for this database (`AC-T1.14.7`).
@@ -1149,17 +1159,20 @@ impl PgDatabase {
         drop(sguard);
 
         let new_escrow_count = u64::try_from(row.ranges.escrow_grants.len()).unwrap_or(u64::MAX);
-        if new_escrow_count != 0 || self.escrow_active_count.load(Ordering::Acquire) != 0 {
+        let new_catalog_escrow_epoch = row.ranges.escrow_next_epoch;
+        if new_escrow_count != 0
+            || self.escrow_active_count.load(Ordering::Acquire) != 0
+            || new_catalog_escrow_epoch != self.catalog_escrow_epoch.load(Ordering::Acquire)
+        {
             let mut eguard = self
                 .live_escrow
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
-            if eguard.grants != row.ranges.escrow_grants
-                || eguard.epoch != row.ranges.escrow_next_epoch
+            if eguard.grants != row.ranges.escrow_grants || eguard.epoch != new_catalog_escrow_epoch
             {
                 let next_escrow_epoch = eguard
                     .epoch
-                    .max(row.ranges.escrow_next_epoch)
+                    .max(new_catalog_escrow_epoch)
                     .saturating_add(u64::from(eguard.grants != row.ranges.escrow_grants));
                 *eguard = Arc::new(LiveEscrowGrants {
                     epoch: next_escrow_epoch,
@@ -1168,6 +1181,8 @@ impl PgDatabase {
                 self.escrow_epoch
                     .store(next_escrow_epoch, Ordering::Release);
             }
+            self.catalog_escrow_epoch
+                .fetch_max(new_catalog_escrow_epoch, Ordering::AcqRel);
             self.escrow_active_count
                 .store(new_escrow_count, Ordering::Release);
         }
@@ -1338,10 +1353,16 @@ impl DatabaseTarget {
         self.db.escrow_active_count()
     }
 
-    /// Lock-free monotonic Doppel escrow epoch (`0` when no grant has ever activated).
+    /// Lock-free monotonic Doppel escrow change counter (`0` when no grant has ever activated).
     #[must_use]
     pub fn escrow_epoch(&self) -> u64 {
         self.db.escrow_epoch()
+    }
+
+    /// Authoritative Group 1 `escrow_next_epoch` observed by this node (`0` locks, `0` allocs).
+    #[must_use]
+    pub fn catalog_escrow_epoch(&self) -> u64 {
+        self.db.catalog_escrow_epoch()
     }
 
     /// Authoritative live Doppel local escrow grant snapshot (`AC-T1.14.7`).

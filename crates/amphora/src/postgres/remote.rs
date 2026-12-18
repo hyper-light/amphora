@@ -635,6 +635,13 @@ pub enum RemoteReqKind {
     EscrowFoldOnOwner(EscrowFoldArgs),
     /// Deletes a participant's local escrow part row for `epoch` after folding (`AC-T1.14.7`).
     EscrowDeletePart(EscrowDeletePartArgs),
+    /// Wraps a user SQL request with the coordinator's observed Group 1 `escrow_next_epoch` so
+    /// an `owner_group` with an active escrow grant rejects stale reads/writes with `StaleRange`
+    /// (`AC-T1.14.7`, append-only).
+    EscrowFenced {
+        caller_escrow_epoch: u64,
+        inner: Box<RemoteReqKind>,
+    },
 }
 
 /// Correlated request sent from a client-facing gateway node to a target range group's leader.
@@ -674,20 +681,45 @@ impl RemotePgRequest {
         self
     }
 
+    /// Stamps the coordinator's observed Group 1 `escrow_next_epoch` onto this request so an
+    /// `owner_group` with an active escrow grant rejects stale reads/writes with `StaleRange`.
+    /// No-op (`0` extra wire bytes) when `caller_escrow_epoch == 0` (`AC-T1.14.7`).
+    #[must_use]
+    pub fn with_escrow_fence(mut self, caller_escrow_epoch: u64) -> Self {
+        if caller_escrow_epoch > 0 {
+            let inner = match self.kind {
+                RemoteReqKind::EscrowFenced { inner, .. } => *inner,
+                other => other,
+            };
+            self.kind = RemoteReqKind::EscrowFenced {
+                caller_escrow_epoch,
+                inner: Box::new(inner),
+            };
+        }
+        self
+    }
+
     /// Returns the expected F1 schema version carried by this request, if any.
     #[must_use]
     pub fn expected_schema_version(&self) -> Option<u64> {
-        match &self.kind {
-            RemoteReqKind::SchemaFenced {
-                expected_schema_version,
-                ..
-            } => Some(*expected_schema_version),
-            RemoteReqKind::BackfillBatch {
-                expected_schema_version,
-                ..
-            } => Some(*expected_schema_version),
-            _ => None,
+        let mut cur = &self.kind;
+        for _ in 0..3 {
+            match cur {
+                RemoteReqKind::SchemaFenced {
+                    expected_schema_version,
+                    ..
+                }
+                | RemoteReqKind::BackfillBatch {
+                    expected_schema_version,
+                    ..
+                } => return Some(*expected_schema_version),
+                RemoteReqKind::EscrowFenced { inner, .. } => {
+                    cur = inner.as_ref();
+                }
+                _ => return None,
+            }
         }
+        None
     }
 }
 
@@ -1798,6 +1830,7 @@ struct ReadQueryArgs {
     read_ts: Option<u64>,
     expected_schema_version: Option<u64>,
     lease_expiry_hlc: Option<u64>,
+    caller_escrow_epoch: u64,
     queue_wait_ns: u64,
     until: Instant,
 }
@@ -1816,6 +1849,7 @@ struct BeginExecArgs {
     read_ts: Option<u64>,
     expected_schema_version: Option<u64>,
     lease_expiry_hlc: Option<u64>,
+    caller_escrow_epoch: u64,
     queue_wait_ns: u64,
     until: Instant,
 }
@@ -2723,12 +2757,23 @@ impl RemotePgHub {
             return;
         }
         // Fast-path idempotency hit on `Commit` without taking a worker slot (`safe-to-rerun`).
-        let is_commit = match &request.kind {
-            RemoteReqKind::Commit => true,
-            RemoteReqKind::SchemaFenced { inner, .. } => {
-                matches!(inner.as_ref(), RemoteReqKind::Commit)
+        let is_commit = {
+            let mut cur = &request.kind;
+            let mut hit = false;
+            for _ in 0..3 {
+                match cur {
+                    RemoteReqKind::Commit => {
+                        hit = true;
+                        break;
+                    }
+                    RemoteReqKind::SchemaFenced { inner, .. }
+                    | RemoteReqKind::EscrowFenced { inner, .. } => {
+                        cur = inner.as_ref();
+                    }
+                    _ => break,
+                }
             }
-            _ => false,
+            hit
         };
         if is_commit
             && let Some(cached) = self
@@ -2977,6 +3022,30 @@ impl RemotePgHub {
         Ok(())
     }
 
+    fn check_owner_escrow_fence(
+        group: GroupId,
+        runtime: &PgRuntime,
+        stmt: &RemoteStmt,
+        caller_escrow_epoch: u64,
+    ) -> Result<(), RemotePgReply> {
+        if matches!(stmt, RemoteStmt::EscrowAdd { .. }) {
+            return Ok(());
+        }
+        let Some(rep) = runtime.replica.as_ref() else {
+            return Ok(());
+        };
+        let owner_epoch = rep.published_read_point().max_active_owner_escrow_epoch();
+        if owner_epoch > caller_escrow_epoch {
+            return Err(RemotePgReply::StaleRange {
+                message: format!(
+                    "stale escrow epoch on group {}: caller {caller_escrow_epoch} < owner {owner_epoch}",
+                    group.0
+                ),
+            });
+        }
+        Ok(())
+    }
+
     fn handle_request(self: &Arc<Self>, req: RemotePgRequest, queue_wait_ns: u64) -> RemotePgReply {
         let work_start = Instant::now();
         self.reap_expired_sessions();
@@ -2984,14 +3053,34 @@ impl RemotePgHub {
             .checked_add(self.deadline)
             .unwrap_or_else(Instant::now);
 
-        let (expected_schema_version, lease_expiry_hlc, kind) = match req.kind {
-            RemoteReqKind::SchemaFenced {
-                expected_schema_version,
-                lease_expiry_hlc,
-                inner,
-            } => (Some(expected_schema_version), lease_expiry_hlc, *inner),
-            other => (None, None, other),
-        };
+        let mut expected_schema_version = None;
+        let mut lease_expiry_hlc = None;
+        let mut caller_escrow_epoch = 0u64;
+        let mut kind = req.kind;
+        for _ in 0..3 {
+            match kind {
+                RemoteReqKind::SchemaFenced {
+                    expected_schema_version: v,
+                    lease_expiry_hlc: h,
+                    inner,
+                } => {
+                    expected_schema_version = Some(v);
+                    lease_expiry_hlc = h;
+                    kind = *inner;
+                }
+                RemoteReqKind::EscrowFenced {
+                    caller_escrow_epoch: ep,
+                    inner,
+                } => {
+                    caller_escrow_epoch = caller_escrow_epoch.max(ep);
+                    kind = *inner;
+                }
+                other => {
+                    kind = other;
+                    break;
+                }
+            }
+        }
 
         match kind {
             RemoteReqKind::Rollback => {
@@ -3144,16 +3233,21 @@ impl RemotePgHub {
                         ),
                     )));
                 }
-                if let Ok(rt) = self.resolve_local_leader_runtime(req.group, false)
-                    && let Err(stale) = self.check_shard_schema_fence(
+                if let Ok(rt) = self.resolve_local_leader_runtime(req.group, false) {
+                    if let Err(stale) = self.check_shard_schema_fence(
                         &req.database,
                         req.group,
                         &rt,
                         expected_schema_version,
                         lease_expiry_hlc,
-                    )
-                {
-                    return stale;
+                    ) {
+                        return stale;
+                    }
+                    if let Err(stale) =
+                        Self::check_owner_escrow_fence(req.group, &rt, &stmt, caller_escrow_epoch)
+                    {
+                        return stale;
+                    }
                 }
                 txn.merge_fences(&req.route_fences);
                 if expected_schema_version.is_some() {
@@ -3224,6 +3318,11 @@ impl RemotePgHub {
                     self.ensure_read_visibility_barrier(&req.database, req.group, None, until)
                 {
                     return self.barrier_error_to_remote_reply(req.group, err);
+                }
+                if let Err(stale) =
+                    Self::check_owner_escrow_fence(req.group, &runtime, &stmt, caller_escrow_epoch)
+                {
+                    return stale;
                 }
                 if !req.route_fences.is_empty()
                     && let Some(rep) = runtime.replica.as_ref()
@@ -3368,6 +3467,7 @@ impl RemotePgHub {
                 read_ts: None,
                 expected_schema_version,
                 lease_expiry_hlc,
+                caller_escrow_epoch,
                 queue_wait_ns,
                 until,
             }),
@@ -3382,6 +3482,7 @@ impl RemotePgHub {
                 read_ts,
                 expected_schema_version,
                 lease_expiry_hlc,
+                caller_escrow_epoch,
                 queue_wait_ns,
                 until,
             }),
@@ -3403,6 +3504,7 @@ impl RemotePgHub {
                 read_ts: None,
                 expected_schema_version,
                 lease_expiry_hlc,
+                caller_escrow_epoch,
                 queue_wait_ns,
                 until,
             }),
@@ -3425,6 +3527,7 @@ impl RemotePgHub {
                 read_ts,
                 expected_schema_version,
                 lease_expiry_hlc,
+                caller_escrow_epoch,
                 queue_wait_ns,
                 until,
             }),
@@ -3725,9 +3828,12 @@ impl RemotePgHub {
             RemoteReqKind::EscrowDeletePart(args) => {
                 self.handle_escrow_delete_part_local(req.group, &args, until)
             }
-            RemoteReqKind::SchemaFenced { .. } => RemotePgReply::PgError(WirePgError::from_pg(
-                &PgError::error(SqlState::INTERNAL_ERROR, "nested SchemaFenced request"),
-            )),
+            RemoteReqKind::SchemaFenced { .. } | RemoteReqKind::EscrowFenced { .. } => {
+                RemotePgReply::PgError(WirePgError::from_pg(&PgError::error(
+                    SqlState::INTERNAL_ERROR,
+                    "nested fenced remote request",
+                )))
+            }
         }
     }
 
@@ -3755,6 +3861,7 @@ impl RemotePgHub {
             read_ts,
             expected_schema_version,
             lease_expiry_hlc,
+            caller_escrow_epoch,
             queue_wait_ns,
             until,
         } = args;
@@ -3803,6 +3910,11 @@ impl RemotePgHub {
                     expected_schema_version,
                     lease_expiry_hlc,
                 ) {
+                    return stale;
+                }
+                if let Err(stale) =
+                    Self::check_owner_escrow_fence(group, &runtime, &stmt, caller_escrow_epoch)
+                {
                     return stale;
                 }
                 txn.set_expected_schema_version(expected_schema_version);
@@ -3880,6 +3992,7 @@ impl RemotePgHub {
             read_ts,
             expected_schema_version,
             lease_expiry_hlc,
+            caller_escrow_epoch,
             queue_wait_ns,
             until,
         } = args;
@@ -3920,6 +4033,11 @@ impl RemotePgHub {
                     expected_schema_version,
                     lease_expiry_hlc,
                 ) {
+                    return stale;
+                }
+                if let Err(stale) =
+                    Self::check_owner_escrow_fence(group, &runtime, &stmt, caller_escrow_epoch)
+                {
                     return stale;
                 }
                 txn.set_expected_schema_version(expected_schema_version);
@@ -4702,6 +4820,7 @@ impl RemotePgHub {
                         read_ts: *read_ts,
                         expected_schema_version: Some(*expected_schema_version),
                         lease_expiry_hlc: *lease_expiry_hlc,
+                        caller_escrow_epoch: 0,
                         queue_wait_ns: 0,
                         until,
                     });

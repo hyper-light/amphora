@@ -648,6 +648,7 @@ pub(crate) struct PublishedReadPoint {
     range_fences: std::sync::RwLock<BTreeMap<u32, (Option<Span>, TableRangeEpoch)>>,
     has_escrow_fences: AtomicBool,
     escrow_fences: std::sync::RwLock<BTreeMap<(u32, String, String), u64>>,
+    max_active_owner_escrow_epoch: AtomicU64,
     pg_intents: PgIntentView,
 }
 
@@ -669,6 +670,7 @@ impl PublishedReadPoint {
             range_fences: std::sync::RwLock::new(BTreeMap::new()),
             has_escrow_fences: AtomicBool::new(false),
             escrow_fences: std::sync::RwLock::new(BTreeMap::new()),
+            max_active_owner_escrow_epoch: AtomicU64::new(0),
             pg_intents: PgIntentView::default(),
         }
     }
@@ -711,6 +713,21 @@ impl PublishedReadPoint {
             .get(&(table_id, pk_key.to_owned(), col_name.to_ascii_lowercase()))
             .copied()
             .unwrap_or(0)
+    }
+
+    /// Publishes the maximum active owner-group Doppel escrow epoch (`0` when no owner escrow is
+    /// active on this group; `AC-T1.14.7`).
+    pub(crate) fn sync_owner_escrows(&self, applied: &BTreeMap<(u32, String, String), u64>) {
+        let max_ep = applied.values().copied().max().unwrap_or(0);
+        self.max_active_owner_escrow_epoch
+            .store(max_ep, Ordering::Release);
+    }
+
+    /// Returns the maximum active owner-group Doppel escrow epoch on this group (`0` when none;
+    /// single `AtomicU64::load(Acquire)`, `0` locks, `0` heap allocs; `AC-T1.14.7`).
+    #[must_use]
+    pub(crate) fn max_active_owner_escrow_epoch(&self) -> u64 {
+        self.max_active_owner_escrow_epoch.load(Ordering::Acquire)
     }
 
     /// Publishes this group's applied per-table range ownership spans & epochs for wait-free
@@ -1748,6 +1765,14 @@ const CREATE_ESCROW_FENCES_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS __ampho
     min_epoch TEXT NOT NULL\
 )";
 
+const CREATE_OWNER_ESCROWS_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS __amphora_owner_escrows (\
+    escrow_key TEXT PRIMARY KEY, \
+    table_id INTEGER NOT NULL, \
+    pk_key TEXT NOT NULL, \
+    col_name TEXT NOT NULL, \
+    epoch TEXT NOT NULL\
+)";
+
 const CREATE_SCHEMA_FENCE_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS __amphora_schema_fence (\
     singleton INTEGER PRIMARY KEY, \
     schema_version TEXT NOT NULL, \
@@ -1834,6 +1859,17 @@ pub enum RangeFenceOp {
         pk_key: String,
         col_name: String,
         epoch: u64,
+    },
+    /// Records (`active = true`) or clears (`active = false`) an active Doppel escrow grant on its
+    /// `owner_group` atomically with `EscrowInstallPart` / `EscrowFoldOnOwner` so stale reads or
+    /// direct writes arriving before Group 1 catalog catch-up are rejected with `StaleRange`
+    /// (`AC-T1.14.7`, append-only).
+    SetOwnerEscrow {
+        table_id: u32,
+        pk_key: String,
+        col_name: String,
+        epoch: u64,
+        active: bool,
     },
 }
 
@@ -2448,18 +2484,34 @@ impl Prepared {
     }
 
     /// Returns `true` when `set_range_fences` carries at least one state-changing barrier op
-    /// (excluding pure apply-time `CheckEscrowFence` guards).
+    /// (excluding apply-time `CheckEscrowFence` guards and OCC-validated `SetOwnerEscrow` markers).
     #[must_use]
     pub(crate) fn has_barrier_fence_op(&self) -> bool {
+        self.set_range_fences.iter().any(|op| {
+            !matches!(
+                op,
+                RangeFenceOp::CheckEscrowFence { .. } | RangeFenceOp::SetOwnerEscrow { .. }
+            )
+        })
+    }
+
+    /// Returns `true` when `set_range_fences` carries a `SetOwnerEscrow` marker update (`AC-T1.14.7`).
+    #[must_use]
+    pub(crate) fn has_owner_escrow_op(&self) -> bool {
         self.set_range_fences
             .iter()
-            .any(|op| !matches!(op, RangeFenceOp::CheckEscrowFence { .. }))
+            .any(|op| matches!(op, RangeFenceOp::SetOwnerEscrow { .. }))
     }
 
     /// Whether a leader's batch ends after this write: DDL / schema cookie changes, range fence
-    /// transitions, cross-group PG intent operations, or cross-group lock stamps.
+    /// transitions, owner-escrow activation/fold transitions, cross-group PG intent operations, or
+    /// cross-group lock stamps.
     pub(crate) fn ends_batch(&self) -> bool {
-        if self.lock.is_some() || self.has_barrier_fence_op() || self.pg_intent.is_some() {
+        if self.lock.is_some()
+            || self.has_barrier_fence_op()
+            || self.has_owner_escrow_op()
+            || self.pg_intent.is_some()
+        {
             return true;
         }
         if self
@@ -2924,6 +2976,9 @@ pub struct Machine {
     /// Durably applied Doppel local-escrow minimum accepted epoch per `(table_id, pk_key, col_name)`
     /// (`AC-T1.14.7`; empty = `0` heap allocs on non-escrow DBs).
     applied_escrow_fences: BTreeMap<(u32, String, String), u64>,
+    /// Active owner-group Doppel escrow grants `(table_id, pk_key, col_name) -> epoch` persisted
+    /// atomically with `EscrowInstallPart` / cleared with `EscrowFoldOnOwner` (`AC-T1.14.7`).
+    applied_owner_escrows: BTreeMap<(u32, String, String), u64>,
     /// Cached engine `tree_id -> FencedTreeInfo` lookup populated only when `applied_fences` is
     /// non-empty (`AC-T1.14.3`).
     fenced_trees: BTreeMap<u64, FencedTreeInfo>,
@@ -4047,10 +4102,49 @@ fn load_applied_escrow_fences(
     Ok(out)
 }
 
+fn load_applied_owner_escrows(
+    db: &Db,
+) -> Result<BTreeMap<(u32, String, String), u64>, anyhow::Error> {
+    let mut exists = false;
+    db.query(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = '__amphora_owner_escrows'",
+        [],
+        |_| {
+            exists = true;
+            Ok(false)
+        },
+    )?;
+    if !exists {
+        return Ok(BTreeMap::new());
+    }
+    let mut out = BTreeMap::new();
+    db.query(
+        "SELECT table_id, pk_key, col_name, epoch FROM __amphora_owner_escrows",
+        [],
+        |row| {
+            let table_id = u32::try_from(row.get::<i64>(0)?)
+                .map_err(|_| anyhow::anyhow!("invalid owner escrow table_id"))?;
+            let pk_key: String = row.get(1)?;
+            let col_name: String = row.get(2)?;
+            let epoch: u64 = row
+                .get::<String>(3)?
+                .parse()
+                .map_err(|e| anyhow::anyhow!("invalid owner escrow epoch: {e}"))?;
+            let key = (table_id, pk_key, col_name.to_ascii_lowercase());
+            out.entry(key)
+                .and_modify(|prev: &mut u64| *prev = (*prev).max(epoch))
+                .or_insert(epoch);
+            Ok(true)
+        },
+    )?;
+    Ok(out)
+}
+
 fn persist_range_fence_ops(db: &Db, ops: &[RangeFenceOp]) -> anyhow::Result<()> {
     let mut range_table_ready = false;
     let mut schema_table_ready = false;
     let mut escrow_table_ready = false;
+    let mut owner_escrow_table_ready = false;
     for op in ops {
         match op {
             RangeFenceOp::SetRangeFence {
@@ -4264,6 +4358,57 @@ fn persist_range_fence_ops(db: &Db, ops: &[RangeFenceOp]) -> anyhow::Result<()> 
                 )?;
             }
             RangeFenceOp::CheckEscrowFence { .. } => {}
+            RangeFenceOp::SetOwnerEscrow {
+                table_id,
+                pk_key,
+                col_name,
+                epoch,
+                active,
+            } => {
+                if !owner_escrow_table_ready {
+                    db.exec(CREATE_OWNER_ESCROWS_TABLE_SQL)?;
+                    owner_escrow_table_ready = true;
+                }
+                let col_lower = col_name.to_ascii_lowercase();
+                let storage_key = crate::postgres::ranges::canonical_escrow_storage_key(
+                    *table_id, pk_key, &col_lower,
+                );
+                let mut existing: Option<u64> = None;
+                db.query(
+                    "SELECT epoch FROM __amphora_owner_escrows WHERE escrow_key = ?1 LIMIT 1",
+                    [Value::from_text(storage_key.clone())],
+                    |row| {
+                        if let Ok(raw) = row.get::<String>(0)
+                            && let Ok(parsed) = raw.parse::<u64>()
+                        {
+                            existing = Some(parsed);
+                        }
+                        Ok(false)
+                    },
+                )?;
+                if *active {
+                    let effective = existing.map_or(*epoch, |prev| prev.max(*epoch));
+                    db.query(
+                        "INSERT INTO __amphora_owner_escrows (escrow_key, table_id, pk_key, col_name, epoch) \
+                         VALUES (?1, ?2, ?3, ?4, ?5) \
+                         ON CONFLICT(escrow_key) DO UPDATE SET epoch = excluded.epoch",
+                        [
+                            Value::from_text(storage_key),
+                            Value::from_i64(i64::from(*table_id)),
+                            Value::from_text(pk_key.clone()),
+                            Value::from_text(col_lower),
+                            Value::from_text(effective.to_string()),
+                        ],
+                        |_| Ok(false),
+                    )?;
+                } else if existing.is_some_and(|prev| prev <= *epoch) {
+                    db.query(
+                        "DELETE FROM __amphora_owner_escrows WHERE escrow_key = ?1",
+                        [Value::from_text(storage_key)],
+                        |_| Ok(false),
+                    )?;
+                }
+            }
         }
     }
     let _ = ESCROW_FENCES_TABLE;
@@ -5086,6 +5231,8 @@ impl Machine {
         );
         let applied_escrow_fences = load_applied_escrow_fences(&db).map_err(unavailable)?;
         published.sync_escrow_fences(&applied_escrow_fences);
+        let applied_owner_escrows = load_applied_owner_escrows(&db).map_err(unavailable)?;
+        published.sync_owner_escrows(&applied_owner_escrows);
         let fenced_trees = build_fenced_trees(&db, dialect, &applied_fences);
         let LoadedPgIntentState {
             active: active_pg_intents,
@@ -5124,6 +5271,7 @@ impl Machine {
             applied_fences,
             applied_schema_fence,
             applied_escrow_fences,
+            applied_owner_escrows,
             fenced_trees,
             active_pg_intents,
             pg_intent_anchors,
@@ -5740,6 +5888,9 @@ impl Machine {
         self.applied_escrow_fences = load_applied_escrow_fences(&self.db).map_err(failed)?;
         self.published
             .sync_escrow_fences(&self.applied_escrow_fences);
+        self.applied_owner_escrows = load_applied_owner_escrows(&self.db).map_err(failed)?;
+        self.published
+            .sync_owner_escrows(&self.applied_owner_escrows);
         let LoadedPgIntentState {
             active: active_intents,
             anchors: intent_anchors,
@@ -7665,6 +7816,10 @@ impl Machine {
                     load_applied_escrow_fences(&self.db).map_err(failed)?;
                 self.published
                     .sync_escrow_fences(&self.applied_escrow_fences);
+                self.applied_owner_escrows =
+                    load_applied_owner_escrows(&self.db).map_err(failed)?;
+                self.published
+                    .sync_owner_escrows(&self.applied_owner_escrows);
                 let LoadedPgIntentState {
                     active: active_intents,
                     anchors: intent_anchors,
@@ -7953,6 +8108,9 @@ impl Machine {
                     Ok(()) => on_base(prepared.base_index, prepared.base_term, self.point),
                 };
                 if result.is_ok() {
+                    if prepared.has_owner_escrow_op() {
+                        range_fence_ops = prepared.set_range_fences;
+                    }
                     user_ops = prepared.ops;
                     lock = prepared.lock;
                     applied_data = true;
@@ -8069,6 +8227,7 @@ impl Machine {
                 let mut schema_fence_changed = false;
                 let mut range_fences_changed = false;
                 let mut escrow_fences_changed = false;
+                let mut owner_escrows_changed = false;
                 for op in applied_fence_updates {
                     match op {
                         RangeFenceOp::SetRangeFence {
@@ -8173,6 +8332,28 @@ impl Machine {
                             escrow_fences_changed = true;
                         }
                         RangeFenceOp::CheckEscrowFence { .. } => {}
+                        RangeFenceOp::SetOwnerEscrow {
+                            table_id,
+                            pk_key,
+                            col_name,
+                            epoch,
+                            active,
+                        } => {
+                            let key = (table_id, pk_key, col_name.to_ascii_lowercase());
+                            if active {
+                                self.applied_owner_escrows
+                                    .entry(key)
+                                    .and_modify(|prev| *prev = (*prev).max(epoch))
+                                    .or_insert(epoch);
+                            } else if self
+                                .applied_owner_escrows
+                                .get(&key)
+                                .is_some_and(|&prev| prev <= epoch)
+                            {
+                                self.applied_owner_escrows.remove(&key);
+                            }
+                            owner_escrows_changed = true;
+                        }
                     }
                 }
                 if range_fences_changed {
@@ -8184,6 +8365,10 @@ impl Machine {
                 if escrow_fences_changed {
                     self.published
                         .sync_escrow_fences(&self.applied_escrow_fences);
+                }
+                if owner_escrows_changed {
+                    self.published
+                        .sync_owner_escrows(&self.applied_owner_escrows);
                 }
                 if schema_fence_changed && self.dialect == MachineDialect::Postgres {
                     self.catalog_epoch.fetch_add(1, Ordering::AcqRel);
