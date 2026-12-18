@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use crate::database::replicated::{SharedPgLog, SharedPgLogStats};
 use crate::postgres::catalog::{
     ADMIN_SHUTDOWN, CANNOT_CONNECT_NOW, CONFIGURATION_LIMIT_EXCEEDED, DatabaseRow, DatabaseState,
-    PgCatalog, RangeMap, SchemaF1State, SqlReshardJob,
+    EscrowGrant, EscrowGrantState, EscrowKey, PgCatalog, RangeMap, SchemaF1State, SqlReshardJob,
 };
 use crate::postgres::host::{
     DatabaseOpDone, ReshardDriverClaim, TriggerRangeSplitArgs, drive_sql_reshard_job,
@@ -434,6 +434,176 @@ fn schema_lease_cache_capacity() -> NonZeroUsize {
     NonZeroUsize::new(cap).unwrap_or(NonZeroUsize::MIN)
 }
 
+/// Live Doppel local escrow grant snapshot synced under `PgDatabases::catalog` (`AC-T1.14.7`).
+#[derive(Debug, Clone, Default)]
+pub struct LiveEscrowGrants {
+    pub epoch: u64,
+    pub grants: BTreeMap<EscrowKey, EscrowGrant>,
+}
+
+impl LiveEscrowGrants {
+    /// Returns the matching [`EscrowGrant`] if currently `Active`.
+    #[must_use]
+    pub fn active_grant(&self, key: &EscrowKey) -> Option<&EscrowGrant> {
+        self.grants
+            .get(key)
+            .filter(|g| g.state == EscrowGrantState::Active)
+    }
+
+    /// Returns any grant (either `Active` or `Revoking`) matching `key`.
+    #[must_use]
+    pub fn grant(&self, key: &EscrowKey) -> Option<&EscrowGrant> {
+        self.grants.get(key)
+    }
+
+    /// Returns whether `table_oid` has at least one active or revoking escrow grant.
+    #[must_use]
+    pub fn has_table_grants(&self, table_oid: u32) -> bool {
+        self.grants.keys().any(|k| k.table_oid == table_oid)
+    }
+
+    /// Returns all active or revoking escrow grants targeting `table_oid`.
+    #[must_use]
+    pub fn table_grants(&self, table_oid: u32) -> Vec<EscrowGrant> {
+        self.grants
+            .values()
+            .filter(|g| g.key.table_oid == table_oid)
+            .cloned()
+            .collect()
+    }
+}
+
+#[derive(Debug, Default)]
+struct EscrowTrafficEntry {
+    cross_group_adds: u64,
+    reads: u64,
+    holder_groups: BTreeSet<GroupId>,
+    last_tick: u64,
+}
+
+/// Bounded per-database hot-row traffic tracker deciding workload-driven Doppel local escrow
+/// activation (`R48 §5.6`, `no-picked-constants`: entry bound derived from
+/// `SNAPSHOT_CHUNK_TARGET_BYTES`).
+#[derive(Debug)]
+struct EscrowTrafficTracker {
+    entries: BTreeMap<EscrowKey, EscrowTrafficEntry>,
+    table_reads: BTreeMap<u32, u64>,
+    tick: u64,
+    max_entries: usize,
+}
+
+impl Default for EscrowTrafficTracker {
+    fn default() -> Self {
+        let entry_bytes = std::mem::size_of::<(EscrowKey, EscrowTrafficEntry)>().max(1);
+        let max_entries = SNAPSHOT_CHUNK_TARGET_BYTES
+            .checked_div(entry_bytes)
+            .unwrap_or(1)
+            .max(1);
+        Self {
+            entries: BTreeMap::new(),
+            table_reads: BTreeMap::new(),
+            tick: 0,
+            max_entries,
+        }
+    }
+}
+
+impl EscrowTrafficTracker {
+    fn evict_coldest_if_full(&mut self) {
+        if self.entries.len() < self.max_entries {
+            return;
+        }
+        let victim = self
+            .entries
+            .iter()
+            .min_by_key(|(_, e)| (e.cross_group_adds.saturating_add(e.reads), e.last_tick))
+            .map(|(k, _)| k.clone());
+        if let Some(k) = victim {
+            self.entries.remove(&k);
+        }
+    }
+
+    /// Records one cross-group additive update from `holder_group != owner_group` and returns
+    /// `true` once `cross_group_adds > effective_reads + participant_count` (exact 2-competitive
+    /// ski-rental amortization over the `K` participant installs; zero picked constants).
+    fn record_cross_group_add(
+        &mut self,
+        key: EscrowKey,
+        holder_group: GroupId,
+        participant_count: usize,
+    ) -> bool {
+        self.tick = self.tick.saturating_add(1);
+        let tick = self.tick;
+        let tbl_reads = self.table_reads.get(&key.table_oid).copied().unwrap_or(0);
+        if !self.entries.contains_key(&key) {
+            self.evict_coldest_if_full();
+        }
+        let entry = self.entries.entry(key).or_default();
+        entry.cross_group_adds = entry.cross_group_adds.saturating_add(1);
+        entry.holder_groups.insert(holder_group);
+        entry.last_tick = tick;
+        let effective_reads = entry.reads.saturating_add(tbl_reads);
+        let setup_cost = u64::try_from(participant_count).unwrap_or(u64::MAX);
+        entry.cross_group_adds > effective_reads.saturating_add(setup_cost)
+            && !entry.holder_groups.is_empty()
+    }
+
+    /// Records a read targeting `(table_oid, pk_key)` (`None` for a table-wide scan) and returns
+    /// any tracked [`EscrowKey`]s on `table_oid` where reads now strictly outnumber adds.
+    fn record_read(&mut self, table_oid: u32, pk_key: Option<&str>) -> Vec<EscrowKey> {
+        self.tick = self.tick.saturating_add(1);
+        let tick = self.tick;
+        match pk_key {
+            Some(pk) => {
+                let tbl_reads = self.table_reads.get(&table_oid).copied().unwrap_or(0);
+                let mut dominated = Vec::new();
+                for (k, entry) in &mut self.entries {
+                    if k.table_oid == table_oid && k.pk_key == pk {
+                        entry.reads = entry.reads.saturating_add(1);
+                        entry.last_tick = tick;
+                        if entry.reads.saturating_add(tbl_reads) > entry.cross_group_adds {
+                            dominated.push(k.clone());
+                        }
+                    }
+                }
+                dominated
+            }
+            None => {
+                if self.table_reads.len() >= self.max_entries
+                    && !self.table_reads.contains_key(&table_oid)
+                    && let Some(first_k) = self.table_reads.keys().next().copied()
+                {
+                    self.table_reads.remove(&first_k);
+                }
+                let tbl_reads = {
+                    let count = self.table_reads.entry(table_oid).or_insert(0);
+                    *count = count.saturating_add(1);
+                    *count
+                };
+                let mut dominated = Vec::new();
+                for (k, entry) in &mut self.entries {
+                    if k.table_oid == table_oid {
+                        entry.last_tick = tick;
+                        if entry.reads.saturating_add(tbl_reads) > entry.cross_group_adds {
+                            dominated.push(k.clone());
+                        }
+                    }
+                }
+                dominated
+            }
+        }
+    }
+
+    fn reset_key(&mut self, key: &EscrowKey) {
+        self.entries.remove(key);
+    }
+
+    fn reset_table(&mut self, table_oid: u32) {
+        self.entries.retain(|k, _| k.table_oid != table_oid);
+        self.table_reads.remove(&table_oid);
+    }
+}
+
 /// One hosted PostgreSQL database on this node: its catalog row, its home [`PgRuntime`], live
 /// routing snapshot (`range_epoch` / `live_ranges`), live F1 schema snapshot (`schema_version` /
 /// `live_schema` / lazy `schema_leases`), and an exact atomic count of live client sessions bound
@@ -466,6 +636,16 @@ pub struct PgDatabase {
     /// Lazily allocated bounded per-`(table_oid, GroupId)` [`Weights`] reservoir (`0` heap bytes
     /// until first recorded write; `AC-T1.14.6`).
     range_weights: OnceLock<Mutex<RangeWeightTracker>>,
+    /// Lock-free count of active/revoking Doppel local escrow grants (`0` on unsplit or
+    /// non-escrow DBs -> ONE atomic load, `0` locks, `0` heap allocs; `AC-T1.14.7`).
+    escrow_active_count: AtomicU64,
+    /// Lock-free monotonic escrow catalog epoch (`0` until first escrow grant activates).
+    escrow_epoch: AtomicU64,
+    /// Live Doppel local escrow grant snapshot synced under `PgDatabases::catalog`.
+    live_escrow: RwLock<Arc<LiveEscrowGrants>>,
+    /// Lazily allocated bounded hot-row cross-group add vs read counter (`0` heap bytes until
+    /// first cross-group additive update or escrowed read; `AC-T1.14.7`).
+    escrow_traffic: OnceLock<Mutex<EscrowTrafficTracker>>,
     /// Set when `DROP DATABASE ... WITH (FORCE)` or isolated group failure retires this runtime so
     /// already-bound sessions immediately terminate cleanly (`57P01` / `57P03`).
     evicted: AtomicBool,
@@ -496,6 +676,13 @@ impl PgDatabase {
             state: row.schema_f1().clone(),
             lease_expiry_hlc: initial_horizon,
         });
+        let initial_escrow_count =
+            u64::try_from(row.ranges.escrow_grants.len()).unwrap_or(u64::MAX);
+        let initial_escrow_epoch = row.ranges.escrow_next_epoch;
+        let live_escrow = Arc::new(LiveEscrowGrants {
+            epoch: initial_escrow_epoch,
+            grants: row.ranges.escrow_grants.clone(),
+        });
         Arc::new(Self {
             row,
             home: Arc::new(home),
@@ -510,6 +697,10 @@ impl PgDatabase {
             ensured_unique_groups: OnceLock::new(),
             unsplit_written_bytes: AtomicU64::new(0),
             range_weights: OnceLock::new(),
+            escrow_active_count: AtomicU64::new(initial_escrow_count),
+            escrow_epoch: AtomicU64::new(initial_escrow_epoch),
+            live_escrow: RwLock::new(live_escrow),
+            escrow_traffic: OnceLock::new(),
             evicted: AtomicBool::new(false),
             terminate_gen: AtomicU64::new(0),
             evict_waiters: Mutex::new(EvictWaiters::default()),
@@ -528,6 +719,80 @@ impl PgDatabase {
     #[must_use]
     pub fn schema_version(&self) -> u64 {
         self.schema_version.load(Ordering::Acquire)
+    }
+
+    /// Lock-free count of active/revoking Doppel local escrow grants (`0` on unsplit/non-escrow
+    /// DBs; ONE atomic load, `0` locks, `0` heap allocations; `AC-T1.14.7`).
+    #[must_use]
+    pub fn escrow_active_count(&self) -> u64 {
+        self.escrow_active_count.load(Ordering::Acquire)
+    }
+
+    /// Lock-free monotonic Doppel escrow epoch (`0` when no grant has ever activated).
+    #[must_use]
+    pub fn escrow_epoch(&self) -> u64 {
+        self.escrow_epoch.load(Ordering::Acquire)
+    }
+
+    /// Current live Doppel local escrow grant snapshot for this database (`AC-T1.14.7`).
+    #[must_use]
+    pub fn live_escrow(&self) -> Arc<LiveEscrowGrants> {
+        Arc::clone(
+            &self
+                .live_escrow
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
+    /// Records one cross-group additive update from `holder_group != owner_group` and returns
+    /// `true` once cross-group adds exceed `reads + participant_count` (`R48 §5.6`, `AC-T1.14.7`).
+    pub fn record_escrow_cross_group_add(
+        &self,
+        key: EscrowKey,
+        holder_group: GroupId,
+        participant_count: usize,
+    ) -> bool {
+        let tracker = self
+            .escrow_traffic
+            .get_or_init(|| Mutex::new(EscrowTrafficTracker::default()));
+        tracker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .record_cross_group_add(key, holder_group, participant_count)
+    }
+
+    /// Records a read targeting `(table_oid, pk_key)` and returns any tracked escrow keys on
+    /// `table_oid` where reads now strictly outnumber adds (`R48 §5.6`).
+    #[must_use]
+    pub fn record_escrow_read(&self, table_oid: u32, pk_key: Option<&str>) -> Vec<EscrowKey> {
+        let tracker = self
+            .escrow_traffic
+            .get_or_init(|| Mutex::new(EscrowTrafficTracker::default()));
+        tracker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .record_read(table_oid, pk_key)
+    }
+
+    /// Resets workload-activation traffic counters for one revoked escrow key.
+    pub fn reset_escrow_traffic_key(&self, key: &EscrowKey) {
+        if let Some(tracker) = self.escrow_traffic.get() {
+            tracker
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .reset_key(key);
+        }
+    }
+
+    /// Resets workload-activation traffic counters for an entire table (e.g. DDL / DROP TABLE).
+    pub fn reset_escrow_traffic_table(&self, table_oid: u32) {
+        if let Some(tracker) = self.escrow_traffic.get() {
+            tracker
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .reset_table(table_oid);
+        }
     }
 
     /// Current live `(epoch, RangeMap, local_holders)` snapshot for this database.
@@ -881,6 +1146,31 @@ impl PgDatabase {
             });
             self.schema_version.store(new_v, Ordering::Release);
         }
+        drop(sguard);
+
+        let new_escrow_count = u64::try_from(row.ranges.escrow_grants.len()).unwrap_or(u64::MAX);
+        if new_escrow_count != 0 || self.escrow_active_count.load(Ordering::Acquire) != 0 {
+            let mut eguard = self
+                .live_escrow
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            if eguard.grants != row.ranges.escrow_grants
+                || eguard.epoch != row.ranges.escrow_next_epoch
+            {
+                let next_escrow_epoch = eguard
+                    .epoch
+                    .max(row.ranges.escrow_next_epoch)
+                    .saturating_add(u64::from(eguard.grants != row.ranges.escrow_grants));
+                *eguard = Arc::new(LiveEscrowGrants {
+                    epoch: next_escrow_epoch,
+                    grants: row.ranges.escrow_grants.clone(),
+                });
+                self.escrow_epoch
+                    .store(next_escrow_epoch, Ordering::Release);
+            }
+            self.escrow_active_count
+                .store(new_escrow_count, Ordering::Release);
+        }
     }
 
     fn wake_evict_waiters(&self) {
@@ -1040,6 +1330,24 @@ impl DatabaseTarget {
     #[must_use]
     pub fn live_schema(&self) -> Arc<LiveSchema> {
         self.db.live_schema()
+    }
+
+    /// Lock-free count of active/revoking Doppel local escrow grants (`0` locks, `0` allocs).
+    #[must_use]
+    pub fn escrow_active_count(&self) -> u64 {
+        self.db.escrow_active_count()
+    }
+
+    /// Lock-free monotonic Doppel escrow epoch (`0` when no grant has ever activated).
+    #[must_use]
+    pub fn escrow_epoch(&self) -> u64 {
+        self.db.escrow_epoch()
+    }
+
+    /// Authoritative live Doppel local escrow grant snapshot (`AC-T1.14.7`).
+    #[must_use]
+    pub fn live_escrow(&self) -> Arc<LiveEscrowGrants> {
+        self.db.live_escrow()
     }
 }
 
@@ -1257,6 +1565,16 @@ pub struct PgDatabases {
     /// Deduplication registry + condition variable for `(database, table_oid)` reshard drivers
     /// currently running or intentionally paused on this node (`no-shared-writes`, `event-driven`).
     active_reshard_drivers: Arc<(Mutex<ReshardDriverRegistry>, Condvar)>,
+    /// Cumulative committed cross-group Parallel Commits on this node (`AC-T1.14.7`).
+    xgroup_commits_total: AtomicU64,
+    /// Cumulative committed Doppel local escrow adds on this node (`AC-T1.14.7`).
+    local_escrow_adds_total: AtomicU64,
+    /// Cumulative completed Doppel escrow revocations on this node (`AC-T1.14.7`).
+    escrow_revocations_total: AtomicU64,
+    /// Cumulative completed Doppel escrow allowance replenishes on this node (`AC-T1.14.7`).
+    escrow_replenishes_total: AtomicU64,
+    /// Serializes node-local Doppel escrow grant/revoke/replenish control transitions.
+    escrow_control_lock: Mutex<()>,
     /// Shared multi-group `postgres-raft.log` in replicated mode (`None` in standalone mode).
     /// Declared last so `control` and `open` release their group handles before the log closes.
     shared_log: Option<SharedPgLog>,
@@ -1345,6 +1663,11 @@ impl PgDatabases {
                 Mutex::new(ReshardDriverRegistry::default()),
                 Condvar::new(),
             )),
+            xgroup_commits_total: AtomicU64::new(0),
+            local_escrow_adds_total: AtomicU64::new(0),
+            escrow_revocations_total: AtomicU64::new(0),
+            escrow_replenishes_total: AtomicU64::new(0),
+            escrow_control_lock: Mutex::new(()),
             shared_log,
         })
     }
@@ -1721,6 +2044,63 @@ impl PgDatabases {
     #[must_use]
     pub(crate) fn isolated_failures_drained(&self) -> u64 {
         self.isolated_failures_drained.load(Ordering::Acquire)
+    }
+
+    /// Records one committed cross-group Parallel Commit (`AC-T1.14.7`).
+    pub fn record_xgroup_commit(&self) {
+        self.xgroup_commits_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Cumulative committed cross-group Parallel Commits observed on this node (`AC-T1.14.7`).
+    #[must_use]
+    pub fn xgroup_commits_total(&self) -> u64 {
+        self.xgroup_commits_total.load(Ordering::Relaxed)
+    }
+
+    /// Records `count` committed Doppel local escrow adds (`AC-T1.14.7`).
+    pub fn record_local_escrow_adds(&self, count: u64) {
+        if count > 0 {
+            self.local_escrow_adds_total
+                .fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    /// Cumulative committed Doppel local escrow adds executed on this node (`AC-T1.14.7`).
+    #[must_use]
+    pub fn local_escrow_adds_total(&self) -> u64 {
+        self.local_escrow_adds_total.load(Ordering::Relaxed)
+    }
+
+    /// Records one completed Doppel escrow revocation (`AC-T1.14.7`).
+    pub fn record_escrow_revocation(&self) {
+        self.escrow_revocations_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Cumulative completed Doppel escrow revocations on this node.
+    #[must_use]
+    pub fn escrow_revocations_total(&self) -> u64 {
+        self.escrow_revocations_total.load(Ordering::Relaxed)
+    }
+
+    /// Records one completed Doppel escrow allowance replenish (`AC-T1.14.7`).
+    pub fn record_escrow_replenish(&self) {
+        self.escrow_replenishes_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Cumulative completed Doppel escrow allowance replenishes on this node.
+    #[must_use]
+    pub fn escrow_replenishes_total(&self) -> u64 {
+        self.escrow_replenishes_total.load(Ordering::Relaxed)
+    }
+
+    /// Acquires the node-local Doppel escrow control lock to coalesce concurrent grant/revoke
+    /// transitions cleanly.
+    pub(crate) fn lock_escrow_control(&self) -> MutexGuard<'_, ()> {
+        self.escrow_control_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Returns `true` when `group` is currently open on this node (home or range group).

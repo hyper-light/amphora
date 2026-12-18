@@ -54,8 +54,9 @@ use amphora_pg_parser::tree::{
 };
 
 use super::catalog::{
-    ACTIVE_SQL_TRANSACTION, ADMIN_SHUTDOWN, GlobalUniqueIndexSpec, KeyMap, OnlineDdlSpec,
-    POSTGRES_DB_NAME, PgCatalog, rewrite_catalog_queries,
+    ACTIVE_SQL_TRANSACTION, ADMIN_SHUTDOWN, EscrowGrant, EscrowGrantState, EscrowIntType,
+    EscrowKey, GlobalUniqueIndexSpec, KeyMap, OnlineDdlSpec, POSTGRES_DB_NAME, PgCatalog,
+    rewrite_catalog_queries,
 };
 use super::coalesce::{
     CoalesceOutcome, CoalesceTicket, Coalescer, CoalescerInner, TableStaging, WaveKey, WaveSession,
@@ -71,10 +72,13 @@ use super::extended::{FormatSpec, Message, Object, Paired, Values, text as pg_te
 use super::gather::{
     GatherPlan, GatherPlanRequest, GatherPortalCursor, GatheredResult, ShardFanoutPlan,
     describe_gather_select, execute_coordinator_join, merge_shard_fanout, needs_gather_rewrite,
-    needs_gather_rewrite_sql, plan_gather_select, validate_gather_supported,
+    needs_gather_rewrite_sql, plan_escrow_gather_select, plan_gather_select,
+    select_referenced_table_oids, validate_gather_supported,
 };
 use super::host::{
-    CATALOG_TABLE_NAME, DatabaseOpDone, OnlineDdlRequest, commit_catalog_update, run_online_ddl,
+    ActivateEscrowRequest, CATALOG_TABLE_NAME, DatabaseOpDone, EscrowReplenishOutcome,
+    OnlineDdlRequest, activate_escrow_grant, commit_catalog_update, refresh_linearizable_catalog,
+    replenish_or_check_escrow, revoke_escrow_grant, revoke_escrow_grants_for_table, run_online_ddl,
 };
 use super::portal::{
     AnyKeysScratch, Compiled, FusedInsertPlan, Keep, LoweredStmt, PairedKind, Portal, Portals,
@@ -82,21 +86,27 @@ use super::portal::{
     TxnPlanScratch, bind_lowered, collect, setting_field, stored_row_bytes,
 };
 use super::ranges::{
-    KeyValue, RangePlan, RouteDecision, RouteInputs, StatementKeyExtractor, encode_key_pos,
-    encode_unique_key, hex_encode_lower, key_value_from_pg_text, route_statement_with_inputs,
-    unique_index_id, unique_index_key, unique_key_owner_group, unique_key_slot,
+    EscrowCheckEligibility, ExtractedEscrowUpdate, KeyValue, LocalApplyOutcome, RangePlan,
+    RouteDecision, RouteInputs, StatementKeyExtractor, apply_local_escrow_delta,
+    canonical_escrow_fold_key, canonical_escrow_storage_key, encode_key_pos, encode_unique_key,
+    extract_additive_update, hex_encode_lower, key_value_from_pg_text,
+    parse_check_bounds_for_column, route_statement_with_inputs, unique_index_id, unique_index_key,
+    unique_key_owner_group, unique_key_slot,
 };
 use super::remote::{
-    AsyncResolveJob, ExportCell, ExportRow, FailedMultiGroupAbortArgs, LocalGroupOpenAtArgs,
-    LocalGroupTxn, LocalTableExportSpec, MultiGroupAbortOutcome, RemoteIsolation, RemotePgHub,
-    RemotePgReply, RemotePgRequest, RemoteReqKind, RemoteRpcWaiter, RemoteStmt, RemoteTxnId,
-    ReshardExportChunkArgs, ReshardExportedChunk, ReshardImportChunkArgs, ReshardPrepareTargetArgs,
-    ReshardSweepChunkArgs, ReshardSweptChunk, ReshardTableInfo, SequenceControlOp,
-    SequenceControlOutcome, UniqueKeyOp, UniqueKeyRowRecord, check_local_read_snapshot_ts,
-    check_local_read_snapshot_ts_post, decode_pg_intent_conflict_pg_error,
-    decode_wire_select_result, drive_executor_flow, encode_wire_row_description,
-    encode_wire_select_result, extract_wire_error, is_stale_schema_pg_error, stale_schema_pg_error,
-    unknown_txn_outcome_pg_error, validate_local_shard_schema_fence,
+    AsyncResolveJob, EscrowDeletePartArgs, EscrowFoldArgs, EscrowInspectRowArgs,
+    EscrowInstallPartArgs, EscrowReadPartArgs, EscrowRowInspection, ExportCell, ExportRow,
+    FailedMultiGroupAbortArgs, LocalGroupOpenAtArgs, LocalGroupTxn, LocalTableExportSpec,
+    MultiGroupAbortOutcome, RemoteIsolation, RemotePgHub, RemotePgReply, RemotePgRequest,
+    RemoteReqKind, RemoteRpcWaiter, RemoteStmt, RemoteTxnId, ReshardExportChunkArgs,
+    ReshardExportedChunk, ReshardImportChunkArgs, ReshardPrepareTargetArgs, ReshardSweepChunkArgs,
+    ReshardSweptChunk, ReshardTableInfo, SequenceControlOp, SequenceControlOutcome, UniqueKeyOp,
+    UniqueKeyRowRecord, check_local_read_snapshot_ts, check_local_read_snapshot_ts_post,
+    decode_pg_intent_conflict_pg_error, decode_wire_select_result, drive_executor_flow,
+    encode_wire_row_description, encode_wire_select_result, extract_wire_error,
+    is_escrow_allowance_exhausted_pg_error, is_escrow_stale_epoch_pg_error,
+    is_stale_schema_pg_error, stale_schema_pg_error, unknown_txn_outcome_pg_error,
+    validate_local_shard_schema_fence,
 };
 use super::session::{Copy, Flow, Statements, TxStatus, WaitLimits};
 use super::settings::{Settings, Transactional, level_name, level_named};
@@ -1549,6 +1559,92 @@ fn ensure_internal_col_defaults_table(conn: &Arc<Connection>) -> Result<bool, Pg
          PRIMARY KEY (table_name, column_name))",
     )?;
     Ok(true)
+}
+
+/// Outcome of executing one local Doppel escrow delta against `__amphora_pg_escrow_parts`
+/// (`AC-T1.14.7`, `no-implicit-states`).
+pub(crate) enum EscrowAddExecOutcome {
+    Applied,
+    AllowanceExhausted,
+    StaleEpoch(String),
+}
+
+fn ensure_internal_escrow_parts_table(conn: &Arc<Connection>) -> Result<bool, PgError> {
+    if internal_table_exists_on_conn(conn, "__amphora_pg_escrow_parts")? {
+        return Ok(false);
+    }
+    change_schema_on_conn(
+        conn,
+        "CREATE TABLE IF NOT EXISTS \"__amphora_pg_escrow_parts\" (\
+         escrow_key TEXT PRIMARY KEY, \
+         epoch TEXT NOT NULL, \
+         delta_sum TEXT NOT NULL, \
+         pos_remaining TEXT NOT NULL, \
+         neg_remaining TEXT NOT NULL)",
+    )?;
+    Ok(true)
+}
+
+fn ensure_internal_escrow_folded_table(conn: &Arc<Connection>) -> Result<bool, PgError> {
+    if internal_table_exists_on_conn(conn, "__amphora_pg_escrow_folded")? {
+        return Ok(false);
+    }
+    change_schema_on_conn(
+        conn,
+        "CREATE TABLE IF NOT EXISTS \"__amphora_pg_escrow_folded\" (\
+         fold_key TEXT PRIMARY KEY, \
+         total_delta TEXT NOT NULL)",
+    )?;
+    Ok(true)
+}
+
+fn parse_escrow_i128_cell(val: Option<&Value>, field: &str) -> Result<i128, PgError> {
+    match val {
+        Some(Value::Text(t)) => t
+            .as_str()
+            .parse::<i128>()
+            .map_err(|_| internal(&format!("corrupt escrow {field} text"))),
+        Some(Value::Numeric(amphora_engine::Numeric::Integer(n))) => Ok(i128::from(*n)),
+        _ => Err(internal(&format!("corrupt escrow {field} cell"))),
+    }
+}
+
+fn parse_escrow_u64_cell(val: Option<&Value>, field: &str) -> Result<u64, PgError> {
+    match val {
+        Some(Value::Text(t)) => t
+            .as_str()
+            .parse::<u64>()
+            .map_err(|_| internal(&format!("corrupt escrow {field} text"))),
+        Some(Value::Numeric(amphora_engine::Numeric::Integer(n))) => {
+            u64::try_from(*n).map_err(|_| internal(&format!("negative escrow {field}")))
+        }
+        _ => Err(internal(&format!("corrupt escrow {field} cell"))),
+    }
+}
+
+fn engine_pk_value_from_key(pk_type_oid: u32, pk_key: &str) -> Result<Value, PgError> {
+    match pk_type_oid {
+        type_oid::INT2 | type_oid::INT4 | type_oid::INT8 => {
+            let n = pk_key
+                .parse::<i64>()
+                .map_err(|_| internal("corrupt integer escrow PK key"))?;
+            Ok(Value::Numeric(amphora_engine::Numeric::Integer(n)))
+        }
+        _ => Ok(Value::build_text(pk_key.to_owned())),
+    }
+}
+
+fn engine_i128_to_int_value(int_type: EscrowIntType, val: i128) -> Result<Value, PgError> {
+    let (min_b, max_b) = int_type.type_bounds();
+    if val < min_b || val > max_b {
+        return Err(PgError::error(
+            SqlState::new("22003"),
+            int_type.overflow_message(),
+        ));
+    }
+    let as_i64 = i64::try_from(val)
+        .map_err(|_| PgError::error(SqlState::new("22003"), int_type.overflow_message()))?;
+    Ok(Value::Numeric(amphora_engine::Numeric::Integer(as_i64)))
 }
 
 fn allocate_sequence_block_on_conn(
@@ -4456,6 +4552,16 @@ pub struct Executor {
     /// Global `UNIQUE` claims staged in the active multi-group txn (used to resolve concurrent
     /// `40001` races into exact PostgreSQL `23505`, empty `Vec` -> `0` heap allocs, `W49-5b`).
     pending_unique_claims: Vec<(GroupId, UniqueKeyOp)>,
+    /// Raft apply-time `CheckEscrowFence` guards accumulated during this open local escrow write
+    /// (`empty Vec` -> `0` heap allocs when unused, `AC-T1.14.7`).
+    escrow_fences: Vec<RangeFenceOp>,
+    /// Uncommitted Doppel local escrow deltas accumulated by this session's open explicit
+    /// transaction for exact read-your-own-writes without double counting (`empty BTreeMap` -> `0`
+    /// heap allocs when unused, `AC-T1.14.7`).
+    uncommitted_escrow_deltas: BTreeMap<EscrowKey, i128>,
+    /// Count of local escrow additive updates staged inside this session's open explicit
+    /// transaction, flushed to `PgDatabases::local_escrow_adds_total` only upon `COMMIT`.
+    pending_escrow_adds_in_txn: u64,
 }
 
 #[derive(Default)]
@@ -4687,6 +4793,9 @@ impl Executor {
             seq_state: None,
             standalone_seq: None,
             pending_unique_claims: Vec::new(),
+            escrow_fences: Vec::new(),
+            uncommitted_escrow_deltas: BTreeMap::new(),
+            pending_escrow_adds_in_txn: 0,
         }
         .at_level(Level::ReadCommitted)
     }
@@ -5100,6 +5209,9 @@ impl Executor {
         self.route_fences.clear();
         self.pending_intent_prepared = None;
         self.pending_unique_claims.clear();
+        self.escrow_fences.clear();
+        self.uncommitted_escrow_deltas.clear();
+        self.pending_escrow_adds_in_txn = 0;
         self.clear_uncommitted_seq_txn_state();
         self.fresh.clear();
         self.change_settings(Transactional::rollback);
@@ -6147,6 +6259,7 @@ impl Executor {
         drop(spec.overlay);
         self.refund(held);
         let route_fences = self.route_fences.clone();
+        let escrow_fences = std::mem::take(&mut self.escrow_fences);
         let expected_schema_version = self.expected_schema_version;
         match res {
             Ok(prepared) => {
@@ -6161,6 +6274,11 @@ impl Executor {
                     prepared
                 } else {
                     prepared.with_route_fences(route_fences)
+                };
+                let prepared = if escrow_fences.is_empty() {
+                    prepared
+                } else {
+                    prepared.with_set_range_fences(escrow_fences)
                 };
                 let prepared = prepared.with_expected_schema_version(expected_schema_version);
                 SpeculativeFinish::Prepared {
@@ -6253,6 +6371,7 @@ impl Executor {
                         self.checked_reads(&spec, &resolved, &speculative_schema)
                     };
                     let route_fences = self.route_fences.clone();
+                    let escrow_fences = std::mem::take(&mut self.escrow_fences);
                     let expected_schema_version = self.expected_schema_version;
                     let prepared = if resolved.ops.is_empty()
                         && spec.written.is_empty()
@@ -6266,6 +6385,11 @@ impl Executor {
                             p
                         } else {
                             p.with_route_fences(route_fences)
+                        };
+                        let p = if escrow_fences.is_empty() {
+                            p
+                        } else {
+                            p.with_set_range_fences(escrow_fences)
                         };
                         p.with_expected_schema_version(expected_schema_version)
                     } else {
@@ -6289,6 +6413,11 @@ impl Executor {
                             p
                         } else {
                             p.with_route_fences(route_fences)
+                        };
+                        let p = if escrow_fences.is_empty() {
+                            p
+                        } else {
+                            p.with_set_range_fences(escrow_fences)
                         };
                         p.with_expected_schema_version(expected_schema_version)
                     };
@@ -6866,6 +6995,822 @@ impl Executor {
                 }
             }
         }
+    }
+
+    /// Applies one local Doppel escrow delta against `__amphora_pg_escrow_parts` inside the
+    /// currently open transaction and attaches a Raft-enforced `CheckEscrowFence` guard
+    /// (`AC-T1.14.7`). Leaves the open transaction untouched on `AllowanceExhausted`/`StaleEpoch`.
+    pub(crate) fn exec_escrow_add_in_open_txn(
+        &mut self,
+        table_oid: u32,
+        pk_key: &str,
+        col_name: &str,
+        epoch: u64,
+        delta: i128,
+    ) -> Result<EscrowAddExecOutcome, PgError> {
+        let col_lower = col_name.to_ascii_lowercase();
+        if let Some(rep) = &self.replica
+            && rep
+                .published
+                .escrow_fence_epoch(table_oid, pk_key, &col_lower)
+                > epoch
+        {
+            return Ok(EscrowAddExecOutcome::StaleEpoch(format!(
+                "escrow epoch {epoch} already fenced on group"
+            )));
+        }
+        if !self.internal_table_exists("__amphora_pg_escrow_parts")? {
+            return Ok(EscrowAddExecOutcome::StaleEpoch(
+                "local escrow parts table missing".to_owned(),
+            ));
+        }
+        let storage_key = canonical_escrow_storage_key(table_oid, pk_key, &col_lower);
+        let rows = {
+            let mut sel = self.prepare(
+                "SELECT epoch, delta_sum, pos_remaining, neg_remaining \
+                 FROM \"__amphora_pg_escrow_parts\" WHERE escrow_key = ?1 LIMIT 1",
+            )?;
+            sel.bind_at(
+                NonZero::<usize>::MIN,
+                Value::build_text(storage_key.clone()),
+            )
+            .map_err(engine)?;
+            sel.run_collect_rows().map_err(engine)?
+        };
+        let Some(row) = rows.first() else {
+            return Ok(EscrowAddExecOutcome::StaleEpoch(format!(
+                "local escrow part missing for epoch {epoch}"
+            )));
+        };
+        let row_epoch = parse_escrow_u64_cell(row.first(), "epoch")?;
+        if row_epoch != epoch {
+            return Ok(EscrowAddExecOutcome::StaleEpoch(format!(
+                "local escrow part epoch {row_epoch} != expected {epoch}"
+            )));
+        }
+        let delta_sum = parse_escrow_i128_cell(row.get(1), "delta_sum")?;
+        let pos_remaining = parse_escrow_i128_cell(row.get(2), "pos_remaining")?;
+        let neg_remaining = parse_escrow_i128_cell(row.get(3), "neg_remaining")?;
+        let Some(LocalApplyOutcome::Applied {
+            new_delta_sum,
+            new_pos_remaining,
+            new_neg_remaining,
+        }) = apply_local_escrow_delta(delta_sum, pos_remaining, neg_remaining, delta)
+        else {
+            return Ok(EscrowAddExecOutcome::AllowanceExhausted);
+        };
+        let mut upd = self.prepare(
+            "UPDATE \"__amphora_pg_escrow_parts\" \
+             SET delta_sum = ?1, pos_remaining = ?2, neg_remaining = ?3 \
+             WHERE escrow_key = ?4 AND epoch = ?5",
+        )?;
+        upd.bind_at(
+            NonZero::<usize>::MIN,
+            Value::build_text(new_delta_sum.to_string()),
+        )
+        .map_err(engine)?;
+        upd.bind_at(
+            NonZero::new(2).unwrap_or(NonZero::<usize>::MIN),
+            Value::build_text(new_pos_remaining.to_string()),
+        )
+        .map_err(engine)?;
+        upd.bind_at(
+            NonZero::new(3).unwrap_or(NonZero::<usize>::MIN),
+            Value::build_text(new_neg_remaining.to_string()),
+        )
+        .map_err(engine)?;
+        upd.bind_at(
+            NonZero::new(4).unwrap_or(NonZero::<usize>::MIN),
+            Value::build_text(storage_key),
+        )
+        .map_err(engine)?;
+        upd.bind_at(
+            NonZero::new(5).unwrap_or(NonZero::<usize>::MIN),
+            Value::build_text(epoch.to_string()),
+        )
+        .map_err(engine)?;
+        let _ = upd.run_collect_rows().map_err(engine)?;
+        let guard_op = RangeFenceOp::CheckEscrowFence {
+            table_id: table_oid,
+            pk_key: pk_key.to_owned(),
+            col_name: col_lower,
+            epoch,
+        };
+        if !self.escrow_fences.contains(&guard_op) {
+            self.escrow_fences.push(guard_op);
+        }
+        Ok(EscrowAddExecOutcome::Applied)
+    }
+
+    /// Executes one standalone autocommit local Doppel escrow delta through Raft quorum,
+    /// retrying transient `Serialization`/`Conflict` races while failing immediately on
+    /// `AllowanceExhausted` or `StaleRange` escrow fence rejection (`AC-T1.14.7`).
+    pub(crate) fn exec_escrow_add_autocommit(
+        &mut self,
+        table_oid: u32,
+        pk_key: &str,
+        col_name: &str,
+        epoch: u64,
+        delta: i128,
+        until: Instant,
+    ) -> Result<EscrowAddExecOutcome, PgError> {
+        let Some(rep) = self.replica.clone() else {
+            return self.exec_escrow_add_in_open_txn(table_oid, pk_key, col_name, epoch, delta);
+        };
+        loop {
+            self.escrow_fences.clear();
+            if Instant::now() >= until {
+                return Err(PgError::error(
+                    SqlState::new("57014"),
+                    "timed out executing local escrow add",
+                ));
+            }
+            let rp = rep
+                .handle
+                .read_index_pg(until)
+                .map_err(refusal_to_pg_error)?;
+            self.replicated_rp = Some(rp);
+            self.sync_replicated_catalog();
+            let applied_schema = rep.published.schema_version();
+            self.set_expected_schema_version(if applied_schema > 0 {
+                Some(applied_schema)
+            } else {
+                None
+            });
+            if let Err(err) = self.ensure_replicated_speculative() {
+                self.replicated_rp = None;
+                return Err(err);
+            }
+            match self.exec_escrow_add_in_open_txn(table_oid, pk_key, col_name, epoch, delta) {
+                Ok(EscrowAddExecOutcome::Applied) => match self.finish_replicated_speculative() {
+                    SpeculativeFinish::ReadOnly => {
+                        self.replicated_rp = None;
+                        return Ok(EscrowAddExecOutcome::Applied);
+                    }
+                    SpeculativeFinish::Prepared {
+                        prepared,
+                        spent_oid,
+                    } => {
+                        self.replicated_rp = None;
+                        match rep
+                            .handle
+                            .propose_pg_prepared_sync(*prepared, spent_oid, until)
+                        {
+                            Ok(_) => {
+                                self.sync_replicated_catalog();
+                                return Ok(EscrowAddExecOutcome::Applied);
+                            }
+                            Err(ref refusal)
+                                if crate::replication::is_stale_range_refusal(refusal) =>
+                            {
+                                return Ok(EscrowAddExecOutcome::StaleEpoch(refusal.to_string()));
+                            }
+                            Err(
+                                amphora_api::Refusal::Serialization { .. }
+                                | amphora_api::Refusal::Conflict { .. },
+                            ) => {}
+                            Err(other) => return Err(refusal_to_pg_error(other)),
+                        }
+                    }
+                    SpeculativeFinish::Failed { error, .. } => {
+                        self.replicated_rp = None;
+                        return Err(error);
+                    }
+                },
+                Ok(other) => {
+                    let _ = self.abort_replicated_speculative();
+                    self.replicated_rp = None;
+                    return Ok(other);
+                }
+                Err(err) => {
+                    let _ = self.abort_replicated_speculative();
+                    self.replicated_rp = None;
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    /// Inspects a candidate escrowed row on `owner_group`: reads live `CHECK` constraints,
+    /// verifies no secondary index or FK disqualifier references `col_name`, and reads the row's
+    /// current base integer value (`AC-T1.14.7`).
+    pub(crate) fn escrow_inspect_row_local(
+        &mut self,
+        args: &EscrowInspectRowArgs,
+        until: Instant,
+    ) -> Result<EscrowRowInspection, PgError> {
+        if let Some(rep) = self.replica.clone() {
+            let rp = rep
+                .handle
+                .read_index_pg(until)
+                .map_err(refusal_to_pg_error)?;
+            self.replicated_rp = Some(rp);
+            self.sync_replicated_catalog();
+        }
+        let res = self.escrow_inspect_row_local_inner(args);
+        self.replicated_rp = None;
+        res
+    }
+
+    fn escrow_inspect_row_local_inner(
+        &self,
+        args: &EscrowInspectRowArgs,
+    ) -> Result<EscrowRowInspection, PgError> {
+        let conn = self.conn()?;
+        if self.replica.is_none() {
+            conn.maybe_reparse_schema().map_err(engine)?;
+        }
+        let schema = conn.current_schema();
+        let Some(bt) = schema.get_btree_table(&args.table_name) else {
+            return Ok(EscrowRowInspection {
+                eligible: false,
+                base_value: None,
+                check_min: None,
+                check_max: None,
+            });
+        };
+        if self
+            .catalog
+            .column_referenced_by_index(&args.table_name, &args.col_name)
+        {
+            return Ok(EscrowRowInspection {
+                eligible: false,
+                base_value: None,
+                check_min: None,
+                check_max: None,
+            });
+        }
+        if bt.foreign_keys.iter().any(|fk| {
+            fk.child_columns
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(&args.col_name))
+                || fk
+                    .parent_columns
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case(&args.col_name))
+        }) {
+            return Ok(EscrowRowInspection {
+                eligible: false,
+                base_value: None,
+                check_min: None,
+                check_max: None,
+            });
+        }
+        let check_refs: Vec<&engine_ast::Expr> =
+            bt.check_constraints.iter().map(|chk| &chk.expr).collect();
+        let EscrowCheckEligibility::Eligible {
+            min: check_min,
+            max: check_max,
+        } = parse_check_bounds_for_column(&check_refs, &args.col_name)
+        else {
+            return Ok(EscrowRowInspection {
+                eligible: false,
+                base_value: None,
+                check_min: None,
+                check_max: None,
+            });
+        };
+        let pk_val = engine_pk_value_from_key(args.pk_type_oid, &args.pk_key)?;
+        let sql = format!(
+            "SELECT {} FROM {} WHERE {} = ?1 LIMIT 1",
+            quote_sql_ident(&args.col_name),
+            quote_sql_ident(&args.table_name),
+            quote_sql_ident(&args.pk_column),
+        );
+        let mut sel = self.prepare(&sql)?;
+        sel.bind_at(NonZero::<usize>::MIN, pk_val).map_err(engine)?;
+        let rows = sel.run_collect_rows().map_err(engine)?;
+        let Some(row) = rows.first() else {
+            return Ok(EscrowRowInspection {
+                eligible: false,
+                base_value: None,
+                check_min,
+                check_max,
+            });
+        };
+        let Some(Value::Numeric(amphora_engine::Numeric::Integer(base_i64))) = row.first() else {
+            return Ok(EscrowRowInspection {
+                eligible: false,
+                base_value: None,
+                check_min,
+                check_max,
+            });
+        };
+        Ok(EscrowRowInspection {
+            eligible: true,
+            base_value: Some(i128::from(*base_i64)),
+            check_min,
+            check_max,
+        })
+    }
+
+    /// Durably installs one participant's local escrow allowance row in
+    /// `__amphora_pg_escrow_parts`, and on `owner_group` atomically verifies and OCC-touches the
+    /// base row inside the same Raft transaction (`AC-T1.14.7`, `no-shared-writes`).
+    pub(crate) fn escrow_install_part_autocommit(
+        &mut self,
+        args: &EscrowInstallPartArgs,
+        until: Instant,
+    ) -> Result<(), PgError> {
+        let Some(rep) = self.replica.clone() else {
+            return self.escrow_install_part_inner(args);
+        };
+        let col_lower = args.col_name.to_ascii_lowercase();
+        loop {
+            self.escrow_fences.clear();
+            if Instant::now() >= until {
+                return Err(PgError::error(
+                    SqlState::new("57014"),
+                    "timed out installing local escrow allowance",
+                ));
+            }
+            let rp = rep
+                .handle
+                .read_index_pg(until)
+                .map_err(refusal_to_pg_error)?;
+            self.replicated_rp = Some(rp);
+            self.sync_replicated_catalog();
+            if rep
+                .published
+                .escrow_fence_epoch(args.table_oid, &args.pk_key, &col_lower)
+                > args.epoch
+            {
+                self.replicated_rp = None;
+                return Err(PgError::error(
+                    SqlState::new("40001"),
+                    format!("escrow epoch {} fenced during install", args.epoch),
+                )
+                .with_detail(crate::replication::STALE_RANGE_WHAT));
+            }
+            let applied_schema = rep.published.schema_version();
+            self.set_expected_schema_version(if applied_schema > 0 {
+                Some(applied_schema)
+            } else {
+                None
+            });
+            if let Err(err) = self.ensure_replicated_speculative() {
+                self.replicated_rp = None;
+                return Err(err);
+            }
+            match self.escrow_install_part_inner(args) {
+                Ok(()) => match self.finish_replicated_speculative() {
+                    SpeculativeFinish::ReadOnly => {
+                        self.replicated_rp = None;
+                        return Ok(());
+                    }
+                    SpeculativeFinish::Prepared {
+                        prepared,
+                        spent_oid,
+                    } => {
+                        self.replicated_rp = None;
+                        match rep
+                            .handle
+                            .propose_pg_prepared_sync(*prepared, spent_oid, until)
+                        {
+                            Ok(_) => {
+                                self.sync_replicated_catalog();
+                                return Ok(());
+                            }
+                            Err(ref refusal)
+                                if crate::replication::is_stale_range_refusal(refusal) =>
+                            {
+                                return Err(refusal_to_pg_error(refusal.clone()));
+                            }
+                            Err(
+                                amphora_api::Refusal::Serialization { .. }
+                                | amphora_api::Refusal::Conflict { .. },
+                            ) => {}
+                            Err(other) => return Err(refusal_to_pg_error(other)),
+                        }
+                    }
+                    SpeculativeFinish::Failed { error, .. } => {
+                        self.replicated_rp = None;
+                        return Err(error);
+                    }
+                },
+                Err(err) => {
+                    let _ = self.abort_replicated_speculative();
+                    self.replicated_rp = None;
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    fn escrow_install_part_inner(&mut self, args: &EscrowInstallPartArgs) -> Result<(), PgError> {
+        let conn = Arc::clone(self.conn()?);
+        let _ = ensure_internal_escrow_parts_table(&conn)?;
+        if let Some(expected_base) = args.expected_owner_base {
+            let pk_val = engine_pk_value_from_key(args.pk_type_oid, &args.pk_key)?;
+            let sel_sql = format!(
+                "SELECT {} FROM {} WHERE {} = ?1 LIMIT 1",
+                quote_sql_ident(&args.col_name),
+                quote_sql_ident(&args.table_name),
+                quote_sql_ident(&args.pk_column),
+            );
+            let mut sel = self.prepare(&sel_sql)?;
+            sel.bind_at(NonZero::<usize>::MIN, pk_val.clone())
+                .map_err(engine)?;
+            let rows = sel.run_collect_rows().map_err(engine)?;
+            let current = rows.first().and_then(|r| r.first()).and_then(|v| match v {
+                Value::Numeric(amphora_engine::Numeric::Integer(n)) => Some(i128::from(*n)),
+                _ => None,
+            });
+            if current != Some(expected_base) {
+                return Err(PgError::error(
+                    SqlState::new("40001"),
+                    "escrow base row changed concurrently during activation",
+                )
+                .with_detail(crate::replication::STALE_RANGE_WHAT));
+            }
+            let base_i64 = i64::try_from(expected_base)
+                .map_err(|_| internal("escrow base value outside i64"))?;
+            let touch_sql = format!(
+                "UPDATE {} SET {} = ?1 WHERE {} = ?2",
+                quote_sql_ident(&args.table_name),
+                quote_sql_ident(&args.col_name),
+                quote_sql_ident(&args.pk_column),
+            );
+            let mut touch = self.prepare(&touch_sql)?;
+            touch
+                .bind_at(
+                    NonZero::<usize>::MIN,
+                    Value::Numeric(amphora_engine::Numeric::Integer(base_i64)),
+                )
+                .map_err(engine)?;
+            touch
+                .bind_at(NonZero::new(2).unwrap_or(NonZero::<usize>::MIN), pk_val)
+                .map_err(engine)?;
+            let _ = touch.run_collect_rows().map_err(engine)?;
+        }
+        let col_lower = args.col_name.to_ascii_lowercase();
+        let storage_key = canonical_escrow_storage_key(args.table_oid, &args.pk_key, &col_lower);
+        let mut del =
+            self.prepare("DELETE FROM \"__amphora_pg_escrow_parts\" WHERE escrow_key = ?1")?;
+        del.bind_at(
+            NonZero::<usize>::MIN,
+            Value::build_text(storage_key.clone()),
+        )
+        .map_err(engine)?;
+        let _ = del.run_collect_rows().map_err(engine)?;
+        let mut ins = self.prepare(
+            "INSERT INTO \"__amphora_pg_escrow_parts\" \
+             (escrow_key, epoch, delta_sum, pos_remaining, neg_remaining) \
+             VALUES (?1, ?2, '0', ?3, ?4)",
+        )?;
+        ins.bind_at(NonZero::<usize>::MIN, Value::build_text(storage_key))
+            .map_err(engine)?;
+        ins.bind_at(
+            NonZero::new(2).unwrap_or(NonZero::<usize>::MIN),
+            Value::build_text(args.epoch.to_string()),
+        )
+        .map_err(engine)?;
+        ins.bind_at(
+            NonZero::new(3).unwrap_or(NonZero::<usize>::MIN),
+            Value::build_text(args.pos_remaining.to_string()),
+        )
+        .map_err(engine)?;
+        ins.bind_at(
+            NonZero::new(4).unwrap_or(NonZero::<usize>::MIN),
+            Value::build_text(args.neg_remaining.to_string()),
+        )
+        .map_err(engine)?;
+        let _ = ins.run_collect_rows().map_err(engine)?;
+        let guard_op = RangeFenceOp::CheckEscrowFence {
+            table_id: args.table_oid,
+            pk_key: args.pk_key.clone(),
+            col_name: col_lower,
+            epoch: args.epoch,
+        };
+        if !self.escrow_fences.contains(&guard_op) {
+            self.escrow_fences.push(guard_op);
+        }
+        Ok(())
+    }
+
+    /// Reads one committed local escrow part's `(delta_sum, found, folded)` on this group
+    /// (`AC-T1.14.7`).
+    pub(crate) fn escrow_read_part_local(
+        &self,
+        table_oid: u32,
+        pk_key: &str,
+        col_name: &str,
+        epoch: u64,
+        check_folded: bool,
+        _until: Instant,
+    ) -> Result<(i128, bool, bool), PgError> {
+        let col_lower = col_name.to_ascii_lowercase();
+        let folded = if check_folded && self.internal_table_exists("__amphora_pg_escrow_folded")? {
+            let fold_key = canonical_escrow_fold_key(table_oid, pk_key, &col_lower, epoch);
+            let mut probe = self.prepare(
+                "SELECT 1 FROM \"__amphora_pg_escrow_folded\" WHERE fold_key = ?1 LIMIT 1",
+            )?;
+            probe
+                .bind_at(NonZero::<usize>::MIN, Value::build_text(fold_key))
+                .map_err(engine)?;
+            !probe.run_collect_rows().map_err(engine)?.is_empty()
+        } else {
+            false
+        };
+        if !self.internal_table_exists("__amphora_pg_escrow_parts")? {
+            return Ok((0, false, folded));
+        }
+        let storage_key = canonical_escrow_storage_key(table_oid, pk_key, &col_lower);
+        let mut sel = self.prepare(
+            "SELECT epoch, delta_sum FROM \"__amphora_pg_escrow_parts\" WHERE escrow_key = ?1 LIMIT 1",
+        )?;
+        sel.bind_at(NonZero::<usize>::MIN, Value::build_text(storage_key))
+            .map_err(engine)?;
+        let rows = sel.run_collect_rows().map_err(engine)?;
+        let Some(row) = rows.first() else {
+            return Ok((0, false, folded));
+        };
+        let row_epoch = parse_escrow_u64_cell(row.first(), "epoch")?;
+        if row_epoch != epoch {
+            return Ok((0, false, folded));
+        }
+        let delta_sum = parse_escrow_i128_cell(row.get(1), "delta_sum")?;
+        Ok((delta_sum, true, folded))
+    }
+
+    /// Idempotently folds `total_delta` onto `owner_group`'s base row inside one Raft transaction
+    /// keyed by `(table_oid, pk_key, col_name, epoch)` in `__amphora_pg_escrow_folded`
+    /// (`safe-to-rerun`, `AC-T1.14.7`).
+    pub(crate) fn escrow_fold_on_owner_autocommit(
+        &mut self,
+        args: &EscrowFoldArgs,
+        until: Instant,
+    ) -> Result<Option<i128>, PgError> {
+        let Some(rep) = self.replica.clone() else {
+            return self.escrow_fold_on_owner_inner(args);
+        };
+        loop {
+            self.escrow_fences.clear();
+            if Instant::now() >= until {
+                return Err(PgError::error(
+                    SqlState::new("57014"),
+                    "timed out folding escrow deltas onto owner",
+                ));
+            }
+            let rp = rep
+                .handle
+                .read_index_pg(until)
+                .map_err(refusal_to_pg_error)?;
+            self.replicated_rp = Some(rp);
+            self.sync_replicated_catalog();
+            let applied_schema = rep.published.schema_version();
+            self.set_expected_schema_version(if applied_schema > 0 {
+                Some(applied_schema)
+            } else {
+                None
+            });
+            if let Err(err) = self.ensure_replicated_speculative() {
+                self.replicated_rp = None;
+                return Err(err);
+            }
+            match self.escrow_fold_on_owner_inner(args) {
+                Ok(new_val) => match self.finish_replicated_speculative() {
+                    SpeculativeFinish::ReadOnly => {
+                        self.replicated_rp = None;
+                        return Ok(new_val);
+                    }
+                    SpeculativeFinish::Prepared {
+                        prepared,
+                        spent_oid,
+                    } => {
+                        self.replicated_rp = None;
+                        match rep
+                            .handle
+                            .propose_pg_prepared_sync(*prepared, spent_oid, until)
+                        {
+                            Ok(_) => {
+                                self.sync_replicated_catalog();
+                                return Ok(new_val);
+                            }
+                            Err(
+                                amphora_api::Refusal::Serialization { .. }
+                                | amphora_api::Refusal::Conflict { .. },
+                            ) => {}
+                            Err(other) => return Err(refusal_to_pg_error(other)),
+                        }
+                    }
+                    SpeculativeFinish::Failed { error, .. } => {
+                        self.replicated_rp = None;
+                        return Err(error);
+                    }
+                },
+                Err(err) => {
+                    let _ = self.abort_replicated_speculative();
+                    self.replicated_rp = None;
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    fn escrow_fold_on_owner_inner(
+        &mut self,
+        args: &EscrowFoldArgs,
+    ) -> Result<Option<i128>, PgError> {
+        let conn = Arc::clone(self.conn()?);
+        let col_lower = args.col_name.to_ascii_lowercase();
+        let fold_key =
+            canonical_escrow_fold_key(args.table_oid, &args.pk_key, &col_lower, args.epoch);
+        let pk_val = engine_pk_value_from_key(args.pk_type_oid, &args.pk_key)?;
+        if self.internal_table_exists("__amphora_pg_escrow_folded")? {
+            let mut probe = self.prepare(
+                "SELECT 1 FROM \"__amphora_pg_escrow_folded\" WHERE fold_key = ?1 LIMIT 1",
+            )?;
+            probe
+                .bind_at(NonZero::<usize>::MIN, Value::build_text(fold_key.clone()))
+                .map_err(engine)?;
+            if !probe.run_collect_rows().map_err(engine)?.is_empty() {
+                let sel_sql = format!(
+                    "SELECT {} FROM {} WHERE {} = ?1 LIMIT 1",
+                    quote_sql_ident(&args.col_name),
+                    quote_sql_ident(&args.table_name),
+                    quote_sql_ident(&args.pk_column),
+                );
+                let mut sel = self.prepare(&sel_sql)?;
+                sel.bind_at(NonZero::<usize>::MIN, pk_val).map_err(engine)?;
+                let rows = sel.run_collect_rows().map_err(engine)?;
+                let current = rows.first().and_then(|r| r.first()).and_then(|v| match v {
+                    Value::Numeric(amphora_engine::Numeric::Integer(n)) => Some(i128::from(*n)),
+                    _ => None,
+                });
+                return Ok(current);
+            }
+        }
+        let _ = ensure_internal_escrow_folded_table(&conn)?;
+        let sel_sql = format!(
+            "SELECT {} FROM {} WHERE {} = ?1 LIMIT 1",
+            quote_sql_ident(&args.col_name),
+            quote_sql_ident(&args.table_name),
+            quote_sql_ident(&args.pk_column),
+        );
+        let mut sel = self.prepare(&sel_sql)?;
+        sel.bind_at(NonZero::<usize>::MIN, pk_val.clone())
+            .map_err(engine)?;
+        let rows = sel.run_collect_rows().map_err(engine)?;
+        let new_val = if let Some(row) = rows.first() {
+            let base_val = match row.first() {
+                Some(Value::Numeric(amphora_engine::Numeric::Integer(n))) => i128::from(*n),
+                _ => {
+                    return Err(internal(
+                        "escrow base row column was NULL or non-integer during fold",
+                    ));
+                }
+            };
+            let Some(folded) = base_val.checked_add(args.total_delta) else {
+                return Err(PgError::error(
+                    SqlState::new("22003"),
+                    args.int_type.overflow_message(),
+                ));
+            };
+            let new_engine_val = engine_i128_to_int_value(args.int_type, folded)?;
+            if args.total_delta != 0 {
+                let upd_sql = format!(
+                    "UPDATE {} SET {} = ?1 WHERE {} = ?2",
+                    quote_sql_ident(&args.table_name),
+                    quote_sql_ident(&args.col_name),
+                    quote_sql_ident(&args.pk_column),
+                );
+                let mut upd = self.prepare(&upd_sql)?;
+                upd.bind_at(NonZero::<usize>::MIN, new_engine_val)
+                    .map_err(engine)?;
+                upd.bind_at(NonZero::new(2).unwrap_or(NonZero::<usize>::MIN), pk_val)
+                    .map_err(engine)?;
+                let _ = upd.run_collect_rows().map_err(engine)?;
+            }
+            Some(folded)
+        } else {
+            None
+        };
+        let mut ins = self.prepare(
+            "INSERT INTO \"__amphora_pg_escrow_folded\" (fold_key, total_delta) VALUES (?1, ?2)",
+        )?;
+        ins.bind_at(NonZero::<usize>::MIN, Value::build_text(fold_key))
+            .map_err(engine)?;
+        ins.bind_at(
+            NonZero::new(2).unwrap_or(NonZero::<usize>::MIN),
+            Value::build_text(args.total_delta.to_string()),
+        )
+        .map_err(engine)?;
+        let _ = ins.run_collect_rows().map_err(engine)?;
+        if self.internal_table_exists("__amphora_pg_escrow_parts")? {
+            let storage_key =
+                canonical_escrow_storage_key(args.table_oid, &args.pk_key, &col_lower);
+            let mut del = self.prepare(
+                "DELETE FROM \"__amphora_pg_escrow_parts\" WHERE escrow_key = ?1 AND epoch = ?2",
+            )?;
+            del.bind_at(NonZero::<usize>::MIN, Value::build_text(storage_key))
+                .map_err(engine)?;
+            del.bind_at(
+                NonZero::new(2).unwrap_or(NonZero::<usize>::MIN),
+                Value::build_text(args.epoch.to_string()),
+            )
+            .map_err(engine)?;
+            let _ = del.run_collect_rows().map_err(engine)?;
+        }
+        Ok(new_val)
+    }
+
+    /// Idempotently deletes one participant's local escrow part row for `epoch` after folding
+    /// (`safe-to-rerun`, `AC-T1.14.7`).
+    pub(crate) fn escrow_delete_part_autocommit(
+        &mut self,
+        args: &EscrowDeletePartArgs,
+        until: Instant,
+    ) -> Result<(), PgError> {
+        let Some(rep) = self.replica.clone() else {
+            return self.escrow_delete_part_inner(args);
+        };
+        loop {
+            self.escrow_fences.clear();
+            if Instant::now() >= until {
+                return Err(PgError::error(
+                    SqlState::new("57014"),
+                    "timed out deleting local escrow part",
+                ));
+            }
+            let rp = rep
+                .handle
+                .read_index_pg(until)
+                .map_err(refusal_to_pg_error)?;
+            self.replicated_rp = Some(rp);
+            self.sync_replicated_catalog();
+            if !self.internal_table_exists("__amphora_pg_escrow_parts")? {
+                self.replicated_rp = None;
+                return Ok(());
+            }
+            let applied_schema = rep.published.schema_version();
+            self.set_expected_schema_version(if applied_schema > 0 {
+                Some(applied_schema)
+            } else {
+                None
+            });
+            if let Err(err) = self.ensure_replicated_speculative() {
+                self.replicated_rp = None;
+                return Err(err);
+            }
+            match self.escrow_delete_part_inner(args) {
+                Ok(()) => match self.finish_replicated_speculative() {
+                    SpeculativeFinish::ReadOnly => {
+                        self.replicated_rp = None;
+                        return Ok(());
+                    }
+                    SpeculativeFinish::Prepared {
+                        prepared,
+                        spent_oid,
+                    } => {
+                        self.replicated_rp = None;
+                        match rep
+                            .handle
+                            .propose_pg_prepared_sync(*prepared, spent_oid, until)
+                        {
+                            Ok(_) => {
+                                self.sync_replicated_catalog();
+                                return Ok(());
+                            }
+                            Err(
+                                amphora_api::Refusal::Serialization { .. }
+                                | amphora_api::Refusal::Conflict { .. },
+                            ) => {}
+                            Err(other) => return Err(refusal_to_pg_error(other)),
+                        }
+                    }
+                    SpeculativeFinish::Failed { error, .. } => {
+                        self.replicated_rp = None;
+                        return Err(error);
+                    }
+                },
+                Err(err) => {
+                    let _ = self.abort_replicated_speculative();
+                    self.replicated_rp = None;
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    fn escrow_delete_part_inner(&mut self, args: &EscrowDeletePartArgs) -> Result<(), PgError> {
+        if !self.internal_table_exists("__amphora_pg_escrow_parts")? {
+            return Ok(());
+        }
+        let col_lower = args.col_name.to_ascii_lowercase();
+        let storage_key = canonical_escrow_storage_key(args.table_oid, &args.pk_key, &col_lower);
+        let mut del = self.prepare(
+            "DELETE FROM \"__amphora_pg_escrow_parts\" WHERE escrow_key = ?1 AND epoch = ?2",
+        )?;
+        del.bind_at(NonZero::<usize>::MIN, Value::build_text(storage_key))
+            .map_err(engine)?;
+        del.bind_at(
+            NonZero::new(2).unwrap_or(NonZero::<usize>::MIN),
+            Value::build_text(args.epoch.to_string()),
+        )
+        .map_err(engine)?;
+        let _ = del.run_collect_rows().map_err(engine)?;
+        Ok(())
     }
 
     /// Inspects one user table on a source shard leader for online resharding (`Split`, `Move`,
@@ -8459,6 +9404,7 @@ impl Executor {
     /// storage's committed `pg_next_oid` floor.
     fn abort_replicated_speculative(&mut self) -> Option<u32> {
         self.pending_intent_prepared = None;
+        self.escrow_fences.clear();
         let spec = self.replicated_spec.take()?;
         let initial_pg_next_oid = spec.initial_pg_next_oid;
         self.drop_replicated_spec(spec);
@@ -10143,6 +11089,16 @@ impl Executor {
 
     /// Commits the transaction of a block synchronously and leaves it (used when no off-thread
     /// `Committer` is attached or no engine transaction is open).
+    fn flush_committed_escrow_adds(&mut self) {
+        let count = std::mem::take(&mut self.pending_escrow_adds_in_txn);
+        if count > 0
+            && let Some(databases) = self.databases.as_ref()
+        {
+            databases.record_local_escrow_adds(count);
+        }
+        self.uncommitted_escrow_deltas.clear();
+    }
+
     fn commit_block(&mut self) -> Result<(), PgError> {
         let result = if !self.in_active_txn() {
             Ok(())
@@ -10150,6 +11106,7 @@ impl Executor {
             self.run_txn_control(TxnOp::Commit).map_err(engine)
         };
         if result.is_ok() {
+            self.flush_committed_escrow_adds();
             self.change_settings(Transactional::commit);
         }
         self.end();
@@ -10241,6 +11198,9 @@ impl Executor {
         self.expected_schema_version = None;
         self.pending_intent_prepared = None;
         self.pending_unique_claims.clear();
+        self.escrow_fences.clear();
+        self.uncommitted_escrow_deltas.clear();
+        self.pending_escrow_adds_in_txn = 0;
         self.clear_uncommitted_seq_txn_state();
         self.fresh.clear();
         self.replicated_rp = None;
@@ -10907,6 +11867,7 @@ impl Executor {
         };
         match then {
             AfterCommit::QueryStatement { mut query, tag, .. } => {
+                self.flush_committed_escrow_adds();
                 self.change_settings(Transactional::commit);
                 self.end();
                 out.extend_from_slice(&staged);
@@ -10915,6 +11876,7 @@ impl Executor {
                 self.run_query(query, None, out)
             }
             AfterCommit::QueryEnd { deferred, held, .. } => {
+                self.flush_committed_escrow_adds();
                 self.change_settings(Transactional::commit);
                 self.end();
                 out.extend_from_slice(&staged);
@@ -10924,12 +11886,14 @@ impl Executor {
                 Ok(Flow::Done)
             }
             AfterCommit::Sync => {
+                self.flush_committed_escrow_adds();
                 self.change_settings(Transactional::commit);
                 self.end();
                 out.extend_from_slice(&staged);
                 Ok(Flow::Done)
             }
             AfterCommit::Execute { tag, .. } => {
+                self.flush_committed_escrow_adds();
                 self.change_settings(Transactional::commit);
                 self.end();
                 out.extend_from_slice(&staged);
@@ -15452,6 +16416,9 @@ impl Executor {
     /// (`fail-safely`, `cleanup`).
     fn abort_active_group_txn_best_effort(&mut self) {
         self.pending_unique_claims.clear();
+        self.escrow_fences.clear();
+        self.uncommitted_escrow_deltas.clear();
+        self.pending_escrow_adds_in_txn = 0;
         let until = self.effective_deadline();
         match std::mem::replace(&mut self.group_txn, ActiveGroupTxn::None) {
             ActiveGroupTxn::None | ActiveGroupTxn::HomeLocal { .. } => {}
@@ -15992,6 +16959,10 @@ impl Executor {
             target_groups,
             command_tag,
         };
+        if let Err(err) = self.revoke_escrow_for_table_if_active(table_oid, None) {
+            self.record_routed_error(&err, out)?;
+            return Ok(Some(Flow::Done));
+        }
         let until = self.effective_deadline();
         let dbs = Arc::clone(&databases);
         let waiter = match databases.spawn_online_ddl(move || run_online_ddl(&dbs, req, until)) {
@@ -16205,9 +17176,42 @@ impl Executor {
             }
         };
         if is_utility {
+            if let Err(err) = self.revoke_escrows_for_utility_stmt(&tree, *stmt_node) {
+                self.record_routed_error(&err, out)?;
+                return Ok(RoutedStepOutcome::Done(Flow::Done));
+            }
             return self
                 .run_home_local_simple_stmt(stmt_sql, Vec::new(), out)
                 .map(RoutedStepOutcome::Done);
+        }
+
+        // 2a. Live Doppel escrow `SELECT` folding (`AC-T1.14.7`): zero work when no active grants
+        //     or uncommitted escrow deltas exist (`AtomicU64::load(Acquire)`).
+        if matches!(top, Node::SelectStmt(_))
+            && let Some(target) = self.database_target.as_ref()
+            && (target.escrow_active_count() > 0 || !self.uncommitted_escrow_deltas.is_empty())
+        {
+            let live = target.live_ranges();
+            let home = target.home_group();
+            if let Some(flow) = self.try_exec_escrow_select(
+                EscrowSelectArgs {
+                    tree: &tree,
+                    stmt_node: *stmt_node,
+                    params: &[],
+                    param_oids: &[],
+                    requested_types: &[],
+                    raw_bind_bytes: None,
+                    include_row_description: true,
+                    portal_name: None,
+                    max_rows: 0,
+                    is_extended: false,
+                    live: &live,
+                    home,
+                },
+                out,
+            )? {
+                return Ok(RoutedStepOutcome::Done(flow));
+            }
         }
 
         // 2b. Distributed `SELECT` shapes using `AVG(...)` or `OFFSET` bypass `pg-analysis` and
@@ -16270,6 +17274,34 @@ impl Executor {
         };
         let live = target.live_ranges();
         let home = target.home_group();
+        if query.command == Command::Update {
+            if let Some(flow) = self.try_exec_escrow_additive_update(
+                EscrowAdditiveUpdateArgs {
+                    tree: &tree,
+                    stmt_node: *stmt_node,
+                    params: &[],
+                    param_oids: &[],
+                    live: &live,
+                    home,
+                    is_extended: false,
+                },
+                out,
+            )? {
+                return Ok(RoutedStepOutcome::Done(flow));
+            }
+            if let Some(tbl) = query.tables.first()
+                && let Err(err) = self.revoke_escrow_for_table_if_active(tbl.oid, None)
+            {
+                self.record_routed_error(&err, out)?;
+                return Ok(RoutedStepOutcome::Done(Flow::Done));
+            }
+        } else if query.command == Command::Delete
+            && let Some(tbl) = query.tables.first()
+            && let Err(err) = self.revoke_escrow_for_table_if_active(tbl.oid, None)
+        {
+            self.record_routed_error(&err, out)?;
+            return Ok(RoutedStepOutcome::Done(Flow::Done));
+        }
         if matches!(
             query.command,
             Command::Insert | Command::Update | Command::Delete
@@ -16507,6 +17539,7 @@ impl Executor {
                             Ok((bytes, _)) => {
                                 let has_err = extract_wire_error(&bytes).is_some();
                                 if !has_err {
+                                    self.flush_committed_escrow_adds();
                                     self.change_settings(Transactional::commit);
                                 }
                                 self.end();
@@ -16953,7 +17986,9 @@ impl Executor {
                 RemoteStmt::Simple { sql } => self
                     .run_home_local_simple_stmt(&sql, fences, out)
                     .map(RoutedStepOutcome::Done),
-                RemoteStmt::Extended { .. } | RemoteStmt::UniqueOps { .. } => {
+                RemoteStmt::Extended { .. }
+                | RemoteStmt::UniqueOps { .. }
+                | RemoteStmt::EscrowAdd { .. } => {
                     let err = PgError::error(
                         SqlState::FEATURE_NOT_SUPPORTED,
                         "range routing requires a bound database registry",
@@ -17644,6 +18679,34 @@ impl Executor {
                         Ok(_) => {
                             complete(out, "UNIQUE")?;
                             Ok(Flow::Done)
+                        }
+                        Err(err) => {
+                            self.record_routed_error(&err, out)?;
+                            Ok(refused_flow)
+                        }
+                    },
+                    RemoteStmt::EscrowAdd {
+                        table_oid,
+                        pk_key,
+                        col_name,
+                        epoch,
+                        delta,
+                    } => match self
+                        .exec_escrow_add_in_open_txn(table_oid, &pk_key, &col_name, epoch, delta)
+                    {
+                        Ok(EscrowAddExecOutcome::Applied) => {
+                            complete(out, "UPDATE 1")?;
+                            Ok(Flow::Done)
+                        }
+                        Ok(EscrowAddExecOutcome::AllowanceExhausted) => {
+                            let err = super::remote::escrow_allowance_exhausted_pg_error();
+                            self.record_routed_error(&err, out)?;
+                            Ok(refused_flow)
+                        }
+                        Ok(EscrowAddExecOutcome::StaleEpoch(msg)) => {
+                            let err = super::remote::escrow_stale_epoch_pg_error(msg);
+                            self.record_routed_error(&err, out)?;
+                            Ok(refused_flow)
                         }
                         Err(err) => {
                             self.record_routed_error(&err, out)?;
@@ -18347,6 +19410,11 @@ impl Executor {
         // transaction is atomically committed in ONE consensus round! Dispatch anchor-first async
         // resolve so the anchor finalizes `Committed` BEFORE non-anchor participants resolve
         // (`W49-5c` B5), and immediately acknowledge `COMMIT` to the client (`Protocol::Parallel`).
+        if participant_groups.len() > 1
+            && let Some(databases) = self.databases.as_ref()
+        {
+            databases.record_xgroup_commit();
+        }
         if let Some(hub) = &hub_opt {
             hub.record_parallel_commit(1);
             let followers: Vec<GroupId> = participant_groups
@@ -18387,6 +19455,7 @@ impl Executor {
                 }
             }
         }
+        self.flush_committed_escrow_adds();
         self.change_settings(Transactional::commit);
         self.end();
         complete(out, "COMMIT")?;
@@ -18631,6 +19700,47 @@ impl Executor {
                         } else {
                             Flow::Refused
                         })
+                    }
+                }
+            }
+            RemoteStmt::EscrowAdd {
+                table_oid,
+                pk_key,
+                col_name,
+                epoch,
+                delta,
+            } => {
+                let until = self.effective_deadline();
+                let res = if self.block == Block::Explicit {
+                    self.exec_escrow_add_in_open_txn(table_oid, &pk_key, &col_name, epoch, delta)
+                } else {
+                    self.exec_escrow_add_autocommit(
+                        table_oid, &pk_key, &col_name, epoch, delta, until,
+                    )
+                };
+                let refused_flow = if matches!(origin, RemoteRpcOrigin::Simple) {
+                    Flow::Done
+                } else {
+                    Flow::Refused
+                };
+                match res {
+                    Ok(EscrowAddExecOutcome::Applied) => {
+                        complete(out, "UPDATE 1")?;
+                        Ok(Flow::Done)
+                    }
+                    Ok(EscrowAddExecOutcome::AllowanceExhausted) => {
+                        let err = super::remote::escrow_allowance_exhausted_pg_error();
+                        self.record_routed_error(&err, out)?;
+                        Ok(refused_flow)
+                    }
+                    Ok(EscrowAddExecOutcome::StaleEpoch(msg)) => {
+                        let err = super::remote::escrow_stale_epoch_pg_error(msg);
+                        self.record_routed_error(&err, out)?;
+                        Ok(refused_flow)
+                    }
+                    Err(err) => {
+                        self.record_routed_error(&err, out)?;
+                        Ok(refused_flow)
                     }
                 }
             }
@@ -19055,6 +20165,7 @@ impl Executor {
                     RemoteRpcOp::Commit => {
                         self.group_txn = ActiveGroupTxn::None;
                         if !has_err {
+                            self.flush_committed_escrow_adds();
                             self.change_settings(Transactional::commit);
                         }
                         self.end();
@@ -19088,6 +20199,7 @@ impl Executor {
                     }
                     RemoteRpcOp::Commit => {
                         self.group_txn = ActiveGroupTxn::None;
+                        self.flush_committed_escrow_adds();
                         self.change_settings(Transactional::commit);
                         self.end();
                         complete(out, "COMMIT")?;
@@ -19216,7 +20328,12 @@ impl Executor {
                 | RemotePgReply::ReshardFenceStatus { .. }
                 | RemotePgReply::ReshardSweptChunk { .. }
                 | RemotePgReply::ReshardLocalTables { .. }
-                | RemotePgReply::ReshardUniqueKeys { .. },
+                | RemotePgReply::ReshardUniqueKeys { .. }
+                | RemotePgReply::EscrowAllowanceExhausted
+                | RemotePgReply::EscrowStaleEpoch { .. }
+                | RemotePgReply::EscrowRowInspected(_)
+                | RemotePgReply::EscrowDeltaRead { .. }
+                | RemotePgReply::EscrowFolded { .. },
             ) => {
                 let err = internal("unexpected PG intent control reply on single-group RPC");
                 if matches!(ctx.op, RemoteRpcOp::Commit | RemoteRpcOp::Rollback) {
@@ -20218,7 +21335,12 @@ impl Executor {
                             | RemotePgReply::ReshardFenceStatus { .. }
                             | RemotePgReply::ReshardSweptChunk { .. }
                             | RemotePgReply::ReshardLocalTables { .. }
-                            | RemotePgReply::ReshardUniqueKeys { .. },
+                            | RemotePgReply::ReshardUniqueKeys { .. }
+                            | RemotePgReply::EscrowAllowanceExhausted
+                            | RemotePgReply::EscrowStaleEpoch { .. }
+                            | RemotePgReply::EscrowRowInspected(_)
+                            | RemotePgReply::EscrowDeltaRead { .. }
+                            | RemotePgReply::EscrowFolded { .. },
                         ) => {
                             next_shards.push(GatherShardSlot::Done(Err(internal(
                                 "unexpected PG intent control reply on scatter-gather read",
@@ -20771,13 +21893,68 @@ impl Executor {
             return Ok(Flow::Refused);
         }
 
-        let Some(target) = self.database_target.as_ref() else {
-            let err = internal("missing database target on routed extended execute");
+        let (live, home, has_escrow) = {
+            let Some(target) = self.database_target.as_ref() else {
+                let err = internal("missing database target on routed extended execute");
+                self.record_routed_error(&err, out)?;
+                return Ok(Flow::Refused);
+            };
+            (
+                target.live_ranges(),
+                target.home_group(),
+                target.escrow_active_count() > 0,
+            )
+        };
+
+        if matches!(top, Node::UpdateStmt { .. }) && !has_top_level_returning_kw(&spec.sql) {
+            if let Some(flow) = self.try_exec_escrow_additive_update(
+                EscrowAdditiveUpdateArgs {
+                    tree: &tree,
+                    stmt_node: *stmt_node,
+                    params: &spec.params,
+                    param_oids: &spec.resolved_types,
+                    live: &live,
+                    home,
+                    is_extended: true,
+                },
+                out,
+            )? {
+                return Ok(flow);
+            }
+            if has_escrow && let Err(err) = self.revoke_escrows_for_dml_node(&tree, *stmt_node) {
+                self.record_routed_error(&err, out)?;
+                return Ok(Flow::Refused);
+            }
+        } else if matches!(top, Node::DeleteStmt { .. })
+            && has_escrow
+            && let Err(err) = self.revoke_escrows_for_dml_node(&tree, *stmt_node)
+        {
             self.record_routed_error(&err, out)?;
             return Ok(Flow::Refused);
-        };
-        let live = target.live_ranges();
-        let home = target.home_group();
+        }
+
+        if matches!(top, Node::SelectStmt(_))
+            && (has_escrow || !self.uncommitted_escrow_deltas.is_empty())
+            && let Some(flow) = self.try_exec_escrow_select(
+                EscrowSelectArgs {
+                    tree: &tree,
+                    stmt_node: *stmt_node,
+                    params: &spec.params,
+                    param_oids: &spec.resolved_types,
+                    requested_types: &spec.requested_types,
+                    raw_bind_bytes: Some(&spec.raw_bind_bytes),
+                    include_row_description: false,
+                    portal_name: Some(portal.to_owned()),
+                    max_rows,
+                    is_extended: true,
+                    live: &live,
+                    home,
+                },
+                out,
+            )?
+        {
+            return Ok(flow);
+        }
 
         if is_dml_candidate(&spec.sql)
             && let Some(flow) = self.try_exec_extended_dml_shared(spec, &live, home, out)?
@@ -21574,7 +22751,9 @@ fn is_w49_5b_special_candidate(sql: &str) -> bool {
             || has_ascii_substr_ci(sql, "nextval");
     }
     if word.eq_ignore_ascii_case("alter") {
-        return has_ascii_substr_ci(sql, "sequence");
+        return has_ascii_substr_ci(sql, "sequence")
+            || has_ascii_substr_ci(sql, "constraint")
+            || has_ascii_substr_ci(sql, "check");
     }
     if word.eq_ignore_ascii_case("drop") {
         return has_ascii_substr_ci(sql, "sequence") || has_ascii_substr_ci(sql, "table");
@@ -22592,7 +23771,13 @@ fn parse_extended_create_table(sql: &str) -> Result<Option<ParsedExtendedCreateT
             has_extended_feature = true;
             let check_off = toks.get(pos).map_or(0, |t| t.offset);
             if let Some(slice) = elem.get(check_off..) {
-                check_clauses.push(slice.trim().to_owned());
+                let clause = match &constraint_name {
+                    Some(cname) => {
+                        format!("CONSTRAINT {} {}", quote_sql_ident(cname), slice.trim())
+                    }
+                    None => slice.trim().to_owned(),
+                };
+                check_clauses.push(clause);
             }
             continue;
         }
@@ -22897,6 +24082,35 @@ fn parse_extended_create_table(sql: &str) -> Result<Option<ParsedExtendedCreateT
                         }
                     }
                 }
+            } else if pg_token_is_kw(tok, "constraint") {
+                has_extended_feature = true;
+                let cname = toks.get(cpos.saturating_add(1)).and_then(pg_token_ident);
+                let Some(cname) = cname else {
+                    return Ok(None);
+                };
+                cpos = cpos.saturating_add(2);
+                if toks.get(cpos).is_some_and(|t| pg_token_is_kw(t, "check")) {
+                    let chk_start = toks.get(cpos).map(|t| t.offset);
+                    cpos = cpos.saturating_add(1);
+                    if let Some(open_tok) = toks.get(cpos)
+                        && pg_token_is_char(open_tok, b'(')
+                        && let Some(close_off) = find_matching_paren(elem, open_tok.offset)
+                        && let Some(chk_start) = chk_start
+                        && let Some(chk) = elem.get(chk_start..=close_off)
+                    {
+                        extra_col_sql.push_str(" CONSTRAINT ");
+                        extra_col_sql.push_str(&quote_sql_ident(&cname));
+                        extra_col_sql.push(' ');
+                        extra_col_sql.push_str(chk.trim());
+                        while toks.get(cpos).is_some_and(|t| t.offset <= close_off) {
+                            cpos = cpos.saturating_add(1);
+                        }
+                    } else {
+                        return Ok(None);
+                    }
+                } else {
+                    return Ok(None);
+                }
             } else if pg_token_is_kw(tok, "check") {
                 has_extended_feature = true;
                 cpos = cpos.saturating_add(1);
@@ -22905,7 +24119,8 @@ fn parse_extended_create_table(sql: &str) -> Result<Option<ParsedExtendedCreateT
                     && let Some(close_off) = find_matching_paren(elem, open_tok.offset)
                 {
                     if let Some(chk) = elem.get(tok.offset..=close_off) {
-                        check_clauses.push(chk.trim().to_owned());
+                        extra_col_sql.push(' ');
+                        extra_col_sql.push_str(chk.trim());
                     }
                     while toks.get(cpos).is_some_and(|t| t.offset <= close_off) {
                         cpos = cpos.saturating_add(1);
@@ -23518,6 +24733,15 @@ impl Executor {
             }
         }
 
+        // 1b. `ALTER TABLE ... ADD [CONSTRAINT name] CHECK (...)` / `DROP CONSTRAINT [IF EXISTS] name`
+        if leading_ascii_word(sql).eq_ignore_ascii_case("alter")
+            && has_ascii_substr_ci(sql, "table")
+            && (has_ascii_substr_ci(sql, "constraint") || has_ascii_substr_ci(sql, "check"))
+            && let Some(flow) = self.try_handle_alter_table_check_constraint(sql, out)?
+        {
+            return Ok(Some(flow));
+        }
+
         // 2. `SELECT nextval(...), currval(...), lastval(), setval(...)`
         if let Some(exprs) = parse_sequence_select(sql)? {
             let mut col_descs = Vec::with_capacity(exprs.len());
@@ -24068,6 +25292,12 @@ impl Executor {
                             groups.extend(tr.all_groups());
                         }
                     }
+                    if let Some(oid) = table_oid
+                        && let Err(err) = self.revoke_escrow_for_table_if_active(oid, None)
+                    {
+                        self.record_routed_error(&err, out)?;
+                        return Ok(Some(Flow::Done));
+                    }
                     let has_w49_state = self.has_any_global_unique_indexes()
                         || self.may_have_seq_defaults()
                         || groups.len() > 1;
@@ -24595,6 +25825,10 @@ impl Executor {
                 return Ok(None);
             };
             let table_oid = target_tbl.oid;
+            if let Err(err) = self.revoke_escrow_for_table_if_active(table_oid, None) {
+                self.record_routed_error(&err, out)?;
+                return Ok(Some(Flow::Done));
+            }
             let Some((_, table_name)) = self.catalog.name(table_oid) else {
                 return Ok(None);
             };
@@ -27270,6 +28504,1719 @@ fn extract_row_unique_key(
         .collect();
     encode_unique_key(&refs, idx_spec.nulls_not_distinct)
         .map_err(|_| internal("unique key normalization failed"))
+}
+
+struct EscrowAdditiveUpdateArgs<'a> {
+    tree: &'a Tree,
+    stmt_node: NodeId,
+    params: &'a [Option<PgValue>],
+    param_oids: &'a [u32],
+    live: &'a LiveRanges,
+    home: GroupId,
+    is_extended: bool,
+}
+
+struct ExecEscrowAddArgs<'a> {
+    databases: &'a Arc<PgDatabases>,
+    exec_group: GroupId,
+    home: GroupId,
+    live: &'a LiveRanges,
+    grant: &'a EscrowGrant,
+    delta: i128,
+    is_extended: bool,
+}
+
+struct EscrowSelectArgs<'a> {
+    tree: &'a Tree,
+    stmt_node: NodeId,
+    params: &'a [Option<PgValue>],
+    param_oids: &'a [u32],
+    requested_types: &'a [u32],
+    raw_bind_bytes: Option<&'a [u8]>,
+    include_row_description: bool,
+    portal_name: Option<String>,
+    max_rows: i32,
+    is_extended: bool,
+    live: &'a LiveRanges,
+    home: GroupId,
+}
+
+enum EscrowDispatchOutcome {
+    Applied(Flow),
+    AllowanceExhausted,
+    StaleEpoch,
+    Errored(Flow),
+}
+
+enum ParsedAlterTableCheck {
+    Add {
+        table_name: String,
+        constraint_name: Option<String>,
+        check_expr: String,
+    },
+    Drop {
+        table_name: String,
+        constraint_name: String,
+        if_exists: bool,
+    },
+}
+
+fn parse_alter_table_check_constraint(sql: &str) -> Result<Option<ParsedAlterTableCheck>, PgError> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let mut lex = PgLexer::new(trimmed.as_bytes());
+    let mut toks = Vec::new();
+    while let Some(tok) = lex.next_token().map_err(|e| unparsed(e.into()))? {
+        toks.push(tok);
+    }
+    if !toks.first().is_some_and(|t| pg_token_is_kw(t, "alter"))
+        || !toks.get(1).is_some_and(|t| pg_token_is_kw(t, "table"))
+    {
+        return Ok(None);
+    }
+    let mut pos = 2usize;
+    if toks.get(pos).is_some_and(|t| pg_token_is_kw(t, "if"))
+        && toks
+            .get(pos.saturating_add(1))
+            .is_some_and(|t| pg_token_is_kw(t, "exists"))
+    {
+        pos = pos.saturating_add(2);
+    }
+    let Some(table_name) = parse_optional_public_ident(&toks, &mut pos) else {
+        return Ok(None);
+    };
+    if toks.get(pos).is_some_and(|t| pg_token_is_kw(t, "add")) {
+        pos = pos.saturating_add(1);
+        let mut constraint_name = None;
+        if toks
+            .get(pos)
+            .is_some_and(|t| pg_token_is_kw(t, "constraint"))
+        {
+            pos = pos.saturating_add(1);
+            constraint_name = toks.get(pos).and_then(pg_token_ident);
+            if constraint_name.is_none() {
+                return Ok(None);
+            }
+            pos = pos.saturating_add(1);
+        }
+        if !toks.get(pos).is_some_and(|t| pg_token_is_kw(t, "check")) {
+            return Ok(None);
+        }
+        pos = pos.saturating_add(1);
+        let Some(open_tok) = toks.get(pos) else {
+            return Ok(None);
+        };
+        if !pg_token_is_char(open_tok, b'(') {
+            return Ok(None);
+        }
+        let Some(close_off) = find_matching_paren(trimmed, open_tok.offset) else {
+            return Ok(None);
+        };
+        if trimmed
+            .get(close_off.saturating_add(1)..)
+            .is_some_and(|tail| !tail.trim().is_empty())
+        {
+            return Ok(None);
+        }
+        let expr = trimmed
+            .get(open_tok.offset.saturating_add(1)..close_off)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if expr.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(ParsedAlterTableCheck::Add {
+            table_name,
+            constraint_name,
+            check_expr: expr,
+        }));
+    }
+    if toks.get(pos).is_some_and(|t| pg_token_is_kw(t, "drop"))
+        && toks
+            .get(pos.saturating_add(1))
+            .is_some_and(|t| pg_token_is_kw(t, "constraint"))
+    {
+        pos = pos.saturating_add(2);
+        let mut if_exists = false;
+        if toks.get(pos).is_some_and(|t| pg_token_is_kw(t, "if"))
+            && toks
+                .get(pos.saturating_add(1))
+                .is_some_and(|t| pg_token_is_kw(t, "exists"))
+        {
+            if_exists = true;
+            pos = pos.saturating_add(2);
+        }
+        let Some(constraint_name) = toks.get(pos).and_then(pg_token_ident) else {
+            return Ok(None);
+        };
+        pos = pos.saturating_add(1);
+        if pos != toks.len() {
+            return Ok(None);
+        }
+        return Ok(Some(ParsedAlterTableCheck::Drop {
+            table_name,
+            constraint_name,
+            if_exists,
+        }));
+    }
+    Ok(None)
+}
+
+struct ReadEscrowPartCall<'a> {
+    databases: &'a Arc<PgDatabases>,
+    db_name: &'a str,
+    group: GroupId,
+    key: &'a EscrowKey,
+    epoch: u64,
+    check_folded: bool,
+    until: Instant,
+}
+
+fn check_expr_referenced_columns(expr_sql: &str, col_names: &[String]) -> Vec<String> {
+    let mut lex = PgLexer::new(expr_sql.as_bytes());
+    let mut found = Vec::new();
+    while let Ok(Some(tok)) = lex.next_token() {
+        if let Some(ident) = pg_token_ident(&tok)
+            && let Some(matched) = col_names.iter().find(|c| c.eq_ignore_ascii_case(&ident))
+            && !found
+                .iter()
+                .any(|c: &String| c.eq_ignore_ascii_case(matched))
+        {
+            found.push(matched.clone());
+        }
+    }
+    found
+}
+
+impl Executor {
+    /// Revokes active Doppel local escrow grants on `table_oid` (all keys or one `pk_filter`).
+    /// Zero allocations and zero locks when no active escrow grants exist on this database.
+    fn revoke_escrow_for_table_if_active(
+        &mut self,
+        table_oid: u32,
+        pk_filter: Option<&str>,
+    ) -> Result<(), PgError> {
+        let Some(target) = self.database_target.as_ref() else {
+            return Ok(());
+        };
+        if target.escrow_active_count() == 0 {
+            return Ok(());
+        }
+        let Some(databases) = self.databases.clone() else {
+            return Ok(());
+        };
+        let db_name = self.session_database_name().to_owned();
+        let until = self.effective_deadline();
+        revoke_escrow_grants_for_table(&databases, &db_name, table_oid, pk_filter, until)
+    }
+
+    fn revoke_escrows_for_dml_node(
+        &mut self,
+        tree: &Tree,
+        stmt_node: NodeId,
+    ) -> Result<(), PgError> {
+        let rel_id = match tree.get(stmt_node) {
+            Ok(
+                Node::UpdateStmt {
+                    relation: Some(r), ..
+                }
+                | Node::DeleteStmt {
+                    relation: Some(r), ..
+                },
+            ) => *r,
+            _ => return Ok(()),
+        };
+        let Ok(Node::RangeVar { relname, .. }) = tree.get(rel_id) else {
+            return Ok(());
+        };
+        if let Some(public) = self.catalog.namespace("public")
+            && let Some(oid) = self.catalog.relation(public, relname)
+        {
+            self.revoke_escrow_for_table_if_active(oid, None)?;
+        }
+        Ok(())
+    }
+
+    fn revoke_escrows_for_utility_stmt(
+        &mut self,
+        tree: &Tree,
+        stmt_node: NodeId,
+    ) -> Result<(), PgError> {
+        let Some(target) = self.database_target.as_ref() else {
+            return Ok(());
+        };
+        if target.escrow_active_count() == 0 {
+            return Ok(());
+        }
+        let mut relnames: Vec<String> = Vec::new();
+        match tree.get(stmt_node) {
+            Ok(Node::TruncateStmt { relations, .. }) => {
+                for &rel_id in relations {
+                    if let Ok(Node::RangeVar { relname, .. }) = tree.get(rel_id) {
+                        relnames.push(relname.clone());
+                    }
+                }
+            }
+            Ok(Node::IndexStmt(n)) => {
+                if let Some(rel_id) = n.relation
+                    && let Ok(Node::RangeVar { relname, .. }) = tree.get(rel_id)
+                {
+                    relnames.push(relname.clone());
+                }
+            }
+            Ok(Node::AlterTableStmt {
+                relation: Some(rel_id),
+                ..
+            }) => {
+                if let Ok(Node::RangeVar { relname, .. }) = tree.get(*rel_id) {
+                    relnames.push(relname.clone());
+                }
+            }
+            _ => {}
+        }
+        if let Some(public) = self.catalog.namespace("public") {
+            for relname in relnames {
+                if let Some(oid) = self.catalog.relation(public, &relname) {
+                    self.revoke_escrow_for_table_if_active(oid, None)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Handles `ALTER TABLE <table> ADD [CONSTRAINT <name>] CHECK (<expr>)` and
+    /// `ALTER TABLE <table> DROP CONSTRAINT [IF EXISTS] <name>`, revoking active escrows on
+    /// `<table>` first and lowering to engine-supported `ALTER COLUMN ... TO ...` across `home`
+    /// and any split shards (`AC-T1.14.7`).
+    fn try_handle_alter_table_check_constraint(
+        &mut self,
+        sql: &str,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<Flow>, PgError> {
+        let Some(parsed) = parse_alter_table_check_constraint(sql)? else {
+            return Ok(None);
+        };
+        self.writable("ALTER TABLE")?;
+        let until = self.effective_deadline();
+        if let Some(rep) = self.replica.clone()
+            && let Ok(rp) = rep.handle.read_index_pg(until)
+        {
+            self.replicated_rp = Some(rp);
+            self.sync_replicated_catalog();
+            self.replicated_rp = None;
+        }
+        let table_name = match &parsed {
+            ParsedAlterTableCheck::Add { table_name, .. }
+            | ParsedAlterTableCheck::Drop { table_name, .. } => table_name.clone(),
+        };
+        let (table_oid, _) = match self.resolve_public_table_columns(&table_name) {
+            Ok(v) => v,
+            Err(err) => {
+                self.record_routed_error(&err, out)?;
+                return Ok(Some(Flow::Done));
+            }
+        };
+        if let Err(err) = self.revoke_escrow_for_table_if_active(table_oid, None) {
+            self.record_routed_error(&err, out)?;
+            return Ok(Some(Flow::Done));
+        }
+        let conn = self.conn()?;
+        if self.replica.is_none() {
+            conn.maybe_reparse_schema().map_err(engine)?;
+        }
+        let schema = conn.current_schema();
+        let Some(bt) = schema.get_btree_table(&table_name) else {
+            let err = PgError::error(
+                SqlState::new("42P01"),
+                format!("relation \"{table_name}\" does not exist"),
+            );
+            self.record_routed_error(&err, out)?;
+            return Ok(Some(Flow::Done));
+        };
+        let col_names: Vec<String> = bt.columns().iter().filter_map(|c| c.name.clone()).collect();
+        let (target_col_name, new_checks): (String, Vec<(Option<String>, String)>) = match parsed {
+            ParsedAlterTableCheck::Add {
+                constraint_name,
+                check_expr,
+                ..
+            } => {
+                let referenced = check_expr_referenced_columns(&check_expr, &col_names);
+                if referenced.len() != 1 {
+                    let err = PgError::error(
+                        SqlState::FEATURE_NOT_SUPPORTED,
+                        "ALTER TABLE ADD CHECK currently supports single-column CHECK constraints",
+                    );
+                    self.record_routed_error(&err, out)?;
+                    return Ok(Some(Flow::Done));
+                }
+                let Some(col_name) = referenced.into_iter().next() else {
+                    return Ok(None);
+                };
+                let mut checks: Vec<(Option<String>, String)> = bt
+                    .check_constraints
+                    .iter()
+                    .filter(|chk| {
+                        chk.column
+                            .as_ref()
+                            .is_some_and(|c| c.eq_ignore_ascii_case(&col_name))
+                    })
+                    .map(|chk| {
+                        (
+                            chk.name.clone(),
+                            chk.source.clone().unwrap_or_else(|| chk.expr.to_string()),
+                        )
+                    })
+                    .collect();
+                checks.push((constraint_name, check_expr));
+                (col_name, checks)
+            }
+            ParsedAlterTableCheck::Drop {
+                constraint_name,
+                if_exists,
+                ..
+            } => {
+                let existing = bt.check_constraints.iter().find(|chk| {
+                    chk.name
+                        .as_ref()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(&constraint_name))
+                });
+                let Some(found) = existing else {
+                    if if_exists {
+                        wire::notice_response(
+                            out,
+                            "NOTICE",
+                            "00000",
+                            &format!(
+                                "constraint \"{constraint_name}\" of relation \"{table_name}\" does not exist, skipping"
+                            ),
+                        )?;
+                        complete(out, "ALTER TABLE")?;
+                        return Ok(Some(Flow::Done));
+                    }
+                    let err = PgError::error(
+                        SqlState::new("42704"),
+                        format!(
+                            "constraint \"{constraint_name}\" of relation \"{table_name}\" does not exist"
+                        ),
+                    );
+                    self.record_routed_error(&err, out)?;
+                    return Ok(Some(Flow::Done));
+                };
+                let Some(col_name) = found.column.clone() else {
+                    let err = PgError::error(
+                        SqlState::FEATURE_NOT_SUPPORTED,
+                        "DROP CONSTRAINT on multi-column table CHECK is not supported yet",
+                    );
+                    self.record_routed_error(&err, out)?;
+                    return Ok(Some(Flow::Done));
+                };
+                let checks: Vec<(Option<String>, String)> = bt
+                    .check_constraints
+                    .iter()
+                    .filter(|chk| {
+                        chk.column
+                            .as_ref()
+                            .is_some_and(|c| c.eq_ignore_ascii_case(&col_name))
+                            && !chk
+                                .name
+                                .as_ref()
+                                .is_some_and(|n| n.eq_ignore_ascii_case(&constraint_name))
+                    })
+                    .map(|chk| {
+                        (
+                            chk.name.clone(),
+                            chk.source.clone().unwrap_or_else(|| chk.expr.to_string()),
+                        )
+                    })
+                    .collect();
+                (col_name, checks)
+            }
+        };
+        let Some((_, col_def)) = bt.get_column(&target_col_name) else {
+            return Ok(None);
+        };
+        let mut alter_sql = format!(
+            "ALTER TABLE {} ALTER COLUMN {} TO {} {}",
+            quote_sql_ident(&table_name),
+            quote_sql_ident(&target_col_name),
+            quote_sql_ident(&target_col_name),
+            col_def.ty_str
+        );
+        if col_def.notnull() {
+            alter_sql.push_str(" NOT NULL");
+        }
+        if let Some(default_expr) = &col_def.default {
+            let _ = write!(alter_sql, " DEFAULT {default_expr}");
+        }
+        for (cname, cexpr) in new_checks {
+            if let Some(name) = cname {
+                let _ = write!(
+                    alter_sql,
+                    " CONSTRAINT {} CHECK ({cexpr})",
+                    quote_sql_ident(&name)
+                );
+            } else {
+                let _ = write!(alter_sql, " CHECK ({cexpr})");
+            }
+        }
+        let mut target_groups: BTreeSet<GroupId> = BTreeSet::new();
+        if let Some(target) = self.database_target.as_ref() {
+            let home = target.home_group();
+            target_groups.insert(home);
+            let live = target.live_ranges();
+            if let Some(tr) = live.ranges.tables.get(&table_oid) {
+                target_groups.extend(tr.all_groups());
+            }
+        }
+        let hub_opt = self
+            .databases
+            .as_ref()
+            .and_then(|dbs| dbs.remote_hub().cloned());
+        if target_groups.is_empty() {
+            if let Err(err) = self.exec_home_engine_ddl_autocommit(&alter_sql) {
+                self.record_routed_error(&err, out)?;
+                return Ok(Some(Flow::Done));
+            }
+        } else {
+            let db_name = self.session_database_name().to_owned();
+            let home = self
+                .database_target
+                .as_ref()
+                .map_or(super::catalog::CONTROL_GROUP_ID, DatabaseTarget::home_group);
+            for group in target_groups {
+                let res = if group == home && (self.is_home_local_leader() || hub_opt.is_none()) {
+                    self.exec_home_engine_ddl_autocommit(&alter_sql)
+                } else if let Some(hub) = &hub_opt {
+                    hub.exec_home_ddl_on_group(&db_name, group, alter_sql.clone(), until)
+                } else {
+                    self.exec_home_engine_ddl_autocommit(&alter_sql)
+                };
+                if let Err(err) = res {
+                    self.record_routed_error(&err, out)?;
+                    return Ok(Some(Flow::Done));
+                }
+            }
+        }
+        if let Some(rep) = self.replica.clone()
+            && let Ok(rp) = rep.handle.read_index_pg(until)
+        {
+            self.replicated_rp = Some(rp);
+            self.sync_replicated_catalog();
+            self.replicated_rp = None;
+        }
+        complete(out, "ALTER TABLE")?;
+        Ok(Some(Flow::Done))
+    }
+
+    /// Selects the local execution group for a Doppel escrow additive update so explicit
+    /// transactions stay pinned to their single Raft group (zero cross-group commits) and
+    /// autocommit updates execute on a locally-led shard whenever available (`AC-T1.14.7`).
+    fn choose_escrow_exec_group(
+        &self,
+        databases: &Arc<PgDatabases>,
+        db_groups: &[GroupId],
+        home: GroupId,
+        owner_group: GroupId,
+    ) -> Option<GroupId> {
+        if self.block == Block::Explicit {
+            match &self.group_txn {
+                ActiveGroupTxn::HomeLocal { .. } => return Some(home),
+                ActiveGroupTxn::LocalRange { group, .. } | ActiveGroupTxn::Remote { group, .. } => {
+                    return Some(*group);
+                }
+                ActiveGroupTxn::MultiGroup(mg) => {
+                    if mg.participants.contains_key(&owner_group) {
+                        return Some(owner_group);
+                    }
+                    return mg.participants.keys().next().copied();
+                }
+                ActiveGroupTxn::None => {}
+            }
+        }
+        // Prefer a locally-led non-owner shard (zero network hops for cross-group adds);
+        // fall back to a locally-led owner group, then `owner_group`.
+        if let Some(&g) = db_groups
+            .iter()
+            .find(|&&g| g != owner_group && is_group_local_leader(databases, g))
+        {
+            return Some(g);
+        }
+        if is_group_local_leader(databases, owner_group) {
+            return Some(owner_group);
+        }
+        Some(owner_group)
+    }
+
+    /// Attempts to serve an additive integer `UPDATE tbl SET col = col +/- delta WHERE pk = k`
+    /// through Doppel local escrow allowances on `exec_group` (`AC-T1.14.7`).
+    fn try_exec_escrow_additive_update(
+        &mut self,
+        args: EscrowAdditiveUpdateArgs<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<Flow>, PgError> {
+        let EscrowAdditiveUpdateArgs {
+            tree,
+            stmt_node,
+            params,
+            param_oids,
+            live,
+            home,
+            is_extended,
+        } = args;
+        if self.block == Block::Failed || self.read_only {
+            return Ok(None);
+        }
+        let (live_escrow_count, db_groups) = {
+            let Some(target) = self.database_target.as_ref() else {
+                return Ok(None);
+            };
+            let count = target.escrow_active_count();
+            if live.epoch == 0 && count == 0 {
+                return Ok(None);
+            }
+            let mut db_group_set = live.ranges.all_groups();
+            db_group_set.insert(home);
+            db_group_set.extend(live.local_holders.iter().copied());
+            (count, db_group_set.into_iter().collect::<Vec<GroupId>>())
+        };
+        let Some(databases) = self.databases.clone() else {
+            return Ok(None);
+        };
+        let _ = param_oids;
+        if db_groups.len() <= 1 && live_escrow_count == 0 {
+            return Ok(None);
+        }
+        let Some(extracted) = extract_additive_update(tree, stmt_node, &self.catalog, params)
+        else {
+            return Ok(None);
+        };
+        let ExtractedEscrowUpdate {
+            key,
+            table_name,
+            pk_column,
+            pk_type_oid,
+            int_type,
+            delta,
+        } = extracted;
+        if self
+            .catalog
+            .column_referenced_by_index(&table_name, &key.col_name)
+        {
+            return Ok(None);
+        }
+        if self
+            .resolve_table_global_unique_indexes(key.table_oid, &table_name)
+            .iter()
+            .any(|u| {
+                u.columns
+                    .iter()
+                    .any(|(c, _)| c.eq_ignore_ascii_case(&key.col_name))
+            })
+        {
+            return Ok(None);
+        }
+        let owner_group = if let Some(table_ranges) = live.ranges.tables.get(&key.table_oid) {
+            let Ok(pk_kv) = key_value_from_pg_text(pk_type_oid, &key.pk_key) else {
+                return Ok(None);
+            };
+            let Ok(pos) = encode_key_pos(&table_ranges.key, &[pk_kv]) else {
+                return Ok(None);
+            };
+            table_ranges.directory.owner(pos).unwrap_or(home)
+        } else {
+            home
+        };
+        let Some(exec_group) =
+            self.choose_escrow_exec_group(&databases, &db_groups, home, owner_group)
+        else {
+            return Ok(None);
+        };
+
+        let db_name = self.session_database_name().to_owned();
+        let until = self.effective_deadline();
+        let refused_flow = if is_extended {
+            Flow::Refused
+        } else {
+            Flow::Done
+        };
+        let max_attempts = db_groups.len().saturating_add(4);
+        let mut activated_or_checked = false;
+
+        for _attempt in 0..max_attempts {
+            let Some(live_escrow) = self
+                .database_target
+                .as_ref()
+                .map(DatabaseTarget::live_escrow)
+            else {
+                return Ok(None);
+            };
+            let grant_opt = live_escrow.grants.get(&key).cloned();
+            match grant_opt {
+                Some(grant) if grant.state == EscrowGrantState::Revoking => {
+                    let _ = revoke_escrow_grant(&databases, &db_name, &key, until);
+                    let _ = refresh_linearizable_catalog(&databases, until);
+                }
+                Some(grant) => {
+                    if !grant.includes_group(exec_group) {
+                        if self.uncommitted_escrow_deltas.contains_key(&key) {
+                            return Ok(None);
+                        }
+                        let _ = revoke_escrow_grant(&databases, &db_name, &key, until);
+                        let _ = refresh_linearizable_catalog(&databases, until);
+                        continue;
+                    }
+                    match self.exec_escrow_add_on_group(
+                        ExecEscrowAddArgs {
+                            databases: &databases,
+                            exec_group,
+                            home,
+                            live,
+                            grant: &grant,
+                            delta,
+                            is_extended,
+                        },
+                        out,
+                    )? {
+                        EscrowDispatchOutcome::Applied(flow) => {
+                            if exec_group != owner_group
+                                && let Some(t) = self.database_target.as_ref()
+                            {
+                                let _ = t.database().record_escrow_cross_group_add(
+                                    key.clone(),
+                                    exec_group,
+                                    db_groups.len(),
+                                );
+                            }
+                            if self.block == Block::Explicit {
+                                let entry = self.uncommitted_escrow_deltas.entry(key).or_insert(0);
+                                *entry = entry.saturating_add(delta);
+                                self.pending_escrow_adds_in_txn =
+                                    self.pending_escrow_adds_in_txn.saturating_add(1);
+                            } else {
+                                databases.record_local_escrow_adds(1);
+                            }
+                            return Ok(Some(flow));
+                        }
+                        EscrowDispatchOutcome::AllowanceExhausted => {
+                            match replenish_or_check_escrow(
+                                &databases,
+                                &db_name,
+                                &key,
+                                exec_group,
+                                delta,
+                                grant.epoch,
+                                until,
+                            ) {
+                                Ok(EscrowReplenishOutcome::RetryGrant(_)) => {
+                                    let _ = refresh_linearizable_catalog(&databases, until);
+                                }
+                                Ok(
+                                    EscrowReplenishOutcome::FallbackToOwner
+                                    | EscrowReplenishOutcome::RowMissing,
+                                ) => {
+                                    let _ = refresh_linearizable_catalog(&databases, until);
+                                    return Ok(None);
+                                }
+                                Err(err) => {
+                                    self.record_routed_error(&err, out)?;
+                                    return Ok(Some(refused_flow));
+                                }
+                            }
+                        }
+                        EscrowDispatchOutcome::StaleEpoch => {
+                            let _ = refresh_linearizable_catalog(&databases, until);
+                            if self
+                                .database_target
+                                .as_ref()
+                                .is_none_or(|t| !t.live_escrow().grants.contains_key(&key))
+                            {
+                                return Ok(None);
+                            }
+                        }
+                        EscrowDispatchOutcome::Errored(flow) => {
+                            return Ok(Some(flow));
+                        }
+                    }
+                }
+                None => {
+                    if exec_group == owner_group || activated_or_checked {
+                        return Ok(None);
+                    }
+                    activated_or_checked = true;
+                    let should_activate = self.database_target.as_ref().is_some_and(|t| {
+                        t.database().record_escrow_cross_group_add(
+                            key.clone(),
+                            exec_group,
+                            db_groups.len(),
+                        )
+                    });
+                    if !should_activate {
+                        return Ok(None);
+                    }
+                    let holders: BTreeSet<GroupId> = db_groups
+                        .iter()
+                        .copied()
+                        .filter(|&g| g != owner_group)
+                        .collect();
+                    if holders.is_empty() {
+                        return Ok(None);
+                    }
+                    match activate_escrow_grant(
+                        &databases,
+                        ActivateEscrowRequest {
+                            database: db_name.clone(),
+                            key: key.clone(),
+                            table_name: table_name.clone(),
+                            pk_column: pk_column.clone(),
+                            pk_type_oid,
+                            int_type,
+                            owner_group,
+                            holders,
+                            preferred_requester: None,
+                        },
+                        until,
+                    ) {
+                        Ok(Some(_)) => {
+                            let _ = refresh_linearizable_catalog(&databases, until);
+                        }
+                        Ok(None) | Err(_) => {
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn exec_escrow_add_on_group(
+        &mut self,
+        args: ExecEscrowAddArgs<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<EscrowDispatchOutcome, PgError> {
+        let ExecEscrowAddArgs {
+            databases,
+            exec_group,
+            home,
+            live,
+            grant,
+            delta,
+            is_extended,
+        } = args;
+        let refused_flow = if is_extended {
+            Flow::Refused
+        } else {
+            Flow::Done
+        };
+        let stmt = RemoteStmt::EscrowAdd {
+            table_oid: grant.key.table_oid,
+            pk_key: grant.key.pk_key.clone(),
+            col_name: grant.key.col_name.clone(),
+            epoch: grant.epoch,
+            delta,
+        };
+        let until = self.effective_deadline();
+        let hub_opt = databases.remote_hub().cloned();
+        let (expected_schema_version, lease_expiry_hlc) = self.current_schema_fence();
+        let db_name = self.session_database_name().to_owned();
+        let remote_iso = self.remote_isolation();
+        let tz_name = self.time_zone_name();
+
+        // Case 1: Explicit transaction already pinned to a group (`LocalRange`, `Remote`, `HomeLocal`, `MultiGroup`).
+        if self.block == Block::Explicit {
+            match &mut self.group_txn {
+                ActiveGroupTxn::LocalRange { group, txn } if *group == exec_group => {
+                    return match txn.exec_stmt(&stmt, until) {
+                        Ok((bytes, _)) => {
+                            if let Some(err) = extract_wire_error(&bytes) {
+                                if is_escrow_allowance_exhausted_pg_error(&err) {
+                                    return Ok(EscrowDispatchOutcome::AllowanceExhausted);
+                                }
+                                if is_escrow_stale_epoch_pg_error(&err) {
+                                    return Ok(EscrowDispatchOutcome::StaleEpoch);
+                                }
+                                self.record_routed_error(&err, out)?;
+                                return Ok(EscrowDispatchOutcome::Errored(refused_flow));
+                            }
+                            out.extend_from_slice(&bytes);
+                            if is_extended {
+                                self.pipelining = true;
+                            }
+                            Ok(EscrowDispatchOutcome::Applied(Flow::Done))
+                        }
+                        Err(err) if is_escrow_allowance_exhausted_pg_error(&err) => {
+                            Ok(EscrowDispatchOutcome::AllowanceExhausted)
+                        }
+                        Err(err) if is_escrow_stale_epoch_pg_error(&err) => {
+                            Ok(EscrowDispatchOutcome::StaleEpoch)
+                        }
+                        Err(err) => {
+                            self.record_routed_error(&err, out)?;
+                            Ok(EscrowDispatchOutcome::Errored(refused_flow))
+                        }
+                    };
+                }
+                ActiveGroupTxn::Remote {
+                    group,
+                    peer,
+                    txn_id,
+                    next_req_id,
+                    fences,
+                    started_remote,
+                } if *group == exec_group => {
+                    let Some(hub) = hub_opt else {
+                        let err = internal("remote hub missing for active remote escrow txn");
+                        self.record_routed_error(&err, out)?;
+                        return Ok(EscrowDispatchOutcome::Errored(refused_flow));
+                    };
+                    let req_id = *next_req_id;
+                    *next_req_id = next_req_id.saturating_add(1);
+                    let kind = if *started_remote {
+                        RemoteReqKind::Exec { stmt }
+                    } else if self.txn_read_ts.is_some() {
+                        RemoteReqKind::BeginAndExecAt {
+                            stmt,
+                            isolation: remote_iso,
+                            read_only: self.read_only,
+                            read_ts: self.txn_read_ts,
+                        }
+                    } else {
+                        RemoteReqKind::BeginAndExec {
+                            stmt,
+                            isolation: remote_iso,
+                            read_only: self.read_only,
+                        }
+                    };
+                    let request = RemotePgRequest {
+                        txn_id: *txn_id,
+                        req_id,
+                        database: db_name,
+                        group: *group,
+                        role: self.role.clone(),
+                        superuser: self.superuser,
+                        time_zone: tz_name,
+                        route_fences: fences.clone(),
+                        kind,
+                    }
+                    .with_schema_fence(expected_schema_version, lease_expiry_hlc);
+                    let reply = match hub.send_request(*peer, request)?.wait_until(until) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            self.record_routed_error(&err, out)?;
+                            return Ok(EscrowDispatchOutcome::Errored(refused_flow));
+                        }
+                    };
+                    return match reply {
+                        RemotePgReply::Wire { bytes, .. } => {
+                            *started_remote = true;
+                            if let Some(err) = extract_wire_error(&bytes) {
+                                if is_escrow_allowance_exhausted_pg_error(&err) {
+                                    return Ok(EscrowDispatchOutcome::AllowanceExhausted);
+                                }
+                                if is_escrow_stale_epoch_pg_error(&err) {
+                                    return Ok(EscrowDispatchOutcome::StaleEpoch);
+                                }
+                                self.record_routed_error(&err, out)?;
+                                return Ok(EscrowDispatchOutcome::Errored(refused_flow));
+                            }
+                            out.extend_from_slice(&bytes);
+                            if is_extended {
+                                self.pipelining = true;
+                            }
+                            Ok(EscrowDispatchOutcome::Applied(Flow::Done))
+                        }
+                        RemotePgReply::EscrowAllowanceExhausted => {
+                            Ok(EscrowDispatchOutcome::AllowanceExhausted)
+                        }
+                        RemotePgReply::EscrowStaleEpoch { .. }
+                        | RemotePgReply::StaleRange { .. } => Ok(EscrowDispatchOutcome::StaleEpoch),
+                        RemotePgReply::PgError(werr) => {
+                            let err = werr.into_pg();
+                            if is_escrow_allowance_exhausted_pg_error(&err) {
+                                return Ok(EscrowDispatchOutcome::AllowanceExhausted);
+                            }
+                            if is_escrow_stale_epoch_pg_error(&err) {
+                                return Ok(EscrowDispatchOutcome::StaleEpoch);
+                            }
+                            self.record_routed_error(&err, out)?;
+                            Ok(EscrowDispatchOutcome::Errored(refused_flow))
+                        }
+                        other => {
+                            let err =
+                                internal(&format!("unexpected remote escrow reply: {other:?}"));
+                            self.record_routed_error(&err, out)?;
+                            Ok(EscrowDispatchOutcome::Errored(refused_flow))
+                        }
+                    };
+                }
+                ActiveGroupTxn::HomeLocal { .. } if exec_group == home => {
+                    if self.replica.is_some() && self.replicated_spec.is_none() {
+                        if let Some(rep) = self.replica.clone() {
+                            let rp = rep
+                                .handle
+                                .read_index_pg(until)
+                                .map_err(refusal_to_pg_error)?;
+                            self.replicated_rp = Some(rp);
+                            self.sync_replicated_catalog();
+                        }
+                        self.ensure_replicated_speculative()?;
+                    }
+                    return match self.exec_escrow_add_in_open_txn(
+                        grant.key.table_oid,
+                        &grant.key.pk_key,
+                        &grant.key.col_name,
+                        grant.epoch,
+                        delta,
+                    ) {
+                        Ok(EscrowAddExecOutcome::Applied) => {
+                            complete(out, "UPDATE 1")?;
+                            if is_extended {
+                                self.pipelining = true;
+                            }
+                            Ok(EscrowDispatchOutcome::Applied(Flow::Done))
+                        }
+                        Ok(EscrowAddExecOutcome::AllowanceExhausted) => {
+                            Ok(EscrowDispatchOutcome::AllowanceExhausted)
+                        }
+                        Ok(EscrowAddExecOutcome::StaleEpoch(_)) => {
+                            Ok(EscrowDispatchOutcome::StaleEpoch)
+                        }
+                        Err(err) => {
+                            self.record_routed_error(&err, out)?;
+                            Ok(EscrowDispatchOutcome::Errored(refused_flow))
+                        }
+                    };
+                }
+                ActiveGroupTxn::MultiGroup(mg) => {
+                    if let Some(part) = mg.participants.get_mut(&exec_group) {
+                        match part {
+                            MultiGroupParticipant::HomeSelf { .. } => {
+                                return match self.exec_escrow_add_in_open_txn(
+                                    grant.key.table_oid,
+                                    &grant.key.pk_key,
+                                    &grant.key.col_name,
+                                    grant.epoch,
+                                    delta,
+                                ) {
+                                    Ok(EscrowAddExecOutcome::Applied) => {
+                                        complete(out, "UPDATE 1")?;
+                                        if is_extended {
+                                            self.pipelining = true;
+                                        }
+                                        Ok(EscrowDispatchOutcome::Applied(Flow::Done))
+                                    }
+                                    Ok(EscrowAddExecOutcome::AllowanceExhausted) => {
+                                        Ok(EscrowDispatchOutcome::AllowanceExhausted)
+                                    }
+                                    Ok(EscrowAddExecOutcome::StaleEpoch(_)) => {
+                                        Ok(EscrowDispatchOutcome::StaleEpoch)
+                                    }
+                                    Err(err) => {
+                                        self.record_routed_error(&err, out)?;
+                                        Ok(EscrowDispatchOutcome::Errored(refused_flow))
+                                    }
+                                };
+                            }
+                            MultiGroupParticipant::Local { txn } => {
+                                return match txn.exec_stmt(&stmt, until) {
+                                    Ok((bytes, _)) => {
+                                        out.extend_from_slice(&bytes);
+                                        if is_extended {
+                                            self.pipelining = true;
+                                        }
+                                        Ok(EscrowDispatchOutcome::Applied(Flow::Done))
+                                    }
+                                    Err(err) if is_escrow_allowance_exhausted_pg_error(&err) => {
+                                        Ok(EscrowDispatchOutcome::AllowanceExhausted)
+                                    }
+                                    Err(err) if is_escrow_stale_epoch_pg_error(&err) => {
+                                        Ok(EscrowDispatchOutcome::StaleEpoch)
+                                    }
+                                    Err(err) => {
+                                        self.record_routed_error(&err, out)?;
+                                        Ok(EscrowDispatchOutcome::Errored(refused_flow))
+                                    }
+                                };
+                            }
+                            MultiGroupParticipant::Remote {
+                                peer,
+                                txn_id,
+                                next_req_id,
+                                fences,
+                                ..
+                            } => {
+                                let Some(hub) = hub_opt else {
+                                    return Ok(EscrowDispatchOutcome::StaleEpoch);
+                                };
+                                let req_id = *next_req_id;
+                                *next_req_id = next_req_id.saturating_add(1);
+                                let req = RemotePgRequest {
+                                    txn_id: *txn_id,
+                                    req_id,
+                                    database: db_name,
+                                    group: exec_group,
+                                    role: self.role.clone(),
+                                    superuser: self.superuser,
+                                    time_zone: tz_name,
+                                    route_fences: fences.clone(),
+                                    kind: RemoteReqKind::Exec { stmt },
+                                }
+                                .with_schema_fence(expected_schema_version, lease_expiry_hlc);
+                                let reply = hub.send_request(*peer, req)?.wait_until(until)?;
+                                return match reply {
+                                    RemotePgReply::Wire { bytes, .. } => {
+                                        out.extend_from_slice(&bytes);
+                                        if is_extended {
+                                            self.pipelining = true;
+                                        }
+                                        Ok(EscrowDispatchOutcome::Applied(Flow::Done))
+                                    }
+                                    RemotePgReply::EscrowAllowanceExhausted => {
+                                        Ok(EscrowDispatchOutcome::AllowanceExhausted)
+                                    }
+                                    RemotePgReply::EscrowStaleEpoch { .. }
+                                    | RemotePgReply::StaleRange { .. } => {
+                                        Ok(EscrowDispatchOutcome::StaleEpoch)
+                                    }
+                                    RemotePgReply::PgError(werr) => {
+                                        let err = werr.into_pg();
+                                        self.record_routed_error(&err, out)?;
+                                        Ok(EscrowDispatchOutcome::Errored(refused_flow))
+                                    }
+                                    other => {
+                                        let err = internal(&format!(
+                                            "unexpected multi-group escrow reply: {other:?}"
+                                        ));
+                                        self.record_routed_error(&err, out)?;
+                                        Ok(EscrowDispatchOutcome::Errored(refused_flow))
+                                    }
+                                };
+                            }
+                        }
+                    }
+                    return Ok(EscrowDispatchOutcome::StaleEpoch);
+                }
+                ActiveGroupTxn::None => {
+                    // First statement inside an explicit `BEGIN`: open single-group txn on `exec_group`.
+                    let local_leader = is_group_local_leader(databases, exec_group);
+                    if exec_group == home && (local_leader || hub_opt.is_none()) {
+                        if let Some(rep) = self.replica.clone() {
+                            let rp = rep
+                                .handle
+                                .read_index_pg(until)
+                                .map_err(refusal_to_pg_error)?;
+                            self.replicated_rp = Some(rp);
+                            self.sync_replicated_catalog();
+                            self.ensure_replicated_speculative()?;
+                        }
+                        return match self.exec_escrow_add_in_open_txn(
+                            grant.key.table_oid,
+                            &grant.key.pk_key,
+                            &grant.key.col_name,
+                            grant.epoch,
+                            delta,
+                        ) {
+                            Ok(EscrowAddExecOutcome::Applied) => {
+                                self.group_txn = ActiveGroupTxn::HomeLocal {
+                                    group: home,
+                                    fences: Vec::new(),
+                                };
+                                complete(out, "UPDATE 1")?;
+                                if is_extended {
+                                    self.pipelining = true;
+                                }
+                                Ok(EscrowDispatchOutcome::Applied(Flow::Done))
+                            }
+                            Ok(EscrowAddExecOutcome::AllowanceExhausted) => {
+                                let _ = self.abort_replicated_speculative();
+                                self.replicated_rp = None;
+                                Ok(EscrowDispatchOutcome::AllowanceExhausted)
+                            }
+                            Ok(EscrowAddExecOutcome::StaleEpoch(_)) => {
+                                let _ = self.abort_replicated_speculative();
+                                self.replicated_rp = None;
+                                Ok(EscrowDispatchOutcome::StaleEpoch)
+                            }
+                            Err(err) => {
+                                let _ = self.abort_replicated_speculative();
+                                self.replicated_rp = None;
+                                self.record_routed_error(&err, out)?;
+                                Ok(EscrowDispatchOutcome::Errored(refused_flow))
+                            }
+                        };
+                    }
+                    if local_leader && let Some(rt) = databases.group_runtime(exec_group) {
+                        let budget = self.effective_budget();
+                        let tz = self.time_zone_name();
+                        let mut txn = LocalGroupTxn::open_at(LocalGroupOpenAtArgs {
+                            database: &db_name,
+                            group: exec_group,
+                            runtime: &rt,
+                            hub: hub_opt.as_ref(),
+                            budget: &budget,
+                            role: &self.role,
+                            superuser: self.superuser,
+                            time_zone: &tz,
+                            route_fences: Vec::new(),
+                            read_ts: self.txn_read_ts,
+                            until,
+                        })?;
+                        txn.begin_explicit(self.remote_isolation(), self.read_only, until)?;
+                        return match txn.exec_stmt(&stmt, until) {
+                            Ok((bytes, _)) => {
+                                self.group_txn = ActiveGroupTxn::LocalRange {
+                                    group: exec_group,
+                                    txn: Box::new(txn),
+                                };
+                                out.extend_from_slice(&bytes);
+                                if is_extended {
+                                    self.pipelining = true;
+                                }
+                                Ok(EscrowDispatchOutcome::Applied(Flow::Done))
+                            }
+                            Err(err) if is_escrow_allowance_exhausted_pg_error(&err) => {
+                                let _ = txn.rollback(until);
+                                Ok(EscrowDispatchOutcome::AllowanceExhausted)
+                            }
+                            Err(err) if is_escrow_stale_epoch_pg_error(&err) => {
+                                let _ = txn.rollback(until);
+                                Ok(EscrowDispatchOutcome::StaleEpoch)
+                            }
+                            Err(err) => {
+                                let _ = txn.rollback(until);
+                                self.record_routed_error(&err, out)?;
+                                Ok(EscrowDispatchOutcome::Errored(refused_flow))
+                            }
+                        };
+                    }
+                    let Some(hub) = hub_opt else {
+                        return Ok(EscrowDispatchOutcome::StaleEpoch);
+                    };
+                    let candidates =
+                        candidate_peers_for_group(databases, live, home, exec_group, &hub);
+                    let txn_id = hub.next_txn_id();
+                    let req = RemotePgRequest {
+                        txn_id,
+                        req_id: 1,
+                        database: db_name,
+                        group: exec_group,
+                        role: self.role.clone(),
+                        superuser: self.superuser,
+                        time_zone: self.time_zone_name(),
+                        route_fences: Vec::new(),
+                        kind: RemoteReqKind::BeginAndExecAt {
+                            stmt,
+                            isolation: self.remote_isolation(),
+                            read_only: self.read_only,
+                            read_ts: self.txn_read_ts,
+                        },
+                    }
+                    .with_schema_fence(expected_schema_version, lease_expiry_hlc);
+                    let (peer, reply) =
+                        self.send_multi_group_remote_sync(&hub, &candidates, req, until)?;
+                    return match reply {
+                        RemotePgReply::Wire { bytes, .. } => {
+                            self.group_txn = ActiveGroupTxn::Remote {
+                                group: exec_group,
+                                peer,
+                                txn_id,
+                                next_req_id: 2,
+                                fences: Vec::new(),
+                                started_remote: true,
+                            };
+                            out.extend_from_slice(&bytes);
+                            if is_extended {
+                                self.pipelining = true;
+                            }
+                            Ok(EscrowDispatchOutcome::Applied(Flow::Done))
+                        }
+                        RemotePgReply::EscrowAllowanceExhausted => {
+                            Ok(EscrowDispatchOutcome::AllowanceExhausted)
+                        }
+                        RemotePgReply::EscrowStaleEpoch { .. }
+                        | RemotePgReply::StaleRange { .. } => Ok(EscrowDispatchOutcome::StaleEpoch),
+                        RemotePgReply::PgError(werr) => {
+                            let err = werr.into_pg();
+                            self.record_routed_error(&err, out)?;
+                            Ok(EscrowDispatchOutcome::Errored(refused_flow))
+                        }
+                        other => {
+                            let err = internal(&format!(
+                                "unexpected remote BeginAndExec escrow reply: {other:?}"
+                            ));
+                            self.record_routed_error(&err, out)?;
+                            Ok(EscrowDispatchOutcome::Errored(refused_flow))
+                        }
+                    };
+                }
+                _ => return Ok(EscrowDispatchOutcome::StaleEpoch),
+            }
+        }
+
+        // Case 2: Autocommit (`self.block == Block::None`) on `exec_group`.
+        let local_leader = is_group_local_leader(databases, exec_group);
+        if exec_group == home && (local_leader || hub_opt.is_none()) {
+            return match self.exec_escrow_add_autocommit(
+                grant.key.table_oid,
+                &grant.key.pk_key,
+                &grant.key.col_name,
+                grant.epoch,
+                delta,
+                until,
+            ) {
+                Ok(EscrowAddExecOutcome::Applied) => {
+                    complete(out, "UPDATE 1")?;
+                    if is_extended {
+                        self.pipelining = true;
+                    }
+                    Ok(EscrowDispatchOutcome::Applied(Flow::Done))
+                }
+                Ok(EscrowAddExecOutcome::AllowanceExhausted) => {
+                    Ok(EscrowDispatchOutcome::AllowanceExhausted)
+                }
+                Ok(EscrowAddExecOutcome::StaleEpoch(_)) => Ok(EscrowDispatchOutcome::StaleEpoch),
+                Err(err) => {
+                    self.record_routed_error(&err, out)?;
+                    Ok(EscrowDispatchOutcome::Errored(refused_flow))
+                }
+            };
+        }
+        if local_leader && let Some(rt) = databases.group_runtime(exec_group) {
+            let budget = self.effective_budget();
+            let tz = self.time_zone_name();
+            let mut txn = LocalGroupTxn::open(
+                exec_group,
+                &rt,
+                &budget,
+                &self.role,
+                self.superuser,
+                &tz,
+                Vec::new(),
+            )?;
+            return match txn.exec_stmt(&stmt, until) {
+                Ok((bytes, _)) => {
+                    out.extend_from_slice(&bytes);
+                    if is_extended {
+                        self.pipelining = true;
+                    }
+                    Ok(EscrowDispatchOutcome::Applied(Flow::Done))
+                }
+                Err(err) if is_escrow_allowance_exhausted_pg_error(&err) => {
+                    Ok(EscrowDispatchOutcome::AllowanceExhausted)
+                }
+                Err(err) if is_escrow_stale_epoch_pg_error(&err) => {
+                    Ok(EscrowDispatchOutcome::StaleEpoch)
+                }
+                Err(err) => {
+                    self.record_routed_error(&err, out)?;
+                    Ok(EscrowDispatchOutcome::Errored(refused_flow))
+                }
+            };
+        }
+        let Some(hub) = hub_opt else {
+            return Ok(EscrowDispatchOutcome::StaleEpoch);
+        };
+        let candidates = candidate_peers_for_group(databases, live, home, exec_group, &hub);
+        let req = RemotePgRequest {
+            txn_id: hub.next_txn_id(),
+            req_id: 1,
+            database: db_name,
+            group: exec_group,
+            role: self.role.clone(),
+            superuser: self.superuser,
+            time_zone: self.time_zone_name(),
+            route_fences: Vec::new(),
+            kind: RemoteReqKind::Autocommit { stmt },
+        }
+        .with_schema_fence(expected_schema_version, lease_expiry_hlc);
+        let (_, reply) = self.send_multi_group_remote_sync(&hub, &candidates, req, until)?;
+        match reply {
+            RemotePgReply::Wire { bytes, .. } => {
+                out.extend_from_slice(&bytes);
+                if is_extended {
+                    self.pipelining = true;
+                }
+                Ok(EscrowDispatchOutcome::Applied(Flow::Done))
+            }
+            RemotePgReply::EscrowAllowanceExhausted => {
+                Ok(EscrowDispatchOutcome::AllowanceExhausted)
+            }
+            RemotePgReply::EscrowStaleEpoch { .. } | RemotePgReply::StaleRange { .. } => {
+                Ok(EscrowDispatchOutcome::StaleEpoch)
+            }
+            RemotePgReply::PgError(werr) => {
+                let err = werr.into_pg();
+                self.record_routed_error(&err, out)?;
+                Ok(EscrowDispatchOutcome::Errored(refused_flow))
+            }
+            other => {
+                let err = internal(&format!(
+                    "unexpected remote Autocommit escrow reply: {other:?}"
+                ));
+                self.record_routed_error(&err, out)?;
+                Ok(EscrowDispatchOutcome::Errored(refused_flow))
+            }
+        }
+    }
+
+    /// Reads committed local escrow part `(delta_sum, found, folded, fenced)` from `group`.
+    fn read_escrow_part_from_group(
+        &self,
+        call: ReadEscrowPartCall<'_>,
+    ) -> Result<(i128, bool, bool, bool), PgError> {
+        let ReadEscrowPartCall {
+            databases,
+            db_name,
+            group,
+            key,
+            epoch,
+            check_folded,
+            until,
+        } = call;
+        let args = EscrowReadPartArgs {
+            table_oid: key.table_oid,
+            pk_key: key.pk_key.clone(),
+            col_name: key.col_name.clone(),
+            epoch,
+            read_ts: self.txn_read_ts,
+            check_folded,
+        };
+        if let Some(hub) = databases.remote_hub() {
+            return hub.escrow_read_part_on_group(db_name, group, args, until);
+        }
+        let Some(rt) = databases.group_runtime(group) else {
+            return Ok((0, false, false, false));
+        };
+        let budget = self.effective_budget();
+        let tz = self.time_zone_name();
+        let txn = LocalGroupTxn::open_at(LocalGroupOpenAtArgs {
+            database: db_name,
+            group,
+            runtime: &rt,
+            hub: None,
+            budget: &budget,
+            role: "postgres",
+            superuser: true,
+            time_zone: &tz,
+            route_fences: Vec::new(),
+            read_ts: self.txn_read_ts,
+            until,
+        })?;
+        let (delta_sum, found, folded) = txn.escrow_read_part_local(
+            key.table_oid,
+            &key.pk_key,
+            &key.col_name,
+            epoch,
+            check_folded,
+            until,
+        )?;
+        let fenced = rt.replica.as_ref().is_some_and(|rep| {
+            rep.published_read_point()
+                .escrow_fence_epoch(key.table_oid, &key.pk_key, &key.col_name)
+                > epoch
+        });
+        Ok((delta_sum, found, folded, fenced))
+    }
+
+    /// Evaluates a `SELECT` referencing any table with active Doppel local escrow grants or
+    /// session uncommitted escrow deltas, folding committed holder deltas + own uncommitted deltas
+    /// onto base rows BEFORE `WHERE`, joins, aggregates, `GROUP BY`, `HAVING`, `ORDER BY`,
+    /// `LIMIT`/`OFFSET`, and auto-revoking read-dominated keys post-read (`AC-T1.14.7`).
+    fn try_exec_escrow_select(
+        &mut self,
+        args: EscrowSelectArgs<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<Flow>, PgError> {
+        let EscrowSelectArgs {
+            tree,
+            stmt_node,
+            params,
+            param_oids,
+            requested_types,
+            raw_bind_bytes,
+            include_row_description,
+            portal_name,
+            max_rows,
+            is_extended,
+            live,
+            home,
+        } = args;
+        let (has_active, initial_grants_len) = {
+            let Some(target) = self.database_target.as_ref() else {
+                return Ok(None);
+            };
+            let active = target.escrow_active_count();
+            if active == 0 && self.uncommitted_escrow_deltas.is_empty() {
+                return Ok(None);
+            }
+            (active > 0, target.live_escrow().grants.len())
+        };
+        let Some(databases) = self.databases.clone() else {
+            return Ok(None);
+        };
+        let referenced_oids = select_referenced_table_oids(tree, stmt_node, &self.catalog);
+        if referenced_oids.is_empty() {
+            return Ok(None);
+        }
+        let has_matching = (has_active
+            && self.database_target.as_ref().is_some_and(|t| {
+                t.live_escrow()
+                    .grants
+                    .keys()
+                    .any(|k| referenced_oids.contains(&k.table_oid))
+            }))
+            || self
+                .uncommitted_escrow_deltas
+                .keys()
+                .any(|k| referenced_oids.contains(&k.table_oid));
+        if !has_matching {
+            return Ok(None);
+        }
+        let db_name = self.session_database_name().to_owned();
+        let until = self.effective_deadline();
+
+        // Fail closed for complex `SELECT` shapes (subqueries/CTEs/locking): revoke active grants
+        // on referenced tables first so standard execution observes exact folded base rows.
+        if validate_gather_supported(tree, stmt_node).is_err() {
+            if self.uncommitted_escrow_deltas.is_empty() {
+                for &oid in &referenced_oids {
+                    if let Err(err) = self.revoke_escrow_for_table_if_active(oid, None) {
+                        self.record_routed_error(&err, out)?;
+                        return Ok(Some(if is_extended {
+                            Flow::Refused
+                        } else {
+                            Flow::Done
+                        }));
+                    }
+                }
+                return Ok(None);
+            }
+            let err = PgError::error(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                "complex SELECT on an escrowed column inside an uncommitted transaction is not supported yet",
+            );
+            self.record_routed_error(&err, out)?;
+            return Ok(Some(if is_extended {
+                Flow::Refused
+            } else {
+                Flow::Done
+            }));
+        }
+
+        let hub_opt = databases.remote_hub().cloned();
+        let budget = self.effective_budget();
+        let tz = self.time_zone_name();
+        let (fallback_schema_ver, lease_expiry_hlc) = self.current_schema_fence();
+        let max_attempts = initial_grants_len.saturating_add(4);
+
+        for _attempt in 0..max_attempts {
+            let Some(live_escrow) = self
+                .database_target
+                .as_ref()
+                .map(DatabaseTarget::live_escrow)
+            else {
+                return Ok(None);
+            };
+            let observed_escrow_epoch = live_escrow.epoch;
+            let matching_grants: Vec<(EscrowKey, EscrowGrant)> = live_escrow
+                .grants
+                .iter()
+                .filter(|(k, _)| referenced_oids.contains(&k.table_oid))
+                .map(|(k, g)| (k.clone(), g.clone()))
+                .collect();
+
+            let mut revoking_any = false;
+            for (k, g) in &matching_grants {
+                if g.state == EscrowGrantState::Revoking
+                    && !self.uncommitted_escrow_deltas.contains_key(k)
+                {
+                    let _ = revoke_escrow_grant(&databases, &db_name, k, until);
+                    revoking_any = true;
+                }
+            }
+            if revoking_any {
+                let _ = refresh_linearizable_catalog(&databases, until);
+                continue;
+            }
+            if matching_grants.is_empty()
+                && !self
+                    .uncommitted_escrow_deltas
+                    .keys()
+                    .any(|k| referenced_oids.contains(&k.table_oid))
+            {
+                return Ok(None);
+            }
+
+            let mut escrowed_cols: BTreeSet<(u32, String)> = BTreeSet::new();
+            let mut escrow_deltas: BTreeMap<(u32, String, String), i128> = BTreeMap::new();
+            let mut read_dominated_keys: Vec<EscrowKey> = Vec::new();
+            let mut epoch_raced = false;
+
+            for (key, grant) in &matching_grants {
+                if let Some(t) = self.database_target.as_ref() {
+                    let dominated = t
+                        .database()
+                        .record_escrow_read(key.table_oid, Some(&key.pk_key));
+                    for dk in dominated {
+                        if !read_dominated_keys.contains(&dk) {
+                            read_dominated_keys.push(dk);
+                        }
+                    }
+                }
+                escrowed_cols.insert((key.table_oid, key.col_name.clone()));
+                let mut sum_committed: i128 = 0;
+                for participant in grant.all_participants() {
+                    let (part_delta, found, folded, fenced) = match self
+                        .read_escrow_part_from_group(ReadEscrowPartCall {
+                            databases: &databases,
+                            db_name: &db_name,
+                            group: participant,
+                            key,
+                            epoch: grant.epoch,
+                            check_folded: participant == grant.owner_group,
+                            until,
+                        }) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            self.record_routed_error(&err, out)?;
+                            return Ok(Some(if is_extended {
+                                Flow::Refused
+                            } else {
+                                Flow::Done
+                            }));
+                        }
+                    };
+                    if folded || fenced || !found {
+                        epoch_raced = true;
+                        break;
+                    }
+                    sum_committed = sum_committed.saturating_add(part_delta);
+                }
+                if epoch_raced {
+                    break;
+                }
+                escrow_deltas.insert(
+                    (key.table_oid, key.pk_key.clone(), key.col_name.clone()),
+                    sum_committed,
+                );
+            }
+            if epoch_raced {
+                let _ = refresh_linearizable_catalog(&databases, until);
+                continue;
+            }
+
+            // Add this session's uncommitted escrow deltas ONCE for exact read-your-own-writes.
+            for (k, &own_delta) in &self.uncommitted_escrow_deltas {
+                if referenced_oids.contains(&k.table_oid) {
+                    escrowed_cols.insert((k.table_oid, k.col_name.clone()));
+                    let entry = escrow_deltas
+                        .entry((k.table_oid, k.pk_key.clone(), k.col_name.clone()))
+                        .or_insert(0);
+                    *entry = entry.saturating_add(own_delta);
+                }
+            }
+
+            let join_plan = match plan_escrow_gather_select(
+                GatherPlanRequest {
+                    tree,
+                    stmt_node,
+                    catalog: &self.catalog,
+                    live,
+                    home,
+                    routed_groups: None,
+                    params,
+                    param_oids,
+                    requested_types,
+                    raw_bind_bytes,
+                },
+                escrow_deltas,
+                &escrowed_cols,
+            ) {
+                Ok(GatherPlan::CoordinatorJoin(plan)) => plan,
+                Ok(GatherPlan::ShardFanout(_)) => {
+                    let err = internal("escrow gather planner unexpectedly returned ShardFanout");
+                    self.record_routed_error(&err, out)?;
+                    return Ok(Some(if is_extended {
+                        Flow::Refused
+                    } else {
+                        Flow::Done
+                    }));
+                }
+                Err(err) => {
+                    self.record_routed_error(&err, out)?;
+                    return Ok(Some(if is_extended {
+                        Flow::Refused
+                    } else {
+                        Flow::Done
+                    }));
+                }
+            };
+            let expected_schema_version = join_plan.expected_schema_version.or(fallback_schema_ver);
+            let read_ts = self.txn_read_ts;
+            let join_res = execute_coordinator_join(&join_plan, &budget, |fetch| {
+                let mut rows = Vec::new();
+                for &group in &fetch.groups {
+                    let wire = self.exec_gather_shard_sync(SyncShardExecArgs {
+                        databases: &databases,
+                        hub_opt: hub_opt.as_ref(),
+                        live,
+                        home,
+                        group,
+                        stmt: &fetch.stmt,
+                        read_ts,
+                        expected_schema_version,
+                        lease_expiry_hlc,
+                        until,
+                        budget: &budget,
+                        tz: &tz,
+                    })?;
+                    let decoded = decode_wire_select_result(&wire)?;
+                    rows.extend(decoded.rows);
+                }
+                Ok(rows)
+            });
+
+            // Re-verify escrow epoch did not change while fetching base rows (prevents double-counting
+            // if a concurrent revocation folded deltas onto the base row mid-read).
+            if self
+                .database_target
+                .as_ref()
+                .is_some_and(|t| t.escrow_epoch() != observed_escrow_epoch)
+            {
+                let _ = refresh_linearizable_catalog(&databases, until);
+                continue;
+            }
+
+            let result = match join_res {
+                Ok(r) => r,
+                Err(err) => {
+                    self.record_routed_error(&err, out)?;
+                    return Ok(Some(if is_extended {
+                        Flow::Refused
+                    } else {
+                        Flow::Done
+                    }));
+                }
+            };
+            let flow = self.finish_gathered_result(
+                FinishGatherArgs {
+                    result,
+                    include_row_description,
+                    portal_name,
+                    max_rows,
+                    is_extended,
+                },
+                out,
+            )?;
+            if self.block == Block::None && !read_dominated_keys.is_empty() {
+                for key in read_dominated_keys {
+                    let _ = revoke_escrow_grant(&databases, &db_name, &key, until);
+                }
+            }
+            return Ok(Some(flow));
+        }
+        Ok(None)
+    }
 }
 
 #[cfg(test)]

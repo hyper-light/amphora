@@ -646,6 +646,8 @@ pub(crate) struct PublishedReadPoint {
     schema_prior_lease_horizon_hlc: AtomicU64,
     has_range_fences: AtomicBool,
     range_fences: std::sync::RwLock<BTreeMap<u32, (Option<Span>, TableRangeEpoch)>>,
+    has_escrow_fences: AtomicBool,
+    escrow_fences: std::sync::RwLock<BTreeMap<(u32, String, String), u64>>,
     pg_intents: PgIntentView,
 }
 
@@ -665,8 +667,50 @@ impl PublishedReadPoint {
             schema_prior_lease_horizon_hlc: AtomicU64::new(0),
             has_range_fences: AtomicBool::new(false),
             range_fences: std::sync::RwLock::new(BTreeMap::new()),
+            has_escrow_fences: AtomicBool::new(false),
+            escrow_fences: std::sync::RwLock::new(BTreeMap::new()),
             pg_intents: PgIntentView::default(),
         }
+    }
+
+    /// Publishes this group's durably applied escrow epoch fences (`AC-T1.14.7`).
+    pub(crate) fn sync_escrow_fences(&self, applied: &BTreeMap<(u32, String, String), u64>) {
+        if applied.is_empty() {
+            if self.has_escrow_fences.swap(false, Ordering::AcqRel) {
+                let mut guard = self
+                    .escrow_fences
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.clear();
+            }
+            return;
+        }
+        let mut guard = self
+            .escrow_fences
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.clear();
+        for (k, &v) in applied {
+            guard.insert(k.clone(), v);
+        }
+        self.has_escrow_fences.store(true, Ordering::Release);
+    }
+
+    /// Returns this group's durably applied minimum accepted escrow epoch for
+    /// `(table_id, pk_key, col_name)` (`0` locks, `0` heap allocs when `!has_escrow_fences`).
+    #[must_use]
+    pub(crate) fn escrow_fence_epoch(&self, table_id: u32, pk_key: &str, col_name: &str) -> u64 {
+        if !self.has_escrow_fences.load(Ordering::Acquire) {
+            return 0;
+        }
+        let guard = self
+            .escrow_fences
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .get(&(table_id, pk_key.to_owned(), col_name.to_ascii_lowercase()))
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Publishes this group's applied per-table range ownership spans & epochs for wait-free
@@ -1692,6 +1736,18 @@ const RANGE_FENCES_TABLE: &str = "__amphora_range_fences";
 /// Durable F1 schema-fence metadata table stored lazily inside a schema-fenced group's `Versioned` DB.
 const SCHEMA_FENCE_TABLE: &str = "__amphora_schema_fence";
 
+/// Durable Doppel local-escrow epoch fence table stored lazily on fenced holder/owner groups
+/// (`AC-T1.14.7`, `safe-to-rerun`).
+const ESCROW_FENCES_TABLE: &str = "__amphora_escrow_fences";
+
+const CREATE_ESCROW_FENCES_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS __amphora_escrow_fences (\
+    escrow_key TEXT PRIMARY KEY, \
+    table_id INTEGER NOT NULL, \
+    pk_key TEXT NOT NULL, \
+    col_name TEXT NOT NULL, \
+    min_epoch TEXT NOT NULL\
+)";
+
 const CREATE_SCHEMA_FENCE_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS __amphora_schema_fence (\
     singleton INTEGER PRIMARY KEY, \
     schema_version TEXT NOT NULL, \
@@ -1763,6 +1819,22 @@ pub enum RangeFenceOp {
     /// Authorizes internal reshard copy-import into `incoming_span` or post-flip garbage sweep
     /// strictly inside `allowed_span` (`Holding::garbage` invariant; `AC-T1.14.6`).
     ReshardMaintenance { table_id: u32, allowed_span: Span },
+    /// Durably advances this group's minimum accepted Doppel escrow epoch for
+    /// `(table_id, pk_key, col_name)` inside its Raft log (`AC-T1.14.7`, append-only).
+    SetEscrowFence {
+        table_id: u32,
+        pk_key: String,
+        col_name: String,
+        min_epoch: u64,
+    },
+    /// Apply-time guard validating that `(table_id, pk_key, col_name)` has NOT been fenced past
+    /// `epoch` (`applied_min_epoch <= epoch`, `AC-T1.14.7`, append-only).
+    CheckEscrowFence {
+        table_id: u32,
+        pk_key: String,
+        col_name: String,
+        epoch: u64,
+    },
 }
 
 /// Durably applied F1 schema fence state inside [`Machine`].
@@ -2375,10 +2447,19 @@ impl Prepared {
         self.overlay.as_ref().map(Arc::clone)
     }
 
+    /// Returns `true` when `set_range_fences` carries at least one state-changing barrier op
+    /// (excluding pure apply-time `CheckEscrowFence` guards).
+    #[must_use]
+    pub(crate) fn has_barrier_fence_op(&self) -> bool {
+        self.set_range_fences
+            .iter()
+            .any(|op| !matches!(op, RangeFenceOp::CheckEscrowFence { .. }))
+    }
+
     /// Whether a leader's batch ends after this write: DDL / schema cookie changes, range fence
     /// transitions, cross-group PG intent operations, or cross-group lock stamps.
     pub(crate) fn ends_batch(&self) -> bool {
-        if self.lock.is_some() || !self.set_range_fences.is_empty() || self.pg_intent.is_some() {
+        if self.lock.is_some() || self.has_barrier_fence_op() || self.pg_intent.is_some() {
             return true;
         }
         if self
@@ -2840,6 +2921,9 @@ pub struct Machine {
     /// Durably applied F1 online schema fence (`schema_version == 0` on unsplit / no-F1-DDL DBs;
     /// single integer check on hot path, `AC-T1.14.5`).
     applied_schema_fence: AppliedSchemaFence,
+    /// Durably applied Doppel local-escrow minimum accepted epoch per `(table_id, pk_key, col_name)`
+    /// (`AC-T1.14.7`; empty = `0` heap allocs on non-escrow DBs).
+    applied_escrow_fences: BTreeMap<(u32, String, String), u64>,
     /// Cached engine `tree_id -> FencedTreeInfo` lookup populated only when `applied_fences` is
     /// non-empty (`AC-T1.14.3`).
     fenced_trees: BTreeMap<u64, FencedTreeInfo>,
@@ -3925,9 +4009,48 @@ fn load_applied_schema_fence(db: &Db) -> Result<AppliedSchemaFence, anyhow::Erro
     Ok(out)
 }
 
+fn load_applied_escrow_fences(
+    db: &Db,
+) -> Result<BTreeMap<(u32, String, String), u64>, anyhow::Error> {
+    let mut exists = false;
+    db.query(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = '__amphora_escrow_fences'",
+        [],
+        |_| {
+            exists = true;
+            Ok(false)
+        },
+    )?;
+    if !exists {
+        return Ok(BTreeMap::new());
+    }
+    let mut out = BTreeMap::new();
+    db.query(
+        "SELECT table_id, pk_key, col_name, min_epoch FROM __amphora_escrow_fences",
+        [],
+        |row| {
+            let table_id = u32::try_from(row.get::<i64>(0)?)
+                .map_err(|_| anyhow::anyhow!("invalid escrow fence table_id"))?;
+            let pk_key: String = row.get(1)?;
+            let col_name: String = row.get(2)?;
+            let min_epoch: u64 = row
+                .get::<String>(3)?
+                .parse()
+                .map_err(|e| anyhow::anyhow!("invalid escrow fence min_epoch: {e}"))?;
+            let key = (table_id, pk_key, col_name.to_ascii_lowercase());
+            out.entry(key)
+                .and_modify(|prev: &mut u64| *prev = (*prev).max(min_epoch))
+                .or_insert(min_epoch);
+            Ok(true)
+        },
+    )?;
+    Ok(out)
+}
+
 fn persist_range_fence_ops(db: &Db, ops: &[RangeFenceOp]) -> anyhow::Result<()> {
     let mut range_table_ready = false;
     let mut schema_table_ready = false;
+    let mut escrow_table_ready = false;
     for op in ops {
         match op {
             RangeFenceOp::SetRangeFence {
@@ -4098,8 +4221,52 @@ fn persist_range_fence_ops(db: &Db, ops: &[RangeFenceOp]) -> anyhow::Result<()> 
                     |_| Ok(false),
                 )?;
             }
+            RangeFenceOp::SetEscrowFence {
+                table_id,
+                pk_key,
+                col_name,
+                min_epoch,
+            } => {
+                if !escrow_table_ready {
+                    db.exec(CREATE_ESCROW_FENCES_TABLE_SQL)?;
+                    escrow_table_ready = true;
+                }
+                let col_lower = col_name.to_ascii_lowercase();
+                let storage_key = crate::postgres::ranges::canonical_escrow_storage_key(
+                    *table_id, pk_key, &col_lower,
+                );
+                let mut existing: Option<u64> = None;
+                db.query(
+                    "SELECT min_epoch FROM __amphora_escrow_fences WHERE escrow_key = ?1 LIMIT 1",
+                    [Value::from_text(storage_key.clone())],
+                    |row| {
+                        if let Ok(raw) = row.get::<String>(0)
+                            && let Ok(parsed) = raw.parse::<u64>()
+                        {
+                            existing = Some(parsed);
+                        }
+                        Ok(false)
+                    },
+                )?;
+                let effective = existing.map_or(*min_epoch, |prev| prev.max(*min_epoch));
+                db.query(
+                    "INSERT INTO __amphora_escrow_fences (escrow_key, table_id, pk_key, col_name, min_epoch) \
+                     VALUES (?1, ?2, ?3, ?4, ?5) \
+                     ON CONFLICT(escrow_key) DO UPDATE SET min_epoch = excluded.min_epoch",
+                    [
+                        Value::from_text(storage_key),
+                        Value::from_i64(i64::from(*table_id)),
+                        Value::from_text(pk_key.clone()),
+                        Value::from_text(col_lower),
+                        Value::from_text(effective.to_string()),
+                    ],
+                    |_| Ok(false),
+                )?;
+            }
+            RangeFenceOp::CheckEscrowFence { .. } => {}
         }
     }
+    let _ = ESCROW_FENCES_TABLE;
     Ok(())
 }
 
@@ -4917,6 +5084,8 @@ impl Machine {
             applied_schema_fence.lease_horizon_hlc,
             applied_schema_fence.prior_lease_horizon_hlc,
         );
+        let applied_escrow_fences = load_applied_escrow_fences(&db).map_err(unavailable)?;
+        published.sync_escrow_fences(&applied_escrow_fences);
         let fenced_trees = build_fenced_trees(&db, dialect, &applied_fences);
         let LoadedPgIntentState {
             active: active_pg_intents,
@@ -4954,6 +5123,7 @@ impl Machine {
             pg_databases_trees,
             applied_fences,
             applied_schema_fence,
+            applied_escrow_fences,
             fenced_trees,
             active_pg_intents,
             pg_intent_anchors,
@@ -5567,6 +5737,9 @@ impl Machine {
             self.applied_schema_fence.lease_horizon_hlc,
             self.applied_schema_fence.prior_lease_horizon_hlc,
         );
+        self.applied_escrow_fences = load_applied_escrow_fences(&self.db).map_err(failed)?;
+        self.published
+            .sync_escrow_fences(&self.applied_escrow_fences);
         let LoadedPgIntentState {
             active: active_intents,
             anchors: intent_anchors,
@@ -5998,6 +6171,35 @@ impl Machine {
 
     fn validate_prepared_range_fences(&self, prepared: &Prepared) -> Result<(), Refusal> {
         self.validate_ops_range_fences(&prepared.route_fences, &prepared.ops)
+    }
+
+    /// Validates every `CheckEscrowFence` guard carried on a local escrow add proposal against
+    /// this group's durably applied `applied_escrow_fences` (`AC-T1.14.7`).
+    ///
+    /// Fast path: zero work when `ops` is empty or `self.applied_escrow_fences` is empty.
+    fn validate_escrow_fences(&self, ops: &[RangeFenceOp]) -> Result<(), Refusal> {
+        if ops.is_empty() || self.applied_escrow_fences.is_empty() {
+            return Ok(());
+        }
+        for op in ops {
+            if let RangeFenceOp::CheckEscrowFence {
+                table_id,
+                pk_key,
+                col_name,
+                epoch,
+            } = op
+            {
+                let key = (*table_id, pk_key.clone(), col_name.to_ascii_lowercase());
+                if let Some(&min_epoch) = self.applied_escrow_fences.get(&key)
+                    && *epoch < min_epoch
+                {
+                    return Err(stale_range_refusal(format!(
+                        "escrow fence rejected stale add on table {table_id} pk={pk_key} col={col_name} epoch {epoch} < min_epoch {min_epoch}"
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn validate_ops_range_fences(
@@ -6507,6 +6709,9 @@ impl Machine {
                 }
                 if !self.applied_fences.is_empty() {
                     self.validate_ops_range_fences(&prepared.route_fences, &prepared.ops)?;
+                }
+                if !prepared.set_range_fences.is_empty() {
+                    self.validate_escrow_fences(&prepared.set_range_fences)?;
                 }
                 if self.applied_schema_fence.schema_version != 0
                     || prepared.expected_schema_version.is_some()
@@ -7456,6 +7661,10 @@ impl Machine {
                     self.applied_schema_fence.lease_horizon_hlc,
                     self.applied_schema_fence.prior_lease_horizon_hlc,
                 );
+                self.applied_escrow_fences =
+                    load_applied_escrow_fences(&self.db).map_err(failed)?;
+                self.published
+                    .sync_escrow_fences(&self.applied_escrow_fences);
                 let LoadedPgIntentState {
                     active: active_intents,
                     anchors: intent_anchors,
@@ -7657,13 +7866,17 @@ impl Machine {
                         result = Err(refusal);
                     }
                 }
-            } else if !prepared.set_range_fences.is_empty() {
+            } else if prepared.has_barrier_fence_op() {
                 let schema_check = if let Some(exp) = prepared.expected_schema_version {
                     self.validate_expected_schema_version(Some(exp), true)
                 } else {
                     Ok(())
                 };
-                let maintenance_check = match schema_check {
+                let escrow_check = match schema_check {
+                    Err(stale) => Err(stale),
+                    Ok(()) => self.validate_escrow_fences(&prepared.set_range_fences),
+                };
+                let maintenance_check = match escrow_check {
                     Err(stale) => Err(stale),
                     Ok(()) => {
                         let mut check_res = Ok(());
@@ -7696,9 +7909,9 @@ impl Machine {
                     applied_data = true;
                 }
             } else {
-                // CRITICAL Raft-apply range fence + schema fence + active PG intent check
-                // (`AC-T1.14.3` / `AC-T1.14.4` / `AC-T1.14.5`): single integer / `is_empty()`
-                // branches on unsplit DBs (0 heap allocations, 0 lookups).
+                // CRITICAL Raft-apply range fence + schema fence + escrow fence + active PG intent
+                // check (`AC-T1.14.3` / `AC-T1.14.4` / `AC-T1.14.5` / `AC-T1.14.7`): single integer
+                // / `is_empty()` branches on unsplit DBs (0 heap allocations, 0 lookups).
                 let schema_check = if self.applied_schema_fence.schema_version != 0
                     || prepared.expected_schema_version.is_some()
                 {
@@ -7717,7 +7930,14 @@ impl Machine {
                     }
                     Ok(()) => Ok(()),
                 };
-                let intent_check = match fence_check {
+                let escrow_check = match fence_check {
+                    Err(stale) => Err(stale),
+                    Ok(()) if !prepared.set_range_fences.is_empty() => {
+                        self.validate_escrow_fences(&prepared.set_range_fences)
+                    }
+                    Ok(()) => Ok(()),
+                };
+                let intent_check = match escrow_check {
                     Err(stale) => Err(stale),
                     Ok(()) if !self.active_pg_intents.is_empty() => self
                         .check_ops_against_active_pg_intents(
@@ -7848,6 +8068,7 @@ impl Machine {
             if !applied_fence_updates.is_empty() {
                 let mut schema_fence_changed = false;
                 let mut range_fences_changed = false;
+                let mut escrow_fences_changed = false;
                 for op in applied_fence_updates {
                     match op {
                         RangeFenceOp::SetRangeFence {
@@ -7938,6 +8159,20 @@ impl Machine {
                             );
                             schema_fence_changed = true;
                         }
+                        RangeFenceOp::SetEscrowFence {
+                            table_id,
+                            pk_key,
+                            col_name,
+                            min_epoch,
+                        } => {
+                            let key = (table_id, pk_key, col_name.to_ascii_lowercase());
+                            self.applied_escrow_fences
+                                .entry(key)
+                                .and_modify(|prev| *prev = (*prev).max(min_epoch))
+                                .or_insert(min_epoch);
+                            escrow_fences_changed = true;
+                        }
+                        RangeFenceOp::CheckEscrowFence { .. } => {}
                     }
                 }
                 if range_fences_changed {
@@ -7945,6 +8180,10 @@ impl Machine {
                     if self.applied_fences.is_empty() {
                         self.fenced_trees.clear();
                     }
+                }
+                if escrow_fences_changed {
+                    self.published
+                        .sync_escrow_fences(&self.applied_escrow_fences);
                 }
                 if schema_fence_changed && self.dialect == MachineDialect::Postgres {
                     self.catalog_epoch.fetch_add(1, Ordering::AcqRel);

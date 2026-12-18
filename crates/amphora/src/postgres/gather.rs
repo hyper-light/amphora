@@ -638,6 +638,9 @@ pub struct CoordinatorJoinPlan {
     pub requested_types: Vec<u32>,
     /// Uniform F1 schema version stamped onto every shard fetch in this join (`AC-T1.14.5`).
     pub expected_schema_version: Option<u64>,
+    /// Optional Doppel local escrow deltas `(table_oid, pk_key, col_name_lower) -> delta` folded
+    /// onto fetched base rows BEFORE `post_where`, joins, aggregates, and `ORDER BY` (`AC-T1.14.7`).
+    pub escrow_deltas: BTreeMap<(u32, String, String), i128>,
 }
 
 /// One shard-level fetch request emitted by [`execute_coordinator_join`].
@@ -741,7 +744,69 @@ pub fn describe_gather_select(req: GatherPlanRequest<'_>) -> Result<Vec<WireColu
 /// partial/final aggregates including `AVG` & `COUNT(DISTINCT)`, `GROUP BY`/`HAVING`, `ORDER BY`/
 /// `LIMIT`/`OFFSET`, AND colocated equi-joins!) or a [`GatherPlan::CoordinatorJoin`] (`INNER JOIN`
 /// / `LEFT JOIN` with batched PK lookup or broadcast hash join).
+/// Extracts all base table OIDs referenced in a `SelectStmt` iteratively (`CLAUDE.md §11`).
+/// Used on the escrow-active path (`escrow_active_count > 0`) to detect whether a `SELECT` touches
+/// any escrowed table without allocating on non-escrow DBs.
+#[must_use]
+pub fn select_referenced_table_oids(
+    tree: &Tree,
+    stmt_node: NodeId,
+    catalog: &dyn Relations,
+) -> Vec<u32> {
+    let Some(public_ns) = catalog.namespace("public") else {
+        return Vec::new();
+    };
+    let limit = tree_step_limit(tree);
+    let mut stack = vec![stmt_node];
+    let mut oids = BTreeSet::new();
+    let mut steps = 0usize;
+    while let Some(id) = stack.pop() {
+        steps = steps.saturating_add(1);
+        if steps > limit {
+            break;
+        }
+        let Ok(node) = tree.get(id) else {
+            continue;
+        };
+        if let Node::RangeVar {
+            schemaname,
+            relname,
+            ..
+        } = node
+        {
+            let is_public = schemaname
+                .as_deref()
+                .is_none_or(|s| s.eq_ignore_ascii_case("public"));
+            if is_public && let Some(oid) = catalog.relation(public_ns, relname) {
+                oids.insert(oid);
+            }
+        }
+        push_node_children(node, &mut stack);
+    }
+    oids.into_iter().collect()
+}
+
 pub fn plan_gather_select(req: GatherPlanRequest<'_>) -> Result<GatherPlan, PgError> {
+    plan_gather_select_with_escrow(req, BTreeMap::new(), &BTreeSet::new())
+}
+
+/// Plans a distributed `SELECT` with live Doppel local escrow delta folding (`AC-T1.14.7`):
+/// keeps predicates referencing any column in `escrowed_columns` `(table_oid, col_name_lower)` in
+/// `post_where` so they evaluate AFTER folding `(base_value + sum_g(delta_sum_g) + own_delta)`,
+/// while still pushing non-escrowed PK predicates (such as `WHERE bid = 1`) down to the owner!
+pub fn plan_escrow_gather_select(
+    req: GatherPlanRequest<'_>,
+    escrow_deltas: BTreeMap<(u32, String, String), i128>,
+    escrowed_columns: &BTreeSet<(u32, String)>,
+) -> Result<GatherPlan, PgError> {
+    plan_gather_select_with_escrow(req, escrow_deltas, escrowed_columns)
+}
+
+fn plan_gather_select_with_escrow(
+    req: GatherPlanRequest<'_>,
+    escrow_deltas: BTreeMap<(u32, String, String), i128>,
+    escrowed_columns: &BTreeSet<(u32, String)>,
+) -> Result<GatherPlan, PgError> {
     let select = validate_gather_supported(req.tree, req.stmt_node)?;
     if select.from_clause.is_empty() {
         return Err(feature_not_supported(
@@ -776,6 +841,33 @@ pub fn plan_gather_select(req: GatherPlanRequest<'_>) -> Result<GatherPlan, PgEr
     } else {
         None
     };
+
+    let touches_escrow = !escrowed_columns.is_empty()
+        && tables
+            .iter()
+            .any(|t| escrowed_columns.iter().any(|(oid, _)| *oid == t.oid));
+    if touches_escrow {
+        let join_plan = build_coordinator_join_plan(BuildCoordJoinArgs {
+            tree: req.tree,
+            select,
+            tables,
+            edges,
+            expanded_targets,
+            distinct,
+            limit,
+            offset,
+            live: req.live,
+            home: req.home,
+            params: req.params,
+            param_oids: req.param_oids,
+            requested_types: req.requested_types,
+            raw_bind_bytes: req.raw_bind_bytes,
+            expected_schema_version,
+            escrow_deltas,
+            escrowed_columns,
+        })?;
+        return Ok(GatherPlan::CoordinatorJoin(Box::new(join_plan)));
+    }
 
     // Check multi-table join: colocated vs coordinator join!
     if tables.len() > 1 {
@@ -824,6 +916,8 @@ pub fn plan_gather_select(req: GatherPlanRequest<'_>) -> Result<GatherPlan, PgEr
             requested_types: req.requested_types,
             raw_bind_bytes: req.raw_bind_bytes,
             expected_schema_version,
+            escrow_deltas: BTreeMap::new(),
+            escrowed_columns,
         })?;
         return Ok(GatherPlan::CoordinatorJoin(Box::new(join_plan)));
     }
@@ -1428,6 +1522,51 @@ struct BuildCoordJoinArgs<'a> {
     requested_types: &'a [u32],
     raw_bind_bytes: Option<&'a [u8]>,
     expected_schema_version: Option<u64>,
+    escrow_deltas: BTreeMap<(u32, String, String), i128>,
+    escrowed_columns: &'a BTreeSet<(u32, String)>,
+}
+
+fn conjunct_references_escrowed_column(
+    tree: &Tree,
+    conj: NodeId,
+    tbl: &ResolvedTable,
+    escrowed_columns: &BTreeSet<(u32, String)>,
+) -> bool {
+    if escrowed_columns.is_empty() {
+        return false;
+    }
+    let limit = tree_step_limit(tree);
+    let mut stack = vec![conj];
+    let mut steps = 0usize;
+    while let Some(id) = stack.pop() {
+        steps = steps.saturating_add(1);
+        if steps > limit {
+            return true;
+        }
+        let Ok(node) = tree.get(id) else {
+            continue;
+        };
+        if let Node::ColumnRef { fields, .. } = node {
+            let col_opt = match fields.as_slice() {
+                [only] => match tree.get(*only) {
+                    Ok(Node::String(s)) => Some(s.as_str()),
+                    _ => None,
+                },
+                [_, col] => match tree.get(*col) {
+                    Ok(Node::String(s)) => Some(s.as_str()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(col_name) = col_opt
+                && escrowed_columns.contains(&(tbl.oid, col_name.to_ascii_lowercase()))
+            {
+                return true;
+            }
+        }
+        push_node_children(node, &mut stack);
+    }
+    false
 }
 
 fn build_coordinator_join_plan(
@@ -1449,10 +1588,13 @@ fn build_coordinator_join_plan(
         requested_types,
         raw_bind_bytes,
         expected_schema_version,
+        escrow_deltas,
+        escrowed_columns,
     } = args;
 
     // Split top-level WHERE conjunctions into single-table pushdowns (safe on table 0 always,
-    // and on INNER-joined right tables) vs post-join predicates!
+    // and on INNER-joined right tables, excluding predicates referencing escrowed columns!) vs
+    // post-fold predicates!
     let mut nullable_tables = BTreeSet::new();
     for edge in &edges {
         if edge.kind == GatherJoinKind::Left {
@@ -1467,6 +1609,8 @@ fn build_coordinator_join_plan(
             if referenced.len() == 1
                 && let Some(&t_idx) = referenced.iter().next()
                 && !nullable_tables.contains(&t_idx)
+                && let Some(tbl) = tables.get(t_idx)
+                && !conjunct_references_escrowed_column(tree, conj, tbl, escrowed_columns)
             {
                 if let Some(slot) = per_table_preds.get_mut(t_idx) {
                     slot.push(conj);
@@ -1655,6 +1799,7 @@ fn build_coordinator_join_plan(
         raw_bind_bytes: raw_bind_bytes.map(<[u8]>::to_vec),
         requested_types: requested_types.to_vec(),
         expected_schema_version,
+        escrow_deltas,
     })
 }
 
@@ -2943,6 +3088,68 @@ fn finalize_grouped_output(
 // Coordinator Join Engine (Broadcast-Small + Batched PK Lookup + Hash Join)
 // ---------------------------------------------------------------------------
 
+fn apply_escrow_deltas_to_table_rows(
+    rows: &mut [Vec<Option<String>>],
+    fetch: &JoinTableFetch,
+    escrow_deltas: &BTreeMap<(u32, String, String), i128>,
+) -> Result<(), PgError> {
+    if escrow_deltas.is_empty() {
+        return Ok(());
+    }
+    let &[pk_attnum] = fetch.table.pk_attnums.as_slice() else {
+        return Ok(());
+    };
+    let Some(pk_idx) = pk_attnum.checked_sub(1) else {
+        return Ok(());
+    };
+    let escrowed_cols: Vec<(usize, String)> = fetch
+        .col_names
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, name)| {
+            let lower = name.to_ascii_lowercase();
+            escrow_deltas
+                .keys()
+                .any(|(oid, _, col)| *oid == fetch.table.oid && *col == lower)
+                .then_some((idx, lower))
+        })
+        .collect();
+    if escrowed_cols.is_empty() {
+        return Ok(());
+    }
+    for row in rows {
+        let Some(pk_val) = row
+            .get(pk_idx)
+            .and_then(Option::as_deref)
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        for (col_idx, col_lower) in &escrowed_cols {
+            let Some(&delta) =
+                escrow_deltas.get(&(fetch.table.oid, pk_val.clone(), col_lower.clone()))
+            else {
+                continue;
+            };
+            if delta == 0 {
+                continue;
+            }
+            if let Some(Some(raw)) = row.get(*col_idx) {
+                let base = raw.trim().parse::<i128>().map_err(|_| {
+                    internal_err(format!("non-integer base value in escrowed column: {raw}"))
+                })?;
+                let folded = base.checked_add(delta).ok_or_else(|| {
+                    PgError::error(SqlState::new("22003"), "escrow folded value out of range")
+                })?;
+                if let Some(slot) = row.get_mut(*col_idx) {
+                    *slot = Some(folded.to_string());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Executes a [`CoordinatorJoinPlan`] (`INNER JOIN` / `LEFT JOIN`) using bounded batched PK
 /// lookups when joining into a split table's PK and budget-charged hash joins otherwise
 /// (`AC-T1.14.5`, `CLAUDE.md §2, §9`).
@@ -2966,15 +3173,17 @@ where
         &first.col_names,
         first.pushed_where_sql.as_deref(),
     );
-    let base_stmt = build_shard_remote_stmt(
-        base_sql,
-        &plan.requested_types,
-        plan.raw_bind_bytes.as_deref(),
-    )?;
+    let base_bind = if base_sql.contains('$') {
+        plan.raw_bind_bytes.as_deref()
+    } else {
+        None
+    };
+    let base_stmt = build_shard_remote_stmt(base_sql, &plan.requested_types, base_bind)?;
     let mut current_rows: Vec<Vec<Option<String>>> = fetch_shards(&JoinShardFetch {
         groups: first.groups.clone(),
         stmt: base_stmt,
     })?;
+    apply_escrow_deltas_to_table_rows(&mut current_rows, first, &plan.escrow_deltas)?;
     for row in &current_rows {
         charge_add(budget, &mut charges, row_mem_bytes(row))?;
     }
@@ -2994,7 +3203,7 @@ where
 
         // Fetch right-side rows: use bounded batched PK lookup when joining on right's single-col
         // PK and right is split across multiple groups!
-        let right_rows = if let Some(batched) = try_batched_pk_lookup(
+        let mut right_rows = if let Some(batched) = try_batched_pk_lookup(
             &current_rows,
             &table_col_offsets,
             edge,
@@ -3010,16 +3219,18 @@ where
                 &right_fetch.col_names,
                 right_fetch.pushed_where_sql.as_deref(),
             );
-            let right_stmt = build_shard_remote_stmt(
-                right_sql,
-                &plan.requested_types,
-                plan.raw_bind_bytes.as_deref(),
-            )?;
+            let right_bind = if right_sql.contains('$') {
+                plan.raw_bind_bytes.as_deref()
+            } else {
+                None
+            };
+            let right_stmt = build_shard_remote_stmt(right_sql, &plan.requested_types, right_bind)?;
             fetch_shards(&JoinShardFetch {
                 groups: right_fetch.groups.clone(),
                 stmt: right_stmt,
             })?
         };
+        apply_escrow_deltas_to_table_rows(&mut right_rows, right_fetch, &plan.escrow_deltas)?;
         for row in &right_rows {
             charge_add(budget, &mut charges, row_mem_bytes(row))?;
         }

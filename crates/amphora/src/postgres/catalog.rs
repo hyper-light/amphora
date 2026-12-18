@@ -887,11 +887,128 @@ pub struct SqlReshardProgressUpdate {
     pub sweep_last_rowid: Option<Option<i64>>,
 }
 
+/// Canonical identifier of one escrowed integer column cell (`AC-T1.14.7`, `data-structures-first`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct EscrowKey {
+    pub table_oid: u32,
+    /// Canonical primary-key value string (single integer PK: base-10 string; non-integer PK:
+    /// canonical normalized representation).
+    pub pk_key: String,
+    /// Lowercased canonical column name.
+    pub col_name: String,
+}
+
+/// Exact PostgreSQL 19 integer storage domain for an escrowed column (`AC-T1.14.7`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EscrowIntType {
+    Int2,
+    Int4,
+    Int8,
+}
+
+impl EscrowIntType {
+    /// Exact inclusive `[type_min, type_max]` bounds in `i128` per PostgreSQL 19 specification.
+    #[must_use]
+    pub const fn type_bounds(self) -> (i128, i128) {
+        match self {
+            Self::Int2 => (i16::MIN as i128, i16::MAX as i128),
+            Self::Int4 => (i32::MIN as i128, i32::MAX as i128),
+            Self::Int8 => (i64::MIN as i128, i64::MAX as i128),
+        }
+    }
+
+    /// Exact PostgreSQL 19 SQLSTATE `22003` overflow diagnostic message for this integer type.
+    #[must_use]
+    pub const fn overflow_message(self) -> &'static str {
+        match self {
+            Self::Int2 => "smallint out of range",
+            Self::Int4 => "integer out of range",
+            Self::Int8 => "bigint out of range",
+        }
+    }
+
+    /// Maps a PostgreSQL `pg_type.oid` to an escrowed integer domain (`INT2`/`INT4`/`INT8`).
+    #[must_use]
+    pub const fn from_type_oid(oid: u32) -> Option<Self> {
+        match oid {
+            type_oid::INT2 => Some(Self::Int2),
+            type_oid::INT4 => Some(Self::Int4),
+            type_oid::INT8 => Some(Self::Int8),
+            _ => None,
+        }
+    }
+}
+
+/// Explicit lifecycle state of a standing Doppel local escrow grant (`AC-T1.14.7`,
+/// `no-implicit-states`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EscrowGrantState {
+    /// Standing rights active: each group in `holders ∪ {owner_group}` holds a durable row in
+    /// `__amphora_pg_escrow_parts` fenced at `epoch`.
+    Active,
+    /// Revocation in progress: participants are fenced at `epoch + 1` while committed deltas are
+    /// read and folded idempotently onto `owner_group` keyed by `epoch`.
+    Revoking,
+}
+
+/// Durable control-catalog record of one Doppel local escrow grant (`AC-T1.14.7`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EscrowGrant {
+    pub key: EscrowKey,
+    pub table_name: String,
+    pub pk_column: String,
+    pub pk_type_oid: u32,
+    pub int_type: EscrowIntType,
+    pub epoch: u64,
+    pub owner_group: GroupId,
+    /// Non-owner groups holding standing local escrow add parts (disjoint from `owner_group`).
+    pub holders: BTreeSet<GroupId>,
+    pub type_min: i128,
+    pub type_max: i128,
+    pub eff_min: i128,
+    pub eff_max: i128,
+    pub base_value: i128,
+    pub state: EscrowGrantState,
+}
+
+impl EscrowGrant {
+    /// Returns every participant group (`holders ∪ {owner_group}`) holding a local part row.
+    #[must_use]
+    pub fn all_participants(&self) -> BTreeSet<GroupId> {
+        let mut all = self.holders.clone();
+        all.insert(self.owner_group);
+        all
+    }
+
+    /// Whether `group` holds a local escrow part under this grant (`holders ∪ {owner_group}`).
+    #[must_use]
+    pub fn includes_group(&self, group: GroupId) -> bool {
+        group == self.owner_group || self.holders.contains(&group)
+    }
+}
+
+/// Parameters for [`PgCatalog::activate_escrow_grant`].
+#[derive(Debug, Clone)]
+pub struct ActivateEscrowGrantArgs {
+    pub database: String,
+    pub key: EscrowKey,
+    pub table_name: String,
+    pub pk_column: String,
+    pub pk_type_oid: u32,
+    pub int_type: EscrowIntType,
+    pub epoch: u64,
+    pub owner_group: GroupId,
+    pub holders: BTreeSet<GroupId>,
+    pub eff_min: i128,
+    pub eff_max: i128,
+    pub base_value: i128,
+}
+
 /// Where a database's rows live (`R48 §4.1`, `§5.2`, `AC-T1.14.2`, `AC-T1.14.5`, `AC-T1.14.6`).
 ///
 /// Empty in Option A, meaning every table resides at the database's `home` group with
-/// `schema_version == 0` and empty `schema_f1` / `active_reshard_jobs` / `shared_groups`
-/// (exact `0` heap allocations).
+/// `schema_version == 0` and empty `schema_f1` / `active_reshard_jobs` / `shared_groups` /
+/// `escrow_grants` (exact `0` heap allocations).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RangeMap {
     pub tables: BTreeMap<u32, TableRanges>,
@@ -908,22 +1025,34 @@ pub struct RangeMap {
     /// this same database (never `CONTROL_GROUP_ID`, never cross-DB; `AC-T1.14.6`).
     #[serde(default)]
     pub shared_groups: BTreeSet<GroupId>,
+    /// Active and revoking Doppel local escrow grants (`AC-T1.14.7`, empty = `0` heap allocs).
+    #[serde(default)]
+    pub escrow_grants: BTreeMap<EscrowKey, EscrowGrant>,
+    /// Strictly monotonic per-database escrow epoch allocator (`>= 1` once any grant activates).
+    #[serde(default)]
+    pub escrow_next_epoch: u64,
 }
 
 impl RangeMap {
-    /// Returns `true` when no table is split out of the database's home group and no reshard job
-    /// is in flight.
+    /// Returns `true` when no table is split out of the database's home group, no reshard job
+    /// is in flight, and no local escrow grants are active.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.tables.is_empty() && self.active_reshard_jobs.is_empty()
+        self.tables.is_empty()
+            && self.active_reshard_jobs.is_empty()
+            && self.escrow_grants.is_empty()
     }
 
-    /// Every physical group referenced by any table in this map.
+    /// Every physical group referenced by any table or escrow grant in this map.
     #[must_use]
     pub fn all_groups(&self) -> BTreeSet<GroupId> {
         let mut groups = BTreeSet::new();
         for table in self.tables.values() {
             groups.extend(table.all_groups());
+        }
+        for grant in self.escrow_grants.values() {
+            groups.insert(grant.owner_group);
+            groups.extend(grant.holders.iter().copied());
         }
         groups
     }
@@ -1796,7 +1925,199 @@ impl PgCatalog {
         if row.ranges.all_groups().contains(&group) {
             return false;
         }
+        if row
+            .ranges
+            .escrow_grants
+            .values()
+            .any(|g| g.includes_group(group))
+        {
+            return false;
+        }
         true
+    }
+
+    /// Returns the next monotonic escrow epoch (`>= 1`) for `database` without mutating state.
+    #[must_use]
+    pub fn next_escrow_epoch(&self, database: &str) -> u64 {
+        self.databases.get(database).map_or(1, |row| {
+            row.ranges.escrow_next_epoch.saturating_add(1).max(1)
+        })
+    }
+
+    /// Durably records a validated `Active` Doppel local escrow grant (`AC-T1.14.7`).
+    ///
+    /// Refuses if a grant for `args.key` is already active or revoking, if `args.holders` is
+    /// empty or contains `owner_group`, or if `args.base_value` violates `[eff_min, eff_max]` /
+    /// `[type_min, type_max]`.
+    pub fn activate_escrow_grant(
+        &self,
+        args: ActivateEscrowGrantArgs,
+    ) -> Result<(Self, EscrowGrant), CatalogError> {
+        let Some(row) = self.databases.get(&args.database) else {
+            return Err(CatalogError::DoesNotExist {
+                name: args.database,
+            });
+        };
+        if row.state != DatabaseState::Ready {
+            return Err(CatalogError::ObjectInUse {
+                message: format!(
+                    "database \"{}\" is not ready for escrow grant",
+                    args.database
+                ),
+            });
+        }
+        if row.ranges.escrow_grants.contains_key(&args.key) {
+            return Err(CatalogError::ObjectInUse {
+                message: format!(
+                    "escrow grant already exists for ({}, {}, {})",
+                    args.key.table_oid, args.key.pk_key, args.key.col_name
+                ),
+            });
+        }
+        if args.holders.is_empty() || args.holders.contains(&args.owner_group) {
+            return Err(CatalogError::InvalidRange {
+                reason: "escrow grant requires at least one non-owner holder group".to_owned(),
+            });
+        }
+        let (type_min, type_max) = args.int_type.type_bounds();
+        if args.eff_min < type_min
+            || args.eff_max > type_max
+            || args.eff_min > args.eff_max
+            || args.base_value < args.eff_min
+            || args.base_value > args.eff_max
+        {
+            return Err(CatalogError::InvalidRange {
+                reason: "escrow grant bounds violate SQL integer or CHECK invariants".to_owned(),
+            });
+        }
+        let min_next_epoch =
+            row.ranges
+                .escrow_next_epoch
+                .checked_add(1)
+                .ok_or(CatalogError::Overflow {
+                    what: "escrow_next_epoch",
+                })?;
+        if args.epoch < min_next_epoch {
+            return Err(CatalogError::InvalidRange {
+                reason: format!(
+                    "escrow grant epoch {} is stale (expected >= {min_next_epoch})",
+                    args.epoch
+                ),
+            });
+        }
+        let epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or(CatalogError::Overflow { what: "epoch" })?;
+        let grant = EscrowGrant {
+            key: args.key.clone(),
+            table_name: args.table_name,
+            pk_column: args.pk_column,
+            pk_type_oid: args.pk_type_oid,
+            int_type: args.int_type,
+            epoch: args.epoch,
+            owner_group: args.owner_group,
+            holders: args.holders,
+            type_min,
+            type_max,
+            eff_min: args.eff_min,
+            eff_max: args.eff_max,
+            base_value: args.base_value,
+            state: EscrowGrantState::Active,
+        };
+        let mut updated = (**row).clone();
+        updated.ranges.escrow_next_epoch = args.epoch;
+        updated.ranges.escrow_grants.insert(args.key, grant.clone());
+        let mut next = self.clone();
+        next.epoch = epoch;
+        next.databases.insert(args.database, Arc::new(updated));
+        Ok((next, grant))
+    }
+
+    /// Transitions an escrow grant `Active(epoch) -> Revoking(epoch)` (or returns the existing
+    /// `Revoking(epoch)` grant idempotently for crash recovery; `safe-to-rerun`, `AC-T1.14.7`).
+    pub fn begin_revoke_escrow_grant(
+        &self,
+        database: &str,
+        key: &EscrowKey,
+    ) -> Result<Option<(Self, EscrowGrant)>, CatalogError> {
+        let Some(row) = self.databases.get(database) else {
+            return Err(CatalogError::DoesNotExist {
+                name: database.to_owned(),
+            });
+        };
+        let Some(existing) = row.ranges.escrow_grants.get(key) else {
+            return Ok(None);
+        };
+        if existing.state == EscrowGrantState::Revoking {
+            return Ok(Some((self.clone(), existing.clone())));
+        }
+        let epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or(CatalogError::Overflow { what: "epoch" })?;
+        let mut updated = (**row).clone();
+        let mut revoking = existing.clone();
+        revoking.state = EscrowGrantState::Revoking;
+        updated
+            .ranges
+            .escrow_grants
+            .insert(key.clone(), revoking.clone());
+        let mut next = self.clone();
+        next.epoch = epoch;
+        next.databases
+            .insert(database.to_owned(), Arc::new(updated));
+        Ok(Some((next, revoking)))
+    }
+
+    /// Removes a `Revoking(expected_epoch)` escrow grant from `database` after all holder parts
+    /// have been fenced, folded idempotently onto `owner_group`, and deleted (`AC-T1.14.7`).
+    pub fn finish_revoke_escrow_grant(
+        &self,
+        database: &str,
+        key: &EscrowKey,
+        expected_epoch: u64,
+    ) -> Result<Option<Self>, CatalogError> {
+        let Some(row) = self.databases.get(database) else {
+            return Err(CatalogError::DoesNotExist {
+                name: database.to_owned(),
+            });
+        };
+        let Some(existing) = row.ranges.escrow_grants.get(key) else {
+            return Ok(None);
+        };
+        if existing.epoch != expected_epoch {
+            return Ok(None);
+        }
+        let epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or(CatalogError::Overflow { what: "epoch" })?;
+        let mut updated = (**row).clone();
+        updated.ranges.escrow_grants.remove(key);
+        let mut next = self.clone();
+        next.epoch = epoch;
+        next.databases
+            .insert(database.to_owned(), Arc::new(updated));
+        Ok(Some(next))
+    }
+
+    /// Lists all escrow grants currently in [`EscrowGrantState::Revoking`] across all `Ready`
+    /// databases for crash-safe background completion (`safe-to-rerun`, `AC-T1.14.7`).
+    #[must_use]
+    pub fn revoking_escrow_grants(&self) -> Vec<(String, EscrowGrant)> {
+        let mut out = Vec::new();
+        for (db_name, row) in &self.databases {
+            if row.state != DatabaseState::Ready {
+                continue;
+            }
+            for grant in row.ranges.escrow_grants.values() {
+                if grant.state == EscrowGrantState::Revoking {
+                    out.push((db_name.clone(), grant.clone()));
+                }
+            }
+        }
+        out
     }
 
     /// Lists all active in-flight SQL reshard jobs across all `Ready` databases for leader crash

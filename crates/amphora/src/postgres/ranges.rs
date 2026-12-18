@@ -5,18 +5,21 @@
 //! arithmetic. Every `Hashed` key component is normalized under PostgreSQL 19 btree equality
 //! before hashing so **`a =_pg b => pos(a) == pos(b)`**.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use amphora_engine::{Numeric as EngineNumeric, Value as EngineValue};
+use amphora_engine_parser::ast as engine_ast;
 use amphora_pg_analysis::datetime::TimeZone;
 use amphora_pg_analysis::stmt::Command;
 use amphora_pg_analysis::{ExprId, ExprKind, Query, Relations, Value as PgValue};
 use amphora_pg_catalog::data::type_oid;
 use amphora_pg_catalog::{FIRST_NORMAL_OBJECT_ID, Proc};
-use amphora_pg_parser::tree::BoolOp;
+use amphora_pg_parser::tree::{
+    BoolOp, Node as ParseNode, NodeId as ParseNodeId, Tree as ParseTree, Val as ParseVal,
+};
 
 use crate::postgres::catalog::{
-    HashedColumn, KeyMap, KeyType, RangeMap, TableRangeEpoch, TableRanges,
+    EscrowIntType, EscrowKey, HashedColumn, KeyMap, KeyType, RangeMap, TableRangeEpoch, TableRanges,
 };
 use crate::reshard::directory::Directory;
 use crate::reshard::{GroupId, Pos, Span, position_of};
@@ -2736,6 +2739,777 @@ pub fn route_statement_with_inputs(
     }
 }
 
+/// Canonical primary key for one row in `__amphora_pg_escrow_parts` (`AC-T1.14.7`).
+///
+/// Length-prefixes `pk_key` so arbitrary primary-key text (including colons) is unambiguous.
+#[must_use]
+pub fn canonical_escrow_storage_key(table_oid: u32, pk_key: &str, col_name: &str) -> String {
+    format!(
+        "{table_oid}:{}:{pk_key}:{}",
+        pk_key.len(),
+        col_name.to_ascii_lowercase()
+    )
+}
+
+/// Canonical idempotency key for one row in `__amphora_pg_escrow_folded` (`safe-to-rerun`).
+#[must_use]
+pub fn canonical_escrow_fold_key(
+    table_oid: u32,
+    pk_key: &str,
+    col_name: &str,
+    epoch: u64,
+) -> String {
+    format!(
+        "{}:{epoch}",
+        canonical_escrow_storage_key(table_oid, pk_key, col_name)
+    )
+}
+
+/// Per-group standing positive and negative headroom allowance (`AC-T1.14.7`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EscrowAllowance {
+    pub pos_remaining: i128,
+    pub neg_remaining: i128,
+}
+
+/// Outcome of applying `delta: i128` against one holder group's local allowance (`AC-T1.14.7`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalApplyOutcome {
+    Applied {
+        new_delta_sum: i128,
+        new_pos_remaining: i128,
+        new_neg_remaining: i128,
+    },
+    AllowanceExhausted,
+}
+
+/// Outcome of evaluating `base_val + delta` globally after revoking & folding all holders
+/// (`AC-T1.14.7`, `never-trade-functionality`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostFoldEvaluation {
+    /// Legal under both SQL integer type bounds and all table `CHECK` constraints.
+    Valid(i128),
+    /// Crosses `[type_min, type_max]` -> exact PostgreSQL 19 SQLSTATE `22003`.
+    TypeOverflow,
+    /// Fits in SQL type bounds but violates `[eff_min, eff_max]` -> exact SQLSTATE `23514`.
+    CheckViolation,
+}
+
+/// Result of parsing all `CHECK` constraints on a table for one candidate escrowed column
+/// (`check-your-boundaries`, `never-trade-functionality`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EscrowCheckEligibility {
+    /// Every `CHECK` referencing `col_name` is a supported bound (`>=`, `>`, `<=`, `<`, `BETWEEN`,
+    /// `IS NOT NULL`, conjunctive `AND`).
+    Eligible {
+        min: Option<i128>,
+        max: Option<i128>,
+    },
+    /// At least one `CHECK` references `col_name` in an unsupported shape (e.g. `OR`, multi-column
+    /// arithmetic, function call) -> fail closed, NEVER grant escrow on this column.
+    Ineligible,
+}
+
+/// Pure additive single-row `UPDATE` recognized for Doppel local escrow (`AC-T1.14.7`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedEscrowUpdate {
+    pub key: EscrowKey,
+    pub table_name: String,
+    pub pk_column: String,
+    pub pk_type_oid: u32,
+    pub int_type: EscrowIntType,
+    pub delta: i128,
+}
+
+/// Splits total positive headroom `eff_max - base_value` and negative headroom
+/// `base_value - eff_min` across `participants = holders ∪ {owner_group}` while preserving exact
+/// conservation:
+/// - `sum_g(pos_g) == eff_max - base_value`
+/// - `sum_g(neg_g) == base_value - eff_min`
+///
+/// When `preferred_requester` is `Some((req_group, needed_delta))`, reserves `|needed_delta|` for
+/// `req_group` first (when globally feasible) and splits the remaining headroom evenly across all
+/// `K` participants (remainder to `owner_group`) so replenishment never false-rejects when global
+/// headroom exists (`AC-T1.14.7`).
+#[must_use]
+pub fn split_escrow_allowance(
+    base_value: i128,
+    eff_min: i128,
+    eff_max: i128,
+    owner_group: GroupId,
+    holders: &BTreeSet<GroupId>,
+    preferred_requester: Option<(GroupId, i128)>,
+) -> Option<BTreeMap<GroupId, EscrowAllowance>> {
+    if holders.is_empty()
+        || holders.contains(&owner_group)
+        || eff_min > eff_max
+        || base_value < eff_min
+        || base_value > eff_max
+    {
+        return None;
+    }
+    let h_pos = eff_max.checked_sub(base_value)?;
+    let h_neg = base_value.checked_sub(eff_min)?;
+    if h_pos < 0 || h_neg < 0 {
+        return None;
+    }
+    let mut participants = holders.clone();
+    participants.insert(owner_group);
+    let k = i128::try_from(participants.len()).ok()?;
+    if k < 2 {
+        return None;
+    }
+
+    let (reserve_group, reserve_pos, reserve_neg) = match preferred_requester {
+        Some((g, delta)) if participants.contains(&g) => {
+            if delta >= 0 {
+                if delta > h_pos {
+                    return None;
+                }
+                (Some(g), delta, 0i128)
+            } else {
+                let abs_d = delta.checked_neg()?;
+                if abs_d > h_neg {
+                    return None;
+                }
+                (Some(g), 0i128, abs_d)
+            }
+        }
+        _ => (None, 0i128, 0i128),
+    };
+
+    let rem_pos_total = h_pos.checked_sub(reserve_pos)?;
+    let rem_neg_total = h_neg.checked_sub(reserve_neg)?;
+    let per_pos = rem_pos_total.checked_div(k)?;
+    let extra_pos = rem_pos_total.checked_rem(k)?;
+    let per_neg = rem_neg_total.checked_div(k)?;
+    let extra_neg = rem_neg_total.checked_rem(k)?;
+
+    let mut out = BTreeMap::new();
+    for g in participants {
+        let mut pos = per_pos;
+        let mut neg = per_neg;
+        if g == owner_group {
+            pos = pos.checked_add(extra_pos)?;
+            neg = neg.checked_add(extra_neg)?;
+        }
+        if reserve_group == Some(g) {
+            pos = pos.checked_add(reserve_pos)?;
+            neg = neg.checked_add(reserve_neg)?;
+        }
+        out.insert(
+            g,
+            EscrowAllowance {
+                pos_remaining: pos,
+                neg_remaining: neg,
+            },
+        );
+    }
+    Some(out)
+}
+
+/// Applies `delta: i128` against one holder group's local `(delta_sum, pos_remaining,
+/// neg_remaining)` while preserving:
+/// - `delta_sum + pos_remaining = const`
+/// - `delta_sum - neg_remaining = const`
+#[must_use]
+pub fn apply_local_escrow_delta(
+    delta_sum: i128,
+    pos_remaining: i128,
+    neg_remaining: i128,
+    delta: i128,
+) -> Option<LocalApplyOutcome> {
+    if pos_remaining < 0 || neg_remaining < 0 {
+        return None;
+    }
+    if delta >= 0 {
+        if delta > pos_remaining {
+            return Some(LocalApplyOutcome::AllowanceExhausted);
+        }
+        let new_delta_sum = delta_sum.checked_add(delta)?;
+        let new_pos_remaining = pos_remaining.checked_sub(delta)?;
+        let new_neg_remaining = neg_remaining.checked_add(delta)?;
+        Some(LocalApplyOutcome::Applied {
+            new_delta_sum,
+            new_pos_remaining,
+            new_neg_remaining,
+        })
+    } else {
+        let abs_delta = delta.checked_neg()?;
+        if abs_delta > neg_remaining {
+            return Some(LocalApplyOutcome::AllowanceExhausted);
+        }
+        let new_delta_sum = delta_sum.checked_add(delta)?;
+        let new_neg_remaining = neg_remaining.checked_sub(abs_delta)?;
+        let new_pos_remaining = pos_remaining.checked_add(abs_delta)?;
+        Some(LocalApplyOutcome::Applied {
+            new_delta_sum,
+            new_pos_remaining,
+            new_neg_remaining,
+        })
+    }
+}
+
+/// Evaluates `base_val + delta` after folding all holders back into `owner_group`, distinguishing
+/// exact PostgreSQL `22003` (SQL integer type overflow) from `23514` (`CHECK` violation).
+#[must_use]
+pub fn evaluate_post_fold_delta(
+    base_val: i128,
+    delta: i128,
+    type_min: i128,
+    type_max: i128,
+    eff_min: i128,
+    eff_max: i128,
+) -> PostFoldEvaluation {
+    let Some(next) = base_val.checked_add(delta) else {
+        return PostFoldEvaluation::TypeOverflow;
+    };
+    if next < type_min || next > type_max {
+        return PostFoldEvaluation::TypeOverflow;
+    }
+    if next < eff_min || next > eff_max {
+        return PostFoldEvaluation::CheckViolation;
+    }
+    PostFoldEvaluation::Valid(next)
+}
+
+fn peel_engine_expr_parens(mut expr: &engine_ast::Expr) -> &engine_ast::Expr {
+    while let engine_ast::Expr::Parenthesized(inner) = expr {
+        let [only] = inner.as_slice() else {
+            break;
+        };
+        expr = only.as_ref();
+    }
+    expr
+}
+
+fn engine_expr_col_match(expr: &engine_ast::Expr, col_name: &str) -> bool {
+    match peel_engine_expr_parens(expr) {
+        engine_ast::Expr::Id(n) | engine_ast::Expr::Name(n) => {
+            n.as_str().eq_ignore_ascii_case(col_name)
+        }
+        engine_ast::Expr::Qualified(_, col) => col.as_str().eq_ignore_ascii_case(col_name),
+        _ => false,
+    }
+}
+
+fn engine_expr_int_literal(expr: &engine_ast::Expr) -> Option<i128> {
+    let mut cur = peel_engine_expr_parens(expr);
+    let mut neg = false;
+    let mut steps = 0usize;
+    while steps < 64 {
+        steps = steps.saturating_add(1);
+        match cur {
+            engine_ast::Expr::Parenthesized(inner) => {
+                let [only] = inner.as_slice() else {
+                    return None;
+                };
+                cur = only.as_ref();
+            }
+            engine_ast::Expr::Unary(engine_ast::UnaryOperator::Positive, inner) => {
+                cur = inner.as_ref();
+            }
+            engine_ast::Expr::Unary(engine_ast::UnaryOperator::Negative, inner) => {
+                neg = !neg;
+                cur = inner.as_ref();
+            }
+            engine_ast::Expr::Literal(engine_ast::Literal::Numeric(s)) => {
+                let raw = s.trim();
+                let val = if neg {
+                    format!("-{raw}").parse::<i128>().ok()?
+                } else {
+                    raw.parse::<i128>().ok()?
+                };
+                return Some(val);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Iteratively checks whether `expr` mentions `col_name` anywhere (`CLAUDE.md §11`, zero recursion).
+fn engine_expr_mentions_column(expr: &engine_ast::Expr, col_name: &str) -> bool {
+    let mut stack: Vec<&engine_ast::Expr> = vec![expr];
+    let mut steps = 0usize;
+    while let Some(cur) = stack.pop() {
+        steps = steps.saturating_add(1);
+        if steps > 4096 {
+            return true; // fail closed on unusually deep expression
+        }
+        match cur {
+            engine_ast::Expr::Id(n) | engine_ast::Expr::Name(n) => {
+                if n.as_str().eq_ignore_ascii_case(col_name) {
+                    return true;
+                }
+            }
+            engine_ast::Expr::Qualified(_, c) | engine_ast::Expr::DoublyQualified(_, _, c) => {
+                if c.as_str().eq_ignore_ascii_case(col_name) {
+                    return true;
+                }
+            }
+            engine_ast::Expr::Parenthesized(inner) => {
+                for item in inner {
+                    stack.push(item.as_ref());
+                }
+            }
+            engine_ast::Expr::Unary(_, inner)
+            | engine_ast::Expr::NotNull(inner)
+            | engine_ast::Expr::IsNull(inner)
+            | engine_ast::Expr::Cast { expr: inner, .. }
+            | engine_ast::Expr::Collate(inner, _) => stack.push(inner.as_ref()),
+            engine_ast::Expr::Binary(l, _, r) => {
+                stack.push(l);
+                stack.push(r);
+            }
+            engine_ast::Expr::Between {
+                lhs, start, end, ..
+            } => {
+                stack.push(lhs);
+                stack.push(start);
+                stack.push(end);
+            }
+            engine_ast::Expr::FunctionCall { args, .. } => {
+                for a in args {
+                    stack.push(a);
+                }
+            }
+            engine_ast::Expr::Case {
+                base,
+                when_then_pairs,
+                else_expr,
+            } => {
+                if let Some(b) = base {
+                    stack.push(b);
+                }
+                for (w, t) in when_then_pairs {
+                    stack.push(w);
+                    stack.push(t);
+                }
+                if let Some(e) = else_expr {
+                    stack.push(e);
+                }
+            }
+            engine_ast::Expr::InList { lhs, rhs, .. } => {
+                stack.push(lhs);
+                for r in rhs {
+                    stack.push(r);
+                }
+            }
+            engine_ast::Expr::Like {
+                lhs, rhs, escape, ..
+            } => {
+                stack.push(lhs);
+                stack.push(rhs);
+                if let Some(e) = escape {
+                    stack.push(e);
+                }
+            }
+            engine_ast::Expr::Literal(_)
+            | engine_ast::Expr::Variable(_)
+            | engine_ast::Expr::Register(_)
+            | engine_ast::Expr::TriggerRegister(_, _) => {}
+            _ => return true, // conservative fail-closed on subqueries/raises/other forms
+        }
+    }
+    false
+}
+
+/// Parses all table `CHECK` constraint expressions targeting `col_name` into exact inclusive
+/// `(min, max)` bounds in `i128` (`AC-T1.14.7`, `CLAUDE.md §11` zero recursion).
+///
+/// Fails closed (`EscrowCheckEligibility::Ineligible`) if ANY `CHECK` references `col_name` in an
+/// unsupported shape (such as `OR`, multi-column `col + other >= 0`, function call, `!=`, `IN`).
+#[must_use]
+pub fn parse_check_bounds_for_column(
+    checks: &[&engine_ast::Expr],
+    col_name: &str,
+) -> EscrowCheckEligibility {
+    let mut min_bound: Option<i128> = None;
+    let mut max_bound: Option<i128> = None;
+    let mut stack: Vec<&engine_ast::Expr> = Vec::with_capacity(checks.len());
+    for &chk in checks {
+        stack.push(chk);
+    }
+    let mut steps = 0usize;
+    while let Some(raw) = stack.pop() {
+        steps = steps.saturating_add(1);
+        if steps > 4096 {
+            return EscrowCheckEligibility::Ineligible;
+        }
+        let cur = peel_engine_expr_parens(raw);
+        if !engine_expr_mentions_column(cur, col_name) {
+            continue;
+        }
+        match cur {
+            engine_ast::Expr::Binary(lhs, engine_ast::Operator::And, rhs) => {
+                stack.push(lhs);
+                stack.push(rhs);
+            }
+            engine_ast::Expr::NotNull(inner) if engine_expr_col_match(inner, col_name) => {}
+            engine_ast::Expr::Binary(lhs, engine_ast::Operator::IsNot, rhs)
+                if engine_expr_col_match(lhs, col_name)
+                    && matches!(
+                        peel_engine_expr_parens(rhs),
+                        engine_ast::Expr::Literal(engine_ast::Literal::Null)
+                    ) => {}
+            engine_ast::Expr::Between {
+                lhs,
+                not: false,
+                start,
+                end,
+            } if engine_expr_col_match(lhs, col_name) => {
+                let (Some(lo), Some(hi)) =
+                    (engine_expr_int_literal(start), engine_expr_int_literal(end))
+                else {
+                    return EscrowCheckEligibility::Ineligible;
+                };
+                min_bound = Some(min_bound.map_or(lo, |prev| prev.max(lo)));
+                max_bound = Some(max_bound.map_or(hi, |prev| prev.min(hi)));
+            }
+            engine_ast::Expr::Binary(lhs, op, rhs) => {
+                let col_on_left = engine_expr_col_match(lhs, col_name);
+                let col_on_right = engine_expr_col_match(rhs, col_name);
+                if col_on_left && !col_on_right {
+                    let Some(c) = engine_expr_int_literal(rhs) else {
+                        return EscrowCheckEligibility::Ineligible;
+                    };
+                    match op {
+                        engine_ast::Operator::GreaterEquals => {
+                            min_bound = Some(min_bound.map_or(c, |prev| prev.max(c)));
+                        }
+                        engine_ast::Operator::Greater => {
+                            let Some(lo) = c.checked_add(1) else {
+                                return EscrowCheckEligibility::Ineligible;
+                            };
+                            min_bound = Some(min_bound.map_or(lo, |prev| prev.max(lo)));
+                        }
+                        engine_ast::Operator::LessEquals => {
+                            max_bound = Some(max_bound.map_or(c, |prev| prev.min(c)));
+                        }
+                        engine_ast::Operator::Less => {
+                            let Some(hi) = c.checked_sub(1) else {
+                                return EscrowCheckEligibility::Ineligible;
+                            };
+                            max_bound = Some(max_bound.map_or(hi, |prev| prev.min(hi)));
+                        }
+                        _ => return EscrowCheckEligibility::Ineligible,
+                    }
+                } else if col_on_right && !col_on_left {
+                    let Some(c) = engine_expr_int_literal(lhs) else {
+                        return EscrowCheckEligibility::Ineligible;
+                    };
+                    match op {
+                        engine_ast::Operator::LessEquals => {
+                            min_bound = Some(min_bound.map_or(c, |prev| prev.max(c)));
+                        }
+                        engine_ast::Operator::Less => {
+                            let Some(lo) = c.checked_add(1) else {
+                                return EscrowCheckEligibility::Ineligible;
+                            };
+                            min_bound = Some(min_bound.map_or(lo, |prev| prev.max(lo)));
+                        }
+                        engine_ast::Operator::GreaterEquals => {
+                            max_bound = Some(max_bound.map_or(c, |prev| prev.min(c)));
+                        }
+                        engine_ast::Operator::Greater => {
+                            let Some(hi) = c.checked_sub(1) else {
+                                return EscrowCheckEligibility::Ineligible;
+                            };
+                            max_bound = Some(max_bound.map_or(hi, |prev| prev.min(hi)));
+                        }
+                        _ => return EscrowCheckEligibility::Ineligible,
+                    }
+                } else {
+                    return EscrowCheckEligibility::Ineligible;
+                }
+            }
+            _ => return EscrowCheckEligibility::Ineligible,
+        }
+    }
+    EscrowCheckEligibility::Eligible {
+        min: min_bound,
+        max: max_bound,
+    }
+}
+
+fn pg_ast_unpeel_casts(tree: &ParseTree, mut id: ParseNodeId) -> ParseNodeId {
+    let mut steps = 0usize;
+    while steps < 32 {
+        steps = steps.saturating_add(1);
+        match tree.get(id) {
+            Ok(ParseNode::TypeCast { arg: Some(a), .. }) => id = *a,
+            _ => break,
+        }
+    }
+    id
+}
+
+fn pg_ast_col_ref_name<'a>(
+    tree: &'a ParseTree,
+    id: ParseNodeId,
+    table_name: &str,
+    alias: Option<&str>,
+) -> Option<&'a str> {
+    let id = pg_ast_unpeel_casts(tree, id);
+    let Ok(ParseNode::ColumnRef { fields, .. }) = tree.get(id) else {
+        return None;
+    };
+    match fields.as_slice() {
+        [only] => match tree.get(*only) {
+            Ok(ParseNode::String(s)) => Some(s.as_str()),
+            _ => None,
+        },
+        [tbl, col] => {
+            let Ok(ParseNode::String(t)) = tree.get(*tbl) else {
+                return None;
+            };
+            let Ok(ParseNode::String(c)) = tree.get(*col) else {
+                return None;
+            };
+            if t.eq_ignore_ascii_case(table_name)
+                || alias.is_some_and(|a| t.eq_ignore_ascii_case(a))
+            {
+                Some(c.as_str())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn pg_ast_int_operand(
+    tree: &ParseTree,
+    mut id: ParseNodeId,
+    params: &[Option<PgValue>],
+) -> Option<i128> {
+    let mut neg = false;
+    let mut steps = 0usize;
+    while steps < 32 {
+        steps = steps.saturating_add(1);
+        match tree.get(id).ok()? {
+            ParseNode::TypeCast { arg: Some(a), .. } => id = *a,
+            ParseNode::AExprOp {
+                name,
+                lexpr: None,
+                rexpr: Some(r),
+                ..
+            } => {
+                let op = name.first().and_then(|n| match tree.get(*n) {
+                    Ok(ParseNode::String(s)) => Some(s.as_str()),
+                    _ => None,
+                })?;
+                if op == "-" {
+                    neg = !neg;
+                    id = *r;
+                } else if op == "+" {
+                    id = *r;
+                } else {
+                    return None;
+                }
+            }
+            ParseNode::AConst { val, .. } => {
+                let v: i128 = match val {
+                    ParseVal::Integer(i) => i128::from(*i),
+                    ParseVal::Float(s) | ParseVal::String(s) => s.trim().parse::<i128>().ok()?,
+                    _ => return None,
+                };
+                return if neg { v.checked_neg() } else { Some(v) };
+            }
+            ParseNode::ParamRef { number, .. } => {
+                let idx = usize::try_from(*number).ok()?.checked_sub(1)?;
+                let val = params.get(idx)?.as_ref()?;
+                let v: i128 = match val {
+                    PgValue::Int4(i) => i128::from(*i),
+                    PgValue::Int8(i) => i128::from(*i),
+                    PgValue::Numeric(s) | PgValue::Text(s) => s.trim().parse::<i128>().ok()?,
+                    _ => return None,
+                };
+                return if neg { v.checked_neg() } else { Some(v) };
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn pg_ast_pk_operand_string(
+    tree: &ParseTree,
+    id: ParseNodeId,
+    pk_type_oid: u32,
+    params: &[Option<PgValue>],
+) -> Option<String> {
+    if matches!(
+        pk_type_oid,
+        type_oid::INT2 | type_oid::INT4 | type_oid::INT8 | type_oid::OID
+    ) {
+        return pg_ast_int_operand(tree, id, params).map(|v| v.to_string());
+    }
+    let id = pg_ast_unpeel_casts(tree, id);
+    match tree.get(id).ok()? {
+        ParseNode::AConst {
+            val: ParseVal::String(s),
+            ..
+        } => Some(s.clone()),
+        ParseNode::ParamRef { number, .. } => {
+            let idx = usize::try_from(*number).ok()?.checked_sub(1)?;
+            match params.get(idx)?.as_ref()? {
+                PgValue::Text(s) | PgValue::Numeric(s) => Some(s.clone()),
+                PgValue::Int4(v) => Some(v.to_string()),
+                PgValue::Int8(v) => Some(v.to_string()),
+                PgValue::Oid(v) => Some(v.to_string()),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Recognizes single-row PK-targeted pure additive updates:
+/// `UPDATE tbl SET col = col + <val> WHERE pk = <val>`,
+/// `UPDATE tbl SET col = col - <val> WHERE pk = <val>`,
+/// `UPDATE tbl SET col = <val> + col WHERE pk = <val>`
+/// in BOTH Simple (`params = &[]`) and Extended (`params = &spec.params`) protocols (`AC-T1.14.7`).
+#[must_use]
+pub fn extract_additive_update(
+    tree: &ParseTree,
+    stmt_node: ParseNodeId,
+    relations: &dyn Relations,
+    params: &[Option<PgValue>],
+) -> Option<ExtractedEscrowUpdate> {
+    let Ok(ParseNode::UpdateStmt {
+        relation: Some(rel_id),
+        target_list,
+        where_clause: Some(where_id),
+        from_clause,
+        returning_clause: None,
+        with_clause: None,
+    }) = tree.get(stmt_node)
+    else {
+        return None;
+    };
+    if !from_clause.is_empty() || target_list.len() != 1 {
+        return None;
+    }
+    let Ok(ParseNode::RangeVar {
+        schemaname,
+        relname,
+        alias,
+        ..
+    }) = tree.get(*rel_id)
+    else {
+        return None;
+    };
+    if let Some(s) = schemaname
+        && !s.eq_ignore_ascii_case("public")
+    {
+        return None;
+    }
+    let table_name = relname.as_str();
+    let alias_name = alias.as_ref().and_then(|aid| match tree.get(*aid) {
+        Ok(ParseNode::Alias { aliasname, .. }) => Some(aliasname.as_str()),
+        _ => None,
+    });
+    let ns = relations.namespace("public")?;
+    let table_oid = relations.relation(ns, table_name)?;
+    let pk_attnums = relations.primary_key(table_oid);
+    let &[pk_attnum] = pk_attnums.as_slice() else {
+        return None;
+    };
+    let cols = relations.columns(table_oid);
+    let pk_col = cols.get(pk_attnum.checked_sub(1)?)?;
+
+    // Extract single `SET col = <expr>`.
+    let &target_id = target_list.first()?;
+    let Ok(ParseNode::ResTarget {
+        name: Some(target_col_raw),
+        indirection,
+        val: Some(rhs_id),
+        ..
+    }) = tree.get(target_id)
+    else {
+        return None;
+    };
+    if !indirection.is_empty() {
+        return None;
+    }
+    let target_col = cols
+        .iter()
+        .find(|c| c.name.eq_ignore_ascii_case(target_col_raw))?;
+    if target_col.name.eq_ignore_ascii_case(&pk_col.name) {
+        return None;
+    }
+    let int_type = EscrowIntType::from_type_oid(target_col.type_oid)?;
+
+    // Parse `col + val`, `col - val`, or `val + col`.
+    let rhs_unpeeled = pg_ast_unpeel_casts(tree, *rhs_id);
+    let Ok(ParseNode::AExprOp {
+        name,
+        lexpr: Some(lexpr),
+        rexpr: Some(rexpr),
+        ..
+    }) = tree.get(rhs_unpeeled)
+    else {
+        return None;
+    };
+    let op = name.first().and_then(|n| match tree.get(*n) {
+        Ok(ParseNode::String(s)) => Some(s.as_str()),
+        _ => None,
+    })?;
+    let left_is_col = pg_ast_col_ref_name(tree, *lexpr, table_name, alias_name)
+        .is_some_and(|c| c.eq_ignore_ascii_case(&target_col.name));
+    let right_is_col = pg_ast_col_ref_name(tree, *rexpr, table_name, alias_name)
+        .is_some_and(|c| c.eq_ignore_ascii_case(&target_col.name));
+    let delta: i128 = match (op, left_is_col, right_is_col) {
+        ("+", true, false) => pg_ast_int_operand(tree, *rexpr, params)?,
+        ("+", false, true) => pg_ast_int_operand(tree, *lexpr, params)?,
+        ("-", true, false) => pg_ast_int_operand(tree, *rexpr, params)?.checked_neg()?,
+        _ => return None,
+    };
+
+    // Parse single PK equality `WHERE pk = <val>` or `<val> = pk`.
+    let where_unpeeled = pg_ast_unpeel_casts(tree, *where_id);
+    let Ok(ParseNode::AExprOp {
+        name: wname,
+        lexpr: Some(wl),
+        rexpr: Some(wr),
+        ..
+    }) = tree.get(where_unpeeled)
+    else {
+        return None;
+    };
+    let wop = wname.first().and_then(|n| match tree.get(*n) {
+        Ok(ParseNode::String(s)) => Some(s.as_str()),
+        _ => None,
+    })?;
+    if wop != "=" {
+        return None;
+    }
+    let pk_left = pg_ast_col_ref_name(tree, *wl, table_name, alias_name)
+        .is_some_and(|c| c.eq_ignore_ascii_case(&pk_col.name));
+    let pk_right = pg_ast_col_ref_name(tree, *wr, table_name, alias_name)
+        .is_some_and(|c| c.eq_ignore_ascii_case(&pk_col.name));
+    let pk_key = match (pk_left, pk_right) {
+        (true, false) => pg_ast_pk_operand_string(tree, *wr, pk_col.type_oid, params)?,
+        (false, true) => pg_ast_pk_operand_string(tree, *wl, pk_col.type_oid, params)?,
+        _ => return None,
+    };
+
+    Some(ExtractedEscrowUpdate {
+        key: EscrowKey {
+            table_oid,
+            pk_key,
+            col_name: target_col.name.to_ascii_lowercase(),
+        },
+        table_name: table_name.to_ascii_lowercase(),
+        pk_column: pk_col.name.clone(),
+        pk_type_oid: pk_col.type_oid,
+        int_type,
+        delta,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -4609,5 +5383,142 @@ mod tests {
             counts.iter().all(|&c| c > 0),
             "keys must spread across all 3 ranges: {counts:?}"
         );
+    }
+
+    #[test]
+    fn w49_7_escrow_allowance_conservation_and_replenish() {
+        let owner = GroupId(2);
+        let holders: BTreeSet<GroupId> = [GroupId(3), GroupId(4)].into_iter().collect();
+
+        // Exact conservation across i64::MIN..=i64::MAX without overflow.
+        let (min8, max8) = EscrowIntType::Int8.type_bounds();
+        let parts =
+            split_escrow_allowance(0, min8, max8, owner, &holders, None).expect("i64 bounds split");
+        assert_eq!(parts.len(), 3);
+        let sum_pos: i128 = parts.values().map(|a| a.pos_remaining).sum();
+        let sum_neg: i128 = parts.values().map(|a| a.neg_remaining).sum();
+        assert_eq!(sum_pos, max8);
+        assert_eq!(sum_neg, -min8);
+
+        // Preferred requester gets guaranteed headroom for replenish without false rejection.
+        let parts_pref =
+            split_escrow_allowance(400, 0, 500, owner, &holders, Some((GroupId(3), 90)))
+                .expect("preferred replenish split");
+        assert!(parts_pref[&GroupId(3)].pos_remaining >= 90);
+        let sum_pos_pref: i128 = parts_pref.values().map(|a| a.pos_remaining).sum();
+        let sum_neg_pref: i128 = parts_pref.values().map(|a| a.neg_remaining).sum();
+        assert_eq!(sum_pos_pref, 100);
+        assert_eq!(sum_neg_pref, 400);
+
+        // Local delta application preserves `delta_sum + pos_remaining = const` and
+        // `delta_sum - neg_remaining = const`.
+        let p3 = parts_pref[&GroupId(3)];
+        let LocalApplyOutcome::Applied {
+            new_delta_sum,
+            new_pos_remaining,
+            new_neg_remaining,
+        } = apply_local_escrow_delta(0, p3.pos_remaining, p3.neg_remaining, 90).unwrap()
+        else {
+            panic!("expected Applied");
+        };
+        assert_eq!(new_delta_sum, 90);
+        assert_eq!(new_delta_sum + new_pos_remaining, p3.pos_remaining);
+        assert_eq!(new_delta_sum - new_neg_remaining, -p3.neg_remaining);
+        assert_eq!(
+            apply_local_escrow_delta(new_delta_sum, new_pos_remaining, new_neg_remaining, 200),
+            Some(LocalApplyOutcome::AllowanceExhausted)
+        );
+
+        // Post-fold evaluation distinguishes 22003 vs 23514 vs Valid.
+        let (min2, max2) = EscrowIntType::Int2.type_bounds();
+        assert_eq!(
+            evaluate_post_fold_delta(32_760, 10, min2, max2, 0, 32_767),
+            PostFoldEvaluation::TypeOverflow
+        );
+        assert_eq!(
+            evaluate_post_fold_delta(490, 20, min2, max2, 0, 500),
+            PostFoldEvaluation::CheckViolation
+        );
+        assert_eq!(
+            evaluate_post_fold_delta(490, 10, min2, max2, 0, 500),
+            PostFoldEvaluation::Valid(500)
+        );
+    }
+
+    #[test]
+    fn w49_7_check_constraint_bound_parsing_and_fail_closed() {
+        let parse_expr = |s: &str| -> engine_ast::Expr {
+            let sql = format!("SELECT {s}");
+            let mut p = amphora_engine_parser::parser::Parser::new(sql.as_bytes());
+            let cmd = p.next_cmd().unwrap().unwrap();
+            let amphora_engine_parser::ast::Cmd::Stmt(amphora_engine_parser::ast::Stmt::Select(
+                sel,
+            )) = cmd
+            else {
+                panic!("expected select");
+            };
+            let amphora_engine_parser::ast::OneSelect::Select { columns, .. } = sel.body.select
+            else {
+                panic!("expected core select");
+            };
+            let amphora_engine_parser::ast::ResultColumn::Expr(expr, _) =
+                columns.into_iter().next().unwrap()
+            else {
+                panic!("expected expr");
+            };
+            *expr
+        };
+
+        let e_range = parse_expr("balance >= 0 AND balance <= 500");
+        assert_eq!(
+            parse_check_bounds_for_column(&[&e_range], "balance"),
+            EscrowCheckEligibility::Eligible {
+                min: Some(0),
+                max: Some(500),
+            }
+        );
+
+        let e_strict = parse_expr("balance > -10 AND balance < 100");
+        assert_eq!(
+            parse_check_bounds_for_column(&[&e_strict], "balance"),
+            EscrowCheckEligibility::Eligible {
+                min: Some(-9),
+                max: Some(99),
+            }
+        );
+
+        let e_between = parse_expr("balance BETWEEN 5 AND 25 AND balance IS NOT NULL");
+        assert_eq!(
+            parse_check_bounds_for_column(&[&e_between], "balance"),
+            EscrowCheckEligibility::Eligible {
+                min: Some(5),
+                max: Some(25),
+            }
+        );
+
+        // Unrelated column CHECK does not disqualify `balance`.
+        let e_other = parse_expr("other_col != 0");
+        assert_eq!(
+            parse_check_bounds_for_column(&[&e_other], "balance"),
+            EscrowCheckEligibility::Eligible {
+                min: None,
+                max: None,
+            }
+        );
+
+        // Unsupported expressions touching `balance` MUST fail closed (`Ineligible`).
+        for bad in [
+            "balance >= 0 OR balance <= -10",
+            "balance + other_col >= 0",
+            "abs(balance) <= 100",
+            "balance != 13",
+        ] {
+            let e = parse_expr(bad);
+            assert_eq!(
+                parse_check_bounds_for_column(&[&e], "balance"),
+                EscrowCheckEligibility::Ineligible,
+                "expected Ineligible for `{bad}`"
+            );
+        }
     }
 }

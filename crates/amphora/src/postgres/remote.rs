@@ -19,10 +19,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::memory::Budget;
 use crate::postgres::catalog::{
-    ADMIN_SHUTDOWN, CONFIGURATION_LIMIT_EXCEEDED, KeyMap, TableRangeEpoch,
+    ADMIN_SHUTDOWN, CONFIGURATION_LIMIT_EXCEEDED, EscrowIntType, KeyMap, TableRangeEpoch,
 };
 use crate::postgres::databases::{PgDatabases, TableSeqDefault};
-use crate::postgres::execute::{Executor, IndexBackfillScanArgs, SessionRole, StageIntentOutcome};
+use crate::postgres::execute::{
+    EscrowAddExecOutcome, Executor, IndexBackfillScanArgs, SessionRole, StageIntentOutcome,
+};
 use crate::postgres::extended::Message;
 use crate::postgres::runtime::PgRuntime;
 use crate::postgres::session::{Flow, Statements};
@@ -161,6 +163,98 @@ pub enum RemoteStmt {
     UniqueOps {
         ops: Vec<UniqueKeyOp>,
     },
+    /// Local Doppel escrow part delta applied atomically inside the target group's Raft
+    /// transaction with a `CheckEscrowFence` barrier (`AC-T1.14.7`, append-only).
+    EscrowAdd {
+        table_oid: u32,
+        pk_key: String,
+        col_name: String,
+        epoch: u64,
+        delta: i128,
+    },
+}
+
+/// Result of inspecting a candidate hot row on its `owner_group` before activating a Doppel local
+/// escrow grant (`AC-T1.14.7`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EscrowRowInspection {
+    pub eligible: bool,
+    pub base_value: Option<i128>,
+    pub check_min: Option<i128>,
+    pub check_max: Option<i128>,
+}
+
+/// Parameters for inspecting a candidate escrowed row on `owner_group` (`AC-T1.14.7`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EscrowInspectRowArgs {
+    pub table_name: String,
+    pub pk_column: String,
+    pub pk_type_oid: u32,
+    pub pk_key: String,
+    pub col_name: String,
+}
+
+/// Parameters for installing one durable local escrow part row on a holder/owner group
+/// (`AC-T1.14.7`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EscrowInstallPartArgs {
+    pub table_oid: u32,
+    pub table_name: String,
+    pub pk_column: String,
+    pub pk_type_oid: u32,
+    pub pk_key: String,
+    pub col_name: String,
+    pub epoch: u64,
+    pub pos_remaining: i128,
+    pub neg_remaining: i128,
+    /// When `Some(b)` (on `owner_group`), atomically verifies the base row's current value still
+    /// equals `b` and touches the row inside the same Raft txn so any in-flight direct write on
+    /// `owner_group` conflicts and retries (`no-shared-writes`).
+    pub expected_owner_base: Option<i128>,
+}
+
+/// Parameters for fencing `epoch` in Raft and reading committed `delta_sum` (`safe-to-rerun`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EscrowFenceReadArgs {
+    pub table_oid: u32,
+    pub pk_key: String,
+    pub col_name: String,
+    pub epoch: u64,
+    pub fence_min_epoch: u64,
+}
+
+/// Parameters for reading one committed local escrow part (`AC-T1.14.7`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EscrowReadPartArgs {
+    pub table_oid: u32,
+    pub pk_key: String,
+    pub col_name: String,
+    pub epoch: u64,
+    pub read_ts: Option<u64>,
+    pub check_folded: bool,
+}
+
+/// Parameters for idempotently folding summed holder deltas onto `owner_group` (`safe-to-rerun`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EscrowFoldArgs {
+    pub table_oid: u32,
+    pub table_name: String,
+    pub pk_column: String,
+    pub pk_type_oid: u32,
+    pub pk_key: String,
+    pub col_name: String,
+    pub int_type: EscrowIntType,
+    pub epoch: u64,
+    pub total_delta: i128,
+}
+
+/// Parameters for deleting a participant's local escrow part row for `epoch` (`AC-T1.14.7`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EscrowDeletePartArgs {
+    pub table_oid: u32,
+    pub pk_key: String,
+    pub col_name: String,
+    pub epoch: u64,
 }
 
 /// What one bounded multi-range `WriteOnly` backfill batch executes on a shard (`AC-T1.14.5`).
@@ -529,6 +623,18 @@ pub enum RemoteReqKind {
     /// Lists committed `__amphora_pg_unique_keys` rows matching `table_prefix` for unique-owner
     /// migration across reshard cutover (`AC-T1.14.6`).
     ReshardListUniqueKeys { table_prefix: String },
+    /// Inspects a candidate escrowed row on `owner_group` (`AC-T1.14.7`, append-only).
+    EscrowInspectRow(EscrowInspectRowArgs),
+    /// Installs a durable local allowance row in `__amphora_pg_escrow_parts` (`AC-T1.14.7`).
+    EscrowInstallPart(EscrowInstallPartArgs),
+    /// Durably fences `epoch` in Raft and reads the committed `delta_sum` (`safe-to-rerun`).
+    EscrowFenceAndReadDelta(EscrowFenceReadArgs),
+    /// Reads one committed local escrow part's `delta_sum` at linearizable read index / `read_ts`.
+    EscrowReadPart(EscrowReadPartArgs),
+    /// Idempotently folds `total_delta` onto `owner_group`'s base row keyed by `(key, epoch)`.
+    EscrowFoldOnOwner(EscrowFoldArgs),
+    /// Deletes a participant's local escrow part row for `epoch` after folding (`AC-T1.14.7`).
+    EscrowDeletePart(EscrowDeletePartArgs),
 }
 
 /// Correlated request sent from a client-facing gateway node to a target range group's leader.
@@ -745,6 +851,21 @@ pub enum RemotePgReply {
     ReshardLocalTables { tables: Vec<LocalTableExportSpec> },
     /// Exported global unique-key rows returned by `ReshardListUniqueKeys` (`AC-T1.14.6`).
     ReshardUniqueKeys { rows: Vec<UniqueKeyRowRecord> },
+    /// Holder group's local escrow allowance was insufficient for `delta` (`AC-T1.14.7`, append-only).
+    EscrowAllowanceExhausted,
+    /// Holder group's escrow part was missing or fenced past the caller's epoch (`AC-T1.14.7`).
+    EscrowStaleEpoch { message: String },
+    /// Inspection outcome returned by `EscrowInspectRow` (`AC-T1.14.7`).
+    EscrowRowInspected(EscrowRowInspection),
+    /// Committed local escrow delta returned by `EscrowFenceAndReadDelta` / `EscrowReadPart`.
+    EscrowDeltaRead {
+        delta_sum: i128,
+        found: bool,
+        folded: bool,
+        fenced: bool,
+    },
+    /// Post-fold base value returned by `EscrowFoldOnOwner` (`AC-T1.14.7`).
+    EscrowFolded { new_base_value: Option<i128> },
 }
 
 /// Top-level frame carried over `MUX_PG_REMOTE` (`b'X'`).
@@ -1218,6 +1339,39 @@ impl LocalGroupTxn {
                     }
                 }
             }
+            RemoteStmt::EscrowAdd {
+                table_oid,
+                pk_key,
+                col_name,
+                epoch,
+                delta,
+            } => {
+                let t0 = Instant::now();
+                let res = if self.in_explicit_block {
+                    self.exec
+                        .exec_escrow_add_in_open_txn(*table_oid, pk_key, col_name, *epoch, *delta)
+                } else {
+                    self.exec.exec_escrow_add_autocommit(
+                        *table_oid, pk_key, col_name, *epoch, *delta, until,
+                    )
+                };
+                let work_ns = duration_ns(t0.elapsed());
+                match res {
+                    Ok(EscrowAddExecOutcome::Applied) => {
+                        wire::message(&mut out, b'C', |buf| {
+                            buf.extend_from_slice(b"UPDATE 1\0");
+                        })?;
+                        Ok((out, work_ns))
+                    }
+                    Ok(EscrowAddExecOutcome::AllowanceExhausted) => {
+                        Err(escrow_allowance_exhausted_pg_error())
+                    }
+                    Ok(EscrowAddExecOutcome::StaleEpoch(msg)) => {
+                        Err(escrow_stale_epoch_pg_error(msg))
+                    }
+                    Err(err) => Err(err),
+                }
+            }
         }
     }
 
@@ -1257,6 +1411,21 @@ impl LocalGroupTxn {
         let outcome = self.exec.stage_replicated_intent(op, until)?;
         self.in_explicit_block = false;
         Ok((outcome, duration_ns(t0.elapsed())))
+    }
+
+    /// Reads one committed local escrow part's `(delta_sum, found, folded)` on this group
+    /// (`AC-T1.14.7`).
+    pub(crate) fn escrow_read_part_local(
+        &self,
+        table_oid: u32,
+        pk_key: &str,
+        col_name: &str,
+        epoch: u64,
+        check_folded: bool,
+        until: Instant,
+    ) -> Result<(i128, bool, bool), PgError> {
+        self.exec
+            .escrow_read_part_local(table_oid, pk_key, col_name, epoch, check_folded, until)
     }
 }
 
@@ -3017,6 +3186,14 @@ impl RemotePgHub {
                             queue_wait_ns,
                         }
                     }
+                    Err(err) if is_escrow_allowance_exhausted_pg_error(&err) => {
+                        RemotePgReply::EscrowAllowanceExhausted
+                    }
+                    Err(err) if is_escrow_stale_epoch_pg_error(&err) => {
+                        RemotePgReply::EscrowStaleEpoch {
+                            message: err.message,
+                        }
+                    }
                     Err(err) if is_stale_schema_pg_error(&err) => {
                         self.record_stale_schema_refusal();
                         let found = self.shard_schema_version(req.group);
@@ -3147,7 +3324,13 @@ impl RemotePgHub {
                             {
                                 continue;
                             }
-                            if is_stale_schema_pg_error(&err) {
+                            if is_escrow_allowance_exhausted_pg_error(&err) {
+                                return RemotePgReply::EscrowAllowanceExhausted;
+                            } else if is_escrow_stale_epoch_pg_error(&err) {
+                                return RemotePgReply::EscrowStaleEpoch {
+                                    message: err.message,
+                                };
+                            } else if is_stale_schema_pg_error(&err) {
                                 self.record_stale_schema_refusal();
                                 let found = self.shard_schema_version(req.group);
                                 return RemotePgReply::StaleSchema {
@@ -3163,6 +3346,11 @@ impl RemotePgHub {
                                 return RemotePgReply::NotLeader {
                                     leader: self.current_leader_hint(req.group),
                                 };
+                            } else if err.code.code() == "40001"
+                                && attempts < max_attempts
+                                && Instant::now() < until
+                            {
+                                continue;
                             }
                             return RemotePgReply::PgError(WirePgError::from_pg(&err));
                         }
@@ -3520,6 +3708,23 @@ impl RemotePgHub {
             RemoteReqKind::ReshardListUniqueKeys { table_prefix } => {
                 self.handle_reshard_list_unique_keys_local(req.group, &table_prefix, until)
             }
+            RemoteReqKind::EscrowInspectRow(args) => {
+                self.handle_escrow_inspect_row_local(&req.database, req.group, &args, until)
+            }
+            RemoteReqKind::EscrowInstallPart(args) => {
+                self.handle_escrow_install_part_local(req.group, &args, until)
+            }
+            RemoteReqKind::EscrowFenceAndReadDelta(args) => self
+                .handle_escrow_fence_and_read_delta_local(&req.database, req.group, &args, until),
+            RemoteReqKind::EscrowReadPart(args) => {
+                self.handle_escrow_read_part_local(&req.database, req.group, &args, until)
+            }
+            RemoteReqKind::EscrowFoldOnOwner(args) => {
+                self.handle_escrow_fold_on_owner_local(req.group, &args, until)
+            }
+            RemoteReqKind::EscrowDeletePart(args) => {
+                self.handle_escrow_delete_part_local(req.group, &args, until)
+            }
             RemoteReqKind::SchemaFenced { .. } => RemotePgReply::PgError(WirePgError::from_pg(
                 &PgError::error(SqlState::INTERNAL_ERROR, "nested SchemaFenced request"),
             )),
@@ -3749,6 +3954,14 @@ impl RemotePgHub {
             Ok(pair) => pair,
             Err(err) => {
                 let _ = txn.rollback(until);
+                if is_escrow_allowance_exhausted_pg_error(&err) {
+                    return RemotePgReply::EscrowAllowanceExhausted;
+                }
+                if is_escrow_stale_epoch_pg_error(&err) {
+                    return RemotePgReply::EscrowStaleEpoch {
+                        message: err.message,
+                    };
+                }
                 if is_stale_schema_pg_error(&err) {
                     self.record_stale_schema_refusal();
                     let found = self.shard_schema_version(group);
@@ -4417,6 +4630,55 @@ impl RemotePgHub {
             }
             RemoteReqKind::ReshardListUniqueKeys { table_prefix } => {
                 let reply = self.handle_reshard_list_unique_keys_local(group, table_prefix, until);
+                if matches!(reply, RemotePgReply::NotLeader { .. }) {
+                    Err(reply)
+                } else {
+                    Ok(reply)
+                }
+            }
+            RemoteReqKind::EscrowInspectRow(args) => {
+                let reply = self.handle_escrow_inspect_row_local(database, group, args, until);
+                if matches!(reply, RemotePgReply::NotLeader { .. }) {
+                    Err(reply)
+                } else {
+                    Ok(reply)
+                }
+            }
+            RemoteReqKind::EscrowInstallPart(args) => {
+                let reply = self.handle_escrow_install_part_local(group, args, until);
+                if matches!(reply, RemotePgReply::NotLeader { .. }) {
+                    Err(reply)
+                } else {
+                    Ok(reply)
+                }
+            }
+            RemoteReqKind::EscrowFenceAndReadDelta(args) => {
+                let reply =
+                    self.handle_escrow_fence_and_read_delta_local(database, group, args, until);
+                if matches!(reply, RemotePgReply::NotLeader { .. }) {
+                    Err(reply)
+                } else {
+                    Ok(reply)
+                }
+            }
+            RemoteReqKind::EscrowReadPart(args) => {
+                let reply = self.handle_escrow_read_part_local(database, group, args, until);
+                if matches!(reply, RemotePgReply::NotLeader { .. }) {
+                    Err(reply)
+                } else {
+                    Ok(reply)
+                }
+            }
+            RemoteReqKind::EscrowFoldOnOwner(args) => {
+                let reply = self.handle_escrow_fold_on_owner_local(group, args, until);
+                if matches!(reply, RemotePgReply::NotLeader { .. }) {
+                    Err(reply)
+                } else {
+                    Ok(reply)
+                }
+            }
+            RemoteReqKind::EscrowDeletePart(args) => {
+                let reply = self.handle_escrow_delete_part_local(group, args, until);
                 if matches!(reply, RemotePgReply::NotLeader { .. }) {
                     Err(reply)
                 } else {
@@ -5732,6 +5994,434 @@ impl RemotePgHub {
         }
     }
 
+    fn handle_escrow_inspect_row_local(
+        self: &Arc<Self>,
+        database: &str,
+        group: GroupId,
+        args: &EscrowInspectRowArgs,
+        until: Instant,
+    ) -> RemotePgReply {
+        let runtime = match self.resolve_local_leader_runtime(group, true) {
+            Ok(rt) => rt,
+            Err(reply) => return reply,
+        };
+        if let Err(err) = self.ensure_read_visibility_barrier(database, group, None, until) {
+            return self.barrier_error_to_remote_reply(group, err);
+        }
+        let mut txn = match LocalGroupTxn::open(
+            group,
+            &runtime,
+            &self.budget,
+            "postgres",
+            true,
+            "UTC",
+            Vec::new(),
+        ) {
+            Ok(t) => t,
+            Err(err) => return RemotePgReply::PgError(WirePgError::from_pg(&err)),
+        };
+        match txn.exec.escrow_inspect_row_local(args, until) {
+            Ok(info) => RemotePgReply::EscrowRowInspected(info),
+            Err(err) if is_not_leader_pg_error(&err) => RemotePgReply::NotLeader {
+                leader: self.current_leader_hint(group),
+            },
+            Err(err) => RemotePgReply::PgError(WirePgError::from_pg(&err)),
+        }
+    }
+
+    fn handle_escrow_install_part_local(
+        self: &Arc<Self>,
+        group: GroupId,
+        args: &EscrowInstallPartArgs,
+        until: Instant,
+    ) -> RemotePgReply {
+        let runtime = match self.resolve_local_leader_runtime(group, true) {
+            Ok(rt) => rt,
+            Err(reply) => return reply,
+        };
+        let mut txn = match LocalGroupTxn::open(
+            group,
+            &runtime,
+            &self.budget,
+            "postgres",
+            true,
+            "UTC",
+            Vec::new(),
+        ) {
+            Ok(t) => t,
+            Err(err) => return RemotePgReply::PgError(WirePgError::from_pg(&err)),
+        };
+        match txn.exec.escrow_install_part_autocommit(args, until) {
+            Ok(()) => RemotePgReply::Ok {
+                leader_work_ns: 0,
+                queue_wait_ns: 0,
+            },
+            Err(err) if is_not_leader_pg_error(&err) => RemotePgReply::NotLeader {
+                leader: self.current_leader_hint(group),
+            },
+            Err(err) if is_stale_range_pg_error(&err) => RemotePgReply::StaleRange {
+                message: err.message,
+            },
+            Err(err) => RemotePgReply::PgError(WirePgError::from_pg(&err)),
+        }
+    }
+
+    fn handle_escrow_fence_and_read_delta_local(
+        self: &Arc<Self>,
+        database: &str,
+        group: GroupId,
+        args: &EscrowFenceReadArgs,
+        until: Instant,
+    ) -> RemotePgReply {
+        let runtime = match self.resolve_local_leader_runtime(group, true) {
+            Ok(rt) => rt,
+            Err(reply) => return reply,
+        };
+        if let Some(replica) = runtime.replica.as_ref() {
+            match crate::postgres::host::install_range_fence_sync(
+                replica,
+                vec![RangeFenceOp::SetEscrowFence {
+                    table_id: args.table_oid,
+                    pk_key: args.pk_key.clone(),
+                    col_name: args.col_name.to_ascii_lowercase(),
+                    min_epoch: args.fence_min_epoch,
+                }],
+                until,
+            ) {
+                Ok(_) => {}
+                Err(amphora_api::Refusal::NotLeader { leader }) => {
+                    return RemotePgReply::NotLeader {
+                        leader: leader.or_else(|| self.current_leader_hint(group)),
+                    };
+                }
+                Err(err) => {
+                    return RemotePgReply::PgError(WirePgError::from_pg(&PgError::error(
+                        SqlState::new("40001"),
+                        err.to_string(),
+                    )));
+                }
+            }
+        }
+        if let Err(err) = self.ensure_read_visibility_barrier(database, group, None, until) {
+            return self.barrier_error_to_remote_reply(group, err);
+        }
+        let txn = match LocalGroupTxn::open(
+            group,
+            &runtime,
+            &self.budget,
+            "postgres",
+            true,
+            "UTC",
+            Vec::new(),
+        ) {
+            Ok(t) => t,
+            Err(err) => return RemotePgReply::PgError(WirePgError::from_pg(&err)),
+        };
+        match txn.exec.escrow_read_part_local(
+            args.table_oid,
+            &args.pk_key,
+            &args.col_name,
+            args.epoch,
+            false,
+            until,
+        ) {
+            Ok((delta_sum, found, folded)) => RemotePgReply::EscrowDeltaRead {
+                delta_sum,
+                found,
+                folded,
+                fenced: true,
+            },
+            Err(err) if is_not_leader_pg_error(&err) => RemotePgReply::NotLeader {
+                leader: self.current_leader_hint(group),
+            },
+            Err(err) => RemotePgReply::PgError(WirePgError::from_pg(&err)),
+        }
+    }
+
+    fn handle_escrow_read_part_local(
+        self: &Arc<Self>,
+        database: &str,
+        group: GroupId,
+        args: &EscrowReadPartArgs,
+        until: Instant,
+    ) -> RemotePgReply {
+        let runtime = match self.resolve_local_leader_runtime(group, false) {
+            Ok(rt) => rt,
+            Err(reply) => return reply,
+        };
+        if let Some(ts) = args.read_ts {
+            self.observe_ts(ts);
+        }
+        if let Err(err) = self.ensure_read_visibility_barrier(database, group, args.read_ts, until)
+        {
+            return self.barrier_error_to_remote_reply(group, err);
+        }
+        let fenced = runtime.replica.as_ref().is_some_and(|rep| {
+            rep.published_read_point().escrow_fence_epoch(
+                args.table_oid,
+                &args.pk_key,
+                &args.col_name,
+            ) > args.epoch
+        });
+        let txn = match LocalGroupTxn::open_at(LocalGroupOpenAtArgs {
+            database,
+            group,
+            runtime: &runtime,
+            hub: Some(self),
+            budget: &self.budget,
+            role: "postgres",
+            superuser: true,
+            time_zone: "UTC",
+            route_fences: Vec::new(),
+            read_ts: args.read_ts,
+            until,
+        }) {
+            Ok(t) => t,
+            Err(err) => return RemotePgReply::PgError(WirePgError::from_pg(&err)),
+        };
+        match txn.exec.escrow_read_part_local(
+            args.table_oid,
+            &args.pk_key,
+            &args.col_name,
+            args.epoch,
+            args.check_folded,
+            until,
+        ) {
+            Ok((delta_sum, found, folded)) => {
+                let post_fenced = fenced
+                    || runtime.replica.as_ref().is_some_and(|rep| {
+                        rep.published_read_point().escrow_fence_epoch(
+                            args.table_oid,
+                            &args.pk_key,
+                            &args.col_name,
+                        ) > args.epoch
+                    });
+                RemotePgReply::EscrowDeltaRead {
+                    delta_sum,
+                    found,
+                    folded,
+                    fenced: post_fenced,
+                }
+            }
+            Err(err) if is_not_leader_pg_error(&err) => RemotePgReply::NotLeader {
+                leader: self.current_leader_hint(group),
+            },
+            Err(err) => RemotePgReply::PgError(WirePgError::from_pg(&err)),
+        }
+    }
+
+    fn handle_escrow_fold_on_owner_local(
+        self: &Arc<Self>,
+        group: GroupId,
+        args: &EscrowFoldArgs,
+        until: Instant,
+    ) -> RemotePgReply {
+        let runtime = match self.resolve_local_leader_runtime(group, true) {
+            Ok(rt) => rt,
+            Err(reply) => return reply,
+        };
+        let mut txn = match LocalGroupTxn::open(
+            group,
+            &runtime,
+            &self.budget,
+            "postgres",
+            true,
+            "UTC",
+            Vec::new(),
+        ) {
+            Ok(t) => t,
+            Err(err) => return RemotePgReply::PgError(WirePgError::from_pg(&err)),
+        };
+        match txn.exec.escrow_fold_on_owner_autocommit(args, until) {
+            Ok(new_base_value) => RemotePgReply::EscrowFolded { new_base_value },
+            Err(err) if is_not_leader_pg_error(&err) => RemotePgReply::NotLeader {
+                leader: self.current_leader_hint(group),
+            },
+            Err(err) => RemotePgReply::PgError(WirePgError::from_pg(&err)),
+        }
+    }
+
+    fn handle_escrow_delete_part_local(
+        self: &Arc<Self>,
+        group: GroupId,
+        args: &EscrowDeletePartArgs,
+        until: Instant,
+    ) -> RemotePgReply {
+        let runtime = match self.resolve_local_leader_runtime(group, true) {
+            Ok(rt) => rt,
+            Err(reply) => return reply,
+        };
+        let mut txn = match LocalGroupTxn::open(
+            group,
+            &runtime,
+            &self.budget,
+            "postgres",
+            true,
+            "UTC",
+            Vec::new(),
+        ) {
+            Ok(t) => t,
+            Err(err) => return RemotePgReply::PgError(WirePgError::from_pg(&err)),
+        };
+        match txn.exec.escrow_delete_part_autocommit(args, until) {
+            Ok(()) => RemotePgReply::Ok {
+                leader_work_ns: 0,
+                queue_wait_ns: 0,
+            },
+            Err(err) if is_not_leader_pg_error(&err) => RemotePgReply::NotLeader {
+                leader: self.current_leader_hint(group),
+            },
+            Err(err) => RemotePgReply::PgError(WirePgError::from_pg(&err)),
+        }
+    }
+
+    /// Inspects a candidate escrowed row on `owner_group` (`AC-T1.14.7`).
+    pub fn escrow_inspect_row_on_group(
+        self: &Arc<Self>,
+        database: &str,
+        group: GroupId,
+        args: EscrowInspectRowArgs,
+        until: Instant,
+    ) -> Result<EscrowRowInspection, PgError> {
+        match self.send_control_to_group(
+            database,
+            group,
+            RemoteReqKind::EscrowInspectRow(args),
+            until,
+        )? {
+            RemotePgReply::EscrowRowInspected(info) => Ok(info),
+            RemotePgReply::PgError(err) => Err(err.into_pg()),
+            other => Err(PgError::error(
+                SqlState::INTERNAL_ERROR,
+                format!("unexpected EscrowInspectRow reply: {other:?}"),
+            )),
+        }
+    }
+
+    /// Installs a durable local allowance row in `__amphora_pg_escrow_parts` on `group`.
+    pub fn escrow_install_part_on_group(
+        self: &Arc<Self>,
+        database: &str,
+        group: GroupId,
+        args: EscrowInstallPartArgs,
+        until: Instant,
+    ) -> Result<(), PgError> {
+        match self.send_control_to_group(
+            database,
+            group,
+            RemoteReqKind::EscrowInstallPart(args),
+            until,
+        )? {
+            RemotePgReply::Ok { .. } => Ok(()),
+            RemotePgReply::StaleRange { message } => {
+                Err(PgError::error(SqlState::new("40001"), message)
+                    .with_detail(crate::replication::STALE_RANGE_WHAT))
+            }
+            RemotePgReply::PgError(err) => Err(err.into_pg()),
+            other => Err(PgError::error(
+                SqlState::INTERNAL_ERROR,
+                format!("unexpected EscrowInstallPart reply: {other:?}"),
+            )),
+        }
+    }
+
+    /// Durably fences `epoch` in `group`'s Raft log and reads its committed `delta_sum`.
+    pub fn escrow_fence_and_read_delta_on_group(
+        self: &Arc<Self>,
+        database: &str,
+        group: GroupId,
+        args: EscrowFenceReadArgs,
+        until: Instant,
+    ) -> Result<i128, PgError> {
+        match self.send_control_to_group(
+            database,
+            group,
+            RemoteReqKind::EscrowFenceAndReadDelta(args),
+            until,
+        )? {
+            RemotePgReply::EscrowDeltaRead { delta_sum, .. } => Ok(delta_sum),
+            RemotePgReply::PgError(err) => Err(err.into_pg()),
+            other => Err(PgError::error(
+                SqlState::INTERNAL_ERROR,
+                format!("unexpected EscrowFenceAndReadDelta reply: {other:?}"),
+            )),
+        }
+    }
+
+    /// Reads one committed local escrow part's `(delta_sum, found, folded, fenced)` on `group`.
+    pub fn escrow_read_part_on_group(
+        self: &Arc<Self>,
+        database: &str,
+        group: GroupId,
+        args: EscrowReadPartArgs,
+        until: Instant,
+    ) -> Result<(i128, bool, bool, bool), PgError> {
+        match self.send_control_to_group(
+            database,
+            group,
+            RemoteReqKind::EscrowReadPart(args),
+            until,
+        )? {
+            RemotePgReply::EscrowDeltaRead {
+                delta_sum,
+                found,
+                folded,
+                fenced,
+            } => Ok((delta_sum, found, folded, fenced)),
+            RemotePgReply::PgError(err) => Err(err.into_pg()),
+            other => Err(PgError::error(
+                SqlState::INTERNAL_ERROR,
+                format!("unexpected EscrowReadPart reply: {other:?}"),
+            )),
+        }
+    }
+
+    /// Idempotently folds `total_delta` onto `owner_group`'s base row keyed by `(key, epoch)`.
+    pub fn escrow_fold_on_owner_group(
+        self: &Arc<Self>,
+        database: &str,
+        group: GroupId,
+        args: EscrowFoldArgs,
+        until: Instant,
+    ) -> Result<Option<i128>, PgError> {
+        match self.send_control_to_group(
+            database,
+            group,
+            RemoteReqKind::EscrowFoldOnOwner(args),
+            until,
+        )? {
+            RemotePgReply::EscrowFolded { new_base_value } => Ok(new_base_value),
+            RemotePgReply::PgError(err) => Err(err.into_pg()),
+            other => Err(PgError::error(
+                SqlState::INTERNAL_ERROR,
+                format!("unexpected EscrowFoldOnOwner reply: {other:?}"),
+            )),
+        }
+    }
+
+    /// Deletes a participant's local escrow part row for `epoch` after folding.
+    pub fn escrow_delete_part_on_group(
+        self: &Arc<Self>,
+        database: &str,
+        group: GroupId,
+        args: EscrowDeletePartArgs,
+        until: Instant,
+    ) -> Result<(), PgError> {
+        match self.send_control_to_group(
+            database,
+            group,
+            RemoteReqKind::EscrowDeletePart(args),
+            until,
+        )? {
+            RemotePgReply::Ok { .. } => Ok(()),
+            RemotePgReply::PgError(err) => Err(err.into_pg()),
+            other => Err(PgError::error(
+                SqlState::INTERNAL_ERROR,
+                format!("unexpected EscrowDeletePart reply: {other:?}"),
+            )),
+        }
+    }
+
     /// Runs an authoritative [`SequenceControlOp`] on the database's `home` group leader.
     pub fn sequence_control_on_home(
         self: &Arc<Self>,
@@ -6593,6 +7283,44 @@ pub fn refusal_is_stale_schema(refusal: &amphora_api::Refusal) -> bool {
 
 fn quote_pg_ident(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+/// Structured detail tag for Doppel local escrow allowance exhaustion (`AC-T1.14.7`).
+pub(crate) const ESCROW_ALLOWANCE_EXHAUSTED_WHAT: &str = "escrow_allowance_exhausted";
+
+/// Structured detail tag for stale/fenced Doppel local escrow epoch (`AC-T1.14.7`).
+pub(crate) const ESCROW_STALE_EPOCH_WHAT: &str = "escrow_stale_epoch";
+
+/// Constructs a typed [`PgError`] signaling local escrow allowance exhaustion.
+#[must_use]
+pub(crate) fn escrow_allowance_exhausted_pg_error() -> PgError {
+    PgError::error(
+        SqlState::new("40001"),
+        "local escrow allowance exhausted; replenish required",
+    )
+    .with_detail(ESCROW_ALLOWANCE_EXHAUSTED_WHAT)
+}
+
+/// Constructs a typed [`PgError`] signaling a stale or revoked local escrow epoch.
+#[must_use]
+pub(crate) fn escrow_stale_epoch_pg_error(message: String) -> PgError {
+    PgError::error(SqlState::new("40001"), message).with_detail(ESCROW_STALE_EPOCH_WHAT)
+}
+
+/// Returns `true` when `err` signals local escrow allowance exhaustion.
+#[must_use]
+pub(crate) fn is_escrow_allowance_exhausted_pg_error(err: &PgError) -> bool {
+    err.detail
+        .as_deref()
+        .is_some_and(|d| d == ESCROW_ALLOWANCE_EXHAUSTED_WHAT)
+}
+
+/// Returns `true` when `err` signals a stale/revoked local escrow epoch.
+#[must_use]
+pub(crate) fn is_escrow_stale_epoch_pg_error(err: &PgError) -> bool {
+    err.detail
+        .as_deref()
+        .is_some_and(|d| d == ESCROW_STALE_EPOCH_WHAT)
 }
 
 /// Returns `true` when a [`PgError`] represents a Raft-apply `StaleRange` fence refusal.

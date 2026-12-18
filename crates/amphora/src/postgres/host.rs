@@ -21,9 +21,10 @@ use anyhow::{Context as _, anyhow};
 
 use crate::memory::Budget;
 use crate::postgres::catalog::{
-    ADMIN_SHUTDOWN, AbortSchemaJobArgs, AdvanceSchemaJobArgs, BeginSqlReshardArgs,
-    CONTROL_GROUP_ID, CatalogError, CommitSchemaStepArgs, DatabaseRow, DatabaseState,
-    DropMemberReport, DropStart, FIRST_USER_GROUP_ID, FinishSchemaJobArgs, GlobalUniqueIndexSpec,
+    ADMIN_SHUTDOWN, AbortSchemaJobArgs, ActivateEscrowGrantArgs, AdvanceSchemaJobArgs,
+    BeginSqlReshardArgs, CONTROL_GROUP_ID, CatalogError, CommitSchemaStepArgs, DatabaseRow,
+    DatabaseState, DropMemberReport, DropStart, EscrowGrant, EscrowGrantState, EscrowIntType,
+    EscrowKey, FIRST_USER_GROUP_ID, FinishSchemaJobArgs, GlobalUniqueIndexSpec,
     GrantSchemaLeaseArgs, KeyMap, OnlineDdlSpec, PgCatalog, RangeBackfillProgress,
     RecordBackfillCursorArgs, ReshardJobPhase, SqlReshardJob, SqlReshardProgressUpdate,
     choose_initial_lead,
@@ -33,12 +34,14 @@ use crate::postgres::databases::{
 };
 use crate::postgres::execute::Database as PgExecDatabase;
 use crate::postgres::ranges::{
-    KeyValue, encode_unique_key, hex_encode_lower, key_value_from_pg_text, unique_index_id,
-    unique_index_key, unique_key_owner_group_from_groups, unique_key_slot,
+    KeyValue, PostFoldEvaluation, encode_unique_key, evaluate_post_fold_delta, hex_encode_lower,
+    key_value_from_pg_text, split_escrow_allowance, unique_index_id, unique_index_key,
+    unique_key_owner_group_from_groups, unique_key_slot,
 };
 use crate::postgres::remote::{
-    ApplySchemaPhaseArgs, BackfillBatchAction, BackfillBatchArgs, ExportCell, ExportRow,
-    RemotePgHub, ReshardExportChunkArgs, ReshardFenceControlOp, ReshardImportChunkArgs,
+    ApplySchemaPhaseArgs, BackfillBatchAction, BackfillBatchArgs, EscrowDeletePartArgs,
+    EscrowFenceReadArgs, EscrowFoldArgs, EscrowInspectRowArgs, EscrowInstallPartArgs, ExportCell,
+    ExportRow, RemotePgHub, ReshardExportChunkArgs, ReshardFenceControlOp, ReshardImportChunkArgs,
     ReshardPrepareTargetArgs, ReshardSweepChunkArgs, ReshardTableInfo, UniqueKeyOp,
 };
 use crate::postgres::runtime::{PgRuntime, ReplicatedPgGroupOpen};
@@ -2177,6 +2180,13 @@ fn drive_sql_reshard_job_with_guard(
                 let converged = lag == 0 || prev_lag.is_some_and(|p| lag >= p);
                 prev_lag = Some(lag);
                 if converged {
+                    revoke_escrow_grants_for_groups(
+                        databases,
+                        database,
+                        &[job.from, job.to],
+                        Some(job.table_oid),
+                        until,
+                    )?;
                     let (fence_seq, _) =
                         call_control_with_leader_wait(databases, job.from, until, || {
                             hub.reshard_fence_control_on_group(
@@ -2333,6 +2343,13 @@ fn drive_sql_reshard_job_with_guard(
                 let PostFlipSpans {
                     dst_span, src_span, ..
                 } = preview_post_flip_spans(&row, &job)?;
+                revoke_escrow_grants_for_groups(
+                    databases,
+                    database,
+                    &[job.from, job.to],
+                    Some(job.table_oid),
+                    until,
+                )?;
                 call_control_with_leader_wait(databases, job.to, until, || {
                     hub.reshard_fence_control_on_group(
                         database,
@@ -2706,6 +2723,542 @@ pub fn propose_schema_fenced_write_sync(
     replica
         .propose_pg_prepared_sync(prepared, 0, until)
         .map(|_| ())
+}
+
+/// Linearizably refreshes `PgDatabases`'s cached [`PgCatalog`] from Group 1 (`safe-to-rerun`).
+pub(crate) fn refresh_linearizable_catalog(
+    databases: &Arc<PgDatabases>,
+    until: Instant,
+) -> PgCatalog {
+    sync_linearizable_catalog(databases, until)
+}
+
+fn sync_linearizable_catalog(databases: &Arc<PgDatabases>, until: Instant) -> PgCatalog {
+    let control = databases.control();
+    if let Some(replica) = &control.home().replica
+        && replica.read_index_pg(until).is_ok()
+        && let Ok(fresh) = load_persisted_catalog(&control.home().db, databases.default_lead())
+    {
+        databases.set_catalog(Arc::new(fresh.clone()));
+        return fresh;
+    }
+    (*databases.catalog()).clone()
+}
+
+/// Request parameters for [`activate_escrow_grant`] (`AC-T1.14.7`).
+#[derive(Debug, Clone)]
+pub struct ActivateEscrowRequest {
+    pub database: String,
+    pub key: EscrowKey,
+    pub table_name: String,
+    pub pk_column: String,
+    pub pk_type_oid: u32,
+    pub int_type: EscrowIntType,
+    pub owner_group: GroupId,
+    pub holders: BTreeSet<GroupId>,
+    pub preferred_requester: Option<(GroupId, i128)>,
+}
+
+/// Outcome of [`replenish_or_check_escrow`] after local allowance exhaustion (`AC-T1.14.7`).
+#[derive(Debug, Clone)]
+pub enum EscrowReplenishOutcome {
+    /// Fresh (or concurrently replenished) grant is ready; caller retries local add at `grant.epoch`.
+    RetryGrant(EscrowGrant),
+    /// Row was concurrently deleted; caller should fall back to normal owner execution (`UPDATE 0`).
+    RowMissing,
+    /// Row became ineligible for escrow; caller should fall back to normal owner execution.
+    FallbackToOwner,
+}
+
+/// Activates a standing Doppel local escrow grant for one hot integer column cell across
+/// `holders ∪ {owner_group}` (`AC-T1.14.7`, `no-shared-writes`, `never-trade-functionality`).
+pub fn activate_escrow_grant(
+    databases: &Arc<PgDatabases>,
+    req: ActivateEscrowRequest,
+    until: Instant,
+) -> Result<Option<EscrowGrant>, PgError> {
+    let _ctrl = databases.lock_escrow_control();
+    activate_escrow_grant_locked(databases, req, until)
+}
+
+fn activate_escrow_grant_locked(
+    databases: &Arc<PgDatabases>,
+    req: ActivateEscrowRequest,
+    until: Instant,
+) -> Result<Option<EscrowGrant>, PgError> {
+    let Some(hub) = databases.remote_hub().cloned() else {
+        return Ok(None);
+    };
+    if req.holders.is_empty() || req.holders.contains(&req.owner_group) {
+        return Ok(None);
+    }
+
+    // Check existing catalog state linearizably; resume any interrupted revocation cleanly.
+    let fresh_cat = sync_linearizable_catalog(databases, until);
+    let existing = fresh_cat
+        .databases
+        .get(&req.database)
+        .and_then(|row| row.ranges.escrow_grants.get(&req.key).cloned());
+    if let Some(grant) = existing {
+        match grant.state {
+            EscrowGrantState::Active => return Ok(Some(grant)),
+            EscrowGrantState::Revoking => {
+                let _ = revoke_escrow_grant_locked(databases, &req.database, &req.key, until)?;
+            }
+        }
+    }
+
+    // Inspect target row on `owner_group` (triggers, secondary indexes, CHECK bounds, base value).
+    let inspect = call_control_with_leader_wait(databases, req.owner_group, until, || {
+        hub.escrow_inspect_row_on_group(
+            &req.database,
+            req.owner_group,
+            EscrowInspectRowArgs {
+                table_name: req.table_name.clone(),
+                pk_column: req.pk_column.clone(),
+                pk_type_oid: req.pk_type_oid,
+                pk_key: req.key.pk_key.clone(),
+                col_name: req.key.col_name.clone(),
+            },
+            until,
+        )
+    })?;
+    if !inspect.eligible {
+        return Ok(None);
+    }
+    let Some(base_value) = inspect.base_value else {
+        return Ok(None);
+    };
+    let (type_min, type_max) = req.int_type.type_bounds();
+    let eff_min = inspect.check_min.map_or(type_min, |c| type_min.max(c));
+    let eff_max = inspect.check_max.map_or(type_max, |c| type_max.min(c));
+    if eff_min > eff_max || base_value < eff_min || base_value > eff_max {
+        return Ok(None);
+    }
+
+    let Some(allowances) = split_escrow_allowance(
+        base_value,
+        eff_min,
+        eff_max,
+        req.owner_group,
+        &req.holders,
+        req.preferred_requester,
+    ) else {
+        return Ok(None);
+    };
+
+    let epoch = sync_linearizable_catalog(databases, until).next_escrow_epoch(&req.database);
+
+    // 1. Install local parts on all non-owner holder groups FIRST (idempotent for `epoch`).
+    for &holder in &req.holders {
+        let Some(allow) = allowances.get(&holder) else {
+            return Ok(None);
+        };
+        call_control_with_leader_wait(databases, holder, until, || {
+            hub.escrow_install_part_on_group(
+                &req.database,
+                holder,
+                EscrowInstallPartArgs {
+                    table_oid: req.key.table_oid,
+                    table_name: req.table_name.clone(),
+                    pk_column: req.pk_column.clone(),
+                    pk_type_oid: req.pk_type_oid,
+                    pk_key: req.key.pk_key.clone(),
+                    col_name: req.key.col_name.clone(),
+                    epoch,
+                    pos_remaining: allow.pos_remaining,
+                    neg_remaining: allow.neg_remaining,
+                    expected_owner_base: None,
+                },
+                until,
+            )
+        })?;
+    }
+
+    // 2. Install local part on `owner_group` verifying `base_value` atomically inside the same
+    //    Raft transaction so any concurrent direct write to `owner_group` causes clean retry.
+    let Some(owner_allow) = allowances.get(&req.owner_group) else {
+        return Ok(None);
+    };
+    let owner_res = call_control_with_leader_wait(databases, req.owner_group, until, || {
+        hub.escrow_install_part_on_group(
+            &req.database,
+            req.owner_group,
+            EscrowInstallPartArgs {
+                table_oid: req.key.table_oid,
+                table_name: req.table_name.clone(),
+                pk_column: req.pk_column.clone(),
+                pk_type_oid: req.pk_type_oid,
+                pk_key: req.key.pk_key.clone(),
+                col_name: req.key.col_name.clone(),
+                epoch,
+                pos_remaining: owner_allow.pos_remaining,
+                neg_remaining: owner_allow.neg_remaining,
+                expected_owner_base: Some(base_value),
+            },
+            until,
+        )
+    });
+    if let Err(err) = owner_res {
+        if crate::postgres::remote::is_stale_range_pg_error(&err) {
+            // Concurrent direct write mutated base_value; clean up installed parts and fall back.
+            for &holder in &req.holders {
+                let _ = hub.escrow_delete_part_on_group(
+                    &req.database,
+                    holder,
+                    EscrowDeletePartArgs {
+                        table_oid: req.key.table_oid,
+                        pk_key: req.key.pk_key.clone(),
+                        col_name: req.key.col_name.clone(),
+                        epoch,
+                    },
+                    until,
+                );
+            }
+            return Ok(None);
+        }
+        return Err(err);
+    }
+
+    // 3. Publish `Active(epoch)` atomically in the control catalog (Group 1 Raft log).
+    let (_, published) = mutate_persisted_catalog(databases, until, |cur| {
+        if let Some(existing) = cur
+            .databases
+            .get(&req.database)
+            .and_then(|r| r.ranges.escrow_grants.get(&req.key))
+        {
+            return Ok(CatalogStep::NoOp(
+                if existing.state == EscrowGrantState::Active {
+                    Some(existing.clone())
+                } else {
+                    None
+                },
+            ));
+        }
+        if cur.next_escrow_epoch(&req.database) > epoch {
+            return Ok(CatalogStep::NoOp(None));
+        }
+        let (next, grant) = cur.activate_escrow_grant(ActivateEscrowGrantArgs {
+            database: req.database.clone(),
+            key: req.key.clone(),
+            table_name: req.table_name.clone(),
+            pk_column: req.pk_column.clone(),
+            pk_type_oid: req.pk_type_oid,
+            int_type: req.int_type,
+            epoch,
+            owner_group: req.owner_group,
+            holders: req.holders.clone(),
+            eff_min,
+            eff_max,
+            base_value,
+        })?;
+        Ok(CatalogStep::Write(next, Some(grant)))
+    })
+    .map_err(|e| e.to_pg_error())?;
+
+    if published.is_none() {
+        for g in req
+            .holders
+            .iter()
+            .copied()
+            .chain(std::iter::once(req.owner_group))
+        {
+            let _ = hub.escrow_delete_part_on_group(
+                &req.database,
+                g,
+                EscrowDeletePartArgs {
+                    table_oid: req.key.table_oid,
+                    pk_key: req.key.pk_key.clone(),
+                    col_name: req.key.col_name.clone(),
+                    epoch,
+                },
+                until,
+            );
+        }
+    }
+    Ok(published)
+}
+
+/// Crash-safe, idempotent revocation of one Doppel local escrow grant (`AC-T1.14.7`,
+/// `safe-to-rerun`):
+/// 1. Transition `Active(epoch) -> Revoking(epoch)` in control catalog (idempotent if already `Revoking`).
+/// 2. Replicate `SetEscrowFence(epoch + 1)` on every participant and read each committed `delta_sum`.
+/// 3. Fold `total_delta = sum(delta_sum_g)` onto `owner_group` idempotently via `__amphora_pg_escrow_folded`.
+/// 4. Delete holder rows for `epoch` on all participants.
+/// 5. Remove grant from control catalog.
+///
+/// Returns `Ok(Some(new_base_value))` when folded onto an existing row, or `Ok(None)` when absent.
+pub fn revoke_escrow_grant(
+    databases: &Arc<PgDatabases>,
+    database: &str,
+    key: &EscrowKey,
+    until: Instant,
+) -> Result<Option<i128>, PgError> {
+    let _ctrl = databases.lock_escrow_control();
+    revoke_escrow_grant_locked(databases, database, key, until)
+}
+
+fn revoke_escrow_grant_locked(
+    databases: &Arc<PgDatabases>,
+    database: &str,
+    key: &EscrowKey,
+    until: Instant,
+) -> Result<Option<i128>, PgError> {
+    let Some(hub) = databases.remote_hub().cloned() else {
+        return Ok(None);
+    };
+
+    // Step 1: Transition `Active(epoch) -> Revoking(epoch)` in Group 1 catalog.
+    let (_, grant_opt) = mutate_persisted_catalog(databases, until, |cur| {
+        match cur.begin_revoke_escrow_grant(database, key)? {
+            None => Ok(CatalogStep::NoOp(None)),
+            Some((next, grant)) => {
+                if next.epoch == cur.epoch {
+                    Ok(CatalogStep::NoOp(Some(grant)))
+                } else {
+                    Ok(CatalogStep::Write(next, Some(grant)))
+                }
+            }
+        }
+    })
+    .map_err(|e| e.to_pg_error())?;
+
+    let Some(grant) = grant_opt else {
+        return Ok(None);
+    };
+
+    // Step 2: Durably fence `epoch` (`SetEscrowFence(epoch + 1)`) and read committed `delta_sum`
+    // from every participant (`holders ∪ {owner_group}`).
+    let fence_min_epoch = grant.epoch.saturating_add(1);
+    let participants = grant.all_participants();
+    let mut total_delta: i128 = 0;
+    for &g in &participants {
+        let part_delta = call_control_with_leader_wait(databases, g, until, || {
+            hub.escrow_fence_and_read_delta_on_group(
+                database,
+                g,
+                EscrowFenceReadArgs {
+                    table_oid: grant.key.table_oid,
+                    pk_key: grant.key.pk_key.clone(),
+                    col_name: grant.key.col_name.clone(),
+                    epoch: grant.epoch,
+                    fence_min_epoch,
+                },
+                until,
+            )
+        })?;
+        total_delta = total_delta.checked_add(part_delta).ok_or_else(|| {
+            PgError::error(SqlState::new("22003"), grant.int_type.overflow_message())
+        })?;
+    }
+
+    // Step 3: Idempotently fold `total_delta` onto `owner_group` keyed by `(key, epoch)`.
+    let new_base_value =
+        call_control_with_leader_wait(databases, grant.owner_group, until, || {
+            hub.escrow_fold_on_owner_group(
+                database,
+                grant.owner_group,
+                EscrowFoldArgs {
+                    table_oid: grant.key.table_oid,
+                    table_name: grant.table_name.clone(),
+                    pk_column: grant.pk_column.clone(),
+                    pk_type_oid: grant.pk_type_oid,
+                    pk_key: grant.key.pk_key.clone(),
+                    col_name: grant.key.col_name.clone(),
+                    int_type: grant.int_type,
+                    epoch: grant.epoch,
+                    total_delta,
+                },
+                until,
+            )
+        })?;
+
+    // Step 4: Delete holder part rows for `epoch` on all participants (ONLY AFTER Step 3).
+    for &g in &participants {
+        call_control_with_leader_wait(databases, g, until, || {
+            hub.escrow_delete_part_on_group(
+                database,
+                g,
+                EscrowDeletePartArgs {
+                    table_oid: grant.key.table_oid,
+                    pk_key: grant.key.pk_key.clone(),
+                    col_name: grant.key.col_name.clone(),
+                    epoch: grant.epoch,
+                },
+                until,
+            )
+        })?;
+    }
+
+    // Step 5: Remove grant from Group 1 control catalog.
+    let _ = mutate_persisted_catalog(databases, until, |cur| {
+        match cur.finish_revoke_escrow_grant(database, key, grant.epoch)? {
+            Some(next) => Ok(CatalogStep::Write(next, ())),
+            None => Ok(CatalogStep::NoOp(())),
+        }
+    })
+    .map_err(|e| e.to_pg_error())?;
+
+    databases.record_escrow_revocation();
+    if let Some(db) = databases.open_database_by_name(database) {
+        db.reset_escrow_traffic_key(key);
+    }
+    Ok(new_base_value)
+}
+
+/// Revokes all active or revoking escrow grants on `table_oid` (optionally narrowed to one
+/// `pk_filter`; `AC-T1.14.7`).
+pub fn revoke_escrow_grants_for_table(
+    databases: &Arc<PgDatabases>,
+    database: &str,
+    table_oid: u32,
+    pk_filter: Option<&str>,
+    until: Instant,
+) -> Result<(), PgError> {
+    let keys: Vec<EscrowKey> = sync_linearizable_catalog(databases, until)
+        .databases
+        .get(database)
+        .map(|row| {
+            row.ranges
+                .escrow_grants
+                .keys()
+                .filter(|k| k.table_oid == table_oid && pk_filter.is_none_or(|pk| k.pk_key == pk))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let _ctrl = databases.lock_escrow_control();
+    for key in &keys {
+        let _ = revoke_escrow_grant_locked(databases, database, key, until)?;
+    }
+    if pk_filter.is_none()
+        && let Some(db) = databases.open_database_by_name(database)
+    {
+        db.reset_escrow_traffic_table(table_oid);
+    }
+    Ok(())
+}
+
+/// Revokes every escrow grant referencing any group in `groups` or `table_oid` (used by online
+/// SQL reshard pre-cutover & retirement so physical groups with uncollected parts are NEVER
+/// cut over or retired before folding; `AC-T1.14.7`).
+pub fn revoke_escrow_grants_for_groups(
+    databases: &Arc<PgDatabases>,
+    database: &str,
+    groups: &[GroupId],
+    table_oid: Option<u32>,
+    until: Instant,
+) -> Result<(), PgError> {
+    let keys: Vec<EscrowKey> = databases
+        .catalog()
+        .databases
+        .get(database)
+        .map(|row| {
+            row.ranges
+                .escrow_grants
+                .values()
+                .filter(|grant| {
+                    table_oid.is_some_and(|oid| grant.key.table_oid == oid)
+                        || groups.iter().any(|&g| grant.includes_group(g))
+                })
+                .map(|grant| grant.key.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let _ctrl = databases.lock_escrow_control();
+    for key in &keys {
+        let _ = revoke_escrow_grant_locked(databases, database, key, until)?;
+    }
+    Ok(())
+}
+
+/// Handles local allowance exhaustion on `requester` for `key` at `observed_epoch`:
+/// 1. If another writer already replenished past `observed_epoch`, returns that newer grant.
+/// 2. Otherwise revokes & folds `observed_epoch` onto `owner_group` to obtain exact global `B_new`.
+/// 3. Evaluates `B_new + delta`:
+///    - Out of `[type_min, type_max]` -> returns exact PostgreSQL 19 SQLSTATE `22003`.
+///    - Out of `[eff_min, eff_max]` -> returns exact PostgreSQL 19 SQLSTATE `23514`.
+///    - Valid globally -> re-grants with `requester` guaranteed `>= |delta|` allowance so global
+///      headroom NEVER causes a false rejection (`AC-T1.14.7`).
+pub fn replenish_or_check_escrow(
+    databases: &Arc<PgDatabases>,
+    database: &str,
+    key: &EscrowKey,
+    requester: GroupId,
+    delta: i128,
+    observed_epoch: u64,
+    until: Instant,
+) -> Result<EscrowReplenishOutcome, PgError> {
+    let _ctrl = databases.lock_escrow_control();
+    let current = sync_linearizable_catalog(databases, until)
+        .databases
+        .get(database)
+        .and_then(|row| row.ranges.escrow_grants.get(key).cloned());
+    let Some(grant) = current else {
+        return Ok(EscrowReplenishOutcome::FallbackToOwner);
+    };
+    if grant.state == EscrowGrantState::Active
+        && grant.epoch > observed_epoch
+        && grant.includes_group(requester)
+    {
+        return Ok(EscrowReplenishOutcome::RetryGrant(grant));
+    }
+
+    let Some(new_base) = revoke_escrow_grant_locked(databases, database, key, until)? else {
+        return Ok(EscrowReplenishOutcome::RowMissing);
+    };
+    match evaluate_post_fold_delta(
+        new_base,
+        delta,
+        grant.type_min,
+        grant.type_max,
+        grant.eff_min,
+        grant.eff_max,
+    ) {
+        PostFoldEvaluation::TypeOverflow => Err(PgError::error(
+            SqlState::new("22003"),
+            grant.int_type.overflow_message(),
+        )),
+        PostFoldEvaluation::CheckViolation => Err(PgError::error(
+            SqlState::new("23514"),
+            format!(
+                "new row for relation \"{}\" violates check constraint",
+                grant.table_name
+            ),
+        )),
+        PostFoldEvaluation::Valid(_) => {
+            let mut holders = grant.holders.clone();
+            if requester != grant.owner_group {
+                holders.insert(requester);
+            }
+            let regranted = activate_escrow_grant_locked(
+                databases,
+                ActivateEscrowRequest {
+                    database: database.to_owned(),
+                    key: grant.key.clone(),
+                    table_name: grant.table_name.clone(),
+                    pk_column: grant.pk_column.clone(),
+                    pk_type_oid: grant.pk_type_oid,
+                    int_type: grant.int_type,
+                    owner_group: grant.owner_group,
+                    holders,
+                    preferred_requester: Some((requester, delta)),
+                },
+                until,
+            )?;
+            databases.record_escrow_replenish();
+            match regranted {
+                Some(new_grant) => Ok(EscrowReplenishOutcome::RetryGrant(new_grant)),
+                None => Ok(EscrowReplenishOutcome::FallbackToOwner),
+            }
+        }
+    }
 }
 
 /// High-level result of executing `CREATE DATABASE`, `DROP DATABASE`, or online multi-range F1
@@ -5339,6 +5892,36 @@ impl HostRunner {
     /// `HostRunner::reconcile_once` NEVER blocks opening newly allocated target groups.
     /// Returns a bounded wakeup derived from `control_replica.election_timeout()` whenever active
     /// reshard jobs await leader election or retry (`no-picked-constants`, `event-driven`).
+    fn maybe_resume_revoking_escrows_on_leader(&self, want: &PgCatalog) {
+        let revoking = want.revoking_escrow_grants();
+        if revoking.is_empty() {
+            return;
+        }
+        let Some(control_replica) = &self.databases.control().home().replica else {
+            return;
+        };
+        let Ok(st) = control_replica.status() else {
+            return;
+        };
+        if st.fenced.is_some() || st.leader != self.databases.node_id().0 {
+            return;
+        }
+        for (db_name, grant) in revoking {
+            let dbs = Arc::clone(&self.databases);
+            let until = Instant::now()
+                .checked_add(self.deadline)
+                .unwrap_or_else(Instant::now);
+            let key = grant.key.clone();
+            let _ = self.databases.spawn_online_ddl(move || {
+                let _ = revoke_escrow_grant(&dbs, &db_name, &key, until);
+                Ok(DatabaseOpDone::OnlineDdl {
+                    tag: "ESCROW REVOKE",
+                    notice: None,
+                })
+            });
+        }
+    }
+
     fn maybe_drive_active_reshards_on_leader(&mut self, want: &PgCatalog) -> Option<Instant> {
         let Some(control_replica) = &self.databases.control().home().replica else {
             return None;
@@ -5698,6 +6281,7 @@ impl HostRunner {
             self.maybe_rebalance_leaders_on_leader(&want);
             let want = self.databases.catalog();
             let reshard_wake = self.maybe_drive_active_reshards_on_leader(&want);
+            self.maybe_resume_revoking_escrows_on_leader(&want);
             self.maybe_auto_split_on_leader(&want);
             let (have, wake_at) = self.snapshot_have(&want);
             next_wake = match (wake_at, reshard_wake) {

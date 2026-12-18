@@ -6797,5 +6797,19 @@ flowchart TD
 - Any late `Stage` succeeding after `Prevent` / `Abort`, or `DecideAnchor` flipping a committed anchor to aborted (or vice versa).
 - Any non-zero wire byte or heap allocation regression on unsplit/single-group `Prepared` deltas (`replication::envelope_tests::*`, `db::allocs::*`).
 
+## Decision (W49-7): Raft-Applied Escrow Revocation Fences (`SetEscrowFence` / `CheckEscrowFence`, 2026-12-18, AC-T1.14.7, T-T1.14.7)
+
+### Decision
+
+- **Append-only `RangeFenceOp` extension (`crates/amphora/src/replication.rs`):** Appends `RangeFenceOp::SetEscrowFence { table_id, pk_key, col_name, min_epoch }` and `RangeFenceOp::CheckEscrowFence { table_id, pk_key, col_name, epoch }` inside the existing optional `WireRangeExtension` (`set_range_fences`), adding `0` new fields to `Prepared` and `0` extra wire bytes on non-escrow commits.
+- **Durable fence persistence (`__amphora_escrow_fences`):** Lazily created on first `SetEscrowFence`, reloaded on `Machine::open`, `seed`, and `install_snapshot`, and published monotonically to `PublishedReadPoint` (`has_escrow_fences: AtomicBool` + lock-free fast path returning `0` when empty).
+- **Normal user apply + C4 batch compatibility:** `Prepared::has_barrier_fence_op()` distinguishes state-changing barriers (`SetRangeFence`, `SetSchemaFence`, `SetEscrowFence`) from apply-time guards (`CheckEscrowFence`) so local escrow adds still run through full normal OCC/range/schema/intent validation and remain eligible for C4 leader batching (`ends_batch() == false`). `Machine::validate_escrow_fences` rejects any `CheckEscrowFence` whose `epoch < applied_escrow_fences[key]` with `stale_range_refusal` (PG `40001`, detail `stale_range`) BEFORE installing any op or staging any PG intent.
+
+### Falsified by
+
+- Any late local escrow add for revoked `epoch < min_epoch` applying after `SetEscrowFence` (including across node restart or snapshot install).
+- Any non-zero wire byte or heap allocation regression on unsplit/single-group `Prepared` deltas (`postgres::ranges::tests::w49_1_unsplit_database_routing_allocates_exact_zero_heap_bytes`).
+
+
 
 
