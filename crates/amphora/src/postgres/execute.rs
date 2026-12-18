@@ -30309,6 +30309,9 @@ impl Executor {
         let Some(databases) = self.databases.clone() else {
             return Ok(None);
         };
+        // Activating a grant creates internal tables on its groups; a member that applied that
+        // DDL reparses before this session's catalog resolves the statement's tables.
+        self.sync_replicated_catalog();
         let referenced_oids = select_referenced_table_oids(tree, stmt_node, &self.catalog);
         if referenced_oids.is_empty() {
             return Ok(None);

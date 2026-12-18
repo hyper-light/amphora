@@ -4474,9 +4474,10 @@ impl RemotePgHub {
                 candidates.push(peer);
             }
         }
-        // A pass asks as many peers as there are candidates; once every ask in a pass is refused
+        // A pass asks as many peers as there are candidates. Once every ask in a pass is refused
         // (a leader moving after a restart answers `NotLeader` at once), the next pass waits for
-        // the group's next leader instead of giving up while the election is still running.
+        // the group's next leader when this node holds a member to watch the election on, and
+        // ends the call when it does not.
         let pass_len = candidates.len().max(1);
         let mut asked_this_pass = 0usize;
         let mut next_idx = 0usize;
@@ -4493,7 +4494,9 @@ impl RemotePgHub {
                 break;
             }
             if asked_this_pass >= pass_len {
-                self.wait_next_group_leader(group, until);
+                if !self.wait_next_group_leader(group, until) {
+                    break;
+                }
                 asked_this_pass = 0;
                 continue;
             }
@@ -4562,26 +4565,29 @@ impl RemotePgHub {
 
     /// Waits for `group`'s next leader once every candidate refused a control request: until this
     /// node's member of `group` names a leader in a later term (any leader when it knows none),
-    /// or until the catalog opens `group` here, bounded by one election timeout and `until`
-    /// (`event-driven`; the caller's next pass observes the outcome).
-    fn wait_next_group_leader(&self, group: GroupId, until: Instant) {
+    /// bounded by one election timeout and `until` (`event-driven`; the caller's next pass
+    /// observes the outcome). Returns `false` when there is no election to wait for: this node
+    /// holds no member of `group`, or its member ended or was fenced.
+    fn wait_next_group_leader(&self, group: GroupId, until: Instant) -> bool {
         let Some(dbs) = self.databases.upgrade() else {
-            return;
+            return false;
         };
-        let step_cap = self
-            .control_election_timeout(group)
-            .and_then(|d| Instant::now().checked_add(d))
+        let Some(rt) = dbs.group_runtime(group) else {
+            return false;
+        };
+        let Some(rep) = rt.replica.as_ref() else {
+            return false;
+        };
+        let step_cap = Instant::now()
+            .checked_add(rep.election_timeout())
             .map_or(until, |t| t.min(until));
-        if let Some(rt) = dbs.group_runtime(group)
-            && let Some(rep) = rt.replica.as_ref()
-        {
-            let past = rep
-                .status()
-                .map_or(0, |st| if st.leader == 0 { 0 } else { st.term });
-            let _ = rep.wait_leader(past, step_cap);
-            return;
+        let past = rep
+            .status()
+            .map_or(0, |st| if st.leader == 0 { 0 } else { st.term });
+        match rep.wait_leader(past, step_cap) {
+            Ok(_) | Err(amphora_api::Refusal::Timeout) => true,
+            Err(_) => false,
         }
-        let _ = dbs.wait_catalog_until(step_cap, |_| dbs.group_runtime(group).map(|_| Ok(())));
     }
 
     fn try_control_local(
