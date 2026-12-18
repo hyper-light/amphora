@@ -4026,6 +4026,9 @@ struct RemoteGatherCtx {
     observed_range_epoch: u64,
 }
 
+type WireTextRow = Vec<Option<String>>;
+type LocalReturningResult = (Vec<super::remote::WireColumnDesc>, Vec<WireTextRow>);
+
 /// Distinguishes top-level client Simple Queries (which run W49-5b/5c sequence, `RETURNING`,
 /// global-`UNIQUE`, and `COPY` interceptors once) from already-intercepted single-group
 /// participant sub-statements (which execute directly on the engine with zero re-interception,
@@ -6541,6 +6544,10 @@ impl Executor {
         &mut self,
         ops: &[UniqueKeyOp],
     ) -> Result<bool, PgError> {
+        let read_only = ops.iter().all(|o| matches!(o, UniqueKeyOp::Probe { .. }));
+        if !read_only {
+            self.ensure_transaction()?;
+        }
         let mut probe_found = false;
         for op in ops {
             match op {
@@ -11811,6 +11818,60 @@ impl Executor {
                     wire::error_response(out, &err)?;
                     return Ok(Flow::Done);
                 }
+                if leading_ascii_word(sql).eq_ignore_ascii_case("create")
+                    && has_ascii_substr_ci(sql, "table")
+                {
+                    match parse_extended_create_table(sql) {
+                        Ok(Some(ct)) => {
+                            if let Err(err) = self.writable("CREATE TABLE") {
+                                return self.refuse_or_replicate_oid(&err, Flow::Done, out);
+                            }
+                            if ct.table_name.starts_with("__amphora_") {
+                                let err = PgError::error(
+                                    SqlState::new("42939"),
+                                    format!(
+                                        "unacceptable relation name \"{}\": \"__amphora_*\" names are reserved",
+                                        ct.table_name
+                                    ),
+                                );
+                                return self.refuse_or_replicate_oid(&err, Flow::Done, out);
+                            }
+                            if let Some(public_ns) = self.catalog.namespace("public")
+                                && self.catalog.relation(public_ns, &ct.table_name).is_some()
+                            {
+                                if ct.if_not_exists {
+                                    wire::notice_response(
+                                        out,
+                                        "NOTICE",
+                                        "00000",
+                                        &format!(
+                                            "relation \"{}\" already exists, skipping",
+                                            ct.table_name
+                                        ),
+                                    )?;
+                                    complete(out, "CREATE TABLE")?;
+                                    return Ok(Flow::Done);
+                                }
+                                let err = PgError::error(
+                                    SqlState::new("42P07"),
+                                    format!("relation \"{}\" already exists", ct.table_name),
+                                );
+                                return self.refuse_or_replicate_oid(&err, Flow::Done, out);
+                            }
+                            for stmt_ddl in build_extended_create_table_ddl_stmts(&ct) {
+                                if let Err(err) = self.exec_home_engine_ddl_autocommit(&stmt_ddl) {
+                                    return self.refuse_or_replicate_oid(&err, Flow::Done, out);
+                                }
+                            }
+                            complete(out, "CREATE TABLE")?;
+                            return Ok(Flow::Done);
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            return self.refuse_or_replicate_oid(&err, Flow::Done, out);
+                        }
+                    }
+                }
                 let err = PgError::error(
                     SqlState::FEATURE_NOT_SUPPORTED,
                     "a rule this statement needs has no ported action yet",
@@ -13892,7 +13953,12 @@ impl Statements for Executor {
         // As soon as any table splits, `local_holders` changes, or F1 `schema_version != 0`, fall
         // back immediately to live-routed `Bind + Execute`.
         let now_range_epoch = self.current_range_epoch();
-        if (now_range_epoch | self.current_schema_version()) != 0 || !self.group_txn.is_none() {
+        if (now_range_epoch | self.current_schema_version()) != 0
+            || !self.group_txn.is_none()
+            || (!self.remote_prepared.is_empty()
+                && (self.may_have_seq_defaults() || self.has_any_global_unique_indexes())
+                && self.remote_prepared.contains_key(unit.statement))
+        {
             return Ok(None);
         }
         let Some(prepared_id) = self.prepared.lookup_cached(unit.statement) else {
@@ -22326,6 +22392,54 @@ fn parse_sequence_select(sql: &str) -> Result<Option<Vec<SeqSelectExpr>>, PgErro
     }
 }
 
+fn build_extended_create_table_ddl_stmts(ct: &ParsedExtendedCreateTable) -> Vec<String> {
+    let mut def_parts: Vec<String> =
+        Vec::with_capacity(ct.column_defs.len().saturating_add(ct.check_clauses.len()));
+    for (cname, ctype, not_null, _) in &ct.column_defs {
+        let nn = if *not_null || ct.pk_columns.iter().any(|p| p.eq_ignore_ascii_case(cname)) {
+            " NOT NULL"
+        } else {
+            ""
+        };
+        def_parts.push(format!("{} {ctype}{nn}", quote_sql_ident(cname)));
+    }
+    for chk in &ct.check_clauses {
+        def_parts.push(chk.clone());
+    }
+    let create_sql = format!(
+        "CREATE TABLE {}({})",
+        quote_sql_ident(&ct.table_name),
+        def_parts.join(", ")
+    );
+    let mut ddl_stmts = vec![create_sql];
+    if !ct.pk_columns.is_empty() {
+        let qcols: Vec<String> = ct.pk_columns.iter().map(|c| quote_sql_ident(c)).collect();
+        let pk_name = format!("{}_pkey", ct.table_name);
+        ddl_stmts.push(
+            rewrite_create_index_sql(&format!(
+                "CREATE UNIQUE INDEX {} ON {}({})",
+                quote_sql_ident(&pk_name),
+                quote_sql_ident(&ct.table_name),
+                qcols.join(", ")
+            ))
+            .into_owned(),
+        );
+    }
+    for uc in &ct.unique_constraints {
+        let qcols: Vec<String> = uc.columns.iter().map(|c| quote_sql_ident(c)).collect();
+        ddl_stmts.push(
+            rewrite_create_index_sql(&format!(
+                "CREATE UNIQUE INDEX {} ON {}({})",
+                quote_sql_ident(&uc.index_name),
+                quote_sql_ident(&ct.table_name),
+                qcols.join(", ")
+            ))
+            .into_owned(),
+        );
+    }
+    ddl_stmts
+}
+
 fn parse_extended_create_table(sql: &str) -> Result<Option<ParsedExtendedCreateTable>, PgError> {
     let trimmed = sql.trim().trim_end_matches(';').trim();
     let Some(open_paren) = trimmed.find('(') else {
@@ -23559,51 +23673,7 @@ impl Executor {
                 return Ok(Some(Flow::Done));
             }
             // Build base engine CREATE TABLE SQL (with CHECKs preserved, SERIAL/IDENTITY lowered).
-            let mut def_parts: Vec<String> =
-                Vec::with_capacity(ct.column_defs.len().saturating_add(ct.check_clauses.len()));
-            for (cname, ctype, not_null, _) in &ct.column_defs {
-                let nn = if *not_null || ct.pk_columns.iter().any(|p| p.eq_ignore_ascii_case(cname))
-                {
-                    " NOT NULL"
-                } else {
-                    ""
-                };
-                def_parts.push(format!("{} {ctype}{nn}", quote_sql_ident(cname)));
-            }
-            for chk in &ct.check_clauses {
-                def_parts.push(chk.clone());
-            }
-            let create_sql = format!(
-                "CREATE TABLE {}({})",
-                quote_sql_ident(&ct.table_name),
-                def_parts.join(", ")
-            );
-            let mut ddl_stmts = vec![create_sql];
-            if !ct.pk_columns.is_empty() {
-                let qcols: Vec<String> = ct.pk_columns.iter().map(|c| quote_sql_ident(c)).collect();
-                let pk_name = format!("{}_pkey", ct.table_name);
-                ddl_stmts.push(
-                    rewrite_create_index_sql(&format!(
-                        "CREATE UNIQUE INDEX {} ON {}({})",
-                        quote_sql_ident(&pk_name),
-                        quote_sql_ident(&ct.table_name),
-                        qcols.join(", ")
-                    ))
-                    .into_owned(),
-                );
-            }
-            for uc in &ct.unique_constraints {
-                let qcols: Vec<String> = uc.columns.iter().map(|c| quote_sql_ident(c)).collect();
-                ddl_stmts.push(
-                    rewrite_create_index_sql(&format!(
-                        "CREATE UNIQUE INDEX {} ON {}({})",
-                        quote_sql_ident(&uc.index_name),
-                        quote_sql_ident(&ct.table_name),
-                        qcols.join(", ")
-                    ))
-                    .into_owned(),
-                );
-            }
+            let ddl_stmts = build_extended_create_table_ddl_stmts(&ct);
             // Execute table + index DDL on `home` (forwarding to home leader if needed).
             let until = self.effective_deadline();
             let home_local = self
@@ -25976,7 +26046,7 @@ impl Executor {
         ret_list: &str,
         rowids: &[i64],
         now: i64,
-    ) -> Result<(Vec<super::remote::WireColumnDesc>, Vec<Vec<Option<String>>>), PgError> {
+    ) -> Result<LocalReturningResult, PgError> {
         let q_tbl = quote_sql_ident(table_name);
         let sel_sql = format!("SELECT {ret_list} FROM {q_tbl}");
         let (tree, stmts) = gram::parse(sel_sql.as_bytes()).map_err(unparsed)?;
@@ -26046,7 +26116,7 @@ impl Executor {
         &self,
         table_name: &str,
         typed_cols: &[(String, u32)],
-    ) -> Result<Vec<(String, Vec<Option<String>>)>, PgError> {
+    ) -> Result<Vec<(String, WireTextRow)>, PgError> {
         let mut sel_cols = Vec::with_capacity(typed_cols.len().saturating_add(1));
         sel_cols.push("_rowid_".to_owned());
         for (cn, _) in typed_cols {

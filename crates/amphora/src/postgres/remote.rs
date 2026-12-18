@@ -4423,6 +4423,34 @@ impl RemotePgHub {
                     Ok(reply)
                 }
             }
+            RemoteReqKind::SchemaFenced {
+                expected_schema_version,
+                lease_expiry_hlc,
+                inner,
+            } => match inner.as_ref() {
+                RemoteReqKind::ReadQueryAt { stmt, read_ts } => {
+                    let reply = self.handle_read_query(ReadQueryArgs {
+                        database: database.to_owned(),
+                        group,
+                        role: String::new(),
+                        superuser: true,
+                        time_zone: "UTC".to_owned(),
+                        route_fences: Vec::new(),
+                        stmt: stmt.clone(),
+                        read_ts: *read_ts,
+                        expected_schema_version: Some(*expected_schema_version),
+                        lease_expiry_hlc: *lease_expiry_hlc,
+                        queue_wait_ns: 0,
+                        until,
+                    });
+                    if matches!(reply, RemotePgReply::NotLeader { .. }) {
+                        Err(reply)
+                    } else {
+                        Ok(reply)
+                    }
+                }
+                _ => Err(RemotePgReply::NotLeader { leader: None }),
+            },
             _ => Err(RemotePgReply::NotLeader { leader: None }),
         }
     }
@@ -5104,21 +5132,27 @@ impl RemotePgHub {
         }
     }
 
-    /// Runs a linearizable `ReadQueryAt(read_ts = None)` on `group` to verify a backfill source
-    /// row still exists with the exact scanned column values (`W49-5c` B11).
+    /// Runs a linearizable `ReadQueryAt(read_ts = None)` on `group` at `expected_schema_version`
+    /// to verify a backfill source row still exists with the exact scanned column values
+    /// (`W49-5c` B11).
     pub fn query_rows_linearizable_on_group(
         self: &Arc<Self>,
         database: &str,
         group: GroupId,
+        expected_schema_version: u64,
         select_sql: String,
         until: Instant,
     ) -> Result<Vec<Vec<Option<String>>>, PgError> {
         match self.send_control_to_group(
             database,
             group,
-            RemoteReqKind::ReadQueryAt {
-                stmt: RemoteStmt::Simple { sql: select_sql },
-                read_ts: None,
+            RemoteReqKind::SchemaFenced {
+                expected_schema_version,
+                lease_expiry_hlc: None,
+                inner: Box::new(RemoteReqKind::ReadQueryAt {
+                    stmt: RemoteStmt::Simple { sql: select_sql },
+                    read_ts: None,
+                }),
             },
             until,
         )? {
@@ -5129,6 +5163,7 @@ impl RemotePgHub {
                 let dec = decode_wire_select_result(&bytes)?;
                 Ok(dec.rows)
             }
+            RemotePgReply::StaleSchema { message, .. } => Err(stale_schema_pg_error(message)),
             RemotePgReply::PgError(err) => Err(err.into_pg()),
             other => Err(PgError::error(
                 SqlState::INTERNAL_ERROR,

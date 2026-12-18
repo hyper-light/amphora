@@ -3118,6 +3118,8 @@ impl SchemaStore for PgCatalogSchemaStore<'_> {
     }
 }
 
+type PendingUniqueRow = (GroupId, String, Vec<Option<String>>);
+
 /// Multi-range [`BackfillTarget`] driving bounded, paced, idempotent `WriteOnly` backfill across
 /// every range group of a split table via [`RemotePgHub`] (`AC-T1.14.5`).
 struct MultiRangeBackfillTarget<'a> {
@@ -3143,7 +3145,7 @@ struct MultiRangeBackfillTarget<'a> {
     progress_seq: u64,
     last_batch_elapsed_ns: u64,
     last_error: Mutex<Option<PgError>>,
-    pending_unique_rows: Mutex<Vec<(GroupId, String, Vec<Option<String>>)>>,
+    pending_unique_rows: Mutex<Vec<PendingUniqueRow>>,
 }
 
 impl MultiRangeBackfillTarget<'_> {
@@ -3218,6 +3220,7 @@ impl MultiRangeBackfillTarget<'_> {
         let rows = hub.query_rows_linearizable_on_group(
             &self.database,
             source_group,
+            self.write_only_version,
             select_sql,
             self.until,
         )?;
