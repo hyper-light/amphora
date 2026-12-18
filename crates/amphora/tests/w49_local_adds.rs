@@ -299,6 +299,14 @@ impl PgTcpClient {
         wire.extend_from_slice(&frontend(b'P', &parse_body));
         wire.extend_from_slice(&frontend(b'B', &bind_body));
         wire.extend_from_slice(&frontend(b'E', &exec_body));
+        if !stmt_name.is_empty() {
+            // PostgreSQL refuses to `Parse` a named statement that still exists (`42P05`), so each
+            // call closes the one it made.
+            let mut close_body = vec![b'S'];
+            close_body.extend_from_slice(stmt_name.as_bytes());
+            close_body.push(0);
+            wire.extend_from_slice(&frontend(b'C', &close_body));
+        }
         wire.extend_from_slice(&frontend(b'S', &[]));
         self.send(&wire);
 
@@ -1180,9 +1188,11 @@ fn w49_7_an_unmodified_tpcb_like_stays_in_one_group() {
 }
 
 /// Test 2 (`AC-T1.14.7` / `T-T1.14.7`): Concurrent escrow adds across multiple shard leaders
-/// enforce exact PostgreSQL `22003` overflow on `SMALLINT`/`INTEGER`/`BIGINT` and exact `23514`
-/// on `CHECK (balance >= 0 AND balance <= 500)`, while allowing one group to spend past its initial
-/// `1/K` share cleanly via replenish without false rejections.
+/// enforce exact PostgreSQL `22003` overflow at both bounds of `INTEGER` and `BIGINT` and exact
+/// `23514` on `CHECK (balance >= 0 AND balance <= 500)`, while allowing one group to spend past its
+/// initial `1/K` share cleanly via replenish without false rejections. `SMALLINT` has no wire
+/// arm: `crates/pg-analysis` supports `int4`/`int8` only, so its `22003` bounds are unit-tested in
+/// `postgres::ranges` (lead decision `D-W49-7-1`, RULES.md 2026-12-18T23:16Z).
 #[test]
 fn w49_7_concurrent_escrow_adds_enforce_22003_type_overflow_and_check_bounds() {
     let cluster = ThreeNodeCluster::start();
@@ -1209,8 +1219,6 @@ fn w49_7_concurrent_escrow_adds_enforce_22003_type_overflow_and_check_bounds() {
 
     let mut setup = PgTcpClient::connect(cluster.pg_port(home_leader_idx), "bounds7").unwrap();
     setup.query("CREATE TABLE shards (id integer NOT NULL, note text, PRIMARY KEY (id))");
-    setup
-        .query("CREATE TABLE small_t (id integer NOT NULL, v smallint NOT NULL, PRIMARY KEY (id))");
     setup.query("CREATE TABLE int_t (id integer NOT NULL, v integer NOT NULL, PRIMARY KEY (id))");
     setup.query("CREATE TABLE big_t (id integer NOT NULL, v bigint NOT NULL, PRIMARY KEY (id))");
     setup.query(
@@ -1221,10 +1229,10 @@ fn w49_7_concurrent_escrow_adds_enforce_22003_type_overflow_and_check_bounds() {
         .unwrap()
         .parse()
         .unwrap();
-    setup.query("INSERT INTO small_t VALUES (1, 32680)");
-    setup.query("INSERT INTO small_t VALUES (2, -32680)");
     setup.query("INSERT INTO int_t VALUES (1, 2147483580)");
+    setup.query("INSERT INTO int_t VALUES (2, -2147483580)");
     setup.query("INSERT INTO big_t VALUES (1, 9223372036854775720)");
+    setup.query("INSERT INTO big_t VALUES (2, -9223372036854775720)");
     setup.query("INSERT INTO bounded_t VALUES (1, 250)");
     drop(setup);
 
@@ -1341,14 +1349,14 @@ fn w49_7_concurrent_escrow_adds_enforce_22003_type_overflow_and_check_bounds() {
         vec![vec![Some("0".to_owned())]]
     );
 
-    // 4. Exact `22003` overflow enforcement on SMALLINT (upper + lower), INTEGER, and BIGINT
-    //    under concurrent writers across node_b & node_c.
+    // 4. Exact `22003` overflow enforcement at both bounds of INTEGER and BIGINT under
+    //    concurrent writers across node_b & node_c.
     let cases: &[(&str, i64, i64, i64, i64, usize)] = &[
         // (table, id, initial, step, expected_ok, attempts_per_worker)
-        ("small_t", 1, 32_680, 10, 8, 6), // 32680 + 80 = 32760; +10 -> 32770 > 32767 (22003)
-        ("small_t", 2, -32_680, -10, 8, 6), // -32680 - 80 = -32760; -10 -> -32770 < -32768 (22003)
-        ("int_t", 1, 2_147_483_580, 10, 6, 5), // +60 -> 2147483640; +10 -> overflow (22003)
-        ("big_t", 1, 9_223_372_036_854_775_720, 10, 8, 6), // +80 -> ...5800; +10 -> overflow (22003)
+        ("int_t", 1, 2_147_483_580, 10, 6, 5), // +60 -> 2147483640; +10 -> 2147483650 > i32::MAX
+        ("int_t", 2, -2_147_483_580, -10, 6, 5), // -60 -> -2147483640; -10 -> < i32::MIN
+        ("big_t", 1, 9_223_372_036_854_775_720, 10, 8, 6), // +80 -> ...5800; +10 -> > i64::MAX
+        ("big_t", 2, -9_223_372_036_854_775_720, -10, 8, 6), // -80 -> -...5800; -10 -> < i64::MIN
     ];
     for &(tbl, id, initial, step, expected_ok, attempts) in cases {
         let ok_n = Arc::new(AtomicUsize::new(0));

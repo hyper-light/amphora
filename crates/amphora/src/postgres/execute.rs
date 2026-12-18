@@ -4565,6 +4565,9 @@ pub struct Executor {
     /// Count of local escrow additive updates staged inside this session's open explicit
     /// transaction, flushed to `PgDatabases::local_escrow_adds_total` only upon `COMMIT`.
     pending_escrow_adds_in_txn: u64,
+    /// Grants this open explicit transaction earned but could not use, its participants having
+    /// opened before any install; activated after `COMMIT`, dropped on rollback (one per cell).
+    deferred_escrow_activations: Vec<ActivateEscrowRequest>,
 }
 
 #[derive(Default)]
@@ -4799,6 +4802,7 @@ impl Executor {
             escrow_fences: Vec::new(),
             uncommitted_escrow_deltas: BTreeMap::new(),
             pending_escrow_adds_in_txn: 0,
+            deferred_escrow_activations: Vec::new(),
         }
         .at_level(Level::ReadCommitted)
     }
@@ -5258,6 +5262,7 @@ impl Executor {
         self.escrow_fences.clear();
         self.uncommitted_escrow_deltas.clear();
         self.pending_escrow_adds_in_txn = 0;
+        self.deferred_escrow_activations.clear();
         self.clear_uncommitted_seq_txn_state();
         self.fresh.clear();
         self.change_settings(Transactional::rollback);
@@ -11250,6 +11255,38 @@ impl Executor {
             databases.record_local_escrow_adds(count);
         }
         self.uncommitted_escrow_deltas.clear();
+        self.activate_deferred_escrow_grants();
+    }
+
+    /// Activates the grants the committed transaction earned but could not use. The commit
+    /// already stands, so a refused activation is logged and the next qualifying add asks again.
+    fn activate_deferred_escrow_grants(&mut self) {
+        if self.deferred_escrow_activations.is_empty() {
+            return;
+        }
+        let requests = std::mem::take(&mut self.deferred_escrow_activations);
+        let Some(databases) = self.databases.clone() else {
+            return;
+        };
+        let until = self.effective_deadline();
+        let mut activated = false;
+        for request in requests {
+            let table_oid = request.key.table_oid;
+            match activate_escrow_grant(&databases, request, until) {
+                Ok(grant) => activated |= grant.is_some(),
+                Err(err) => tracing::warn!(
+                    target: "amphora.postgres.execute",
+                    event = "escrow_activation_refused",
+                    table_oid,
+                    sqlstate = err.code.code(),
+                    error = %err.message,
+                    "escrow activation after commit refused; the next qualifying add asks again"
+                ),
+            }
+        }
+        if activated {
+            let _ = refresh_linearizable_catalog(&databases, until);
+        }
     }
 
     fn commit_block(&mut self) -> Result<(), PgError> {
@@ -11354,6 +11391,7 @@ impl Executor {
         self.escrow_fences.clear();
         self.uncommitted_escrow_deltas.clear();
         self.pending_escrow_adds_in_txn = 0;
+        self.deferred_escrow_activations.clear();
         self.clear_uncommitted_seq_txn_state();
         self.fresh.clear();
         self.replicated_rp = None;
@@ -16574,6 +16612,7 @@ impl Executor {
         self.escrow_fences.clear();
         self.uncommitted_escrow_deltas.clear();
         self.pending_escrow_adds_in_txn = 0;
+        self.deferred_escrow_activations.clear();
         let until = self.effective_deadline();
         match std::mem::replace(&mut self.group_txn, ActiveGroupTxn::None) {
             ActiveGroupTxn::None | ActiveGroupTxn::HomeLocal { .. } => {}
@@ -17432,7 +17471,7 @@ impl Executor {
         let live = target.live_ranges();
         let home = target.home_group();
         if query.command == Command::Update {
-            if let Some(flow) = self.try_exec_escrow_additive_update(
+            let revoked = match self.try_exec_escrow_additive_update(
                 EscrowAdditiveUpdateArgs {
                     tree: &tree,
                     stmt_node: *stmt_node,
@@ -17444,11 +17483,17 @@ impl Executor {
                 },
                 out,
             )? {
-                return Ok(RoutedStepOutcome::Done(flow));
-            }
-            if let Some(tbl) = query.tables.first()
-                && let Err(err) = self.revoke_escrow_for_table_if_active(tbl.oid, None)
-            {
+                EscrowAddRoute::Ran(flow) => return Ok(RoutedStepOutcome::Done(flow)),
+                EscrowAddRoute::OnOwner => Ok(()),
+                EscrowAddRoute::RevokeTable => match query.tables.first() {
+                    Some(tbl) => self.revoke_escrow_for_table_if_active(tbl.oid, None),
+                    None => Ok(()),
+                },
+                EscrowAddRoute::RevokeCell { table_oid, pk_key } => {
+                    self.revoke_escrow_for_table_if_active(table_oid, Some(&pk_key))
+                }
+            };
+            if let Err(err) = revoked {
                 self.record_routed_error(&err, out)?;
                 return Ok(RoutedStepOutcome::Done(Flow::Done));
             }
@@ -20185,7 +20230,7 @@ impl Executor {
                 let group = ctx.request.group;
                 let fences = ctx.request.route_fences;
                 let mut inner_kind = ctx.request.kind;
-                for _ in 0..3 {
+                loop {
                     match inner_kind {
                         RemoteReqKind::SchemaFenced { inner, .. }
                         | RemoteReqKind::EscrowFenced { inner, .. } => {
@@ -22104,22 +22149,35 @@ impl Executor {
             )
         };
 
-        if matches!(top, Node::UpdateStmt { .. }) && !has_top_level_returning_kw(&spec.sql) {
-            if let Some(flow) = self.try_exec_escrow_additive_update(
-                EscrowAdditiveUpdateArgs {
-                    tree: &tree,
-                    stmt_node: *stmt_node,
-                    params: &spec.params,
-                    param_oids: &spec.resolved_types,
-                    live: &live,
-                    home,
-                    is_extended: true,
-                },
-                out,
-            )? {
-                return Ok(flow);
-            }
-            if has_escrow && let Err(err) = self.revoke_escrows_for_dml_node(&tree, *stmt_node) {
+        if matches!(top, Node::UpdateStmt { .. }) {
+            let route = if has_top_level_returning_kw(&spec.sql) {
+                EscrowAddRoute::RevokeTable
+            } else {
+                self.try_exec_escrow_additive_update(
+                    EscrowAdditiveUpdateArgs {
+                        tree: &tree,
+                        stmt_node: *stmt_node,
+                        params: &spec.params,
+                        param_oids: &spec.resolved_types,
+                        live: &live,
+                        home,
+                        is_extended: true,
+                    },
+                    out,
+                )?
+            };
+            let revoked = match route {
+                EscrowAddRoute::Ran(flow) => return Ok(flow),
+                EscrowAddRoute::OnOwner => Ok(()),
+                EscrowAddRoute::RevokeTable if has_escrow => {
+                    self.revoke_escrows_for_dml_node(&tree, *stmt_node)
+                }
+                EscrowAddRoute::RevokeTable => Ok(()),
+                EscrowAddRoute::RevokeCell { table_oid, pk_key } => {
+                    self.revoke_escrow_for_table_if_active(table_oid, Some(&pk_key))
+                }
+            };
+            if let Err(err) = revoked {
                 self.record_routed_error(&err, out)?;
                 return Ok(Flow::Refused);
             }
@@ -28757,6 +28815,35 @@ enum EscrowDispatchOutcome {
     Errored(Flow),
 }
 
+/// Where an `UPDATE` goes after [`Executor::try_exec_escrow_additive_update`] (`AC-T1.14.7`).
+/// A direct write to the owner's base row is safe only while no grant covers that cell, so every
+/// variant that runs the statement on the owner says which grants must be folded first.
+enum EscrowAddRoute {
+    /// The add ran through escrow, or its error is already in `out`.
+    Ran(Flow),
+    /// An additive update of a cell no grant covers (none yet, activation deferred to this
+    /// transaction's commit, or already folded by a replenish): runs on the owner as written and
+    /// leaves every other grant standing.
+    OnOwner,
+    /// Not an escrow-eligible additive update: every grant on the table is folded first.
+    RevokeTable,
+    /// This transaction's participant predates the cell's grant and can never see its part, so
+    /// that grant is folded before the add runs on the owner.
+    RevokeCell { table_oid: u32, pk_key: String },
+}
+
+/// SQLSTATE classes after which retrying an escrow control step can succeed (PostgreSQL 19
+/// Appendix A: `08` connection exception, `40` transaction rollback, `57` operator intervention,
+/// `55P03` lock not available; `25006` is this module's "no reachable leader").
+fn is_transient_escrow_control_error(err: &PgError) -> bool {
+    let code = err.code.code();
+    code.starts_with("08")
+        || code.starts_with("40")
+        || code.starts_with("57")
+        || code == "55P03"
+        || code == "25006"
+}
+
 enum ParsedAlterTableCheck {
     Add {
         table_name: String,
@@ -29256,13 +29343,27 @@ impl Executor {
         Some(owner_group)
     }
 
+    /// The non-owner group an add counts toward for activation: `exec_group`, or, once this
+    /// explicit transaction has joined the owner (an earlier add ran there), its other participant.
+    fn escrow_adder_group(&self, exec_group: GroupId, owner_group: GroupId) -> Option<GroupId> {
+        if exec_group != owner_group {
+            return Some(exec_group);
+        }
+        match &self.group_txn {
+            ActiveGroupTxn::MultiGroup(mg) if self.block == Block::Explicit => {
+                mg.participants.keys().copied().find(|&g| g != owner_group)
+            }
+            _ => None,
+        }
+    }
+
     /// Attempts to serve an additive integer `UPDATE tbl SET col = col +/- delta WHERE pk = k`
     /// through Doppel local escrow allowances on `exec_group` (`AC-T1.14.7`).
     fn try_exec_escrow_additive_update(
         &mut self,
         args: EscrowAdditiveUpdateArgs<'_>,
         out: &mut Vec<u8>,
-    ) -> Result<Option<Flow>, PgError> {
+    ) -> Result<EscrowAddRoute, PgError> {
         let EscrowAdditiveUpdateArgs {
             tree,
             stmt_node,
@@ -29273,15 +29374,15 @@ impl Executor {
             is_extended,
         } = args;
         if self.block == Block::Failed || self.read_only {
-            return Ok(None);
+            return Ok(EscrowAddRoute::OnOwner);
         }
         let (live_escrow_count, db_groups) = {
             let Some(target) = self.database_target.as_ref() else {
-                return Ok(None);
+                return Ok(EscrowAddRoute::OnOwner);
             };
             let count = target.escrow_active_count();
             if live.epoch == 0 && count == 0 {
-                return Ok(None);
+                return Ok(EscrowAddRoute::OnOwner);
             }
             let mut db_group_set = live.ranges.all_groups();
             db_group_set.insert(home);
@@ -29289,15 +29390,15 @@ impl Executor {
             (count, db_group_set.into_iter().collect::<Vec<GroupId>>())
         };
         let Some(databases) = self.databases.clone() else {
-            return Ok(None);
+            return Ok(EscrowAddRoute::OnOwner);
         };
         let _ = param_oids;
         if db_groups.len() <= 1 && live_escrow_count == 0 {
-            return Ok(None);
+            return Ok(EscrowAddRoute::OnOwner);
         }
         let Some(extracted) = extract_additive_update(tree, stmt_node, &self.catalog, params)
         else {
-            return Ok(None);
+            return Ok(EscrowAddRoute::RevokeTable);
         };
         let ExtractedEscrowUpdate {
             key,
@@ -29311,7 +29412,7 @@ impl Executor {
             .catalog
             .column_referenced_by_index(&table_name, &key.col_name)
         {
-            return Ok(None);
+            return Ok(EscrowAddRoute::RevokeTable);
         }
         if self
             .resolve_table_global_unique_indexes(key.table_oid, &table_name)
@@ -29322,14 +29423,14 @@ impl Executor {
                     .any(|(c, _)| c.eq_ignore_ascii_case(&key.col_name))
             })
         {
-            return Ok(None);
+            return Ok(EscrowAddRoute::RevokeTable);
         }
         let owner_group = if let Some(table_ranges) = live.ranges.tables.get(&key.table_oid) {
             let Ok(pk_kv) = key_value_from_pg_text(pk_type_oid, &key.pk_key) else {
-                return Ok(None);
+                return Ok(EscrowAddRoute::RevokeTable);
             };
             let Ok(pos) = encode_key_pos(&table_ranges.key, &[pk_kv]) else {
-                return Ok(None);
+                return Ok(EscrowAddRoute::RevokeTable);
             };
             table_ranges.directory.owner(pos).unwrap_or(home)
         } else {
@@ -29338,7 +29439,7 @@ impl Executor {
         let Some(exec_group) =
             self.choose_escrow_exec_group(&databases, &db_groups, home, owner_group)
         else {
-            return Ok(None);
+            return Ok(EscrowAddRoute::RevokeTable);
         };
 
         let db_name = self.session_database_name().to_owned();
@@ -29361,7 +29462,7 @@ impl Executor {
                         .as_ref()
                         .map(DatabaseTarget::live_escrow)
                     else {
-                        return Ok(None);
+                        return Ok(EscrowAddRoute::OnOwner);
                     };
                     live_escrow.grants.get(&key).cloned()
                 }
@@ -29374,7 +29475,10 @@ impl Executor {
                 Some(grant) => {
                     if !grant.includes_group(exec_group) {
                         if self.uncommitted_escrow_deltas.contains_key(&key) {
-                            return Ok(None);
+                            return Ok(EscrowAddRoute::RevokeCell {
+                                table_oid: key.table_oid,
+                                pk_key: key.pk_key,
+                            });
                         }
                         let _ = revoke_escrow_grant(&databases, &db_name, &key, until);
                         let _ = refresh_linearizable_catalog(&databases, until);
@@ -29410,7 +29514,7 @@ impl Executor {
                             } else {
                                 databases.record_local_escrow_adds(1);
                             }
-                            return Ok(Some(flow));
+                            return Ok(EscrowAddRoute::Ran(flow));
                         }
                         EscrowDispatchOutcome::AllowanceExhausted => {
                             match replenish_or_check_escrow(
@@ -29430,11 +29534,11 @@ impl Executor {
                                     | EscrowReplenishOutcome::RowMissing,
                                 ) => {
                                     let _ = refresh_linearizable_catalog(&databases, until);
-                                    return Ok(None);
+                                    return Ok(EscrowAddRoute::OnOwner);
                                 }
                                 Err(err) => {
                                     self.record_routed_error(&err, out)?;
-                                    return Ok(Some(refused_flow));
+                                    return Ok(EscrowAddRoute::Ran(refused_flow));
                                 }
                             }
                         }
@@ -29445,28 +29549,31 @@ impl Executor {
                                 .as_ref()
                                 .is_none_or(|t| !t.live_escrow().grants.contains_key(&key))
                             {
-                                return Ok(None);
+                                return Ok(EscrowAddRoute::OnOwner);
                             }
                         }
                         EscrowDispatchOutcome::Errored(flow) => {
-                            return Ok(Some(flow));
+                            return Ok(EscrowAddRoute::Ran(flow));
                         }
                     }
                 }
                 None => {
-                    if exec_group == owner_group || activated_or_checked {
-                        return Ok(None);
+                    if activated_or_checked {
+                        return Ok(EscrowAddRoute::OnOwner);
                     }
+                    let Some(adder) = self.escrow_adder_group(exec_group, owner_group) else {
+                        return Ok(EscrowAddRoute::OnOwner);
+                    };
                     activated_or_checked = true;
                     let should_activate = self.database_target.as_ref().is_some_and(|t| {
                         t.database().record_escrow_cross_group_add(
                             key.clone(),
-                            exec_group,
+                            adder,
                             db_groups.len(),
                         )
                     });
                     if !should_activate {
-                        return Ok(None);
+                        return Ok(EscrowAddRoute::OnOwner);
                     }
                     let holders: BTreeSet<GroupId> = db_groups
                         .iter()
@@ -29474,35 +29581,62 @@ impl Executor {
                         .filter(|&g| g != owner_group)
                         .collect();
                     if holders.is_empty() {
-                        return Ok(None);
+                        return Ok(EscrowAddRoute::OnOwner);
                     }
-                    match activate_escrow_grant(
-                        &databases,
-                        ActivateEscrowRequest {
-                            database: db_name.clone(),
-                            key: key.clone(),
-                            table_name: table_name.clone(),
-                            pk_column: pk_column.clone(),
-                            pk_type_oid,
-                            int_type,
-                            owner_group,
-                            holders,
-                            preferred_requester: None,
-                        },
-                        until,
-                    ) {
+                    let request = ActivateEscrowRequest {
+                        database: db_name.clone(),
+                        key: key.clone(),
+                        table_name: table_name.clone(),
+                        pk_column: pk_column.clone(),
+                        pk_type_oid,
+                        int_type,
+                        owner_group,
+                        holders,
+                        preferred_requester: None,
+                    };
+                    if self.block == Block::Explicit
+                        && !matches!(self.group_txn, ActiveGroupTxn::None)
+                    {
+                        // The open participants' snapshots predate any install, so none of them
+                        // could see the new parts: activate once this transaction commits.
+                        if !self
+                            .deferred_escrow_activations
+                            .iter()
+                            .any(|r| r.key == request.key)
+                        {
+                            self.deferred_escrow_activations.push(request);
+                        }
+                        return Ok(EscrowAddRoute::OnOwner);
+                    }
+                    match activate_escrow_grant(&databases, request, until) {
                         Ok(Some(grant)) => {
                             let _ = refresh_linearizable_catalog(&databases, until);
                             just_activated = Some(grant);
                         }
-                        Ok(None) | Err(_) => {
-                            return Ok(None);
+                        Ok(None) => return Ok(EscrowAddRoute::OnOwner),
+                        Err(err) if is_transient_escrow_control_error(&err) => {
+                            tracing::warn!(
+                                target: "amphora.postgres.execute",
+                                event = "escrow_activation_refused",
+                                table_oid = key.table_oid,
+                                sqlstate = err.code.code(),
+                                error = %err.message,
+                                "escrow activation refused; the add runs on the owner"
+                            );
+                            return Ok(EscrowAddRoute::OnOwner);
+                        }
+                        Err(err) => {
+                            self.record_routed_error(&err, out)?;
+                            return Ok(EscrowAddRoute::Ran(refused_flow));
                         }
                     }
                 }
             }
         }
-        Ok(None)
+        Ok(EscrowAddRoute::RevokeCell {
+            table_oid: key.table_oid,
+            pk_key: key.pk_key,
+        })
     }
 
     fn exec_escrow_add_on_group(

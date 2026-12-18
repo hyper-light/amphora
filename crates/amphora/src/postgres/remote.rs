@@ -703,7 +703,7 @@ impl RemotePgRequest {
     #[must_use]
     pub fn expected_schema_version(&self) -> Option<u64> {
         let mut cur = &self.kind;
-        for _ in 0..3 {
+        loop {
             match cur {
                 RemoteReqKind::SchemaFenced {
                     expected_schema_version,
@@ -719,7 +719,6 @@ impl RemotePgRequest {
                 _ => return None,
             }
         }
-        None
     }
 }
 
@@ -2760,7 +2759,7 @@ impl RemotePgHub {
         let is_commit = {
             let mut cur = &request.kind;
             let mut hit = false;
-            for _ in 0..3 {
+            loop {
                 match cur {
                     RemoteReqKind::Commit => {
                         hit = true;
@@ -3057,7 +3056,7 @@ impl RemotePgHub {
         let mut lease_expiry_hlc = None;
         let mut caller_escrow_epoch = 0u64;
         let mut kind = req.kind;
-        for _ in 0..3 {
+        loop {
             match kind {
                 RemoteReqKind::SchemaFenced {
                     expected_schema_version: v,
@@ -4475,11 +4474,15 @@ impl RemotePgHub {
                 candidates.push(peer);
             }
         }
-        let max_attempts = candidates.len().saturating_mul(2).max(2);
+        // A pass asks as many peers as there are candidates; once every ask in a pass is refused
+        // (a leader moving after a restart answers `NotLeader` at once), the next pass waits for
+        // the group's next leader instead of giving up while the election is still running.
+        let pass_len = candidates.len().max(1);
+        let mut asked_this_pass = 0usize;
         let mut next_idx = 0usize;
         let mut preferred: Option<NodeId> = None;
         let mut last_err: Option<PgError> = None;
-        for _ in 0..max_attempts {
+        loop {
             if self.is_shutting_down() {
                 return Err(PgError::error(
                     ADMIN_SHUTDOWN,
@@ -4488,6 +4491,11 @@ impl RemotePgHub {
             }
             if Instant::now() >= until {
                 break;
+            }
+            if asked_this_pass >= pass_len {
+                self.wait_next_group_leader(group, until);
+                asked_this_pass = 0;
+                continue;
             }
             if let Ok(local_reply) = self.try_control_local(database, group, &kind, until) {
                 return Ok(local_reply);
@@ -4505,6 +4513,7 @@ impl RemotePgHub {
             } else {
                 break;
             };
+            asked_this_pass = asked_this_pass.saturating_add(1);
             let request = RemotePgRequest {
                 txn_id: self.next_txn_id(),
                 req_id: 1,
@@ -4549,6 +4558,30 @@ impl RemotePgHub {
                 format!("range group {} has no reachable leader", group.0),
             )
         }))
+    }
+
+    /// Waits for `group`'s next leader once every candidate refused a control request: until this
+    /// node's member of `group` names a leader in a later term (any leader when it knows none),
+    /// or until the catalog opens `group` here, bounded by one election timeout and `until`
+    /// (`event-driven`; the caller's next pass observes the outcome).
+    fn wait_next_group_leader(&self, group: GroupId, until: Instant) {
+        let Some(dbs) = self.databases.upgrade() else {
+            return;
+        };
+        let step_cap = self
+            .control_election_timeout(group)
+            .and_then(|d| Instant::now().checked_add(d))
+            .map_or(until, |t| t.min(until));
+        if let Some(rt) = dbs.group_runtime(group)
+            && let Some(rep) = rt.replica.as_ref()
+        {
+            let past = rep
+                .status()
+                .map_or(0, |st| if st.leader == 0 { 0 } else { st.term });
+            let _ = rep.wait_leader(past, step_cap);
+            return;
+        }
+        let _ = dbs.wait_catalog_until(step_cap, |_| dbs.group_runtime(group).map(|_| Ok(())));
     }
 
     fn try_control_local(

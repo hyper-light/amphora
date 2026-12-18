@@ -768,22 +768,53 @@ pub fn select_referenced_table_oids(
         let Ok(node) = tree.get(id) else {
             continue;
         };
-        if let Node::RangeVar {
-            schemaname,
-            relname,
-            ..
-        } = node
-        {
-            let is_public = schemaname
-                .as_deref()
-                .is_none_or(|s| s.eq_ignore_ascii_case("public"));
-            if is_public && let Some(oid) = catalog.relation(public_ns, relname) {
-                oids.insert(oid);
+        match node {
+            Node::RangeVar {
+                schemaname,
+                relname,
+                ..
+            } => {
+                let is_public = schemaname
+                    .as_deref()
+                    .is_none_or(|s| s.eq_ignore_ascii_case("public"));
+                if is_public && let Some(oid) = catalog.relation(public_ns, relname) {
+                    oids.insert(oid);
+                }
             }
+            Node::SelectStmt(select) => push_select_children(select, &mut stack),
+            Node::RangeSubselect { subquery, .. } => stack.extend(*subquery),
+            Node::SubLink {
+                testexpr,
+                subselect,
+                ..
+            } => {
+                stack.extend(*testexpr);
+                stack.extend(*subselect);
+            }
+            Node::WithClause { ctes, .. } => stack.extend(ctes.iter().copied()),
+            Node::CommonTableExpr { ctequery, .. } => stack.extend(*ctequery),
+            other => push_node_children(other, &mut stack),
         }
-        push_node_children(node, &mut stack);
     }
     oids.into_iter().collect()
+}
+
+/// Every clause of a `SELECT` that can name a relation: its `FROM` list, its expressions'
+/// sublinks, its CTEs and both arms of a set operation.
+fn push_select_children(select: &SelectStmt, stack: &mut Vec<NodeId>) {
+    stack.extend(select.distinct_clause.iter().copied());
+    stack.extend(select.target_list.iter().copied());
+    stack.extend(select.from_clause.iter().copied());
+    stack.extend(select.where_clause);
+    stack.extend(select.group_clause.iter().copied());
+    stack.extend(select.having_clause);
+    stack.extend(select.values_lists.iter().copied());
+    stack.extend(select.sort_clause.iter().copied());
+    stack.extend(select.limit_offset);
+    stack.extend(select.limit_count);
+    stack.extend(select.with_clause);
+    stack.extend(select.larg);
+    stack.extend(select.rarg);
 }
 
 pub fn plan_gather_select(req: GatherPlanRequest<'_>) -> Result<GatherPlan, PgError> {

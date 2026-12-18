@@ -5429,8 +5429,34 @@ mod tests {
             Some(LocalApplyOutcome::AllowanceExhausted)
         );
 
-        // Post-fold evaluation distinguishes 22003 vs 23514 vs Valid.
+        // Post-fold evaluation distinguishes 22003 vs 23514 vs Valid. SMALLINT is covered here
+        // rather than over the wire: `crates/pg-analysis` has no int2 functions (`D-W49-7-1`).
         let (min2, max2) = EscrowIntType::Int2.type_bounds();
+        assert_eq!((min2, max2), (-32_768, 32_767));
+        assert_eq!(
+            EscrowIntType::from_type_oid(type_oid::INT2),
+            Some(EscrowIntType::Int2)
+        );
+        assert_eq!(
+            EscrowIntType::Int2.overflow_message(),
+            "smallint out of range"
+        );
+        assert_eq!(
+            evaluate_post_fold_delta(32_760, 10, min2, max2, min2, max2),
+            PostFoldEvaluation::TypeOverflow
+        );
+        assert_eq!(
+            evaluate_post_fold_delta(32_760, 7, min2, max2, min2, max2),
+            PostFoldEvaluation::Valid(32_767)
+        );
+        assert_eq!(
+            evaluate_post_fold_delta(-32_760, -10, min2, max2, min2, max2),
+            PostFoldEvaluation::TypeOverflow
+        );
+        assert_eq!(
+            evaluate_post_fold_delta(-32_760, -8, min2, max2, min2, max2),
+            PostFoldEvaluation::Valid(-32_768)
+        );
         assert_eq!(
             evaluate_post_fold_delta(32_760, 10, min2, max2, 0, 32_767),
             PostFoldEvaluation::TypeOverflow
