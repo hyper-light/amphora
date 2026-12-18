@@ -624,17 +624,17 @@ pub enum RemoteReqKind {
     /// migration across reshard cutover (`AC-T1.14.6`).
     ReshardListUniqueKeys { table_prefix: String },
     /// Inspects a candidate escrowed row on `owner_group` (`AC-T1.14.7`, append-only).
-    EscrowInspectRow(EscrowInspectRowArgs),
+    EscrowInspectRow(Box<EscrowInspectRowArgs>),
     /// Installs a durable local allowance row in `__amphora_pg_escrow_parts` (`AC-T1.14.7`).
-    EscrowInstallPart(EscrowInstallPartArgs),
+    EscrowInstallPart(Box<EscrowInstallPartArgs>),
     /// Durably fences `epoch` in Raft and reads the committed `delta_sum` (`safe-to-rerun`).
-    EscrowFenceAndReadDelta(EscrowFenceReadArgs),
+    EscrowFenceAndReadDelta(Box<EscrowFenceReadArgs>),
     /// Reads one committed local escrow part's `delta_sum` at linearizable read index / `read_ts`.
-    EscrowReadPart(EscrowReadPartArgs),
+    EscrowReadPart(Box<EscrowReadPartArgs>),
     /// Idempotently folds `total_delta` onto `owner_group`'s base row keyed by `(key, epoch)`.
-    EscrowFoldOnOwner(EscrowFoldArgs),
+    EscrowFoldOnOwner(Box<EscrowFoldArgs>),
     /// Deletes a participant's local escrow part row for `epoch` after folding (`AC-T1.14.7`).
-    EscrowDeletePart(EscrowDeletePartArgs),
+    EscrowDeletePart(Box<EscrowDeletePartArgs>),
     /// Wraps a user SQL request with the coordinator's observed Group 1 `escrow_next_epoch` so
     /// an `owner_group` with an active escrow grant rejects stale reads/writes with `StaleRange`
     /// (`AC-T1.14.7`, append-only).
@@ -6405,7 +6405,7 @@ impl RemotePgHub {
         match self.send_control_to_group(
             database,
             group,
-            RemoteReqKind::EscrowInspectRow(args),
+            RemoteReqKind::EscrowInspectRow(Box::new(args)),
             until,
         )? {
             RemotePgReply::EscrowRowInspected(info) => Ok(info),
@@ -6428,7 +6428,7 @@ impl RemotePgHub {
         match self.send_control_to_group(
             database,
             group,
-            RemoteReqKind::EscrowInstallPart(args),
+            RemoteReqKind::EscrowInstallPart(Box::new(args)),
             until,
         )? {
             RemotePgReply::Ok { .. } => Ok(()),
@@ -6455,7 +6455,7 @@ impl RemotePgHub {
         match self.send_control_to_group(
             database,
             group,
-            RemoteReqKind::EscrowFenceAndReadDelta(args),
+            RemoteReqKind::EscrowFenceAndReadDelta(Box::new(args)),
             until,
         )? {
             RemotePgReply::EscrowDeltaRead { delta_sum, .. } => Ok(delta_sum),
@@ -6478,7 +6478,7 @@ impl RemotePgHub {
         match self.send_control_to_group(
             database,
             group,
-            RemoteReqKind::EscrowReadPart(args),
+            RemoteReqKind::EscrowReadPart(Box::new(args)),
             until,
         )? {
             RemotePgReply::EscrowDeltaRead {
@@ -6506,7 +6506,7 @@ impl RemotePgHub {
         match self.send_control_to_group(
             database,
             group,
-            RemoteReqKind::EscrowFoldOnOwner(args),
+            RemoteReqKind::EscrowFoldOnOwner(Box::new(args)),
             until,
         )? {
             RemotePgReply::EscrowFolded { new_base_value } => Ok(new_base_value),
@@ -6529,7 +6529,7 @@ impl RemotePgHub {
         match self.send_control_to_group(
             database,
             group,
-            RemoteReqKind::EscrowDeletePart(args),
+            RemoteReqKind::EscrowDeletePart(Box::new(args)),
             until,
         )? {
             RemotePgReply::Ok { .. } => Ok(()),

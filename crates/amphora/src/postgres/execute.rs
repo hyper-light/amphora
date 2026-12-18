@@ -7350,6 +7350,73 @@ impl Executor {
         })
     }
 
+    /// Creates the internal table `ensure` makes in its own replicated entry, carrying no
+    /// range-fence ops, before a fenced escrow write needs it (`AC-T1.14.7`). A fence op's
+    /// metadata table is prepared against its entry's starting schema, so table DDL in the same
+    /// entry would be handed the same new tree ids and every replica would refuse the entry with
+    /// `SchemaConflict`.
+    fn ensure_internal_table_own_entry(
+        &mut self,
+        rep: &PgReplica,
+        ensure: fn(&Arc<Connection>) -> Result<bool, PgError>,
+        until: Instant,
+    ) -> Result<(), PgError> {
+        loop {
+            self.escrow_fences.clear();
+            if Instant::now() >= until {
+                return Err(PgError::error(
+                    SqlState::new("57014"),
+                    "timed out creating an internal escrow table",
+                ));
+            }
+            let rp = rep
+                .handle
+                .read_index_pg(until)
+                .map_err(refusal_to_pg_error)?;
+            self.replicated_rp = Some(rp);
+            self.sync_replicated_catalog();
+            if let Err(err) = self.ensure_replicated_speculative() {
+                self.replicated_rp = None;
+                return Err(err);
+            }
+            if let Err(err) = self.conn().map(Arc::clone).and_then(|conn| ensure(&conn)) {
+                let _ = self.abort_replicated_speculative();
+                self.replicated_rp = None;
+                return Err(err);
+            }
+            match self.finish_replicated_speculative() {
+                SpeculativeFinish::ReadOnly => {
+                    self.replicated_rp = None;
+                    return Ok(());
+                }
+                SpeculativeFinish::Prepared {
+                    prepared,
+                    spent_oid,
+                } => {
+                    self.replicated_rp = None;
+                    match rep
+                        .handle
+                        .propose_pg_prepared_sync(*prepared, spent_oid, until)
+                    {
+                        Ok(_) => {
+                            self.sync_replicated_catalog();
+                            return Ok(());
+                        }
+                        Err(
+                            amphora_api::Refusal::Serialization { .. }
+                            | amphora_api::Refusal::Conflict { .. },
+                        ) => {}
+                        Err(other) => return Err(refusal_to_pg_error(other)),
+                    }
+                }
+                SpeculativeFinish::Failed { error, .. } => {
+                    self.replicated_rp = None;
+                    return Err(error);
+                }
+            }
+        }
+    }
+
     /// Durably installs one participant's local escrow allowance row in
     /// `__amphora_pg_escrow_parts`, and on `owner_group` atomically verifies and OCC-touches the
     /// base row inside the same Raft transaction (`AC-T1.14.7`, `no-shared-writes`).
@@ -7361,6 +7428,7 @@ impl Executor {
         let Some(rep) = self.replica.clone() else {
             return self.escrow_install_part_inner(args);
         };
+        self.ensure_internal_table_own_entry(&rep, ensure_internal_escrow_parts_table, until)?;
         let col_lower = args.col_name.to_ascii_lowercase();
         loop {
             self.escrow_fences.clear();
@@ -7602,6 +7670,7 @@ impl Executor {
         let Some(rep) = self.replica.clone() else {
             return self.escrow_fold_on_owner_inner(args);
         };
+        self.ensure_internal_table_own_entry(&rep, ensure_internal_escrow_folded_table, until)?;
         loop {
             self.escrow_fences.clear();
             if Instant::now() >= until {
@@ -29281,16 +29350,22 @@ impl Executor {
         };
         let max_attempts = db_groups.len().saturating_add(4);
         let mut activated_or_checked = false;
+        let mut just_activated: Option<EscrowGrant> = None;
 
         for _attempt in 0..max_attempts {
-            let Some(live_escrow) = self
-                .database_target
-                .as_ref()
-                .map(DatabaseTarget::live_escrow)
-            else {
-                return Ok(None);
+            let grant_opt = match just_activated.take() {
+                Some(grant) => Some(grant),
+                None => {
+                    let Some(live_escrow) = self
+                        .database_target
+                        .as_ref()
+                        .map(DatabaseTarget::live_escrow)
+                    else {
+                        return Ok(None);
+                    };
+                    live_escrow.grants.get(&key).cloned()
+                }
             };
-            let grant_opt = live_escrow.grants.get(&key).cloned();
             match grant_opt {
                 Some(grant) if grant.state == EscrowGrantState::Revoking => {
                     let _ = revoke_escrow_grant(&databases, &db_name, &key, until);
@@ -29416,8 +29491,9 @@ impl Executor {
                         },
                         until,
                     ) {
-                        Ok(Some(_)) => {
+                        Ok(Some(grant)) => {
                             let _ = refresh_linearizable_catalog(&databases, until);
+                            just_activated = Some(grant);
                         }
                         Ok(None) | Err(_) => {
                             return Ok(None);

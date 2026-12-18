@@ -3108,10 +3108,14 @@ fn apply_escrow_deltas_to_table_rows(
         .enumerate()
         .filter_map(|(idx, name)| {
             let lower = name.to_ascii_lowercase();
-            escrow_deltas
+            if escrow_deltas
                 .keys()
                 .any(|(oid, _, col)| *oid == fetch.table.oid && *col == lower)
-                .then_some((idx, lower))
+            {
+                Some((idx, lower))
+            } else {
+                None
+            }
         })
         .collect();
     if escrowed_cols.is_empty() {

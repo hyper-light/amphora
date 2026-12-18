@@ -6803,11 +6803,13 @@ flowchart TD
 
 - **Append-only `RangeFenceOp` extension (`crates/amphora/src/replication.rs`):** Appends `RangeFenceOp::SetEscrowFence { table_id, pk_key, col_name, min_epoch }` and `RangeFenceOp::CheckEscrowFence { table_id, pk_key, col_name, epoch }` inside the existing optional `WireRangeExtension` (`set_range_fences`), adding `0` new fields to `Prepared` and `0` extra wire bytes on non-escrow commits.
 - **Durable fence persistence (`__amphora_escrow_fences`):** Lazily created on first `SetEscrowFence`, reloaded on `Machine::open`, `seed`, and `install_snapshot`, and published monotonically to `PublishedReadPoint` (`has_escrow_fences: AtomicBool` + lock-free fast path returning `0` when empty).
+- **Fence metadata tables never share an entry with user table DDL:** `Machine::advance_with` prepares a fence op's metadata writes (including the lazy `CREATE TABLE` of `__amphora_escrow_fences` or `__amphora_owner_escrows`) against the entry's starting schema, then applies them after the entry's user ops. User DDL in the same entry is handed the same new tree ids, and every replica refuses the entry with `SchemaConflict`, which fails the group's state machine. `Executor::ensure_internal_table_own_entry` therefore creates `__amphora_pg_escrow_parts` and `__amphora_pg_escrow_folded` in their own fence-free entry before the fenced escrow install or fold (`crates/amphora/src/postgres/execute.rs`).
 - **Normal user apply + C4 batch compatibility:** `Prepared::has_barrier_fence_op()` distinguishes state-changing barriers (`SetRangeFence`, `SetSchemaFence`, `SetEscrowFence`) from apply-time guards (`CheckEscrowFence`) so local escrow adds still run through full normal OCC/range/schema/intent validation and remain eligible for C4 leader batching (`ends_batch() == false`). `Machine::validate_escrow_fences` rejects any `CheckEscrowFence` whose `epoch < applied_escrow_fences[key]` with `stale_range_refusal` (PG `40001`, detail `stale_range`) BEFORE installing any op or staging any PG intent.
 
 ### Falsified by
 
 - Any late local escrow add for revoked `epoch < min_epoch` applying after `SetEscrowFence` (including across node restart or snapshot install).
+- Any group's state machine failing with `SchemaConflict` on the first escrow activation of a database (`w49_local_adds` drives one).
 - Any non-zero wire byte or heap allocation regression on unsplit/single-group `Prepared` deltas (`postgres::ranges::tests::w49_1_unsplit_database_routing_allocates_exact_zero_heap_bytes`).
 
 

@@ -2763,7 +2763,7 @@ pub struct ActivateEscrowRequest {
 #[derive(Debug, Clone)]
 pub enum EscrowReplenishOutcome {
     /// Fresh (or concurrently replenished) grant is ready; caller retries local add at `grant.epoch`.
-    RetryGrant(EscrowGrant),
+    RetryGrant(Box<EscrowGrant>),
     /// Row was concurrently deleted; caller should fall back to normal owner execution (`UPDATE 0`).
     RowMissing,
     /// Row became ineligible for escrow; caller should fall back to normal owner execution.
@@ -3207,7 +3207,7 @@ pub fn replenish_or_check_escrow(
         && grant.epoch > observed_epoch
         && grant.includes_group(requester)
     {
-        return Ok(EscrowReplenishOutcome::RetryGrant(grant));
+        return Ok(EscrowReplenishOutcome::RetryGrant(Box::new(grant)));
     }
 
     let Some(new_base) = revoke_escrow_grant_locked(databases, database, key, until)? else {
@@ -3254,7 +3254,7 @@ pub fn replenish_or_check_escrow(
             )?;
             databases.record_escrow_replenish();
             match regranted {
-                Some(new_grant) => Ok(EscrowReplenishOutcome::RetryGrant(new_grant)),
+                Some(new_grant) => Ok(EscrowReplenishOutcome::RetryGrant(Box::new(new_grant))),
                 None => Ok(EscrowReplenishOutcome::FallbackToOwner),
             }
         }
