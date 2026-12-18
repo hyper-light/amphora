@@ -11306,4 +11306,159 @@ mod batch_tests {
         )
         .expect("other coordinator's seq=1 must not be blocked by coordinator 7's done_floor");
     }
+
+    /// Proves W49-5c B5 & S1 directly on `Machine`:
+    /// 1. (B5) Resolving `T=1` as `Committed` on participant group B followed by `cap + 50` later
+    ///    `Committed` transactions evicting `T=1` from `pg_intent_done` MUST still report
+    ///    `Done(Committed)` (NEVER `Done(Aborted)`!) before AND after `Machine::open` reopen so
+    ///    an unfinalized `Staging` anchor on group A commits atomically instead of tearing.
+    /// 2. (S1) An open long-lived transaction `seq=1` on coordinator 9 that has NOT staged yet
+    ///    while `cap + 50` later transactions (`seq=2..`) commit and evict on group B MUST still
+    ///    stage cleanly (NEVER refused as `pg_intent_late`!).
+    #[test]
+    fn w49_5c_committed_eviction_never_aborts_and_open_lagging_txn_stages_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("done-floor-b5-s1.db");
+        let conf = ConfState {
+            voters: vec![1],
+            ..Default::default()
+        };
+        let mut machine = Machine::open(&path, conf.clone()).unwrap();
+        let mut next_index = 1u64;
+        {
+            let base = machine.session_base().unwrap();
+            let create = staged(
+                &mut machine,
+                &base,
+                None,
+                "CREATE TABLE items (k INT PRIMARY KEY, v INT)",
+            );
+            apply(
+                &mut machine,
+                Point {
+                    index: next_index,
+                    term: 1,
+                },
+                &create.encode().unwrap(),
+            )
+            .unwrap();
+            next_index = next_index.saturating_add(1);
+        }
+
+        let cap = u64::try_from(pg_intent_done_cap()).unwrap();
+        let total = cap.saturating_add(50);
+        // B5: coordinator 7 resolves seq=1..=total as Committed (evicting seq=1 past cap).
+        for seq in 1..=total {
+            let base = machine.session_base().unwrap();
+            let txn = PgIntentTxnId {
+                coordinator: 7,
+                epoch: 1,
+                seq,
+            };
+            let commit_op = Prepared::pg_intent_control(
+                base.point(),
+                PgIntentOp::Commit {
+                    txn,
+                    commit_ts: seq.saturating_mul(10),
+                    finalize_anchor: false,
+                },
+            );
+            apply(
+                &mut machine,
+                Point {
+                    index: next_index,
+                    term: 1,
+                },
+                &commit_op.encode().unwrap(),
+            )
+            .unwrap();
+            next_index = next_index.saturating_add(1);
+        }
+        let b5_txn = PgIntentTxnId {
+            coordinator: 7,
+            epoch: 1,
+            seq: 1,
+        };
+        assert_eq!(
+            machine.published.pg_intent_participant_state(b5_txn),
+            PgIntentParticipantState::Done(PgIntentOutcome::Committed),
+            "B5: evicted Committed txn must report Done(Committed), never Done(Aborted)"
+        );
+
+        // S1: coordinator 9 leaves seq=1 open/unseen while seq=2..=(total+1) commit and evict.
+        for seq in 2..=total.saturating_add(1) {
+            let base = machine.session_base().unwrap();
+            let txn = PgIntentTxnId {
+                coordinator: 9,
+                epoch: 1,
+                seq,
+            };
+            let commit_op = Prepared::pg_intent_control(
+                base.point(),
+                PgIntentOp::Commit {
+                    txn,
+                    commit_ts: seq.saturating_mul(10),
+                    finalize_anchor: false,
+                },
+            );
+            apply(
+                &mut machine,
+                Point {
+                    index: next_index,
+                    term: 1,
+                },
+                &commit_op.encode().unwrap(),
+            )
+            .unwrap();
+            next_index = next_index.saturating_add(1);
+        }
+        let lagging_open = PgIntentTxnId {
+            coordinator: 9,
+            epoch: 1,
+            seq: 1,
+        };
+        assert_eq!(
+            machine.published.pg_intent_participant_state(lagging_open),
+            PgIntentParticipantState::Absent,
+            "S1: unseen open seq=1 must stay Absent, never poisoned by later seq evictions"
+        );
+
+        // Flush + reopen: both B5 (Committed floor) and S1 (open seq=1 staging) must hold!
+        machine.flush_durable().unwrap();
+        drop(machine);
+        let mut reopened = Machine::open(&path, conf).unwrap();
+        assert_eq!(
+            reopened.published.pg_intent_participant_state(b5_txn),
+            PgIntentParticipantState::Done(PgIntentOutcome::Committed),
+            "B5: committed_floor must persist across reopen and keep reporting Done(Committed)"
+        );
+        let base = reopened.session_base().unwrap();
+        let mut stage_lagging = staged(
+            &mut reopened,
+            &base,
+            None,
+            "INSERT INTO items VALUES (1, 100)",
+        );
+        stage_lagging.pg_intent = Some(Box::new(PgIntentOp::Stage {
+            txn: lagging_open,
+            anchor_group: 2,
+            priority: PgIntentPriority {
+                begin_hlc: 1,
+                txn: lagging_open,
+            },
+            commit_ts: 10_000,
+            staging_participants: None,
+            validate_reads: false,
+            snapshot_index: 0,
+        }));
+        apply(
+            &mut reopened,
+            Point {
+                index: next_index,
+                term: 1,
+            },
+            &stage_lagging.encode().unwrap(),
+        )
+        .expect("S1: long-lived open seq=1 must stage cleanly after >1638 later txns commit");
+    }
 }

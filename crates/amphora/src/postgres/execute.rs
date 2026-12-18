@@ -2178,6 +2178,7 @@ struct StandaloneSequenceStore {
     opener: DbOpener,
     conn: Mutex<Option<Arc<Connection>>>,
     cache: OnceLock<SequenceBlockCache>,
+    has_defaults: std::sync::atomic::AtomicBool,
 }
 
 impl StandaloneSequenceStore {
@@ -2186,6 +2187,7 @@ impl StandaloneSequenceStore {
             opener,
             conn: Mutex::new(None),
             cache: OnceLock::new(),
+            has_defaults: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -2220,7 +2222,12 @@ impl StandaloneSequenceStore {
     }
 
     fn run_control(&self, op: &SequenceControlOp) -> Result<SequenceControlOutcome, PgError> {
-        self.with_autocommit_conn(|conn| sequence_control_on_conn(conn, op).map(|(out, _)| out))
+        let out = self
+            .with_autocommit_conn(|conn| sequence_control_on_conn(conn, op).map(|(out, _)| out))?;
+        if matches!(op, SequenceControlOp::RegisterTableDefaults { .. }) {
+            self.has_defaults.store(true, AtomicOrdering::Release);
+        }
+        Ok(out)
     }
 
     fn take_cached(&self, seq_name: &str) -> Option<i64> {
@@ -22731,7 +22738,12 @@ impl Executor {
     }
 
     fn may_have_seq_defaults(&self) -> bool {
-        if self.seq_state.is_some() {
+        if self.seq_state.is_some()
+            || self
+                .standalone_seq
+                .as_ref()
+                .is_some_and(|s| s.has_defaults.load(AtomicOrdering::Acquire))
+        {
             return true;
         }
         self.database_target
@@ -25957,11 +25969,44 @@ impl Executor {
     ) -> Result<Option<Flow>, PgError> {
         if !(self.may_have_seq_defaults()
             || self.has_any_global_unique_indexes()
+            || !self.remote_prepared.is_empty()
             || !self.remote_portals.is_empty())
         {
             return Ok(None);
         }
         match message {
+            Message::Parse {
+                statement,
+                sql,
+                types,
+            } => {
+                if self.block != Block::Failed
+                    && is_dml_candidate(sql)
+                    && self.extended_dml_needs_override(sql, None)?
+                {
+                    self.remote_prepared.insert(
+                        (*statement).to_owned(),
+                        RemotePreparedSource {
+                            sql: (*sql).to_owned(),
+                            requested_types: types.to_vec(),
+                        },
+                    );
+                } else {
+                    self.remote_prepared.remove(*statement);
+                }
+                Ok(None)
+            }
+            Message::Close(Object::Statement(name)) => {
+                self.remote_prepared.remove(*name);
+                Ok(None)
+            }
+            Message::Close(Object::Portal(name)) => {
+                if self.remote_portals.remove(*name).is_some() {
+                    wire::message(out, b'3', |_| {})?;
+                    return Ok(Some(Flow::Done));
+                }
+                Ok(None)
+            }
             Message::Bind {
                 portal,
                 statement,
@@ -25971,12 +26016,15 @@ impl Executor {
                     return Ok(None);
                 }
                 let Some(source) = self.remote_prepared.get(*statement).cloned() else {
+                    self.remote_portals.remove(*portal);
                     return Ok(None);
                 };
                 if !is_dml_candidate(&source.sql) {
+                    self.remote_portals.remove(*portal);
                     return Ok(None);
                 }
                 if !self.extended_dml_needs_override(&source.sql, None)? {
+                    self.remote_portals.remove(*portal);
                     return Ok(None);
                 }
                 let raw_bind_bytes = values.into_bytes().to_vec();
