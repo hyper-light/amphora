@@ -771,6 +771,7 @@ fn sqlstate_from_str(code: &str) -> SqlState {
         "23505" => SqlState::new("23505"),
         "23514" => SqlState::new("23514"),
         "25000" => SqlState::new("25000"),
+        "25006" => SqlState::new("25006"),
         "25P02" => SqlState::new("25P02"),
         "3D000" => SqlState::INVALID_CATALOG_NAME,
         "40001" => SqlState::new("40001"),
@@ -1039,6 +1040,29 @@ fn percentile(sorted: &[u64], pct: usize) -> u64 {
 
 fn duration_ns(d: Duration) -> u64 {
     u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ObservedLeader {
+    Unknown,
+    Unopened,
+    Known { term: u64, leader: u64 },
+}
+
+impl ObservedLeader {
+    fn leader_changed(self, term: u64, leader: u64) -> bool {
+        if leader == 0 {
+            return false;
+        }
+        match self {
+            Self::Unknown => false,
+            Self::Unopened => true,
+            Self::Known {
+                term: old_term,
+                leader: old_leader,
+            } => term != old_term || leader != old_leader,
+        }
+    }
 }
 
 /// Condvar-backed `Waker` so remote worker threads park event-driven on Raft `ReadIndex` /
@@ -1611,6 +1635,21 @@ struct RpcSlot {
 }
 
 impl RemoteRpcWaiter {
+    #[cfg(test)]
+    pub(crate) fn settled_for_test() -> Self {
+        Self {
+            wire_id: 0,
+            started: Instant::now(),
+            gateway_encode_ns: 0,
+            slot: Arc::new(Mutex::new(RpcSlot {
+                reply: None,
+                waker: None,
+            })),
+            hub: Weak::new(),
+            completed: true,
+        }
+    }
+
     pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<RemotePgReply, PgError>> {
         let mut guard = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(res) = guard.reply.take() {
@@ -4447,6 +4486,57 @@ impl RemotePgHub {
         }
     }
 
+    /// Refreshes remote candidate peers for `group` after a leader-move wait, ordering the live
+    /// local leader hint first, then live remote voters, falling back to `fallback` if none are
+    /// reported live.
+    pub(crate) fn refreshed_remote_candidates(
+        &self,
+        group: GroupId,
+        fallback: &[NodeId],
+    ) -> Vec<NodeId> {
+        let live_voters = self.live_remote_voters(group);
+        let peer_is_live = |peer: u64| live_voters.as_ref().is_none_or(|live| live.contains(&peer));
+        let mut out = Vec::new();
+        if let Some(hint) = self.current_leader_hint(group)
+            && hint != self.node_id.0
+            && peer_is_live(hint)
+        {
+            out.push(NodeId(hint));
+        }
+        for peer in self.peer_ids() {
+            if peer != self.node_id && peer_is_live(peer.0) && !out.contains(&peer) {
+                out.push(peer);
+            }
+        }
+        if out.is_empty() {
+            for &peer in fallback {
+                if peer != self.node_id && peer.0 != 0 && !out.contains(&peer) {
+                    out.push(peer);
+                }
+            }
+        }
+        out
+    }
+
+    fn observe_group_leader(&self, group: GroupId) -> ObservedLeader {
+        let Some(dbs) = self.databases.upgrade() else {
+            return ObservedLeader::Unknown;
+        };
+        let Some(rt) = dbs.group_runtime(group) else {
+            return ObservedLeader::Unopened;
+        };
+        let Some(rep) = rt.replica.as_ref() else {
+            return ObservedLeader::Unknown;
+        };
+        match rep.status() {
+            Ok(st) if st.fenced.is_none() => ObservedLeader::Known {
+                term: st.term,
+                leader: st.leader,
+            },
+            _ => ObservedLeader::Unknown,
+        }
+    }
+
     fn send_control_to_group(
         self: &Arc<Self>,
         database: &str,
@@ -4460,29 +4550,17 @@ impl RemotePgHub {
                 "remote PG execution hub is shutting down",
             ));
         }
-        let live_voters = self.live_remote_voters(group);
-        let peer_is_live = |peer: u64| live_voters.as_ref().is_none_or(|live| live.contains(&peer));
-        let mut candidates = Vec::new();
-        if let Some(hint) = self.current_leader_hint(group)
-            && hint != self.node_id.0
-            && peer_is_live(hint)
-        {
-            candidates.push(NodeId(hint));
-        }
-        for peer in self.peer_ids() {
-            if peer != self.node_id && peer_is_live(peer.0) && !candidates.contains(&peer) {
-                candidates.push(peer);
-            }
-        }
+        let mut candidates = self.refreshed_remote_candidates(group, &[]);
         // A pass asks as many peers as there are candidates. Once every ask in a pass is refused
         // (a leader moving after a restart answers `NotLeader` at once), the next pass waits for
         // the group's next leader when this node holds a member to watch the election on, and
         // ends the call when it does not.
-        let pass_len = candidates.len().max(1);
+        let mut pass_len = candidates.len().max(1);
         let mut asked_this_pass = 0usize;
         let mut next_idx = 0usize;
         let mut preferred: Option<NodeId> = None;
         let mut last_err: Option<PgError> = None;
+        let mut pass_observed = self.observe_group_leader(group);
         loop {
             if self.is_shutting_down() {
                 return Err(PgError::error(
@@ -4493,19 +4571,41 @@ impl RemotePgHub {
             if Instant::now() >= until {
                 break;
             }
+            match self.try_control_local(database, group, &kind, until) {
+                RemotePgReply::NotLeader { leader } => {
+                    if let Some(id) = leader
+                        && id != 0
+                        && id != self.node_id.0
+                        && preferred.is_none()
+                        && asked_this_pass == 0
+                        && candidates.contains(&NodeId(id))
+                    {
+                        preferred = Some(NodeId(id));
+                    }
+                }
+                reply => return Ok(reply),
+            }
             if asked_this_pass >= pass_len {
-                if !self.wait_next_group_leader(group, until) {
+                if !self.wait_next_group_leader_after(group, pass_observed, until) {
                     break;
                 }
+                candidates = self.refreshed_remote_candidates(group, &candidates);
+                pass_len = candidates.len().max(1);
                 asked_this_pass = 0;
+                next_idx = 0;
+                preferred = None;
+                pass_observed = self.observe_group_leader(group);
                 continue;
             }
-            if let Ok(local_reply) = self.try_control_local(database, group, &kind, until) {
-                return Ok(local_reply);
-            }
             let target = if let Some(p) = preferred.take()
-                && peer_is_live(p.0)
+                && candidates.contains(&p)
             {
+                if candidates.get(next_idx) == Some(&p) {
+                    next_idx = next_idx.saturating_add(1);
+                    if next_idx >= candidates.len() {
+                        next_idx = 0;
+                    }
+                }
                 p
             } else if let Some(&p) = candidates.get(next_idx) {
                 next_idx = next_idx.saturating_add(1);
@@ -4514,7 +4614,8 @@ impl RemotePgHub {
                 }
                 p
             } else {
-                break;
+                asked_this_pass = pass_len;
+                continue;
             };
             asked_this_pass = asked_this_pass.saturating_add(1);
             let request = RemotePgRequest {
@@ -4535,12 +4636,20 @@ impl RemotePgHub {
                             && id != 0
                         {
                             if id == self.node_id.0 {
-                                if let Ok(local_reply) =
-                                    self.try_control_local(database, group, &kind, until)
-                                {
-                                    return Ok(local_reply);
+                                match self.try_control_local(database, group, &kind, until) {
+                                    RemotePgReply::NotLeader { leader: local_hint } => {
+                                        if let Some(next_id) = local_hint
+                                            && next_id != 0
+                                            && next_id != self.node_id.0
+                                            && next_id != target.0
+                                            && candidates.contains(&NodeId(next_id))
+                                        {
+                                            preferred = Some(NodeId(next_id));
+                                        }
+                                    }
+                                    reply => return Ok(reply),
                                 }
-                            } else if peer_is_live(id) {
+                            } else if id != target.0 && candidates.contains(&NodeId(id)) {
                                 preferred = Some(NodeId(id));
                             }
                         }
@@ -4563,15 +4672,27 @@ impl RemotePgHub {
         }))
     }
 
-    /// Waits for `group`'s next leader once every candidate refused a control request: until this
-    /// node's member of `group` names a leader in a later term (any leader when it knows none),
-    /// bounded by one election timeout and `until` (`event-driven`; the caller's next pass
-    /// observes the outcome). When `group` exists in `PgCatalog` but this node has not finished
-    /// opening its local runtime yet (e.g. right after full cluster restart), waits up to one
-    /// control-group election timeout for `GroupHost` to register it before retrying. Returns
-    /// `false` when there is no election to wait for (`group` is unknown to `PgCatalog`, host is
-    /// shutting down, or the local member ended/fenced).
-    fn wait_next_group_leader(&self, group: GroupId, until: Instant) -> bool {
+    /// Waits for `group`'s next leader once every candidate refused a request: until this node's
+    /// member of `group` names a leader in a later term (any leader when it knows none), bounded
+    /// by one election timeout and `until` (`event-driven`; the caller's next pass observes the
+    /// outcome). When `group` exists in `PgCatalog` but this node has not finished opening its
+    /// local runtime yet (e.g. right after full cluster restart), waits up to one control-group
+    /// election timeout for `GroupHost` to register it before retrying. Returns `false` when
+    /// there is no election to wait for (`group` is unknown to `PgCatalog`, host is shutting
+    /// down, deadline expired, or the local member ended/fenced).
+    pub(crate) fn wait_next_group_leader(&self, group: GroupId, until: Instant) -> bool {
+        self.wait_next_group_leader_after(group, ObservedLeader::Unknown, until)
+    }
+
+    fn wait_next_group_leader_after(
+        &self,
+        group: GroupId,
+        observed: ObservedLeader,
+        until: Instant,
+    ) -> bool {
+        if self.is_shutting_down() || Instant::now() >= until {
+            return false;
+        }
         let Some(dbs) = self.databases.upgrade() else {
             return false;
         };
@@ -4579,14 +4700,21 @@ impl RemotePgHub {
             let Some(rep) = rt.replica.as_ref() else {
                 return false;
             };
+            let Ok(st) = rep.status() else {
+                return false;
+            };
+            if st.fenced.is_some() {
+                return false;
+            }
+            if observed.leader_changed(st.term, st.leader) {
+                return true;
+            }
             let step_cap = Instant::now()
                 .checked_add(rep.election_timeout())
                 .map_or(until, |t| t.min(until));
-            let past = rep
-                .status()
-                .map_or(0, |st| if st.leader == 0 { 0 } else { st.term });
+            let past = if st.leader == 0 { 0 } else { st.term };
             return match rep.wait_leader(past, step_cap) {
-                Ok(_) | Err(amphora_api::Refusal::Timeout) => true,
+                Ok(_) | Err(amphora_api::Refusal::Timeout) => !self.is_shutting_down(),
                 Err(_) => false,
             };
         }
@@ -4606,8 +4734,8 @@ impl RemotePgHub {
             .checked_add(ctrl_rep.election_timeout())
             .map_or(until, |t| t.min(until));
         match dbs.wait_catalog_until(step_cap, |_| dbs.group_runtime(group).map(|_| Ok(()))) {
-            Ok(()) => true,
-            Err(err) => err.code != ADMIN_SHUTDOWN,
+            Ok(()) => !self.is_shutting_down(),
+            Err(err) => err.code != ADMIN_SHUTDOWN && !self.is_shutting_down(),
         }
     }
 
@@ -4617,24 +4745,30 @@ impl RemotePgHub {
         group: GroupId,
         kind: &RemoteReqKind,
         until: Instant,
-    ) -> Result<RemotePgReply, RemotePgReply> {
+    ) -> RemotePgReply {
         match kind {
-            RemoteReqKind::QueryAnchor { pg_txn } => self
-                .query_anchor_local(group, *pg_txn, until)
-                .map(|status| RemotePgReply::AnchorStatus { status }),
+            RemoteReqKind::QueryAnchor { pg_txn } => {
+                self.query_anchor_local(group, *pg_txn, until).map_or_else(
+                    |reply| reply,
+                    |status| RemotePgReply::AnchorStatus { status },
+                )
+            }
             RemoteReqKind::PreventAnchor {
                 pg_txn,
                 outcome,
                 commit_ts,
             } => self
                 .prevent_anchor_local(group, *pg_txn, *outcome, *commit_ts, until)
-                .map(|status| RemotePgReply::AnchorStatus { status }),
+                .map_or_else(
+                    |reply| reply,
+                    |status| RemotePgReply::AnchorStatus { status },
+                ),
             RemoteReqKind::QueryIntentState {
                 pg_txn,
                 prevent_if_absent,
             } => self
                 .query_intent_state_local(group, *pg_txn, *prevent_if_absent, until)
-                .map(|state| RemotePgReply::IntentState { state }),
+                .map_or_else(|reply| reply, |state| RemotePgReply::IntentState { state }),
             RemoteReqKind::ResolveIntent {
                 pg_txn,
                 outcome,
@@ -4649,10 +4783,13 @@ impl RemotePgHub {
                     *finalize_anchor,
                     until,
                 )
-                .map(|leader_work_ns| RemotePgReply::Ok {
-                    leader_work_ns,
-                    queue_wait_ns: 0,
-                }),
+                .map_or_else(
+                    |reply| reply,
+                    |leader_work_ns| RemotePgReply::Ok {
+                        leader_work_ns,
+                        queue_wait_ns: 0,
+                    },
+                ),
             RemoteReqKind::ApplySchemaPhase {
                 schema_version,
                 lease_horizon_hlc,
@@ -4669,10 +4806,13 @@ impl RemotePgHub {
                     },
                     until,
                 )
-                .map(|leader_work_ns| RemotePgReply::Ok {
-                    leader_work_ns,
-                    queue_wait_ns: 0,
-                }),
+                .map_or_else(
+                    |reply| reply,
+                    |leader_work_ns| RemotePgReply::Ok {
+                        leader_work_ns,
+                        queue_wait_ns: 0,
+                    },
+                ),
             RemoteReqKind::BackfillBatch {
                 expected_schema_version,
                 table_name,
@@ -4680,188 +4820,81 @@ impl RemotePgHub {
                 after_pk,
                 max_rows,
                 action,
-            } => {
-                let reply = self.handle_backfill_batch_local(
-                    database,
-                    group,
-                    BackfillBatchArgs {
-                        expected_schema_version: *expected_schema_version,
-                        table_name: table_name.clone(),
-                        pk_column: pk_column.clone(),
-                        after_pk: *after_pk,
-                        max_rows: *max_rows,
-                        action: action.clone(),
-                    },
-                    until,
-                );
-                if matches!(reply, RemotePgReply::NotLeader { .. }) {
-                    Err(reply)
-                } else {
-                    Ok(reply)
-                }
-            }
+            } => self.handle_backfill_batch_local(
+                database,
+                group,
+                BackfillBatchArgs {
+                    expected_schema_version: *expected_schema_version,
+                    table_name: table_name.clone(),
+                    pk_column: pk_column.clone(),
+                    after_pk: *after_pk,
+                    max_rows: *max_rows,
+                    action: action.clone(),
+                },
+                until,
+            ),
             RemoteReqKind::UniqueKeyControl { op } => {
-                let reply = self.handle_unique_key_control_local(group, op, until);
-                if matches!(reply, RemotePgReply::NotLeader { .. }) {
-                    Err(reply)
-                } else {
-                    Ok(reply)
-                }
+                self.handle_unique_key_control_local(group, op, until)
             }
             RemoteReqKind::AllocateSequenceBlock {
                 seq_name,
                 requested_count,
             } => {
-                let reply = self.handle_allocate_sequence_block_local(
-                    group,
-                    seq_name,
-                    *requested_count,
-                    until,
-                );
-                if matches!(reply, RemotePgReply::NotLeader { .. }) {
-                    Err(reply)
-                } else {
-                    Ok(reply)
-                }
+                self.handle_allocate_sequence_block_local(group, seq_name, *requested_count, until)
             }
             RemoteReqKind::SequenceControl { op } => {
-                let reply = self.handle_sequence_control_local(database, group, op, until);
-                if matches!(reply, RemotePgReply::NotLeader { .. }) {
-                    Err(reply)
-                } else {
-                    Ok(reply)
-                }
+                self.handle_sequence_control_local(database, group, op, until)
             }
-            RemoteReqKind::ExecHomeDdl { sql } => {
-                let reply = self.handle_exec_home_ddl_local(group, sql);
-                if matches!(reply, RemotePgReply::NotLeader { .. }) {
-                    Err(reply)
-                } else {
-                    Ok(reply)
-                }
-            }
+            RemoteReqKind::ExecHomeDdl { sql } => self.handle_exec_home_ddl_local(group, sql),
             RemoteReqKind::ReshardInspectTable {
                 table_name,
                 span,
                 key_map_hint,
-            } => {
-                let reply = self.handle_reshard_inspect_local(
-                    group,
-                    table_name,
-                    *span,
-                    key_map_hint.as_ref(),
-                    until,
-                );
-                if matches!(reply, RemotePgReply::NotLeader { .. }) {
-                    Err(reply)
-                } else {
-                    Ok(reply)
-                }
-            }
+            } => self.handle_reshard_inspect_local(
+                group,
+                table_name,
+                *span,
+                key_map_hint.as_ref(),
+                until,
+            ),
             RemoteReqKind::ReshardPrepareTarget(args) => {
-                let reply = self.handle_reshard_prepare_target_local(group, args, until);
-                if matches!(reply, RemotePgReply::NotLeader { .. }) {
-                    Err(reply)
-                } else {
-                    Ok(reply)
-                }
+                self.handle_reshard_prepare_target_local(group, args, until)
             }
             RemoteReqKind::ReshardExportChunk(args) => {
-                let reply = self.handle_reshard_export_chunk_local(group, args, until);
-                if matches!(reply, RemotePgReply::NotLeader { .. }) {
-                    Err(reply)
-                } else {
-                    Ok(reply)
-                }
+                self.handle_reshard_export_chunk_local(group, args, until)
             }
             RemoteReqKind::ReshardImportChunk(args) => {
-                let reply = self.handle_reshard_import_chunk_local(group, args, until);
-                if matches!(reply, RemotePgReply::NotLeader { .. }) {
-                    Err(reply)
-                } else {
-                    Ok(reply)
-                }
+                self.handle_reshard_import_chunk_local(group, args, until)
             }
             RemoteReqKind::ReshardFenceControl { op } => {
-                let reply = self.handle_reshard_fence_control_local(group, op, until);
-                if matches!(reply, RemotePgReply::NotLeader { .. }) {
-                    Err(reply)
-                } else {
-                    Ok(reply)
-                }
+                self.handle_reshard_fence_control_local(group, op, until)
             }
             RemoteReqKind::ReshardSweepChunk(args) => {
-                let reply = self.handle_reshard_sweep_chunk_local(group, args, until);
-                if matches!(reply, RemotePgReply::NotLeader { .. }) {
-                    Err(reply)
-                } else {
-                    Ok(reply)
-                }
+                self.handle_reshard_sweep_chunk_local(group, args, until)
             }
             RemoteReqKind::ReshardListLocalTables => {
-                let reply = self.handle_reshard_list_local_tables_local(group, until);
-                if matches!(reply, RemotePgReply::NotLeader { .. }) {
-                    Err(reply)
-                } else {
-                    Ok(reply)
-                }
+                self.handle_reshard_list_local_tables_local(group, until)
             }
             RemoteReqKind::ReshardListUniqueKeys { table_prefix } => {
-                let reply = self.handle_reshard_list_unique_keys_local(group, table_prefix, until);
-                if matches!(reply, RemotePgReply::NotLeader { .. }) {
-                    Err(reply)
-                } else {
-                    Ok(reply)
-                }
+                self.handle_reshard_list_unique_keys_local(group, table_prefix, until)
             }
             RemoteReqKind::EscrowInspectRow(args) => {
-                let reply = self.handle_escrow_inspect_row_local(database, group, args, until);
-                if matches!(reply, RemotePgReply::NotLeader { .. }) {
-                    Err(reply)
-                } else {
-                    Ok(reply)
-                }
+                self.handle_escrow_inspect_row_local(database, group, args, until)
             }
             RemoteReqKind::EscrowInstallPart(args) => {
-                let reply = self.handle_escrow_install_part_local(group, args, until);
-                if matches!(reply, RemotePgReply::NotLeader { .. }) {
-                    Err(reply)
-                } else {
-                    Ok(reply)
-                }
+                self.handle_escrow_install_part_local(group, args, until)
             }
             RemoteReqKind::EscrowFenceAndReadDelta(args) => {
-                let reply =
-                    self.handle_escrow_fence_and_read_delta_local(database, group, args, until);
-                if matches!(reply, RemotePgReply::NotLeader { .. }) {
-                    Err(reply)
-                } else {
-                    Ok(reply)
-                }
+                self.handle_escrow_fence_and_read_delta_local(database, group, args, until)
             }
             RemoteReqKind::EscrowReadPart(args) => {
-                let reply = self.handle_escrow_read_part_local(database, group, args, until);
-                if matches!(reply, RemotePgReply::NotLeader { .. }) {
-                    Err(reply)
-                } else {
-                    Ok(reply)
-                }
+                self.handle_escrow_read_part_local(database, group, args, until)
             }
             RemoteReqKind::EscrowFoldOnOwner(args) => {
-                let reply = self.handle_escrow_fold_on_owner_local(group, args, until);
-                if matches!(reply, RemotePgReply::NotLeader { .. }) {
-                    Err(reply)
-                } else {
-                    Ok(reply)
-                }
+                self.handle_escrow_fold_on_owner_local(group, args, until)
             }
             RemoteReqKind::EscrowDeletePart(args) => {
-                let reply = self.handle_escrow_delete_part_local(group, args, until);
-                if matches!(reply, RemotePgReply::NotLeader { .. }) {
-                    Err(reply)
-                } else {
-                    Ok(reply)
-                }
+                self.handle_escrow_delete_part_local(group, args, until)
             }
             RemoteReqKind::SchemaFenced {
                 expected_schema_version,
@@ -4869,7 +4902,7 @@ impl RemotePgHub {
                 inner,
             } => match inner.as_ref() {
                 RemoteReqKind::ReadQueryAt { stmt, read_ts } => {
-                    let reply = self.handle_read_query(ReadQueryArgs {
+                    self.handle_read_query(ReadQueryArgs {
                         database: database.to_owned(),
                         group,
                         role: String::new(),
@@ -4883,16 +4916,11 @@ impl RemotePgHub {
                         caller_escrow_epoch: 0,
                         queue_wait_ns: 0,
                         until,
-                    });
-                    if matches!(reply, RemotePgReply::NotLeader { .. }) {
-                        Err(reply)
-                    } else {
-                        Ok(reply)
-                    }
+                    })
                 }
-                _ => Err(RemotePgReply::NotLeader { leader: None }),
+                _ => RemotePgReply::NotLeader { leader: None },
             },
-            _ => Err(RemotePgReply::NotLeader { leader: None }),
+            _ => RemotePgReply::NotLeader { leader: None },
         }
     }
 
@@ -8027,6 +8055,84 @@ mod tests {
             decided_anchor_outcome(Some(PgAnchorStatus::Aborted), txn).unwrap(),
             (PgIntentOutcome::Aborted, 0)
         );
+        hub.shutdown();
+    }
+
+    #[test]
+    fn w49_7_send_control_to_group_surfaces_non_not_leader_local_replies() {
+        let peer_hub = MuxPeerHub::start(
+            1,
+            &[],
+            &crate::serve::Keys::plain(vec![0u8; 32]),
+            Duration::from_secs(5),
+            "w49-7-r6-control-unit",
+            crate::serve::MuxHubPolicy {
+                cut: None,
+                log_target: TARGET,
+                on_shed: None,
+            },
+        )
+        .unwrap();
+        let hub = RemotePgHub::new(
+            NodeId(1),
+            Duration::from_secs(5),
+            2,
+            crate::memory::process(),
+            Weak::new(),
+            peer_hub,
+        );
+        let pg_txn = PgIntentTxnId {
+            coordinator: 1,
+            epoch: 1,
+            seq: 1,
+        };
+        let until = Instant::now() + Duration::from_secs(5);
+        let kinds = [
+            RemoteReqKind::QueryAnchor { pg_txn },
+            RemoteReqKind::PreventAnchor {
+                pg_txn,
+                outcome: PgIntentOutcome::Aborted,
+                commit_ts: 0,
+            },
+            RemoteReqKind::QueryIntentState {
+                pg_txn,
+                prevent_if_absent: false,
+            },
+            RemoteReqKind::ResolveIntent {
+                pg_txn,
+                outcome: PgIntentOutcome::Aborted,
+                commit_ts: 0,
+                finalize_anchor: false,
+            },
+            RemoteReqKind::ApplySchemaPhase {
+                schema_version: 1,
+                lease_horizon_hlc: 0,
+                prior_lease_horizon_hlc: 0,
+                ddl_sql: None,
+            },
+        ];
+        for kind in kinds {
+            let reply = hub
+                .send_control_to_group("app", GroupId(2), kind, until)
+                .expect("non-NotLeader local control reply must return Ok(reply), never 25006");
+            match reply {
+                RemotePgReply::PgError(werr) => {
+                    assert_eq!(werr.code, ADMIN_SHUTDOWN.code());
+                }
+                other => panic!("expected PgError(57P01), got {other:?}"),
+            }
+        }
+        assert!(!hub.wait_next_group_leader(GroupId(2), until));
+        assert_eq!(
+            hub.refreshed_remote_candidates(GroupId(2), &[NodeId(1), NodeId(3), NodeId(2)]),
+            vec![NodeId(3), NodeId(2)]
+        );
+        assert!(!ObservedLeader::Unknown.leader_changed(2, 3));
+        assert!(ObservedLeader::Unopened.leader_changed(2, 3));
+        assert!(!ObservedLeader::Unopened.leader_changed(2, 0));
+        assert!(!ObservedLeader::Known { term: 5, leader: 2 }.leader_changed(5, 2));
+        assert!(ObservedLeader::Known { term: 5, leader: 2 }.leader_changed(6, 2));
+        assert!(ObservedLeader::Known { term: 5, leader: 0 }.leader_changed(5, 3));
         hub.shutdown();
     }
 }

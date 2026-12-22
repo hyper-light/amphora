@@ -4108,6 +4108,7 @@ struct GatherPendingShard {
     peer: ReshardNodeId,
     candidates: Vec<ReshardNodeId>,
     attempts_left: usize,
+    can_reroute: bool,
     request: RemotePgRequest,
     waiter: RemoteRpcWaiter,
     settled: Option<Result<RemotePgReply, PgError>>,
@@ -15932,6 +15933,110 @@ fn candidate_peers_for_group(
     ordered
 }
 
+enum RemoteSyncReply {
+    Peer(ReshardNodeId, RemotePgReply),
+    LocalLeader,
+}
+
+struct LocalGatherShardArgs<'a> {
+    databases: &'a PgDatabases,
+    hub_opt: Option<&'a Arc<RemotePgHub>>,
+    group: GroupId,
+    stmt: &'a RemoteStmt,
+    read_ts: Option<u64>,
+    expected_schema_version: Option<u64>,
+    lease_expiry_hlc: Option<u64>,
+    until: Instant,
+    budget: &'a Arc<Budget>,
+    tz: &'a str,
+}
+
+fn next_remote_candidate(
+    candidates: &[ReshardNodeId],
+    current: ReshardNodeId,
+    self_id: ReshardNodeId,
+    hint: Option<u64>,
+) -> Option<ReshardNodeId> {
+    if let Some(id) = hint
+        && id != 0
+        && id != self_id.0
+        && id != current.0
+    {
+        return Some(ReshardNodeId(id));
+    }
+    let len = candidates.len();
+    if len == 0 {
+        return None;
+    }
+    let start = candidates
+        .iter()
+        .position(|&p| p == current)
+        .map_or(0, |i| {
+            let next = i.saturating_add(1);
+            if next >= len { 0 } else { next }
+        });
+    let mut idx = start;
+    for _ in 0..len {
+        if let Some(&cand) = candidates.get(idx)
+            && cand != current
+            && cand != self_id
+        {
+            return Some(cand);
+        }
+        idx = idx.saturating_add(1);
+        if idx >= len {
+            idx = 0;
+        }
+    }
+    None
+}
+
+struct UnwrappedGatherRead<'a> {
+    expected_schema_version: Option<u64>,
+    lease_expiry_hlc: Option<u64>,
+    stmt: &'a RemoteStmt,
+    read_ts: Option<u64>,
+}
+
+fn unwrap_gather_read_request(request: &RemotePgRequest) -> Option<UnwrappedGatherRead<'_>> {
+    let mut expected_schema_version = None;
+    let mut lease_expiry_hlc = None;
+    let mut cur = &request.kind;
+    loop {
+        match cur {
+            RemoteReqKind::EscrowFenced { inner, .. } => {
+                cur = inner.as_ref();
+            }
+            RemoteReqKind::SchemaFenced {
+                expected_schema_version: ver,
+                lease_expiry_hlc: lease,
+                inner,
+            } => {
+                expected_schema_version = Some(*ver);
+                lease_expiry_hlc = *lease;
+                cur = inner.as_ref();
+            }
+            RemoteReqKind::ReadQuery { stmt } => {
+                return Some(UnwrappedGatherRead {
+                    expected_schema_version,
+                    lease_expiry_hlc,
+                    stmt,
+                    read_ts: None,
+                });
+            }
+            RemoteReqKind::ReadQueryAt { stmt, read_ts } => {
+                return Some(UnwrappedGatherRead {
+                    expected_schema_version,
+                    lease_expiry_hlc,
+                    stmt,
+                    read_ts: *read_ts,
+                });
+            }
+            _ => return None,
+        }
+    }
+}
+
 /// Decodes raw Extended `Bind` parameter bytes into [`PgValue`]s for live range routing
 /// (`check-your-boundaries`).
 fn decode_bind_routing_params(
@@ -19008,7 +19113,7 @@ impl Executor {
                     superuser: self.superuser,
                     time_zone: self.time_zone_name(),
                     route_fences: all_fences,
-                    kind: RemoteReqKind::Exec { stmt },
+                    kind: RemoteReqKind::Exec { stmt: stmt.clone() },
                 }
                 .with_schema_fence(expected_schema_version, lease_expiry_hlc)
                 .with_escrow_fence(self.current_catalog_escrow_epoch());
@@ -19059,197 +19164,202 @@ impl Executor {
 
         // Open a brand-new participant for `group` inside the active `MultiGroupTxn`.
         let read_ts = self.ensure_txn_read_ts();
-        if group == home
-            && (local_leader || hub_opt.is_none())
-            && matches!(stmt, RemoteStmt::Simple { .. })
-        {
-            if let Some(rt) = databases.group_runtime(group) {
-                if let Some(hub) = &hub_opt
-                    && let Err(err) = hub.ensure_read_visibility_barrier(
-                        self.session_database_name(),
+        loop {
+            let local_leader = is_group_local_leader(&databases, group);
+            if group == home
+                && (local_leader || hub_opt.is_none())
+                && matches!(stmt, RemoteStmt::Simple { .. })
+            {
+                if let Some(rt) = databases.group_runtime(group) {
+                    if let Some(hub) = &hub_opt
+                        && let Err(err) = hub.ensure_read_visibility_barrier(
+                            self.session_database_name(),
+                            group,
+                            read_ts,
+                            until,
+                        )
+                    {
+                        self.record_routed_error(&err, out)?;
+                        return Ok(refused_flow);
+                    }
+                    if let Err(err) = check_local_read_snapshot_ts(&rt, group, read_ts, until) {
+                        self.record_routed_error(&err, out)?;
+                        return Ok(refused_flow);
+                    }
+                }
+                if let ActiveGroupTxn::MultiGroup(mg) = &mut self.group_txn {
+                    mg.participants.insert(
                         group,
-                        read_ts,
-                        until,
-                    )
+                        MultiGroupParticipant::HomeSelf {
+                            fences: fences.clone(),
+                        },
+                    );
+                }
+                if let RemoteStmt::Simple { sql } = stmt {
+                    return self.run_home_local_simple_stmt(&sql, fences, out);
+                }
+            }
+
+            if (local_leader || hub_opt.is_none())
+                && let Some(rt) = databases.group_runtime(group)
+            {
+                let db_opt = databases.open_database_by_name(self.session_database_name());
+                if let Err(err) = Self::check_local_shard_schema_fence(
+                    db_opt.as_deref(),
+                    &rt,
+                    group,
+                    expected_schema_version,
+                    lease_expiry_hlc,
+                ) {
+                    self.record_routed_error(&err, out)?;
+                    return Ok(refused_flow);
+                }
+                let budget = self.effective_budget();
+                let tz = self.time_zone_name();
+                let mut txn = match LocalGroupTxn::open_at(LocalGroupOpenAtArgs {
+                    database: self.session_database_name(),
+                    group,
+                    runtime: &rt,
+                    hub: hub_opt.as_ref(),
+                    budget: &budget,
+                    role: &self.role,
+                    superuser: self.superuser,
+                    time_zone: &tz,
+                    route_fences: fences.clone(),
+                    read_ts,
+                    until,
+                }) {
+                    Ok(mut t) => {
+                        t.set_expected_schema_version(expected_schema_version);
+                        if expected_schema_version.is_some()
+                            && let Some(db) = db_opt.as_ref()
+                        {
+                            t.set_schema_source(Arc::clone(db));
+                        }
+                        t
+                    }
+                    Err(err) => {
+                        self.record_routed_error(&err, out)?;
+                        return Ok(refused_flow);
+                    }
+                };
+                if let Err(err) = txn.begin_explicit(self.remote_isolation(), self.read_only, until)
                 {
                     self.record_routed_error(&err, out)?;
                     return Ok(refused_flow);
                 }
-                if let Err(err) = check_local_read_snapshot_ts(&rt, group, read_ts, until) {
+                if let Err(err) = check_local_read_snapshot_ts_post(&rt, group, read_ts) {
+                    let _ = txn.rollback(until);
                     self.record_routed_error(&err, out)?;
                     return Ok(refused_flow);
                 }
-            }
-            if let ActiveGroupTxn::MultiGroup(mg) = &mut self.group_txn {
-                mg.participants.insert(
-                    group,
-                    MultiGroupParticipant::HomeSelf {
-                        fences: fences.clone(),
-                    },
-                );
-            }
-            if let RemoteStmt::Simple { sql } = stmt {
-                return self.run_home_local_simple_stmt(&sql, fences, out);
-            }
-        }
-
-        if (local_leader || hub_opt.is_none())
-            && let Some(rt) = databases.group_runtime(group)
-        {
-            let db_opt = databases.open_database_by_name(self.session_database_name());
-            if let Err(err) = Self::check_local_shard_schema_fence(
-                db_opt.as_deref(),
-                &rt,
-                group,
-                expected_schema_version,
-                lease_expiry_hlc,
-            ) {
-                self.record_routed_error(&err, out)?;
-                return Ok(refused_flow);
-            }
-            let budget = self.effective_budget();
-            let tz = self.time_zone_name();
-            let mut txn = match LocalGroupTxn::open_at(LocalGroupOpenAtArgs {
-                database: self.session_database_name(),
-                group,
-                runtime: &rt,
-                hub: hub_opt.as_ref(),
-                budget: &budget,
-                role: &self.role,
-                superuser: self.superuser,
-                time_zone: &tz,
-                route_fences: fences,
-                read_ts,
-                until,
-            }) {
-                Ok(mut t) => {
-                    t.set_expected_schema_version(expected_schema_version);
-                    if expected_schema_version.is_some()
-                        && let Some(db) = db_opt.as_ref()
-                    {
-                        t.set_schema_source(Arc::clone(db));
+                return match txn.exec_stmt(&stmt, until) {
+                    Ok((bytes, _)) => {
+                        let has_err = extract_wire_error(&bytes).is_some();
+                        if has_err {
+                            self.block = Block::Failed;
+                            self.routed_remaining.clear();
+                        }
+                        if let ActiveGroupTxn::MultiGroup(mg) = &mut self.group_txn {
+                            mg.participants
+                                .insert(group, MultiGroupParticipant::Local { txn: Box::new(txn) });
+                        }
+                        out.extend_from_slice(&bytes);
+                        if is_extended && !has_err {
+                            self.pipelining = true;
+                        }
+                        Ok(if has_err { refused_flow } else { Flow::Done })
                     }
-                    t
-                }
-                Err(err) => {
-                    self.record_routed_error(&err, out)?;
-                    return Ok(refused_flow);
-                }
+                    Err(err) => {
+                        let _ = txn.rollback(until);
+                        self.record_routed_error(&err, out)?;
+                        Ok(refused_flow)
+                    }
+                };
+            }
+
+            let Some(hub) = hub_opt.as_ref() else {
+                let err = PgError::error(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    format!(
+                        "statement routed to non-home range group {}; remote execution is not enabled yet",
+                        group.0
+                    ),
+                );
+                self.record_routed_error(&err, out)?;
+                return Ok(refused_flow);
             };
-            if let Err(err) = txn.begin_explicit(self.remote_isolation(), self.read_only, until) {
-                self.record_routed_error(&err, out)?;
-                return Ok(refused_flow);
+            let candidates = candidate_peers_for_group(&databases, live, home, group, hub);
+            let txn_id = hub.next_txn_id();
+            let request = RemotePgRequest {
+                txn_id,
+                req_id: 1,
+                database: self.session_database_name().to_owned(),
+                group,
+                role: self.role.clone(),
+                superuser: self.superuser,
+                time_zone: self.time_zone_name(),
+                route_fences: fences.clone(),
+                kind: RemoteReqKind::BeginAndExecAt {
+                    stmt: stmt.clone(),
+                    isolation: self.remote_isolation(),
+                    read_only: self.read_only,
+                    read_ts,
+                },
             }
-            if let Err(err) = check_local_read_snapshot_ts_post(&rt, group, read_ts) {
-                let _ = txn.rollback(until);
-                self.record_routed_error(&err, out)?;
-                return Ok(refused_flow);
-            }
-            return match txn.exec_stmt(&stmt, until) {
-                Ok((bytes, _)) => {
+            .with_schema_fence(expected_schema_version, lease_expiry_hlc)
+            .with_escrow_fence(self.current_catalog_escrow_epoch());
+            match self.send_multi_group_remote_sync(hub, &candidates, &request, until) {
+                Ok(RemoteSyncReply::LocalLeader) => continue,
+                Ok(RemoteSyncReply::Peer(peer, RemotePgReply::Wire { bytes, .. })) => {
                     let has_err = extract_wire_error(&bytes).is_some();
                     if has_err {
                         self.block = Block::Failed;
                         self.routed_remaining.clear();
                     }
                     if let ActiveGroupTxn::MultiGroup(mg) = &mut self.group_txn {
-                        mg.participants
-                            .insert(group, MultiGroupParticipant::Local { txn: Box::new(txn) });
+                        mg.participants.insert(
+                            group,
+                            MultiGroupParticipant::Remote {
+                                peer,
+                                txn_id,
+                                next_req_id: 2,
+                                fences,
+                            },
+                        );
                     }
                     out.extend_from_slice(&bytes);
                     if is_extended && !has_err {
                         self.pipelining = true;
                     }
-                    Ok(if has_err { refused_flow } else { Flow::Done })
+                    return Ok(if has_err { refused_flow } else { Flow::Done });
+                }
+                Ok(RemoteSyncReply::Peer(_, RemotePgReply::StaleRange { message })) => {
+                    let err = PgError::error(SqlState::new("40001"), message)
+                        .with_detail(STALE_RANGE_WHAT);
+                    self.record_routed_error(&err, out)?;
+                    return Ok(refused_flow);
+                }
+                Ok(RemoteSyncReply::Peer(_, RemotePgReply::StaleSchema { message, .. })) => {
+                    let err = stale_schema_pg_error(message);
+                    self.record_routed_error(&err, out)?;
+                    return Ok(refused_flow);
+                }
+                Ok(RemoteSyncReply::Peer(_, RemotePgReply::PgError(werr))) => {
+                    self.record_routed_error(&werr.into_pg(), out)?;
+                    return Ok(refused_flow);
+                }
+                Ok(RemoteSyncReply::Peer(_, other)) => {
+                    let err = internal(&format!(
+                        "unexpected cross-group BeginAndExec reply: {other:?}"
+                    ));
+                    self.record_routed_error(&err, out)?;
+                    return Ok(refused_flow);
                 }
                 Err(err) => {
-                    let _ = txn.rollback(until);
                     self.record_routed_error(&err, out)?;
-                    Ok(refused_flow)
+                    return Ok(refused_flow);
                 }
-            };
-        }
-
-        let Some(hub) = hub_opt else {
-            let err = PgError::error(
-                SqlState::FEATURE_NOT_SUPPORTED,
-                format!(
-                    "statement routed to non-home range group {}; remote execution is not enabled yet",
-                    group.0
-                ),
-            );
-            self.record_routed_error(&err, out)?;
-            return Ok(refused_flow);
-        };
-        let candidates = candidate_peers_for_group(&databases, live, home, group, &hub);
-        let txn_id = hub.next_txn_id();
-        let request = RemotePgRequest {
-            txn_id,
-            req_id: 1,
-            database: self.session_database_name().to_owned(),
-            group,
-            role: self.role.clone(),
-            superuser: self.superuser,
-            time_zone: self.time_zone_name(),
-            route_fences: fences.clone(),
-            kind: RemoteReqKind::BeginAndExecAt {
-                stmt,
-                isolation: self.remote_isolation(),
-                read_only: self.read_only,
-                read_ts,
-            },
-        }
-        .with_schema_fence(expected_schema_version, lease_expiry_hlc)
-        .with_escrow_fence(self.current_catalog_escrow_epoch());
-        match self.send_multi_group_remote_sync(&hub, &candidates, request, until) {
-            Ok((peer, RemotePgReply::Wire { bytes, .. })) => {
-                let has_err = extract_wire_error(&bytes).is_some();
-                if has_err {
-                    self.block = Block::Failed;
-                    self.routed_remaining.clear();
-                }
-                if let ActiveGroupTxn::MultiGroup(mg) = &mut self.group_txn {
-                    mg.participants.insert(
-                        group,
-                        MultiGroupParticipant::Remote {
-                            peer,
-                            txn_id,
-                            next_req_id: 2,
-                            fences,
-                        },
-                    );
-                }
-                out.extend_from_slice(&bytes);
-                if is_extended && !has_err {
-                    self.pipelining = true;
-                }
-                Ok(if has_err { refused_flow } else { Flow::Done })
-            }
-            Ok((_, RemotePgReply::StaleRange { message })) => {
-                let err =
-                    PgError::error(SqlState::new("40001"), message).with_detail(STALE_RANGE_WHAT);
-                self.record_routed_error(&err, out)?;
-                Ok(refused_flow)
-            }
-            Ok((_, RemotePgReply::StaleSchema { message, .. })) => {
-                let err = stale_schema_pg_error(message);
-                self.record_routed_error(&err, out)?;
-                Ok(refused_flow)
-            }
-            Ok((_, RemotePgReply::PgError(werr))) => {
-                self.record_routed_error(&werr.into_pg(), out)?;
-                Ok(refused_flow)
-            }
-            Ok((_, other)) => {
-                let err = internal(&format!(
-                    "unexpected cross-group BeginAndExec reply: {other:?}"
-                ));
-                self.record_routed_error(&err, out)?;
-                Ok(refused_flow)
-            }
-            Err(err) => {
-                self.record_routed_error(&err, out)?;
-                Ok(refused_flow)
             }
         }
     }
@@ -19257,19 +19367,53 @@ impl Executor {
     fn send_multi_group_remote_sync(
         &self,
         hub: &Arc<RemotePgHub>,
-        candidates: &[ReshardNodeId],
-        request: RemotePgRequest,
+        initial_candidates: &[ReshardNodeId],
+        request: &RemotePgRequest,
         until: Instant,
-    ) -> Result<(ReshardNodeId, RemotePgReply), PgError> {
+    ) -> Result<RemoteSyncReply, PgError> {
+        let group = request.group;
+        let mut candidates = initial_candidates.to_vec();
+        let mut pass_len = candidates.len().max(1);
+        let mut asked_this_pass = 0usize;
         let mut preferred: Option<ReshardNodeId> = None;
         let mut idx = 0usize;
-        let max_attempts = candidates.len().saturating_mul(2).max(1);
         let mut last_err: Option<PgError> = None;
-        for _ in 0..max_attempts {
+        loop {
             if Instant::now() >= until {
                 break;
             }
+            if asked_this_pass >= pass_len {
+                if self
+                    .databases
+                    .as_ref()
+                    .is_some_and(|dbs| is_group_local_leader(dbs, group))
+                {
+                    return Ok(RemoteSyncReply::LocalLeader);
+                }
+                if !hub.wait_next_group_leader(group, until) || Instant::now() >= until {
+                    break;
+                }
+                if self
+                    .databases
+                    .as_ref()
+                    .is_some_and(|dbs| is_group_local_leader(dbs, group))
+                {
+                    return Ok(RemoteSyncReply::LocalLeader);
+                }
+                candidates = hub.refreshed_remote_candidates(group, &candidates);
+                pass_len = candidates.len().max(1);
+                asked_this_pass = 0;
+                idx = 0;
+                preferred = None;
+                continue;
+            }
             let target = if let Some(p) = preferred.take() {
+                if candidates.get(idx) == Some(&p) {
+                    idx = idx.saturating_add(1);
+                    if idx >= candidates.len() {
+                        idx = 0;
+                    }
+                }
                 p
             } else if let Some(&p) = candidates.get(idx) {
                 idx = idx.saturating_add(1);
@@ -19278,8 +19422,10 @@ impl Executor {
                 }
                 p
             } else {
-                break;
+                asked_this_pass = pass_len;
+                continue;
             };
+            asked_this_pass = asked_this_pass.saturating_add(1);
             match hub
                 .send_request(target, request.clone())
                 .and_then(|w| w.wait_until(until))
@@ -19287,12 +19433,21 @@ impl Executor {
                 Ok(RemotePgReply::NotLeader { leader }) => {
                     if let Some(id) = leader
                         && id != 0
-                        && id != hub.node_id().0
                     {
-                        preferred = Some(ReshardNodeId(id));
+                        if id == hub.node_id().0
+                            && self
+                                .databases
+                                .as_ref()
+                                .is_some_and(|dbs| is_group_local_leader(dbs, group))
+                        {
+                            return Ok(RemoteSyncReply::LocalLeader);
+                        }
+                        if id != hub.node_id().0 && id != target.0 {
+                            preferred = Some(ReshardNodeId(id));
+                        }
                     }
                 }
-                Ok(reply) => return Ok((target, reply)),
+                Ok(reply) => return Ok(RemoteSyncReply::Peer(target, reply)),
                 Err(err) => {
                     last_err = Some(err);
                 }
@@ -19301,7 +19456,7 @@ impl Executor {
         Err(last_err.unwrap_or_else(|| {
             PgError::error(
                 SqlState::new("25006"),
-                format!("range group {} has no reachable leader", request.group.0),
+                format!("range group {} has no reachable leader", group.0),
             )
         }))
     }
@@ -20172,6 +20327,107 @@ impl Executor {
         }
     }
 
+    fn redirect_remote_rpc_to_local(
+        &mut self,
+        ctx: RemoteRpcCtx,
+        out: &mut Vec<u8>,
+    ) -> Result<Flow, PgError> {
+        let is_extended = !matches!(ctx.origin, RemoteRpcOrigin::Simple);
+        let refused_flow = if is_extended {
+            Flow::Refused
+        } else {
+            Flow::Done
+        };
+        let Some(target) = self.database_target.as_ref() else {
+            let err = PgError::error(
+                SqlState::new("25006"),
+                format!(
+                    "range group {} has no reachable leader",
+                    ctx.request.group.0
+                ),
+            );
+            self.record_routed_error(&err, out)?;
+            return Ok(refused_flow);
+        };
+        let live = target.live_ranges();
+        let home = target.home_group();
+        let group = ctx.request.group;
+        let fences = ctx.request.route_fences;
+        let mut inner_kind = ctx.request.kind;
+        loop {
+            match inner_kind {
+                RemoteReqKind::SchemaFenced { inner, .. }
+                | RemoteReqKind::EscrowFenced { inner, .. } => {
+                    inner_kind = *inner;
+                }
+                other => {
+                    inner_kind = other;
+                    break;
+                }
+            }
+        }
+        let stmt = match inner_kind {
+            RemoteReqKind::Autocommit { stmt }
+            | RemoteReqKind::BeginAndExec { stmt, .. }
+            | RemoteReqKind::BeginAndExecAt { stmt, .. } => stmt,
+            _ => {
+                let err = internal("unexpected request kind on local leader redirect");
+                self.record_routed_error(&err, out)?;
+                return Ok(refused_flow);
+            }
+        };
+        match self.dispatch_single_group_stmt(
+            SingleGroupCall {
+                group,
+                home,
+                live: &live,
+                fences,
+                local_write: false,
+                stmt,
+                origin: ctx.origin,
+                retry_sql: ctx.retry_sql,
+                schema_retries: ctx.schema_retries,
+                range_retries: ctx.range_retries,
+            },
+            out,
+        )? {
+            RoutedStepOutcome::Done(flow) => {
+                if flow == Flow::Done && !is_extended && !self.routed_remaining.is_empty() {
+                    return self.run_routed_simple_queue(out);
+                }
+                Ok(flow)
+            }
+            RoutedStepOutcome::RetrySchema {
+                sql,
+                target_ver,
+                next_retries,
+            } => {
+                let _ = self.wait_for_schema_refresh(target_ver);
+                self.routed_remaining.push_front(PendingRoutedStmt {
+                    sql,
+                    schema_retries: next_retries,
+                    range_retries: ctx.range_retries,
+                });
+                self.run_routed_simple_queue(out)
+            }
+            RoutedStepOutcome::RetryRange {
+                sql,
+                observed_epoch,
+                observed_escrow_epoch,
+                schema_retries,
+                next_range_retries,
+            } => {
+                let _ = self.wait_for_range_refresh(observed_epoch, observed_escrow_epoch);
+                self.routed_remaining.push_front(PendingRoutedStmt {
+                    sql,
+                    schema_retries,
+                    range_retries: next_range_retries,
+                });
+                self.run_routed_simple_queue(out)
+            }
+        }
+    }
+
     /// Settles an event-driven `CommitState::RemoteRpc` completion, handling `NotLeader`
     /// redirects, idempotent `Commit`/`Rollback` retry on link drop (`08006`), `StaleRange`
     /// fencing refusals, and multi-statement Simple Query continuation.
@@ -20225,102 +20481,21 @@ impl Executor {
                 ctx.op,
                 RemoteRpcOp::Autocommit | RemoteRpcOp::BeginAndExec { .. }
             )
-            && ctx.attempts_left > 1
             && let Some(databases) = self.databases.clone()
             && let Some(hub) = databases.remote_hub().cloned()
         {
-            ctx.attempts_left = ctx.attempts_left.saturating_sub(1);
+            let group = ctx.request.group;
             if *leader == Some(hub.node_id().0)
-                && let Some(target) = self.database_target.as_ref()
+                && is_group_local_leader(&databases, group)
+                && self.database_target.is_some()
             {
-                let live = target.live_ranges();
-                let home = target.home_group();
-                let group = ctx.request.group;
-                let fences = ctx.request.route_fences;
-                let mut inner_kind = ctx.request.kind;
-                loop {
-                    match inner_kind {
-                        RemoteReqKind::SchemaFenced { inner, .. }
-                        | RemoteReqKind::EscrowFenced { inner, .. } => {
-                            inner_kind = *inner;
-                        }
-                        other => {
-                            inner_kind = other;
-                            break;
-                        }
-                    }
-                }
-                let stmt = match inner_kind {
-                    RemoteReqKind::Autocommit { stmt }
-                    | RemoteReqKind::BeginAndExec { stmt, .. }
-                    | RemoteReqKind::BeginAndExecAt { stmt, .. } => stmt,
-                    _ => {
-                        let err = internal("unexpected request kind on local leader redirect");
-                        self.record_routed_error(&err, out)?;
-                        return Ok(refused_flow);
-                    }
-                };
-                match self.dispatch_single_group_stmt(
-                    SingleGroupCall {
-                        group,
-                        home,
-                        live: &live,
-                        fences,
-                        local_write: false,
-                        stmt,
-                        origin: ctx.origin,
-                        retry_sql: ctx.retry_sql,
-                        schema_retries: ctx.schema_retries,
-                        range_retries: ctx.range_retries,
-                    },
-                    out,
-                )? {
-                    RoutedStepOutcome::Done(flow) => {
-                        if flow == Flow::Done && !is_extended && !self.routed_remaining.is_empty() {
-                            return self.run_routed_simple_queue(out);
-                        }
-                        return Ok(flow);
-                    }
-                    RoutedStepOutcome::RetrySchema {
-                        sql,
-                        target_ver,
-                        next_retries,
-                    } => {
-                        let _ = self.wait_for_schema_refresh(target_ver);
-                        self.routed_remaining.push_front(PendingRoutedStmt {
-                            sql,
-                            schema_retries: next_retries,
-                            range_retries: ctx.range_retries,
-                        });
-                        return self.run_routed_simple_queue(out);
-                    }
-                    RoutedStepOutcome::RetryRange {
-                        sql,
-                        observed_epoch,
-                        observed_escrow_epoch,
-                        schema_retries,
-                        next_range_retries,
-                    } => {
-                        let _ = self.wait_for_range_refresh(observed_epoch, observed_escrow_epoch);
-                        self.routed_remaining.push_front(PendingRoutedStmt {
-                            sql,
-                            schema_retries,
-                            range_retries: next_range_retries,
-                        });
-                        return self.run_routed_simple_queue(out);
-                    }
-                }
+                return self.redirect_remote_rpc_to_local(ctx, out);
             }
-            let next_peer = leader
-                .map(ReshardNodeId)
-                .filter(|&id| id != hub.node_id() && id != ctx.peer && id.0 != 0)
-                .or_else(|| {
-                    ctx.candidates
-                        .iter()
-                        .copied()
-                        .find(|&p| p != ctx.peer && p != hub.node_id())
-                });
-            if let Some(next_peer) = next_peer {
+            if ctx.attempts_left > 1
+                && let Some(next_peer) =
+                    next_remote_candidate(&ctx.candidates, ctx.peer, hub.node_id(), *leader)
+            {
+                ctx.attempts_left = ctx.attempts_left.saturating_sub(1);
                 return self.launch_remote_rpc(
                     &hub,
                     RemoteRpcLaunch {
@@ -20338,6 +20513,39 @@ impl Executor {
                     },
                     out,
                 );
+            }
+            let until = self.effective_deadline();
+            while Instant::now() < until {
+                if is_group_local_leader(&databases, group) && self.database_target.is_some() {
+                    return self.redirect_remote_rpc_to_local(ctx, out);
+                }
+                if !hub.wait_next_group_leader(group, until) || Instant::now() >= until {
+                    break;
+                }
+                if is_group_local_leader(&databases, group) && self.database_target.is_some() {
+                    return self.redirect_remote_rpc_to_local(ctx, out);
+                }
+                let refreshed = hub.refreshed_remote_candidates(group, &ctx.candidates);
+                if let Some(&first_peer) = refreshed.first() {
+                    let attempts_left = refreshed.len().max(1);
+                    return self.launch_remote_rpc(
+                        &hub,
+                        RemoteRpcLaunch {
+                            peer: first_peer,
+                            candidates: refreshed,
+                            attempts_left,
+                            request: ctx.request,
+                            op: ctx.op,
+                            origin: ctx.origin,
+                            retry_sql: ctx.retry_sql,
+                            schema_retries: ctx.schema_retries,
+                            range_retries: ctx.range_retries,
+                            observed_range_epoch: ctx.observed_range_epoch,
+                            observed_escrow_epoch: ctx.observed_escrow_epoch,
+                        },
+                        out,
+                    );
+                }
             }
         }
 
@@ -20879,7 +21087,7 @@ impl Executor {
                         }
                         .with_schema_fence(expected_schema_version, lease_expiry_hlc)
                         .with_escrow_fence(self.current_catalog_escrow_epoch());
-                        let attempts = candidates.len().saturating_add(1);
+                        let attempts = candidates.len().max(1);
                         match hub.send_request(first_peer, request.clone()) {
                             Ok(waiter) => {
                                 any_pending = true;
@@ -20889,6 +21097,7 @@ impl Executor {
                                         peer: first_peer,
                                         candidates,
                                         attempts_left: attempts,
+                                        can_reroute: true,
                                         request,
                                         waiter,
                                         settled: None,
@@ -21010,6 +21219,7 @@ impl Executor {
                                 peer: *peer,
                                 candidates: vec![*peer],
                                 attempts_left: 1,
+                                can_reroute: false,
                                 request,
                                 waiter,
                                 settled: None,
@@ -21080,6 +21290,7 @@ impl Executor {
                                     peer: *peer,
                                     candidates: vec![*peer],
                                     attempts_left: 1,
+                                    can_reroute: false,
                                     request,
                                     waiter,
                                     settled: None,
@@ -21093,6 +21304,57 @@ impl Executor {
             },
             _ => Ok(None),
         }
+    }
+
+    fn exec_gather_shard_local(&self, args: LocalGatherShardArgs<'_>) -> Result<Vec<u8>, PgError> {
+        let LocalGatherShardArgs {
+            databases,
+            hub_opt,
+            group,
+            stmt,
+            read_ts,
+            expected_schema_version,
+            lease_expiry_hlc,
+            until,
+            budget,
+            tz,
+        } = args;
+        let Some(rt) = databases.group_runtime(group) else {
+            return Err(PgError::error(
+                SqlState::new("25006"),
+                format!("range group {} has no reachable leader", group.0),
+            ));
+        };
+        let db_opt = databases.open_database_by_name(self.session_database_name());
+        Self::check_local_shard_schema_fence(
+            db_opt.as_deref(),
+            &rt,
+            group,
+            expected_schema_version,
+            lease_expiry_hlc,
+        )?;
+        let mut txn = LocalGroupTxn::open_at(LocalGroupOpenAtArgs {
+            database: self.session_database_name(),
+            group,
+            runtime: &rt,
+            hub: hub_opt,
+            budget,
+            role: &self.role,
+            superuser: self.superuser,
+            time_zone: tz,
+            route_fences: Vec::new(),
+            read_ts,
+            until,
+        })?;
+        txn.set_expected_schema_version(expected_schema_version);
+        if expected_schema_version.is_some()
+            && let Some(db) = db_opt.as_ref()
+        {
+            txn.set_schema_source(Arc::clone(db));
+        }
+        let (bytes, _) = txn.exec_stmt(stmt, until)?;
+        check_local_read_snapshot_ts_post(&rt, group, read_ts)?;
+        Ok(bytes)
     }
 
     fn exec_gather_shard_sync(&mut self, args: SyncShardExecArgs<'_>) -> Result<Vec<u8>, PgError> {
@@ -21110,7 +21372,6 @@ impl Executor {
             budget,
             tz,
         } = args;
-        let db_opt = databases.open_database_by_name(self.session_database_name());
         let mut open_pending = false;
         if let Some(slot) = self.try_dispatch_open_txn_gather_shard(
             OpenTxnGatherArgs {
@@ -21145,38 +21406,19 @@ impl Executor {
         }
 
         let local_leader = is_group_local_leader(databases, group);
-        if (local_leader || hub_opt.is_none())
-            && let Some(rt) = databases.group_runtime(group)
-        {
-            Self::check_local_shard_schema_fence(
-                db_opt.as_deref(),
-                &rt,
+        if (local_leader || hub_opt.is_none()) && databases.group_runtime(group).is_some() {
+            return self.exec_gather_shard_local(LocalGatherShardArgs {
+                databases,
+                hub_opt,
                 group,
+                stmt,
+                read_ts,
                 expected_schema_version,
                 lease_expiry_hlc,
-            )?;
-            let mut txn = LocalGroupTxn::open_at(LocalGroupOpenAtArgs {
-                database: self.session_database_name(),
-                group,
-                runtime: &rt,
-                hub: hub_opt,
-                budget,
-                role: &self.role,
-                superuser: self.superuser,
-                time_zone: tz,
-                route_fences: Vec::new(),
-                read_ts,
                 until,
-            })?;
-            txn.set_expected_schema_version(expected_schema_version);
-            if expected_schema_version.is_some()
-                && let Some(db) = db_opt.as_ref()
-            {
-                txn.set_schema_source(Arc::clone(db));
-            }
-            let (bytes, _) = txn.exec_stmt(stmt, until)?;
-            check_local_read_snapshot_ts_post(&rt, group, read_ts)?;
-            return Ok(bytes);
+                budget,
+                tz,
+            });
         }
 
         let Some(hub) = hub_opt else {
@@ -21188,7 +21430,7 @@ impl Executor {
                 ),
             ));
         };
-        let candidates = candidate_peers_for_group(databases, live, home, group, hub);
+        let mut candidates = candidate_peers_for_group(databases, live, home, group, hub);
         let Some(&first_peer) = candidates.first() else {
             return Err(PgError::error(
                 SqlState::new("08006"),
@@ -21217,7 +21459,7 @@ impl Executor {
         .with_schema_fence(expected_schema_version, lease_expiry_hlc)
         .with_escrow_fence(self.current_catalog_escrow_epoch());
         let mut peer = first_peer;
-        let mut attempts_left = candidates.len().saturating_add(1);
+        let mut attempts_left = candidates.len().max(1);
         loop {
             let reply = hub.send_request(peer, request.clone())?.wait_until(until)?;
             match reply {
@@ -21231,60 +21473,85 @@ impl Executor {
                 RemotePgReply::StaleSchema { message, .. } => {
                     return Err(stale_schema_pg_error(message));
                 }
-                RemotePgReply::NotLeader { leader } if attempts_left > 1 => {
-                    attempts_left = attempts_left.saturating_sub(1);
-                    if leader == Some(hub.node_id().0)
-                        && let Some(rt) = databases.group_runtime(group)
-                    {
-                        Self::check_local_shard_schema_fence(
-                            db_opt.as_deref(),
-                            &rt,
+                RemotePgReply::NotLeader { leader } => {
+                    if leader == Some(hub.node_id().0) && is_group_local_leader(databases, group) {
+                        match self.exec_gather_shard_local(LocalGatherShardArgs {
+                            databases,
+                            hub_opt: Some(hub),
                             group,
+                            stmt,
+                            read_ts,
                             expected_schema_version,
                             lease_expiry_hlc,
-                        )?;
-                        let mut txn = LocalGroupTxn::open_at(LocalGroupOpenAtArgs {
-                            database: self.session_database_name(),
-                            group,
-                            runtime: &rt,
-                            hub: Some(hub),
-                            budget,
-                            role: &self.role,
-                            superuser: self.superuser,
-                            time_zone: tz,
-                            route_fences: Vec::new(),
-                            read_ts,
                             until,
-                        })?;
-                        txn.set_expected_schema_version(expected_schema_version);
-                        if expected_schema_version.is_some()
-                            && let Some(db) = db_opt.as_ref()
-                        {
-                            txn.set_schema_source(Arc::clone(db));
+                            budget,
+                            tz,
+                        }) {
+                            Ok(bytes) => return Ok(bytes),
+                            Err(err) if err.code.code() != "25006" => return Err(err),
+                            Err(_) => {}
                         }
-                        let (bytes, _) = txn.exec_stmt(stmt, until)?;
-                        check_local_read_snapshot_ts_post(&rt, group, read_ts)?;
-                        return Ok(bytes);
                     }
-                    let next_peer = leader
-                        .map(ReshardNodeId)
-                        .filter(|&id| id != hub.node_id() && id != peer && id.0 != 0)
-                        .or_else(|| {
-                            candidates
-                                .iter()
-                                .copied()
-                                .find(|&p| p != peer && p != hub.node_id())
-                        });
-                    if let Some(np) = next_peer {
+                    if attempts_left > 1
+                        && let Some(np) =
+                            next_remote_candidate(&candidates, peer, hub.node_id(), leader)
+                    {
+                        attempts_left = attempts_left.saturating_sub(1);
                         peer = np;
                         continue;
                     }
-                    return Err(PgError::error(
-                        SqlState::new("25006"),
-                        format!("range group {} has no reachable leader", group.0),
-                    ));
-                }
-                RemotePgReply::NotLeader { .. } => {
+                    let mut found_next_pass = false;
+                    while Instant::now() < until {
+                        if is_group_local_leader(databases, group) {
+                            match self.exec_gather_shard_local(LocalGatherShardArgs {
+                                databases,
+                                hub_opt: Some(hub),
+                                group,
+                                stmt,
+                                read_ts,
+                                expected_schema_version,
+                                lease_expiry_hlc,
+                                until,
+                                budget,
+                                tz,
+                            }) {
+                                Ok(bytes) => return Ok(bytes),
+                                Err(err) if err.code.code() != "25006" => return Err(err),
+                                Err(_) => {}
+                            }
+                        }
+                        if !hub.wait_next_group_leader(group, until) || Instant::now() >= until {
+                            break;
+                        }
+                        if is_group_local_leader(databases, group) {
+                            match self.exec_gather_shard_local(LocalGatherShardArgs {
+                                databases,
+                                hub_opt: Some(hub),
+                                group,
+                                stmt,
+                                read_ts,
+                                expected_schema_version,
+                                lease_expiry_hlc,
+                                until,
+                                budget,
+                                tz,
+                            }) {
+                                Ok(bytes) => return Ok(bytes),
+                                Err(err) if err.code.code() != "25006" => return Err(err),
+                                Err(_) => {}
+                            }
+                        }
+                        candidates = hub.refreshed_remote_candidates(group, &candidates);
+                        if let Some(&first) = candidates.first() {
+                            peer = first;
+                            attempts_left = candidates.len().max(1);
+                            found_next_pass = true;
+                            break;
+                        }
+                    }
+                    if found_next_pass {
+                        continue;
+                    }
                     return Err(PgError::error(
                         SqlState::new("25006"),
                         format!("range group {} has no reachable leader", group.0),
@@ -21414,6 +21681,7 @@ impl Executor {
                         peer,
                         candidates,
                         attempts_left,
+                        can_reroute,
                         request,
                         waiter,
                         settled,
@@ -21425,6 +21693,7 @@ impl Executor {
                             peer,
                             candidates,
                             attempts_left,
+                            can_reroute,
                             request,
                             waiter,
                             settled: None,
@@ -21435,116 +21704,145 @@ impl Executor {
                         Ok(RemotePgReply::Wire { bytes, .. }) => {
                             next_shards.push(GatherShardSlot::Done(Ok(bytes)));
                         }
-                        Ok(RemotePgReply::NotLeader { leader }) if attempts_left > 1 => {
-                            let next_attempts = attempts_left.saturating_sub(1);
-                            if let Some(hub) = &hub_opt
-                                && leader == Some(hub.node_id().0)
-                                && let Some(dbs) = &databases
-                                && let Some(rt) = dbs.group_runtime(group)
-                            {
-                                let (exp_ver, lease_exp, inner_kind) = match &request.kind {
-                                    RemoteReqKind::SchemaFenced {
-                                        expected_schema_version,
-                                        lease_expiry_hlc,
-                                        inner,
-                                    } => (
-                                        Some(*expected_schema_version),
-                                        *lease_expiry_hlc,
-                                        inner.as_ref(),
-                                    ),
-                                    other => (None, None, other),
-                                };
-                                let (stmt, read_ts) = match inner_kind {
-                                    RemoteReqKind::ReadQuery { stmt } => (stmt, None),
-                                    RemoteReqKind::ReadQueryAt { stmt, read_ts } => {
-                                        (stmt, *read_ts)
-                                    }
-                                    _ => {
-                                        next_shards.push(GatherShardSlot::Done(Err(internal(
-                                            "unexpected gather request kind",
-                                        ))));
-                                        continue;
-                                    }
-                                };
-                                let db_opt =
-                                    dbs.open_database_by_name(self.session_database_name());
-                                if let Err(err) = Self::check_local_shard_schema_fence(
-                                    db_opt.as_deref(),
-                                    &rt,
-                                    group,
-                                    exp_ver,
-                                    lease_exp,
-                                ) {
-                                    next_shards.push(GatherShardSlot::Done(Err(err)));
-                                    continue;
-                                }
-                                let local_res = LocalGroupTxn::open_at(LocalGroupOpenAtArgs {
-                                    database: self.session_database_name(),
-                                    group,
-                                    runtime: &rt,
-                                    hub: Some(hub),
-                                    budget: &budget,
-                                    role: &self.role,
-                                    superuser: self.superuser,
-                                    time_zone: &tz,
-                                    route_fences: Vec::new(),
-                                    read_ts,
-                                    until,
-                                })
-                                .and_then(|mut txn| {
-                                    txn.set_expected_schema_version(exp_ver);
-                                    if exp_ver.is_some()
-                                        && let Some(db) = db_opt.as_ref()
-                                    {
-                                        txn.set_schema_source(Arc::clone(db));
-                                    }
-                                    let (b, _) = txn.exec_stmt(stmt, until)?;
-                                    check_local_read_snapshot_ts_post(&rt, group, read_ts)?;
-                                    Ok(b)
-                                });
-                                next_shards.push(GatherShardSlot::Done(local_res));
-                            } else if let Some(hub) = &hub_opt {
-                                let next_peer = leader
-                                    .map(ReshardNodeId)
-                                    .filter(|&id| id != hub.node_id() && id != peer && id.0 != 0)
-                                    .or_else(|| {
-                                        candidates
-                                            .iter()
-                                            .copied()
-                                            .find(|&p| p != peer && p != hub.node_id())
-                                    });
-                                if let Some(np) = next_peer {
-                                    match hub.send_request(np, request.clone()) {
-                                        Ok(w) => {
-                                            re_queued = true;
-                                            next_shards.push(GatherShardSlot::Pending(Box::new(
-                                                GatherPendingShard {
-                                                    group,
-                                                    peer: np,
-                                                    candidates,
-                                                    attempts_left: next_attempts,
-                                                    request,
-                                                    waiter: w,
-                                                    settled: None,
-                                                },
-                                            )));
-                                        }
-                                        Err(err) => {
-                                            next_shards.push(GatherShardSlot::Done(Err(err)));
-                                        }
-                                    }
-                                } else {
-                                    next_shards.push(GatherShardSlot::Done(Err(PgError::error(
-                                        SqlState::new("25006"),
-                                        format!("range group {} has no reachable leader", group.0),
-                                    ))));
-                                }
-                            } else {
+                        Ok(RemotePgReply::NotLeader { leader }) => {
+                            if !can_reroute {
                                 next_shards.push(GatherShardSlot::Done(Err(PgError::error(
                                     SqlState::new("25006"),
                                     format!("range group {} has no reachable leader", group.0),
                                 ))));
+                                continue;
                             }
+                            let (Some(hub), Some(dbs)) = (&hub_opt, &databases) else {
+                                next_shards.push(GatherShardSlot::Done(Err(PgError::error(
+                                    SqlState::new("25006"),
+                                    format!("range group {} has no reachable leader", group.0),
+                                ))));
+                                continue;
+                            };
+                            let try_local = |this: &Self| -> Result<Vec<u8>, PgError> {
+                                let Some(unwrapped) = unwrap_gather_read_request(&request) else {
+                                    return Err(internal("unexpected gather request kind"));
+                                };
+                                this.exec_gather_shard_local(LocalGatherShardArgs {
+                                    databases: dbs,
+                                    hub_opt: Some(hub),
+                                    group,
+                                    stmt: unwrapped.stmt,
+                                    read_ts: unwrapped.read_ts,
+                                    expected_schema_version: unwrapped.expected_schema_version,
+                                    lease_expiry_hlc: unwrapped.lease_expiry_hlc,
+                                    until,
+                                    budget: &budget,
+                                    tz: &tz,
+                                })
+                            };
+                            if leader == Some(hub.node_id().0) && is_group_local_leader(dbs, group)
+                            {
+                                match try_local(self) {
+                                    Ok(bytes) => {
+                                        next_shards.push(GatherShardSlot::Done(Ok(bytes)));
+                                        continue;
+                                    }
+                                    Err(err) if err.code.code() != "25006" => {
+                                        next_shards.push(GatherShardSlot::Done(Err(err)));
+                                        continue;
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                            if attempts_left > 1
+                                && let Some(np) =
+                                    next_remote_candidate(&candidates, peer, hub.node_id(), leader)
+                            {
+                                match hub.send_request(np, request.clone()) {
+                                    Ok(w) => {
+                                        re_queued = true;
+                                        next_shards.push(GatherShardSlot::Pending(Box::new(
+                                            GatherPendingShard {
+                                                group,
+                                                peer: np,
+                                                candidates,
+                                                attempts_left: attempts_left.saturating_sub(1),
+                                                can_reroute: true,
+                                                request,
+                                                waiter: w,
+                                                settled: None,
+                                            },
+                                        )));
+                                    }
+                                    Err(err) => {
+                                        next_shards.push(GatherShardSlot::Done(Err(err)));
+                                    }
+                                }
+                                continue;
+                            }
+                            let mut resolved_slot: Option<GatherShardSlot> = None;
+                            let mut cur_candidates = candidates;
+                            while Instant::now() < until {
+                                if is_group_local_leader(dbs, group) {
+                                    match try_local(self) {
+                                        Ok(bytes) => {
+                                            resolved_slot = Some(GatherShardSlot::Done(Ok(bytes)));
+                                            break;
+                                        }
+                                        Err(err) if err.code.code() != "25006" => {
+                                            resolved_slot = Some(GatherShardSlot::Done(Err(err)));
+                                            break;
+                                        }
+                                        Err(_) => {}
+                                    }
+                                }
+                                if !hub.wait_next_group_leader(group, until)
+                                    || Instant::now() >= until
+                                {
+                                    break;
+                                }
+                                if is_group_local_leader(dbs, group) {
+                                    match try_local(self) {
+                                        Ok(bytes) => {
+                                            resolved_slot = Some(GatherShardSlot::Done(Ok(bytes)));
+                                            break;
+                                        }
+                                        Err(err) if err.code.code() != "25006" => {
+                                            resolved_slot = Some(GatherShardSlot::Done(Err(err)));
+                                            break;
+                                        }
+                                        Err(_) => {}
+                                    }
+                                }
+                                cur_candidates =
+                                    hub.refreshed_remote_candidates(group, &cur_candidates);
+                                if let Some(&first) = cur_candidates.first() {
+                                    let fresh_attempts = cur_candidates.len().max(1);
+                                    match hub.send_request(first, request.clone()) {
+                                        Ok(w) => {
+                                            re_queued = true;
+                                            resolved_slot = Some(GatherShardSlot::Pending(
+                                                Box::new(GatherPendingShard {
+                                                    group,
+                                                    peer: first,
+                                                    candidates: cur_candidates,
+                                                    attempts_left: fresh_attempts,
+                                                    can_reroute: true,
+                                                    request,
+                                                    waiter: w,
+                                                    settled: None,
+                                                }),
+                                            ));
+                                        }
+                                        Err(err) => {
+                                            resolved_slot = Some(GatherShardSlot::Done(Err(err)));
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                            next_shards.push(resolved_slot.unwrap_or_else(|| {
+                                GatherShardSlot::Done(Err(PgError::error(
+                                    SqlState::new("25006"),
+                                    format!("range group {} has no reachable leader", group.0),
+                                )))
+                            }));
                         }
                         Ok(RemotePgReply::PgError(werr)) => {
                             next_shards.push(GatherShardSlot::Done(Err(werr.into_pg())));
@@ -21559,12 +21857,6 @@ impl Executor {
                         Ok(RemotePgReply::StaleSchema { message, .. }) => {
                             next_shards
                                 .push(GatherShardSlot::Done(Err(stale_schema_pg_error(message))));
-                        }
-                        Ok(RemotePgReply::NotLeader { .. }) => {
-                            next_shards.push(GatherShardSlot::Done(Err(PgError::error(
-                                SqlState::new("25006"),
-                                format!("range group {} has no reachable leader", group.0),
-                            ))));
                         }
                         Ok(RemotePgReply::Ok { .. }) => {
                             next_shards.push(GatherShardSlot::Done(Ok(Vec::new())));
@@ -21596,6 +21888,29 @@ impl Executor {
                             ))));
                         }
                         Err(err) => {
+                            if can_reroute
+                                && err.code.code() == "08006"
+                                && attempts_left > 1
+                                && let Some(hub) = &hub_opt
+                                && let Some(np) =
+                                    next_remote_candidate(&candidates, peer, hub.node_id(), None)
+                                && let Ok(w) = hub.send_request(np, request.clone())
+                            {
+                                re_queued = true;
+                                next_shards.push(GatherShardSlot::Pending(Box::new(
+                                    GatherPendingShard {
+                                        group,
+                                        peer: np,
+                                        candidates,
+                                        attempts_left: attempts_left.saturating_sub(1),
+                                        can_reroute: true,
+                                        request,
+                                        waiter: w,
+                                        settled: None,
+                                    },
+                                )));
+                                continue;
+                            }
                             next_shards.push(GatherShardSlot::Done(Err(err)));
                         }
                     }
@@ -28307,63 +28622,68 @@ impl Executor {
         let mut all_rows: Vec<Vec<Option<String>>> = Vec::new();
 
         for g in groups {
-            let wire_bytes = if is_group_local_leader(&dbs, g)
-                && let Some(rt) = dbs.group_runtime(g)
-            {
-                let budget = self.effective_budget();
-                let tz = self.time_zone_name();
-                let mut txn = LocalGroupTxn::open_at(LocalGroupOpenAtArgs {
-                    database: &db_name,
-                    group: g,
-                    runtime: &rt,
-                    hub: hub_opt.as_ref(),
-                    budget: &budget,
-                    role: &self.role,
-                    superuser: self.superuser,
-                    time_zone: &tz,
-                    route_fences: Vec::new(),
-                    read_ts,
-                    until,
-                })?;
-                txn.set_expected_schema_version(expected_schema_version);
-                let (bytes, _) = txn.exec_stmt(
-                    &RemoteStmt::Simple {
-                        sql: select_sql.to_owned(),
-                    },
-                    until,
-                )?;
-                bytes
-            } else if let Some(ref hub) = hub_opt {
-                let candidates = candidate_peers_for_group(&dbs, &live, home, g, hub);
-                let req = RemotePgRequest {
-                    txn_id: hub.next_txn_id(),
-                    req_id: 1,
-                    database: db_name.clone(),
-                    group: g,
-                    role: self.role.clone(),
-                    superuser: self.superuser,
-                    time_zone: self.time_zone_name(),
-                    route_fences: Vec::new(),
-                    kind: RemoteReqKind::ReadQueryAt {
-                        stmt: RemoteStmt::Simple {
+            let wire_bytes = loop {
+                if is_group_local_leader(&dbs, g)
+                    && let Some(rt) = dbs.group_runtime(g)
+                {
+                    let budget = self.effective_budget();
+                    let tz = self.time_zone_name();
+                    let mut txn = LocalGroupTxn::open_at(LocalGroupOpenAtArgs {
+                        database: &db_name,
+                        group: g,
+                        runtime: &rt,
+                        hub: hub_opt.as_ref(),
+                        budget: &budget,
+                        role: &self.role,
+                        superuser: self.superuser,
+                        time_zone: &tz,
+                        route_fences: Vec::new(),
+                        read_ts,
+                        until,
+                    })?;
+                    txn.set_expected_schema_version(expected_schema_version);
+                    let (bytes, _) = txn.exec_stmt(
+                        &RemoteStmt::Simple {
                             sql: select_sql.to_owned(),
                         },
-                        read_ts,
-                    },
-                }
-                .with_schema_fence(expected_schema_version, lease_expiry_hlc)
-                .with_escrow_fence(self.current_catalog_escrow_epoch());
-                match self.send_multi_group_remote_sync(hub, &candidates, req, until)? {
-                    (_, RemotePgReply::Wire { bytes, .. }) => bytes,
-                    (_, RemotePgReply::PgError(e)) => return Err(e.into_pg()),
-                    (_, other) => {
-                        return Err(internal(&format!(
-                            "unexpected COPY TO shard reply: {other:?}"
-                        )));
+                        until,
+                    )?;
+                    break bytes;
+                } else if let Some(ref hub) = hub_opt {
+                    let candidates = candidate_peers_for_group(&dbs, &live, home, g, hub);
+                    let req = RemotePgRequest {
+                        txn_id: hub.next_txn_id(),
+                        req_id: 1,
+                        database: db_name.clone(),
+                        group: g,
+                        role: self.role.clone(),
+                        superuser: self.superuser,
+                        time_zone: self.time_zone_name(),
+                        route_fences: Vec::new(),
+                        kind: RemoteReqKind::ReadQueryAt {
+                            stmt: RemoteStmt::Simple {
+                                sql: select_sql.to_owned(),
+                            },
+                            read_ts,
+                        },
                     }
+                    .with_schema_fence(expected_schema_version, lease_expiry_hlc)
+                    .with_escrow_fence(self.current_catalog_escrow_epoch());
+                    match self.send_multi_group_remote_sync(hub, &candidates, &req, until)? {
+                        RemoteSyncReply::LocalLeader => continue,
+                        RemoteSyncReply::Peer(_, RemotePgReply::Wire { bytes, .. }) => break bytes,
+                        RemoteSyncReply::Peer(_, RemotePgReply::PgError(e)) => {
+                            return Err(e.into_pg());
+                        }
+                        RemoteSyncReply::Peer(_, other) => {
+                            return Err(internal(&format!(
+                                "unexpected COPY TO shard reply: {other:?}"
+                            )));
+                        }
+                    }
+                } else {
+                    return self.collect_rows_local_select(select_sql);
                 }
-            } else {
-                return self.collect_rows_local_select(select_sql);
             };
             let dec = decode_wire_select_result(&wire_bytes)?;
             if col_names.is_empty() {
@@ -29933,7 +30253,7 @@ impl Executor {
                                     superuser: self.superuser,
                                     time_zone: tz_name,
                                     route_fences: fences.clone(),
-                                    kind: RemoteReqKind::Exec { stmt },
+                                    kind: RemoteReqKind::Exec { stmt: stmt.clone() },
                                 }
                                 .with_schema_fence(expected_schema_version, lease_expiry_hlc)
                                 .with_escrow_fence(caller_escrow_epoch);
@@ -30002,97 +30322,176 @@ impl Executor {
                 }
                 ActiveGroupTxn::None => {
                     // First statement inside an explicit `BEGIN`: open single-group txn on `exec_group`.
-                    let local_leader = is_group_local_leader(databases, exec_group);
-                    if exec_group == home && (local_leader || hub_opt.is_none()) {
-                        if let Some(rep) = self.replica.clone() {
-                            let rp = match rep
-                                .handle
-                                .read_index_pg(until)
-                                .map_err(refusal_to_pg_error)
-                            {
-                                Ok(rp) => rp,
+                    loop {
+                        let local_leader = is_group_local_leader(databases, exec_group);
+                        if exec_group == home && (local_leader || hub_opt.is_none()) {
+                            if let Some(rep) = self.replica.clone() {
+                                let rp = match rep
+                                    .handle
+                                    .read_index_pg(until)
+                                    .map_err(refusal_to_pg_error)
+                                {
+                                    Ok(rp) => rp,
+                                    Err(err) => {
+                                        self.record_routed_error(&err, out)?;
+                                        return Ok(EscrowDispatchOutcome::Errored(refused_flow));
+                                    }
+                                };
+                                self.replicated_rp = Some(rp);
+                                self.sync_replicated_catalog();
+                                if let Err(err) = self.ensure_replicated_speculative() {
+                                    self.replicated_rp = None;
+                                    self.record_routed_error(&err, out)?;
+                                    return Ok(EscrowDispatchOutcome::Errored(refused_flow));
+                                }
+                            }
+                            return match self.exec_escrow_add_in_open_txn(
+                                grant.key.table_oid,
+                                &grant.key.pk_key,
+                                &grant.key.col_name,
+                                grant.epoch,
+                                delta,
+                            ) {
+                                Ok(EscrowAddExecOutcome::Applied) => {
+                                    self.group_txn = ActiveGroupTxn::HomeLocal {
+                                        group: home,
+                                        fences: Vec::new(),
+                                    };
+                                    complete(out, "UPDATE 1")?;
+                                    if is_extended {
+                                        self.pipelining = true;
+                                    }
+                                    Ok(EscrowDispatchOutcome::Applied(Flow::Done))
+                                }
+                                Ok(EscrowAddExecOutcome::AllowanceExhausted) => {
+                                    let _ = self.abort_replicated_speculative();
+                                    self.replicated_rp = None;
+                                    Ok(EscrowDispatchOutcome::AllowanceExhausted)
+                                }
+                                Ok(EscrowAddExecOutcome::StaleEpoch(_)) => {
+                                    let _ = self.abort_replicated_speculative();
+                                    self.replicated_rp = None;
+                                    Ok(EscrowDispatchOutcome::StaleEpoch)
+                                }
+                                Err(err) => {
+                                    let _ = self.abort_replicated_speculative();
+                                    self.replicated_rp = None;
+                                    self.record_routed_error(&err, out)?;
+                                    Ok(EscrowDispatchOutcome::Errored(refused_flow))
+                                }
+                            };
+                        }
+                        if local_leader && let Some(rt) = databases.group_runtime(exec_group) {
+                            let budget = self.effective_budget();
+                            let tz = self.time_zone_name();
+                            let mut txn = match LocalGroupTxn::open_at(LocalGroupOpenAtArgs {
+                                database: &db_name,
+                                group: exec_group,
+                                runtime: &rt,
+                                hub: hub_opt.as_ref(),
+                                budget: &budget,
+                                role: &self.role,
+                                superuser: self.superuser,
+                                time_zone: &tz,
+                                route_fences: Vec::new(),
+                                read_ts: self.txn_read_ts,
+                                until,
+                            }) {
+                                Ok(t) => t,
                                 Err(err) => {
                                     self.record_routed_error(&err, out)?;
                                     return Ok(EscrowDispatchOutcome::Errored(refused_flow));
                                 }
                             };
-                            self.replicated_rp = Some(rp);
-                            self.sync_replicated_catalog();
-                            if let Err(err) = self.ensure_replicated_speculative() {
-                                self.replicated_rp = None;
+                            if let Err(err) =
+                                txn.begin_explicit(self.remote_isolation(), self.read_only, until)
+                            {
                                 self.record_routed_error(&err, out)?;
                                 return Ok(EscrowDispatchOutcome::Errored(refused_flow));
                             }
-                        }
-                        return match self.exec_escrow_add_in_open_txn(
-                            grant.key.table_oid,
-                            &grant.key.pk_key,
-                            &grant.key.col_name,
-                            grant.epoch,
-                            delta,
-                        ) {
-                            Ok(EscrowAddExecOutcome::Applied) => {
-                                self.group_txn = ActiveGroupTxn::HomeLocal {
-                                    group: home,
-                                    fences: Vec::new(),
-                                };
-                                complete(out, "UPDATE 1")?;
-                                if is_extended {
-                                    self.pipelining = true;
+                            return match txn.exec_stmt(&stmt, until) {
+                                Ok((bytes, _)) => {
+                                    self.group_txn = ActiveGroupTxn::LocalRange {
+                                        group: exec_group,
+                                        txn: Box::new(txn),
+                                    };
+                                    out.extend_from_slice(&bytes);
+                                    if is_extended {
+                                        self.pipelining = true;
+                                    }
+                                    Ok(EscrowDispatchOutcome::Applied(Flow::Done))
                                 }
-                                Ok(EscrowDispatchOutcome::Applied(Flow::Done))
-                            }
-                            Ok(EscrowAddExecOutcome::AllowanceExhausted) => {
-                                let _ = self.abort_replicated_speculative();
-                                self.replicated_rp = None;
-                                Ok(EscrowDispatchOutcome::AllowanceExhausted)
-                            }
-                            Ok(EscrowAddExecOutcome::StaleEpoch(_)) => {
-                                let _ = self.abort_replicated_speculative();
-                                self.replicated_rp = None;
-                                Ok(EscrowDispatchOutcome::StaleEpoch)
-                            }
-                            Err(err) => {
-                                let _ = self.abort_replicated_speculative();
-                                self.replicated_rp = None;
-                                self.record_routed_error(&err, out)?;
-                                Ok(EscrowDispatchOutcome::Errored(refused_flow))
-                            }
+                                Err(err) if is_escrow_allowance_exhausted_pg_error(&err) => {
+                                    let _ = txn.rollback(until);
+                                    Ok(EscrowDispatchOutcome::AllowanceExhausted)
+                                }
+                                Err(err) if is_escrow_stale_epoch_pg_error(&err) => {
+                                    let _ = txn.rollback(until);
+                                    Ok(EscrowDispatchOutcome::StaleEpoch)
+                                }
+                                Err(err) => {
+                                    let _ = txn.rollback(until);
+                                    self.record_routed_error(&err, out)?;
+                                    Ok(EscrowDispatchOutcome::Errored(refused_flow))
+                                }
+                            };
+                        }
+                        let Some(hub) = hub_opt.as_ref() else {
+                            return Ok(EscrowDispatchOutcome::StaleEpoch);
                         };
-                    }
-                    if local_leader && let Some(rt) = databases.group_runtime(exec_group) {
-                        let budget = self.effective_budget();
-                        let tz = self.time_zone_name();
-                        let mut txn = match LocalGroupTxn::open_at(LocalGroupOpenAtArgs {
-                            database: &db_name,
+                        let candidates =
+                            candidate_peers_for_group(databases, live, home, exec_group, hub);
+                        let txn_id = hub.next_txn_id();
+                        let req = RemotePgRequest {
+                            txn_id,
+                            req_id: 1,
+                            database: db_name.clone(),
                             group: exec_group,
-                            runtime: &rt,
-                            hub: hub_opt.as_ref(),
-                            budget: &budget,
-                            role: &self.role,
+                            role: self.role.clone(),
                             superuser: self.superuser,
-                            time_zone: &tz,
+                            time_zone: self.time_zone_name(),
                             route_fences: Vec::new(),
-                            read_ts: self.txn_read_ts,
+                            kind: RemoteReqKind::BeginAndExecAt {
+                                stmt: stmt.clone(),
+                                isolation: self.remote_isolation(),
+                                read_only: self.read_only,
+                                read_ts: self.txn_read_ts,
+                            },
+                        }
+                        .with_schema_fence(expected_schema_version, lease_expiry_hlc)
+                        .with_escrow_fence(self.current_catalog_escrow_epoch());
+                        let (peer, reply) = match self.send_multi_group_remote_sync(
+                            hub,
+                            &candidates,
+                            &req,
                             until,
-                        }) {
-                            Ok(t) => t,
+                        ) {
+                            Ok(RemoteSyncReply::LocalLeader) => continue,
+                            Ok(RemoteSyncReply::Peer(peer, reply)) => (peer, reply),
                             Err(err) => {
                                 self.record_routed_error(&err, out)?;
                                 return Ok(EscrowDispatchOutcome::Errored(refused_flow));
                             }
                         };
-                        if let Err(err) =
-                            txn.begin_explicit(self.remote_isolation(), self.read_only, until)
-                        {
-                            self.record_routed_error(&err, out)?;
-                            return Ok(EscrowDispatchOutcome::Errored(refused_flow));
-                        }
-                        return match txn.exec_stmt(&stmt, until) {
-                            Ok((bytes, _)) => {
-                                self.group_txn = ActiveGroupTxn::LocalRange {
+                        return match reply {
+                            RemotePgReply::Wire { bytes, .. } => {
+                                if let Some(err) = extract_wire_error(&bytes) {
+                                    if is_escrow_allowance_exhausted_pg_error(&err) {
+                                        return Ok(EscrowDispatchOutcome::AllowanceExhausted);
+                                    }
+                                    if is_escrow_stale_epoch_pg_error(&err) {
+                                        return Ok(EscrowDispatchOutcome::StaleEpoch);
+                                    }
+                                    self.record_routed_error(&err, out)?;
+                                    return Ok(EscrowDispatchOutcome::Errored(refused_flow));
+                                }
+                                self.group_txn = ActiveGroupTxn::Remote {
                                     group: exec_group,
-                                    txn: Box::new(txn),
+                                    peer,
+                                    txn_id,
+                                    next_req_id: 2,
+                                    fences: Vec::new(),
+                                    started_remote: true,
                                 };
                                 out.extend_from_slice(&bytes);
                                 if is_extended {
@@ -30100,56 +30499,15 @@ impl Executor {
                                 }
                                 Ok(EscrowDispatchOutcome::Applied(Flow::Done))
                             }
-                            Err(err) if is_escrow_allowance_exhausted_pg_error(&err) => {
-                                let _ = txn.rollback(until);
+                            RemotePgReply::EscrowAllowanceExhausted => {
                                 Ok(EscrowDispatchOutcome::AllowanceExhausted)
                             }
-                            Err(err) if is_escrow_stale_epoch_pg_error(&err) => {
-                                let _ = txn.rollback(until);
+                            RemotePgReply::EscrowStaleEpoch { .. }
+                            | RemotePgReply::StaleRange { .. } => {
                                 Ok(EscrowDispatchOutcome::StaleEpoch)
                             }
-                            Err(err) => {
-                                let _ = txn.rollback(until);
-                                self.record_routed_error(&err, out)?;
-                                Ok(EscrowDispatchOutcome::Errored(refused_flow))
-                            }
-                        };
-                    }
-                    let Some(hub) = hub_opt else {
-                        return Ok(EscrowDispatchOutcome::StaleEpoch);
-                    };
-                    let candidates =
-                        candidate_peers_for_group(databases, live, home, exec_group, &hub);
-                    let txn_id = hub.next_txn_id();
-                    let req = RemotePgRequest {
-                        txn_id,
-                        req_id: 1,
-                        database: db_name,
-                        group: exec_group,
-                        role: self.role.clone(),
-                        superuser: self.superuser,
-                        time_zone: self.time_zone_name(),
-                        route_fences: Vec::new(),
-                        kind: RemoteReqKind::BeginAndExecAt {
-                            stmt,
-                            isolation: self.remote_isolation(),
-                            read_only: self.read_only,
-                            read_ts: self.txn_read_ts,
-                        },
-                    }
-                    .with_schema_fence(expected_schema_version, lease_expiry_hlc)
-                    .with_escrow_fence(self.current_catalog_escrow_epoch());
-                    let (peer, reply) =
-                        match self.send_multi_group_remote_sync(&hub, &candidates, req, until) {
-                            Ok(v) => v,
-                            Err(err) => {
-                                self.record_routed_error(&err, out)?;
-                                return Ok(EscrowDispatchOutcome::Errored(refused_flow));
-                            }
-                        };
-                    return match reply {
-                        RemotePgReply::Wire { bytes, .. } => {
-                            if let Some(err) = extract_wire_error(&bytes) {
+                            RemotePgReply::PgError(werr) => {
+                                let err = werr.into_pg();
                                 if is_escrow_allowance_exhausted_pg_error(&err) {
                                     return Ok(EscrowDispatchOutcome::AllowanceExhausted);
                                 }
@@ -30157,139 +30515,115 @@ impl Executor {
                                     return Ok(EscrowDispatchOutcome::StaleEpoch);
                                 }
                                 self.record_routed_error(&err, out)?;
-                                return Ok(EscrowDispatchOutcome::Errored(refused_flow));
+                                Ok(EscrowDispatchOutcome::Errored(refused_flow))
                             }
-                            self.group_txn = ActiveGroupTxn::Remote {
-                                group: exec_group,
-                                peer,
-                                txn_id,
-                                next_req_id: 2,
-                                fences: Vec::new(),
-                                started_remote: true,
-                            };
-                            out.extend_from_slice(&bytes);
-                            if is_extended {
-                                self.pipelining = true;
+                            other => {
+                                let err = internal(&format!(
+                                    "unexpected remote BeginAndExec escrow reply: {other:?}"
+                                ));
+                                self.record_routed_error(&err, out)?;
+                                Ok(EscrowDispatchOutcome::Errored(refused_flow))
                             }
-                            Ok(EscrowDispatchOutcome::Applied(Flow::Done))
-                        }
-                        RemotePgReply::EscrowAllowanceExhausted => {
-                            Ok(EscrowDispatchOutcome::AllowanceExhausted)
-                        }
-                        RemotePgReply::EscrowStaleEpoch { .. }
-                        | RemotePgReply::StaleRange { .. } => Ok(EscrowDispatchOutcome::StaleEpoch),
-                        RemotePgReply::PgError(werr) => {
-                            let err = werr.into_pg();
-                            if is_escrow_allowance_exhausted_pg_error(&err) {
-                                return Ok(EscrowDispatchOutcome::AllowanceExhausted);
-                            }
-                            if is_escrow_stale_epoch_pg_error(&err) {
-                                return Ok(EscrowDispatchOutcome::StaleEpoch);
-                            }
-                            self.record_routed_error(&err, out)?;
-                            Ok(EscrowDispatchOutcome::Errored(refused_flow))
-                        }
-                        other => {
-                            let err = internal(&format!(
-                                "unexpected remote BeginAndExec escrow reply: {other:?}"
-                            ));
-                            self.record_routed_error(&err, out)?;
-                            Ok(EscrowDispatchOutcome::Errored(refused_flow))
-                        }
-                    };
+                        };
+                    }
                 }
                 _ => return Ok(EscrowDispatchOutcome::StaleEpoch),
             }
         }
 
         // Case 2: Autocommit (`self.block == Block::None`) on `exec_group`.
-        let local_leader = is_group_local_leader(databases, exec_group);
-        if exec_group == home && (local_leader || hub_opt.is_none()) {
-            return match self.exec_escrow_add_autocommit(
-                grant.key.table_oid,
-                &grant.key.pk_key,
-                &grant.key.col_name,
-                grant.epoch,
-                delta,
-                until,
-            ) {
-                Ok(EscrowAddExecOutcome::Applied) => {
-                    complete(out, "UPDATE 1")?;
-                    if is_extended {
-                        self.pipelining = true;
+        let reply = loop {
+            let local_leader = is_group_local_leader(databases, exec_group);
+            if exec_group == home && (local_leader || hub_opt.is_none()) {
+                return match self.exec_escrow_add_autocommit(
+                    grant.key.table_oid,
+                    &grant.key.pk_key,
+                    &grant.key.col_name,
+                    grant.epoch,
+                    delta,
+                    until,
+                ) {
+                    Ok(EscrowAddExecOutcome::Applied) => {
+                        complete(out, "UPDATE 1")?;
+                        if is_extended {
+                            self.pipelining = true;
+                        }
+                        Ok(EscrowDispatchOutcome::Applied(Flow::Done))
                     }
-                    Ok(EscrowDispatchOutcome::Applied(Flow::Done))
-                }
-                Ok(EscrowAddExecOutcome::AllowanceExhausted) => {
-                    Ok(EscrowDispatchOutcome::AllowanceExhausted)
-                }
-                Ok(EscrowAddExecOutcome::StaleEpoch(_)) => Ok(EscrowDispatchOutcome::StaleEpoch),
-                Err(err) => {
-                    self.record_routed_error(&err, out)?;
-                    Ok(EscrowDispatchOutcome::Errored(refused_flow))
-                }
+                    Ok(EscrowAddExecOutcome::AllowanceExhausted) => {
+                        Ok(EscrowDispatchOutcome::AllowanceExhausted)
+                    }
+                    Ok(EscrowAddExecOutcome::StaleEpoch(_)) => {
+                        Ok(EscrowDispatchOutcome::StaleEpoch)
+                    }
+                    Err(err) => {
+                        self.record_routed_error(&err, out)?;
+                        Ok(EscrowDispatchOutcome::Errored(refused_flow))
+                    }
+                };
+            }
+            if local_leader && let Some(rt) = databases.group_runtime(exec_group) {
+                let budget = self.effective_budget();
+                let tz = self.time_zone_name();
+                let mut txn = match LocalGroupTxn::open(
+                    exec_group,
+                    &rt,
+                    &budget,
+                    &self.role,
+                    self.superuser,
+                    &tz,
+                    Vec::new(),
+                ) {
+                    Ok(t) => t,
+                    Err(err) => {
+                        self.record_routed_error(&err, out)?;
+                        return Ok(EscrowDispatchOutcome::Errored(refused_flow));
+                    }
+                };
+                return match txn.exec_stmt(&stmt, until) {
+                    Ok((bytes, _)) => {
+                        out.extend_from_slice(&bytes);
+                        if is_extended {
+                            self.pipelining = true;
+                        }
+                        Ok(EscrowDispatchOutcome::Applied(Flow::Done))
+                    }
+                    Err(err) if is_escrow_allowance_exhausted_pg_error(&err) => {
+                        Ok(EscrowDispatchOutcome::AllowanceExhausted)
+                    }
+                    Err(err) if is_escrow_stale_epoch_pg_error(&err) => {
+                        Ok(EscrowDispatchOutcome::StaleEpoch)
+                    }
+                    Err(err) => {
+                        self.record_routed_error(&err, out)?;
+                        Ok(EscrowDispatchOutcome::Errored(refused_flow))
+                    }
+                };
+            }
+            let Some(hub) = hub_opt.as_ref() else {
+                return Ok(EscrowDispatchOutcome::StaleEpoch);
             };
-        }
-        if local_leader && let Some(rt) = databases.group_runtime(exec_group) {
-            let budget = self.effective_budget();
-            let tz = self.time_zone_name();
-            let mut txn = match LocalGroupTxn::open(
-                exec_group,
-                &rt,
-                &budget,
-                &self.role,
-                self.superuser,
-                &tz,
-                Vec::new(),
-            ) {
-                Ok(t) => t,
+            let candidates = candidate_peers_for_group(databases, live, home, exec_group, hub);
+            let req = RemotePgRequest {
+                txn_id: hub.next_txn_id(),
+                req_id: 1,
+                database: db_name.clone(),
+                group: exec_group,
+                role: self.role.clone(),
+                superuser: self.superuser,
+                time_zone: self.time_zone_name(),
+                route_fences: Vec::new(),
+                kind: RemoteReqKind::Autocommit { stmt: stmt.clone() },
+            }
+            .with_schema_fence(expected_schema_version, lease_expiry_hlc)
+            .with_escrow_fence(self.current_catalog_escrow_epoch());
+            match self.send_multi_group_remote_sync(hub, &candidates, &req, until) {
+                Ok(RemoteSyncReply::LocalLeader) => continue,
+                Ok(RemoteSyncReply::Peer(_, reply)) => break reply,
                 Err(err) => {
                     self.record_routed_error(&err, out)?;
                     return Ok(EscrowDispatchOutcome::Errored(refused_flow));
                 }
-            };
-            return match txn.exec_stmt(&stmt, until) {
-                Ok((bytes, _)) => {
-                    out.extend_from_slice(&bytes);
-                    if is_extended {
-                        self.pipelining = true;
-                    }
-                    Ok(EscrowDispatchOutcome::Applied(Flow::Done))
-                }
-                Err(err) if is_escrow_allowance_exhausted_pg_error(&err) => {
-                    Ok(EscrowDispatchOutcome::AllowanceExhausted)
-                }
-                Err(err) if is_escrow_stale_epoch_pg_error(&err) => {
-                    Ok(EscrowDispatchOutcome::StaleEpoch)
-                }
-                Err(err) => {
-                    self.record_routed_error(&err, out)?;
-                    Ok(EscrowDispatchOutcome::Errored(refused_flow))
-                }
-            };
-        }
-        let Some(hub) = hub_opt else {
-            return Ok(EscrowDispatchOutcome::StaleEpoch);
-        };
-        let candidates = candidate_peers_for_group(databases, live, home, exec_group, &hub);
-        let req = RemotePgRequest {
-            txn_id: hub.next_txn_id(),
-            req_id: 1,
-            database: db_name,
-            group: exec_group,
-            role: self.role.clone(),
-            superuser: self.superuser,
-            time_zone: self.time_zone_name(),
-            route_fences: Vec::new(),
-            kind: RemoteReqKind::Autocommit { stmt },
-        }
-        .with_schema_fence(expected_schema_version, lease_expiry_hlc)
-        .with_escrow_fence(self.current_catalog_escrow_epoch());
-        let (_, reply) = match self.send_multi_group_remote_sync(&hub, &candidates, req, until) {
-            Ok(v) => v,
-            Err(err) => {
-                self.record_routed_error(&err, out)?;
-                return Ok(EscrowDispatchOutcome::Errored(refused_flow));
             }
         };
         match reply {
@@ -33444,5 +33778,246 @@ ORDER BY 1";
                 "{ok_sql}"
             );
         }
+    }
+
+    #[test]
+    fn w49_7_gather_shard_peels_escrow_and_schema_fences_and_cycles_all_candidates() {
+        let base_req = |kind: RemoteReqKind| RemotePgRequest {
+            txn_id: super::super::remote::RemoteTxnId { origin: 1, seq: 1 },
+            req_id: 1,
+            database: "postgres".to_owned(),
+            group: GroupId(3),
+            role: "postgres".to_owned(),
+            superuser: true,
+            time_zone: "UTC".to_owned(),
+            route_fences: Vec::new(),
+            kind,
+        };
+        let stmt = RemoteStmt::Simple {
+            sql: "SELECT v FROM t".to_owned(),
+        };
+        let fenced = base_req(RemoteReqKind::ReadQueryAt {
+            stmt: stmt.clone(),
+            read_ts: Some(77),
+        })
+        .with_schema_fence(Some(4), Some(999))
+        .with_escrow_fence(3);
+        let unwrapped =
+            unwrap_gather_read_request(&fenced).expect("escrow+schema fenced read must unwrap");
+        assert_eq!(unwrapped.expected_schema_version, Some(4));
+        assert_eq!(unwrapped.lease_expiry_hlc, Some(999));
+        assert_eq!(unwrapped.read_ts, Some(77));
+        assert_eq!(unwrapped.stmt, &stmt);
+
+        let pinned = base_req(RemoteReqKind::Exec { stmt }).with_escrow_fence(2);
+        assert!(unwrap_gather_read_request(&pinned).is_none());
+
+        let cands = [ReshardNodeId(2), ReshardNodeId(3), ReshardNodeId(4)];
+        assert_eq!(
+            next_remote_candidate(&cands, ReshardNodeId(2), ReshardNodeId(1), None),
+            Some(ReshardNodeId(3))
+        );
+        assert_eq!(
+            next_remote_candidate(&cands, ReshardNodeId(3), ReshardNodeId(1), None),
+            Some(ReshardNodeId(4))
+        );
+        assert_eq!(
+            next_remote_candidate(&cands, ReshardNodeId(4), ReshardNodeId(1), None),
+            Some(ReshardNodeId(2))
+        );
+        assert_eq!(
+            next_remote_candidate(&cands, ReshardNodeId(2), ReshardNodeId(1), Some(4)),
+            Some(ReshardNodeId(4))
+        );
+        assert_eq!(
+            next_remote_candidate(&cands, ReshardNodeId(2), ReshardNodeId(1), Some(1)),
+            Some(ReshardNodeId(3))
+        );
+        assert_eq!(
+            next_remote_candidate(
+                &[ReshardNodeId(2)],
+                ReshardNodeId(2),
+                ReshardNodeId(1),
+                None
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn w49_7_settle_remote_gather_recovers_locally_after_not_leader_and_keeps_pinned_exec_fenced() {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = crate::memory::process();
+        let rt = super::super::runtime::PgRuntime::open(
+            &dir.path().join("postgres.db"),
+            &budget,
+            4,
+            false,
+        )
+        .unwrap();
+        let dbs = super::super::databases::PgDatabases::standalone(rt, Duration::from_secs(10));
+        let peer_hub = crate::serve::MuxPeerHub::start(
+            1,
+            &[],
+            &crate::serve::Keys::plain(vec![0u8; 32]),
+            Duration::from_secs(5),
+            "w49-7-r6-gather-unit",
+            crate::serve::MuxHubPolicy {
+                cut: None,
+                log_target: "amphora.postgres.remote",
+                on_shed: None,
+            },
+        )
+        .unwrap();
+        let hub = RemotePgHub::new(
+            ReshardNodeId(1),
+            Duration::from_secs(5),
+            2,
+            budget,
+            Arc::downgrade(&dbs),
+            peer_hub,
+        );
+        dbs.set_remote_hub(Arc::clone(&hub));
+
+        let role = SessionRole {
+            name: "postgres",
+            superuser: true,
+        };
+        let target = dbs.bind_login("postgres", "postgres").unwrap();
+        let home = target.home_group();
+        let mut exec = dbs
+            .control()
+            .home()
+            .db
+            .session(role, "UTC", 1)
+            .unwrap()
+            .with_database(target, Arc::clone(&dbs));
+
+        let stmt = RemoteStmt::Simple {
+            sql: "SELECT 42 AS v".to_owned(),
+        };
+        let make_plan = || {
+            Box::new(ShardFanoutPlan {
+                groups: vec![home],
+                shard_stmt: stmt.clone(),
+                output_columns: vec![super::super::remote::WireColumnDesc {
+                    name: "v".to_owned(),
+                    table_oid: 0,
+                    attnum: 1,
+                    type_oid: 23,
+                    type_len: 4,
+                    type_mod: -1,
+                    format: 0,
+                }],
+                merge: super::super::gather::MergePlan::Rows {
+                    distinct: false,
+                    visible_cols: 1,
+                    col_type_oids: vec![23],
+                    sort_keys: Vec::new(),
+                    limit: None,
+                    offset: 0,
+                },
+                is_colocated_join: false,
+                expected_schema_version: None,
+            })
+        };
+
+        // 1. Reroutable stateless gather shard whose remote pass exhausted (`attempts_left == 1`)
+        //    with `NotLeader { leader: None }` AND an outer `EscrowFenced` wrapper MUST recover on
+        //    the local leader and return row `42` instead of failing `25006` or `XX000`.
+        let reroutable_req = RemotePgRequest {
+            txn_id: super::super::remote::RemoteTxnId { origin: 1, seq: 1 },
+            req_id: 1,
+            database: "postgres".to_owned(),
+            group: home,
+            role: "postgres".to_owned(),
+            superuser: true,
+            time_zone: "UTC".to_owned(),
+            route_fences: Vec::new(),
+            kind: RemoteReqKind::ReadQuery { stmt: stmt.clone() },
+        }
+        .with_escrow_fence(3);
+        let ctx_ok = RemoteGatherCtx {
+            plan: make_plan(),
+            include_row_description: true,
+            origin: RemoteRpcOrigin::Simple,
+            portal_name: None,
+            max_rows: 0,
+            shards: vec![GatherShardSlot::Pending(Box::new(GatherPendingShard {
+                group: home,
+                peer: ReshardNodeId(2),
+                candidates: vec![ReshardNodeId(2)],
+                attempts_left: 1,
+                can_reroute: true,
+                request: reroutable_req,
+                waiter: RemoteRpcWaiter::settled_for_test(),
+                settled: Some(Ok(RemotePgReply::NotLeader { leader: None })),
+            }))],
+            retry_sql: None,
+            schema_retries: 0,
+            range_retries: 0,
+            observed_range_epoch: 0,
+            observed_escrow_epoch: 0,
+        };
+        let mut out_ok = Vec::new();
+        assert!(matches!(
+            exec.settle_remote_gather_step(ctx_ok, &mut out_ok).unwrap(),
+            RoutedStepOutcome::Done(Flow::Done)
+        ));
+        assert_eq!(
+            decode_wire_select_result(&out_ok).unwrap().rows,
+            vec![vec![Some("42".to_owned())]]
+        );
+
+        // 2. Pinned open-txn shard (`can_reroute: false`, `RemoteReqKind::Exec`) MUST still fail
+        //    with `25006` on `NotLeader` rather than silently rerouting an open remote transaction.
+        let pinned_req = RemotePgRequest {
+            txn_id: super::super::remote::RemoteTxnId { origin: 1, seq: 2 },
+            req_id: 2,
+            database: "postgres".to_owned(),
+            group: home,
+            role: "postgres".to_owned(),
+            superuser: true,
+            time_zone: "UTC".to_owned(),
+            route_fences: Vec::new(),
+            kind: RemoteReqKind::Exec { stmt: stmt.clone() },
+        };
+        let ctx_pinned = RemoteGatherCtx {
+            plan: make_plan(),
+            include_row_description: true,
+            origin: RemoteRpcOrigin::Simple,
+            portal_name: None,
+            max_rows: 0,
+            shards: vec![GatherShardSlot::Pending(Box::new(GatherPendingShard {
+                group: home,
+                peer: ReshardNodeId(2),
+                candidates: vec![ReshardNodeId(2)],
+                attempts_left: 1,
+                can_reroute: false,
+                request: pinned_req,
+                waiter: RemoteRpcWaiter::settled_for_test(),
+                settled: Some(Ok(RemotePgReply::NotLeader { leader: None })),
+            }))],
+            retry_sql: None,
+            schema_retries: 0,
+            range_retries: 0,
+            observed_range_epoch: 0,
+            observed_escrow_epoch: 0,
+        };
+        let mut out_pinned = Vec::new();
+        assert!(matches!(
+            exec.settle_remote_gather_step(ctx_pinned, &mut out_pinned)
+                .unwrap(),
+            RoutedStepOutcome::Done(Flow::Done)
+        ));
+        assert_eq!(
+            extract_wire_error(&out_pinned)
+                .expect("pinned open-txn shard must fail with 25006")
+                .code
+                .code(),
+            "25006"
+        );
+
+        hub.shutdown();
     }
 }
