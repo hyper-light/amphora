@@ -1351,12 +1351,117 @@ const FLUSHER_WAKING: u8 = 2;
 struct FlusherWork {
     stop: bool,
     kicked: bool,
+    running: bool,
+    enqueued: bool,
+    runner_thread: Option<std::thread::ThreadId>,
     /// Tests hold the flusher at the top of its loop while this is set.
     #[cfg(test)]
     held: bool,
     /// The flusher is parked by `held`.
     #[cfg(test)]
     parked: bool,
+}
+
+/// Process-wide lazy bounded durable group-commit flusher pool (`AC-T1.14.8`,
+/// `no-picked-constants`, `event-driven`): spawns `0` threads at startup and scales up to
+/// `available_parallelism()` `amphora-vflush` workers shared across all open `Versioned`
+/// databases so 256+ active groups stay within `O(cores)` OS threads instead of spawning one
+/// `amphora-vflush` thread per database.
+struct DurableFlushPool {
+    state: parking_lot::Mutex<DurableFlushPoolState>,
+    cv: parking_lot::Condvar,
+    queued: AtomicUsize,
+    max_workers: usize,
+}
+
+struct DurableFlushPoolState {
+    queue: VecDeque<Arc<DurableFlusher>>,
+    spawned: usize,
+    idle: usize,
+}
+
+impl DurableFlushPool {
+    fn global() -> &'static Self {
+        static POOL: OnceLock<DurableFlushPool> = OnceLock::new();
+        POOL.get_or_init(|| {
+            let max_workers = std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1);
+            DurableFlushPool {
+                state: parking_lot::Mutex::new(DurableFlushPoolState {
+                    queue: VecDeque::new(),
+                    spawned: 0,
+                    idle: 0,
+                }),
+                cv: parking_lot::Condvar::new(),
+                queued: AtomicUsize::new(0),
+                max_workers,
+            }
+        })
+    }
+
+    #[inline]
+    fn has_queued(&self) -> bool {
+        self.queued.load(Ordering::Relaxed) > 0
+    }
+
+    fn enqueue(&'static self, target: Arc<DurableFlusher>) -> Result<()> {
+        let target_ptr = Arc::as_ptr(&target);
+        let should_spawn = {
+            let mut st = self.state.lock();
+            st.queue.push_back(target);
+            self.queued.store(st.queue.len(), Ordering::Relaxed);
+            if st.queue.len() > st.idle && st.spawned < self.max_workers {
+                st.spawned = st.spawned.saturating_add(1);
+                true
+            } else {
+                false
+            }
+        };
+        if should_spawn {
+            let spawn_res = std::thread::Builder::new()
+                .name("amphora-vflush".into())
+                .spawn(move || self.worker_loop());
+            if let Err(error) = spawn_res {
+                let mut st = self.state.lock();
+                st.spawned = st.spawned.saturating_sub(1);
+                if st.spawned == 0 {
+                    if let Some(pos) = st
+                        .queue
+                        .iter()
+                        .rposition(|item| Arc::as_ptr(item) == target_ptr)
+                    {
+                        let _ = st.queue.remove(pos);
+                    }
+                    self.queued.store(st.queue.len(), Ordering::Relaxed);
+                    return Err(LimboError::from(crate::error::CompletionError::IOError(
+                        error.kind(),
+                        "versioned storage: starting the durable flusher thread",
+                    )));
+                }
+            }
+        }
+        self.cv.notify_one();
+        Ok(())
+    }
+
+    fn worker_loop(&'static self) {
+        loop {
+            let target = {
+                let mut st = self.state.lock();
+                loop {
+                    if let Some(item) = st.queue.pop_front() {
+                        self.queued.store(st.queue.len(), Ordering::Relaxed);
+                        break item;
+                    }
+                    st.idle = st.idle.saturating_add(1);
+                    self.cv.wait(&mut st);
+                    st.idle = st.idle.saturating_sub(1);
+                }
+            };
+            target.run_cycle(self);
+        }
+    }
 }
 
 /// How to take back one registration, should its re-check find it need not wait.
@@ -1757,6 +1862,7 @@ impl Regroup {
 /// 25,000+ concurrent in-flight statements sharing worker-thread wakers incur zero per-tx
 /// allocations, zero `Waker::clone` refcount churn, and O(active threads) wakes per `F_FULLFSYNC`.
 struct DurableFlusher {
+    weak_db: Weak<Database>,
     waker_shards: Box<[WakerShard]>,
     flush_epoch: AtomicU64,
     flushes: AtomicU64,
@@ -1785,15 +1891,15 @@ struct DurableFlusher {
     speculative_target: AtomicU64,
     holding_speculative: AtomicBool,
     started: Instant,
+    regroup: parking_lot::Mutex<Regroup>,
     work: parking_lot::Mutex<FlusherWork>,
     work_cv: parking_lot::Condvar,
     done_cv: parking_lot::Condvar,
-    handle: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Tests run this once inside [`DurableFlusher::register_waker`], between its first check
     /// and its push: the window in which a flush or a poison lands unseen by the first check.
     #[cfg(test)]
     before_push: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    /// Tests run this once inside [`DurableFlusher::run_loop`], between its idle wake and its
+    /// Tests run this once inside [`DurableFlusher::run_cycle`], between its idle wake and its
     /// sleep: the window in which a flush on another thread lands unseen by that wake.
     #[cfg(test)]
     after_idle_wake: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -1807,7 +1913,8 @@ impl DurableFlusher {
     fn start(db: &Arc<Database>) -> Arc<Self> {
         let shard_count = contention_shard_count();
         let waker_shards: Box<[WakerShard]> = (0..shard_count).map(|_| WakerShard::new()).collect();
-        let flusher = Arc::new(Self {
+        Arc::new(Self {
+            weak_db: Arc::downgrade(db),
             waker_shards,
             flush_epoch: AtomicU64::new(0),
             flushes: AtomicU64::new(0),
@@ -1816,7 +1923,7 @@ impl DurableFlusher {
             has_error: AtomicBool::new(false),
             superseded: AtomicBool::new(false),
             error: parking_lot::Mutex::new(None),
-            sleep_state: AtomicU8::new(FLUSHER_AWAKE),
+            sleep_state: AtomicU8::new(FLUSHER_SLEEPING),
             sync_waiters: AtomicUsize::new(0),
             requested: AtomicU64::new(0),
             regroup_at: AtomicU64::new(0),
@@ -1825,35 +1932,17 @@ impl DurableFlusher {
             speculative_target: AtomicU64::new(0),
             holding_speculative: AtomicBool::new(false),
             started: Instant::now(),
+            regroup: parking_lot::Mutex::new(Regroup::default()),
             work: parking_lot::Mutex::new(FlusherWork::default()),
             work_cv: parking_lot::Condvar::new(),
             done_cv: parking_lot::Condvar::new(),
-            handle: Mutex::new(None),
             #[cfg(test)]
             before_push: parking_lot::Mutex::new(None),
             #[cfg(test)]
             after_idle_wake: parking_lot::Mutex::new(None),
             #[cfg(test)]
             parked_sync_waiters: AtomicUsize::new(0),
-        });
-        let worker_flusher = Arc::clone(&flusher);
-        let weak_db = Arc::downgrade(db);
-        match std::thread::Builder::new()
-            .name("amphora-vflush".into())
-            .spawn(move || {
-                worker_flusher.run_loop(&weak_db);
-            }) {
-            Ok(handle) => *flusher.handle.lock() = Some(handle),
-            // With no flusher thread nothing would ever wake a waiter: every wait is refused with
-            // the spawn failure instead.
-            Err(error) => {
-                flusher.record_error(&LimboError::from(crate::error::CompletionError::IOError(
-                    error.kind(),
-                    "versioned storage: starting the durable flusher thread",
-                )))
-            }
-        }
-        flusher
+        })
     }
 
     #[inline]
@@ -2084,8 +2173,38 @@ impl DurableFlusher {
         self.sleep_state.load(Ordering::SeqCst) == FLUSHER_SLEEPING
     }
 
+    fn enqueue_after_waking(self: &Arc<Self>) {
+        let need_pool_push = {
+            let mut work = self.work.lock();
+            if work.stop {
+                self.sleep_state.store(FLUSHER_SLEEPING, Ordering::SeqCst);
+                self.done_cv.notify_all();
+                return;
+            }
+            work.kicked = true;
+            if work.running || work.enqueued {
+                self.work_cv.notify_one();
+                false
+            } else {
+                work.enqueued = true;
+                true
+            }
+        };
+        if need_pool_push {
+            if let Err(err) = DurableFlushPool::global().enqueue(Arc::clone(self)) {
+                {
+                    let mut work = self.work.lock();
+                    work.enqueued = false;
+                    self.sleep_state.store(FLUSHER_SLEEPING, Ordering::SeqCst);
+                }
+                self.record_error(&err);
+                self.wake_ready(Ts::MAX, true);
+            }
+        }
+    }
+
     #[inline]
-    fn kick_if_sleeping(&self) {
+    fn kick_if_sleeping(self: &Arc<Self>) {
         atomic::fence(Ordering::SeqCst);
         if self.sleep_state.load(Ordering::Acquire) == FLUSHER_SLEEPING
             && self
@@ -2098,16 +2217,14 @@ impl DurableFlusher {
                 )
                 .is_ok()
         {
-            let mut work = self.work.lock();
-            work.kicked = true;
-            self.work_cv.notify_one();
+            self.enqueue_after_waking();
         }
     }
 
     /// Registers `waker` to be woken once `ts` is durable or a flush fails. Only `Ok(false)`
     /// leaves it registered: a return of `Ok(true)` or `Err` takes back what this call added,
     /// so a caller that does not wait never pins a clone of its waker.
-    fn register_waker(&self, db: &Database, ts: Ts, waker: &Waker) -> Result<bool> {
+    fn register_waker(self: &Arc<Self>, db: &Database, ts: Ts, waker: &Waker) -> Result<bool> {
         if self.superseded.load(Ordering::Acquire) || db.v.clock.durable_published() >= ts {
             return Ok(true);
         }
@@ -2185,7 +2302,42 @@ impl DurableFlusher {
         work.parked = false;
     }
 
-    fn wait_blocking(&self, db: &Database, ts: Ts) -> Result<()> {
+    #[cfg(test)]
+    fn hold_for_test(self: &Arc<Self>) {
+        let need_push = {
+            let mut work = self.work.lock();
+            work.held = true;
+            work.kicked = true;
+            if work.running || work.enqueued {
+                self.work_cv.notify_all();
+                false
+            } else {
+                work.enqueued = true;
+                self.sleep_state.store(FLUSHER_WAKING, Ordering::SeqCst);
+                true
+            }
+        };
+        if need_push {
+            DurableFlushPool::global()
+                .enqueue(Arc::clone(self))
+                .expect("spawn durable flusher worker");
+        }
+        let mut work = self.work.lock();
+        while !work.parked && !work.stop {
+            self.done_cv.wait(&mut work);
+        }
+    }
+
+    #[cfg(test)]
+    fn wait_cycle_ended_for_test(&self) -> bool {
+        let mut work = self.work.lock();
+        while work.running || work.enqueued {
+            self.done_cv.wait(&mut work);
+        }
+        work.stop
+    }
+
+    fn wait_blocking(self: &Arc<Self>, db: &Database, ts: Ts) -> Result<()> {
         if self.superseded.load(Ordering::Acquire) || db.v.clock.durable_published() >= ts {
             return Ok(());
         }
@@ -2216,10 +2368,23 @@ impl DurableFlusher {
                 let _ = db.flush_durable_through(ts)?;
                 return Ok(());
             }
-            if self.sleep_state.load(Ordering::Acquire) == FLUSHER_SLEEPING {
+            if !work.running && !work.enqueued {
                 work.kicked = true;
+                work.enqueued = true;
                 self.sleep_state.store(FLUSHER_WAKING, Ordering::SeqCst);
-                self.work_cv.notify_one();
+                drop(work);
+                if let Err(err) = DurableFlushPool::global().enqueue(Arc::clone(self)) {
+                    {
+                        let mut w = self.work.lock();
+                        w.enqueued = false;
+                        self.sleep_state.store(FLUSHER_SLEEPING, Ordering::SeqCst);
+                    }
+                    self.record_error(&err);
+                    self.wake_ready(Ts::MAX, true);
+                    return Err(err);
+                }
+                work = self.work.lock();
+                continue;
             }
             #[cfg(test)]
             self.parked_sync_waiters.fetch_add(1, Ordering::SeqCst);
@@ -2238,24 +2403,55 @@ impl DurableFlusher {
                 .any(|shard| shard.has_waiters.load(Ordering::SeqCst))
     }
 
-    fn run_loop(&self, weak_db: &Weak<Database>) {
-        let mut woke_from_sleep = false;
-        let mut regroup = Regroup::default();
+    fn run_cycle(self: &Arc<Self>, pool: &'static DurableFlushPool) {
+        struct RegroupGuard<'a> {
+            slot: &'a parking_lot::Mutex<Regroup>,
+            val: Option<Regroup>,
+        }
+        impl Drop for RegroupGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(v) = self.val.take() {
+                    *self.slot.lock() = v;
+                }
+            }
+        }
+
+        let mut woke_from_sleep = true;
+        let mut regroup_guard = RegroupGuard {
+            slot: &self.regroup,
+            val: Some(std::mem::take(&mut *self.regroup.lock())),
+        };
+        {
+            let mut work = self.work.lock();
+            work.running = true;
+            work.kicked = false;
+            work.runner_thread = Some(std::thread::current().id());
+            self.sleep_state.store(FLUSHER_AWAKE, Ordering::SeqCst);
+        }
         loop {
             #[cfg(test)]
             self.park_while_held();
-            let Some(db) = weak_db.upgrade() else {
-                break;
+            let Some(db) = self.weak_db.upgrade() else {
+                let mut work = self.work.lock();
+                work.running = false;
+                work.enqueued = false;
+                work.runner_thread = None;
+                self.sleep_state.store(FLUSHER_SLEEPING, Ordering::SeqCst);
+                self.done_cv.notify_all();
+                drop(work);
+                self.wake_ready(Ts::MAX, true);
+                return;
             };
             let errored = self.has_error.load(Ordering::Acquire);
             if !errored && self.owes_flush(&db) {
-                // On a cold idle-to-active speculative kick with no waiters yet, yield one
-                // scheduler quantum so the publishing writer can coalesce its next commit; never
-                // yield on back-to-back flush rounds so continuous multi-thread streams keep full
-                // flush throughput and low tail latency.
-                let held_by_regroup = self.hold_for_returning(&db, &regroup);
-                if woke_from_sleep && !self.has_waiters() && !held_by_regroup {
-                    self.hold_cold_speculative(&db);
+                if !pool.has_queued() {
+                    let held_by_regroup = regroup_guard
+                        .val
+                        .as_ref()
+                        .is_some_and(|r| self.hold_for_returning(&db, r));
+                    if woke_from_sleep && !self.has_waiters() && !held_by_regroup {
+                        self.hold_cold_speculative(&db);
+                    }
                 }
                 woke_from_sleep = false;
                 let durable_commits_before = db.v.clock.durable_commits();
@@ -2275,7 +2471,9 @@ impl DurableFlusher {
                 if let Err(ref e) = res {
                     self.record_error(e);
                 }
-                self.regroup_after(&db, &mut regroup, t0, flushed_commits);
+                if let Some(ref mut regroup) = regroup_guard.val {
+                    self.regroup_after(&db, regroup, t0, flushed_commits);
+                }
                 let now_errored = self.has_error.load(Ordering::Acquire);
                 let now_durable = db.v.clock.durable_published();
                 db.notify_durable_advance(now_durable, res.as_ref().err());
@@ -2284,6 +2482,34 @@ impl DurableFlusher {
                     db.wake_background_collect_if_due();
                 }
                 drop(db);
+                if !now_errored && pool.has_queued() {
+                    let should_requeue = {
+                        let mut work = self.work.lock();
+                        if work.stop {
+                            false
+                        } else {
+                            work.running = false;
+                            work.enqueued = true;
+                            work.runner_thread = None;
+                            self.sleep_state.store(FLUSHER_WAKING, Ordering::SeqCst);
+                            true
+                        }
+                    };
+                    if should_requeue {
+                        drop(regroup_guard);
+                        if let Err(err) = pool.enqueue(Arc::clone(self)) {
+                            {
+                                let mut work = self.work.lock();
+                                work.enqueued = false;
+                                self.sleep_state.store(FLUSHER_SLEEPING, Ordering::SeqCst);
+                                self.done_cv.notify_all();
+                            }
+                            self.record_error(&err);
+                            self.wake_ready(Ts::MAX, true);
+                        }
+                        return;
+                    }
+                }
                 continue;
             }
             let woken_through = db.v.clock.durable_published();
@@ -2292,10 +2518,15 @@ impl DurableFlusher {
             if let Some(hook) = self.after_idle_wake.lock().take() {
                 hook();
             }
-            let (should_stop, slept) = {
+            let (done_cycle, stopped) = {
                 let mut work = self.work.lock();
                 if work.stop {
-                    (true, false)
+                    work.running = false;
+                    work.enqueued = false;
+                    work.runner_thread = None;
+                    self.sleep_state.store(FLUSHER_AWAKE, Ordering::SeqCst);
+                    self.done_cv.notify_all();
+                    (true, true)
                 } else {
                     work.kicked = false;
                     self.sleep_state.store(FLUSHER_SLEEPING, Ordering::SeqCst);
@@ -2307,61 +2538,77 @@ impl DurableFlusher {
                         && (now_errored != errored
                             || db.v.clock.durable_published() > woken_through);
                     let more_work = unwoken || (!now_errored && self.owes_flush(&db));
-                    // A hold set since the top of the loop parks there, or the test that set it waits
-                    // on a sleeping flusher for good.
+                    // A hold set since the top of the loop parks there, or the test that set it
+                    // waits on a sleeping flusher for good.
                     #[cfg(test)]
                     let more_work = more_work || work.held;
-                    if more_work {
+                    if more_work || work.kicked {
+                        work.kicked = false;
                         self.sleep_state.store(FLUSHER_AWAKE, Ordering::SeqCst);
                         (false, false)
                     } else if let Some(last) = Arc::into_inner(db) {
-                        // The last handle: the database's teardown stops this flusher, which
-                        // takes `work`, so it runs once `work` is let go, and the loop ends.
+                        // The last handle: the database's teardown stops this flusher, which sees
+                        // `runner_thread == Some(current().id())` and returns without waiting on
+                        // itself.
                         self.sleep_state.store(FLUSHER_AWAKE, Ordering::SeqCst);
                         drop(work);
                         drop(last);
-                        (true, false)
+                        let mut work = self.work.lock();
+                        work.running = false;
+                        work.enqueued = false;
+                        work.runner_thread = None;
+                        self.done_cv.notify_all();
+                        drop(work);
+                        self.wake_ready(Ts::MAX, true);
+                        return;
                     } else {
-                        if !work.kicked && !work.stop {
-                            self.work_cv.wait(&mut work);
-                        }
-                        work.kicked = false;
-                        self.sleep_state.store(FLUSHER_AWAKE, Ordering::SeqCst);
-                        // A stop may end the sleep with a commit asked for since it began, one
-                        // acknowledged before it is durable among them: the next pass flushes it
-                        // before it sees the stop.
-                        (false, true)
+                        // Truly idle: release worker back to pool while leaving `sleep_state` at
+                        // `FLUSHER_SLEEPING` (or `FLUSHER_WAKING` if a concurrent submitter just
+                        // won the CAS and is waiting on `self.work.lock()` to re-enqueue us).
+                        work.running = false;
+                        work.enqueued = false;
+                        work.runner_thread = None;
+                        self.done_cv.notify_all();
+                        (true, false)
                     }
                 }
             };
-            woke_from_sleep = slept;
-            if should_stop {
-                break;
+            if done_cycle {
+                if stopped {
+                    self.wake_ready(Ts::MAX, true);
+                }
+                return;
             }
         }
-        // Wake any remaining waiters on shutdown.
-        self.wake_ready(Ts::MAX, true);
     }
 
-    fn stop(&self) {
+    fn stop(self: &Arc<Self>) {
+        let me = std::thread::current().id();
         {
             let mut work = self.work.lock();
             work.stop = true;
             self.work_cv.notify_all();
             self.done_cv.notify_all();
-        }
-        if let Some(handle) = self.handle.lock().take() {
-            if handle.thread().id() != std::thread::current().id() {
-                if let Err(payload) = handle.join() {
-                    tracing::error!(
-                        target: "amphora.versioned",
-                        event = "durable_flusher_panicked",
-                        "durable group-commit flusher thread panicked"
-                    );
-                    let _ = payload;
-                }
+            if work.runner_thread == Some(me) {
+                return;
+            }
+            while work.running || work.enqueued {
+                self.done_cv.wait(&mut work);
             }
         }
+        // Flush anything asked for while the flusher was asleep so clean close loses nothing.
+        if let Some(db) = self.weak_db.upgrade() {
+            if !self.has_error.load(Ordering::Acquire) && self.owes_flush(&db) {
+                let target = db.v.clock.published();
+                let res = db.flush_durable_through_waking(target, false);
+                if let Err(ref e) = res {
+                    self.record_error(e);
+                }
+                let now_durable = db.v.clock.durable_published();
+                db.notify_durable_advance(now_durable, res.as_ref().err());
+            }
+        }
+        self.wake_ready(Ts::MAX, true);
     }
 }
 
@@ -13592,13 +13839,7 @@ mod tests {
     /// [`release_flusher`].
     fn held_flusher(db: &Arc<Database>) -> Arc<DurableFlusher> {
         let flusher = Arc::clone(db.durable_flusher());
-        let mut work = flusher.work.lock();
-        work.held = true;
-        flusher.work_cv.notify_all();
-        while !work.parked {
-            flusher.done_cv.wait(&mut work);
-        }
-        drop(work);
+        flusher.hold_for_test();
         flusher
     }
 
@@ -13904,12 +14145,11 @@ mod tests {
         let disk = Arc::new(Simulated::new(5, 1).unwrap());
         let db = Arc::new(Database::open(disk, 2_000, 1, cmp).unwrap());
         let (flusher, go) = flusher_paused_after_idle_wake(&db);
-        let thread = flusher.handle.lock().take().unwrap();
         drop(db);
 
         go.send(()).unwrap();
         let (ended_tx, ended_rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || ended_tx.send(thread.join().is_ok()));
+        std::thread::spawn(move || ended_tx.send(flusher.wait_cycle_ended_for_test()));
         // A bound on a hang only: a deadlocked flusher never ends.
         assert_eq!(
             ended_rx.recv_timeout(std::time::Duration::from_secs(60)),
@@ -14736,14 +14976,7 @@ mod seal_settlement_tests {
         // outstanding (`prev_at = committed + 31`), releasing 1 commit must disarm `regroup_at`
         // rather than arm a bogus `committed + 1` window that already-in-flight clients trip.
         let flusher = db.durable_flusher();
-        {
-            let mut work = flusher.work.lock();
-            work.held = true;
-            flusher.work_cv.notify_all();
-            while !work.parked && !work.stop {
-                flusher.done_cv.wait(&mut work);
-            }
-        }
+        flusher.hold_for_test();
         let mut regroup = super::Regroup::default();
         let now = Instant::now();
         flusher.regroup_after(&db, &mut regroup, now, 31);
@@ -14810,14 +15043,7 @@ mod seal_settlement_tests {
         let db = Arc::new(Database::open(disk, 2_000, 1, cmp).unwrap());
         let flusher = db.durable_flusher();
         // Hold the background flusher thread so only this test drives `hold_for_returning`.
-        {
-            let mut work = flusher.work.lock();
-            work.held = true;
-            flusher.work_cv.notify_all();
-            while !work.parked && !work.stop {
-                flusher.done_cv.wait(&mut work);
-            }
-        }
+        flusher.hold_for_test();
         let mut d = Descender::new();
         let base_commits = db.v.clock.committed_commits();
         let target_at = base_commits + 32;
@@ -15645,17 +15871,7 @@ mod seal_settlement_tests {
             // Round 2 (through live `DurableFlusher::run_loop`): hold flusher while queuing all 3
             // lanes, release, and wait via `wait_durable`.
             let flusher = db.durable_flusher();
-            {
-                let mut w = flusher.work.lock();
-                w.held = true;
-            }
-            flusher.kick_if_sleeping();
-            {
-                let mut w = flusher.work.lock();
-                while !w.parked && !w.stop {
-                    flusher.done_cv.wait(&mut w);
-                }
-            }
+            flusher.hold_for_test();
             let mut hit_r2 = [false; 3];
             let mut max_r2 = 0u64;
             let r2_barrier = Arc::new(std::sync::Barrier::new(5));

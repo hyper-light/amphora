@@ -6814,6 +6814,25 @@ flowchart TD
 - Any strided PostgreSQL replica diverging on `sqlite_schema` rowids for lazily-created `__amphora_*` tables or fencing on follower `ALTER TABLE ... ALTER COLUMN` (`w49_7_meta_schema_rowids_stay_deterministic_across_strided_pg_nodes`, `w49_local_adds` test 3).
 - Any non-zero wire byte or heap allocation regression on unsplit/single-group `Prepared` deltas (`postgres::ranges::tests::w49_1_unsplit_database_routing_allocates_exact_zero_heap_bytes`).
 
+## Decision (W49-8): Multiplexed `O(cores)` Group Thread Pools & 512-Group Default `SharedPgLog` Admission (2026-12-22, AC-T1.14.8, T-T1.14.8)
+
+### Decision
+
+- **Derived 512-group `SharedPgLog::open` default capacity (`crates/amphora/src/database/replicated.rs`, `postgres/runtime.rs`):**
+  - `default_shared_pg_group_capacity(block_bytes)` lifts default PG admission from `41` to `512` active groups on 4 KiB blocks by deriving the minimum of `hyper-log` persist geometry, `log_memory() / (2 * SNAPSHOT_CHUNK_TARGET_BYTES)`, and `(RLIMIT_NOFILE / 2) / 6` (floored at `single_block_group_capacity(block) = 41`, zero picked constants).
+  - Disk ring `max_segments = 22` (`1.375 GiB` on 4 KiB blocks) remains unchanged so cold reopen of pre-existing 1-group and 41-group WALs stays compatible and disk usage does not grow linearly with group count.
+- **Lazy bounded `O(cores)` pools across replica & versioned storage (`replicated.rs`, `durable.rs`, `io_ring.rs`):**
+  - `PgActorPool`, `SessionPool`, and `FlushPool` (`replicated.rs`) replace per-group `amphora.pg-replica`, `amphora.replica.session`, and `amphora.replica.flush` threads with `<= available_parallelism()` workers (`0` idle threads at standalone startup; preserving `catch_unwind` fencing and test `FlushGate` concurrency).
+  - `BgCkptPool` and `DurableFlushPool` (`crates/engine/storage/versioned/durable.rs`) replace per-DB `amphora-vckpt` and `amphora-vflush` threads with `<= available_parallelism()` workers (`0` idle threads at startup; fair FIFO yield when other DBs are queued and zero bounce when a single DB is hot; full Dekker sleep/wake and `stop()` owed-flush preservation).
+  - `MacOsIoPool` (`crates/engine/storage/versioned/io_ring.rs`, `#[cfg(target_os = "macos")]`) replaces per-`RingChannel` `amphora-macos-ioring` threads (2/DB) with `<= available_parallelism()` workers using an explicit 4-state scheduling automaton (`STATE_IDLE`/`STATE_QUEUED`/`STATE_RUNNING`/`STATE_RUNNING_AGAIN`) preserving strict SPSC ring ownership and synchronous FD closure inside `MacOsRingBackend::drop` via Dekker-paired `DropWait`.
+
+### Evidence & Falsified by
+
+- Measured `--release` (`tests/w49_scale_proof.rs::w49_8_256_groups_per_node_bounded_threads_and_rss`, Apple M5 Max): `wal_cap = 512`, `threads_256 = 55` (down from `831` before `DurableFlushPool` + `MacOsIoPool`, and `~2,048` pre-W49-8), `rss_delta = 454.38 MiB` (`1,817 KiB/group`), cold restart + persisted row verification PASS.
+- Unit & integration suites PASS (`--release`): `w49_scale_proof` (2/2), `w49_multirange_exec` (4/4), `w49_local_adds` (3/3), `w48a_pg_databases` (16/16), `amphora --lib` W49 tests (11/11), `amphora-engine --lib` durable/io_ring/flusher/regroup tests (18/18).
+- **Falsified by:** 256 active groups exceeding `128` OS threads, standalone startup spawning idle pool threads, `max_segments` scaling past `22` on 4 KiB blocks, any lost wakeup in `w18b_dekker_three_state_kick_loses_zero_wakeups_under_burst_sleep_races`, or any FD outliving `MacOsRingBackend::drop`.
+
+
 
 
 

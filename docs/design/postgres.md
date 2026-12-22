@@ -2907,6 +2907,41 @@ sequenceDiagram
 
 **What would falsify it.** Any steady-state unmodified `tpcb_like` transaction taking a cross-group Parallel Commit after escrow activates; any `INT2`/`INT4`/`INT8` overflow failing to return `22003` or any `CHECK` violation failing to return `23514`; any false rejection when global headroom exists; any lost/double-applied delta across live `SELECT`, `ROLLBACK`, overwrite, `DELETE`, `ALTER TABLE`, or crash mid-revoke + restart; or any extra heap allocation on unsplit `range_epoch == 0` queries.
 
+### Decision (W49-8): Bounded-Thread 256-Group Pooling & Leader-Side `RemoteExecutorPool` + `RemotePreparedCache` (`AC-T1.14.8`, `T-T1.14.8`)
+
+**Problem.** Opening 256 active replicated PG groups on one node previously failed at `SharedPgLog::open`'s 41-group cap and spawned linear `O(groups)` OS threads (~2,048 threads: per-group `amphora.pg-replica`, `amphora.replica.session`, `amphora.replica.flush`, `amphora-vckpt`, `amphora-vflush`, and 2× `amphora-macos-ioring`). Simultaneously, `--release` remote leader work averaged `303.95–334.75 us/hop` (`p50 = 257.83 us`, `p99 = 52,878.96 us`) because every remote hop opened a fresh `Executor` and re-parsed unnamed Extended statements from scratch.
+
+**Decision.**
+- **Leader-side `RemoteExecutorPool` & `RemotePreparedCache` (`crates/amphora/src/postgres/remote.rs`, `execute.rs`):**
+  - `RemotePgHub` pools idle `Executor`s keyed by `(group, db_addr, role, superuser, time_zone)` (bounded by `available_parallelism()` and session budget, `0` pre-allocated at idle, evicted immediately on group close/fence/shutdown).
+  - Before returning any `Executor` to the pool, `Executor::reset_for_remote_pool` requires clean autocommit state (`conn.get_auto_commit() && !conn.is_in_write_tx()`), zero open blocks/portals/fences/GUCs, and a live `with_read_only_snap(|_| Ok(()))` check on versioned storage so no dangling transaction or failed storage state ever re-enters the pool.
+  - Each pooled `Executor` carries a bounded LRU `RemotePreparedCache` keyed by `(schema_version, sql, param_oids)` (capacity derived from `PAGE_BYTES / size_of::<PreparedCacheKey>()`, invalidated automatically on `catalog_epoch` change with `Close('S', victim)` cleanup). Repeated `RemoteStmt::Extended` hops bind and execute directly against the cached prepared statement without re-running PG parse/analyze/VDBE compile.
+  - Deleted the duplicate private `is_stale_range_pg_error` in `execute.rs` so gather/live-split retries share `remote::is_stale_range_pg_error` (matching both `err.message` and `err.detail`).
+  - Unsplit databases (`range_epoch == 0`) remain at exact `0` heap allocations (`w49_1_unsplit_database_routing_allocates_exact_zero_heap_bytes`).
+- **Admin/inspection SQL functions (`execute.rs`):** Added superuser-gated `amphora_split_range(table, key)` (`42501` for non-superusers) plus `amphora_table_ranges(table)` and `amphora_remote_stats()`.
+
+```mermaid
+flowchart LR
+    GW["Gateway Session (PG Wire)"] -->|"MUX_PG_REMOTE"| Hub["RemotePgHub"]
+    Hub --> Pool["RemoteExecutorPool<br/>(keyed by group, db, role, tz; O(cores))"]
+    Pool --> Exec["Pooled Executor<br/>(reset_for_remote_pool fail-closed)"]
+    Exec --> Prep["RemotePreparedCache<br/>(LRU by schema_ver, sql, oids)"]
+    Exec --> Raft["PgActorPool / SessionPool / FlushPool<br/>(O(cores) shared shards)"]
+    Raft --> Store["Versioned DurableFlushPool + BgCkptPool + MacOsIoPool<br/>(0 idle threads, <= available_parallelism())"]
+```
+
+**Measured `--release` Evidence (Apple M5 Max, 2026-12-22):**
+- **256 active PG groups on 1 node (`tests/w49_scale_proof.rs::w49_8_256_groups_per_node_bounded_threads_and_rss`):** `wal_cap = 512`, `threads_before = 2`, **`threads_256 = 55`** (`< 128` bar; down from `831` before engine flusher/io-ring pooling and `~2,048` pre-W49-8), `rss_before = 7.86 MiB`, `rss_256 = 462.23 MiB` (`delta = 454.38 MiB`, `1,817 KiB/group`), cold restart + persisted row verification PASS.
+- **Remote `leader_work_us/hop` before vs after (`--release`):**
+  - Pre-W49-8 baseline (`eb078d96`, `w49_multirange_exec` 4-range): `leader_work_us/hop = 303.95 us` (`p50 = 257.83 us`, `p99 = 52,878.96 us`, `rtt p50 = 1,067.25 us`).
+  - Post-W49-8 Simple protocol (`w49_multirange_exec` 4-range, `1,200` hops): `leader_work_us/hop = 130.52 us` (`p50 = 134.08 us`, `rtt p50 = 275.71 us`; `2.33×` mean / `3.87×` p50 RTT reduction).
+  - Post-W49-8 Extended protocol (`w49_scale_proof` 3-range, `480` hops): **`leader_work_us/hop = 50.46 us` (`p50 = 38.25 us`, `p99 = 367.75 us`)**, `prepared_hits = 354`, `prepared_misses = 6` (`98.3%` hit rate) — **`6.02×` mean / `6.74×` p50 / `143.8×` p99 reduction**.
+- **Over-the-wire `bench/w49_multirange_bench.py` (`--durability replicated`, 3-node local cluster, `c=24`):**
+  - `ranges = 1` (all 6 cells `bal=OK`, `threads = 61/node`): UDS `simple_update = 13,469 TPS` (`p50 = 0.85 ms`), `tpcb_like = 12,490 TPS` (`p50 = 1.22 ms`), `select_only = 532,159 TPS` (`p50 = 0.035 ms`); TCP `simple_update = 12,720 TPS`, `tpcb_like = 12,623 TPS`, `select_only = 213,632 TPS`.
+  - `ranges = 2, 4, 8`: **OPEN BLOCKER (NOT YET COMPLETE)** — `ranges = 2 uds/simple_update` (`c = 12x2`) tripped exact `BAL_SQL` conservation (`d_abalance = -361,016` vs `d_history = -360,606`, `-410` over `8,461` txns); root-cause fix and full `1/2/4/8`-range JSON + `modeled` 3-host projection pending follow-up lane.
+
+**What would falsify it.** Any 256-group run exceeding `128` OS threads, any non-zero idle threads spawned at standalone startup, any `Executor` returning to `RemoteExecutorPool` with active tx/snapshot state, any balance divergence under concurrent multi-range load, or any non-zero heap allocation on unsplit `range_epoch == 0` routing.
+
 ## Choices for Ada
 
 Ada answered all four on 2026-11-23. Her answers bind.

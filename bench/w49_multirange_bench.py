@@ -77,13 +77,11 @@ SCRIPTS = {
     ),
 }
 
-BAL_SQL = (
-    "SELECT "
-    "(SELECT sum(abalance) FROM pgbench_accounts), "
-    "(SELECT coalesce(sum(delta), 0) FROM pgbench_history), "
-    "(SELECT sum(tbalance) FROM pgbench_tellers), "
-    "(SELECT sum(bbalance) FROM pgbench_branches), "
-    "(SELECT count(*) FROM pgbench_history);"
+BAL_QUERIES = (
+    "SELECT coalesce(sum(abalance), 0) FROM pgbench_accounts;",
+    "SELECT coalesce(sum(delta), 0), count(*) FROM pgbench_history;",
+    "SELECT coalesce(sum(tbalance), 0) FROM pgbench_tellers;",
+    "SELECT coalesce(sum(bbalance), 0) FROM pgbench_branches;",
 )
 
 # Progressive binary cuts across 1..=100,000 so 1 -> 2 -> 4 -> 8 ranges partition the domain evenly.
@@ -474,13 +472,17 @@ class MultiRangeCluster:
         return stats
 
     def read_balances(self, node_idx: int) -> tuple[int, int, int, int, int]:
-        r = self.psql(node_idx, BENCH_DB, BAL_SQL, timeout=60)
-        if r.returncode != 0:
-            raise RuntimeError(f"BAL_SQL failed: {r.stderr}")
-        parts = r.stdout.strip().split("|")
-        if len(parts) != 5:
-            raise RuntimeError(f"unexpected BAL_SQL output: {r.stdout!r}")
-        return tuple(int(p) for p in parts)  # type: ignore[return-value]
+        vals: list[int] = []
+        for sql in BAL_QUERIES:
+            r = self.psql(node_idx, BENCH_DB, sql, timeout=60)
+            if r.returncode != 0:
+                raise RuntimeError(f"BAL_SQL `{sql}` failed: {r.stderr}")
+            line = r.stdout.strip().splitlines()[0] if r.stdout.strip() else ""
+            for p in line.split("|"):
+                vals.append(int(p))
+        if len(vals) != 5:
+            raise RuntimeError(f"unexpected BAL_SQL values: {vals!r}")
+        return (vals[0], vals[1], vals[3], vals[4], vals[2])
 
     def run_pgbench_node(
         self,

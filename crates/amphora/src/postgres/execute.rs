@@ -105,8 +105,8 @@ use super::remote::{
     decode_pg_intent_conflict_pg_error, decode_wire_select_result, drive_executor_flow,
     encode_wire_row_description, encode_wire_select_result, extract_wire_error,
     is_escrow_allowance_exhausted_pg_error, is_escrow_stale_epoch_pg_error,
-    is_stale_schema_pg_error, stale_schema_pg_error, unknown_txn_outcome_pg_error,
-    validate_local_shard_schema_fence,
+    is_stale_range_pg_error, is_stale_schema_pg_error, stale_schema_pg_error,
+    unknown_txn_outcome_pg_error, validate_local_shard_schema_fence,
 };
 use super::session::{Copy, Flow, Statements, TxStatus, WaitLimits};
 use super::settings::{Settings, Transactional, level_name, level_named};
@@ -5220,7 +5220,12 @@ impl Executor {
         let Some(conn) = self.conn.as_ref() else {
             return false;
         };
-        if !conn.get_auto_commit() {
+        if !conn.get_auto_commit() || conn.is_in_write_tx() {
+            return false;
+        }
+        // Fail closed if any underlying versioned transaction or failed state remains active on
+        // the connection so a pooled executor can never poison a subsequent read-only snapshot.
+        if conn.versioned_storage().is_some() && conn.with_read_only_snap(|_| Ok(())).is_err() {
             return false;
         }
         self.route_fences.clear();
@@ -23452,10 +23457,6 @@ fn is_dml_candidate(sql: &str) -> bool {
 
 fn quote_sql_ident(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
-}
-
-fn is_stale_range_pg_error(err: &PgError) -> bool {
-    err.code.code() == "40001" && err.detail.as_deref() == Some(STALE_RANGE_WHAT)
 }
 
 fn choose_rowid_alias(columns: &[(String, u32)]) -> &'static str {

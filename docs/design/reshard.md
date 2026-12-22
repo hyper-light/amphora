@@ -1434,3 +1434,11 @@ stateDiagram-v2
 
 **What would falsify it.** Any acknowledged write lost or duplicated across `Split`/`Move`/`Merge` or crash at any phase boundary; any stuck fence surviving crash recovery or pre-flip abort; any sibling table row or committed `KeyMap::Local` (`pgbench_history`) row lost when a shared group loses one or all keyed tables or across cold restart; any physical group retired while referenced by `row.home`, any table span, any unresolved intent, or `row.local_holders`; or any unsplit `range_epoch == 0` write/read allocating extra heap bytes or wire bytes.
 
+## Decision (W49-8): Live-Split Retry Parity, Auto-Split Argument Fix, & 256-Group Headroom (`AC-T1.14.8`, `T-T1.14.8`, 2026-12-22)
+
+- **Auto-split admission fix (`crates/amphora/src/postgres/host.rs`):** Fixed swapped `(voter_count, distinct_groups, max_groups)` arguments in `maybe_auto_split_on_leader` -> `next_auto_split_candidate` so auto-split admission checks compare actual open group counts against `SharedPgLog`'s `512`-group capacity.
+- **Unified `StaleRange` retry matching (`crates/amphora/src/postgres/execute.rs`):** Deleted the duplicate private `is_stale_range_pg_error` in `execute.rs` (which checked only `err.detail`) and delegated to `remote::is_stale_range_pg_error` (matching both `err.message` and `err.detail`) so `RemotePgReply::StaleRange` replies during live online splits transparently trigger `RoutedStepOutcome::RetryRange` across scatter-gather and point queries.
+- **Evidence:** `tests/w49_scale_proof.rs::w49_8_multirange_scaling_leader_kill_and_live_split_conserve_balances` PASS (`--release`: 3-range Extended `simple_update` + Doppel `tpcb_like` + live leader kill + live online split `3 -> 4` ranges + exact balance conservation). Concurrent 24-client `bench/w49_multirange_bench.py` (`ranges = 2 uds/simple_update`) exposed a `-410` balance conservation mismatch across `8,461` txns; multi-range `1/2/4/8` over-the-wire benchmark numbers and `modeled` 3-host scaling projection remain blocked on resolving that concurrent mismatch.
+- **What would falsify it.** Any `40001: invalid stale_range` leaking to clients on live-split gather/point retries, any auto-split exceeding `SharedPgLog` admission headroom, or any balance conservation violation under concurrent multi-range load.
+
+

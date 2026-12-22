@@ -2922,8 +2922,8 @@ enum NativeOpenError {
 mod macos_kqueue {
     use super::{
         validate_submission, BackendCapabilities, BarrierCounts, BarrierKind, CompletionWake,
-        EventBellWake, IoCompletion, IoRingBackend, IoRingConfig, IoRingError, QueuedOp,
-        QueuedOpKind, RegisteredSlice, SlabBankRegistry, SyncMode, WakeKind, WriteStreamHint,
+        IoCompletion, IoRingBackend, IoRingConfig, IoRingError, QueuedOp, QueuedOpKind,
+        RegisteredSlice, SlabBankRegistry, SyncMode, WakeKind, WriteStreamHint,
     };
     use crate::error::LimboError;
     use crate::storage::versioned::memory;
@@ -2931,10 +2931,18 @@ mod macos_kqueue {
         self, AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize,
         Ordering,
     };
-    use crate::sync::Arc;
+    use crate::sync::{Arc, OnceLock};
     use crate::Result;
+    use std::collections::VecDeque;
     use std::os::fd::{AsRawFd, RawFd};
-    use std::thread::{self, JoinHandle};
+    use std::thread;
+
+    /// Explicit per-channel worker scheduling states (`no-implicit-states`) ensuring at most one
+    /// [`MacOsIoPool`] worker drains a channel's SPSC queues at any instant.
+    const STATE_IDLE: u8 = 0;
+    const STATE_QUEUED: u8 = 1;
+    const STATE_RUNNING: u8 = 2;
+    const STATE_RUNNING_AGAIN: u8 = 3;
 
     const EVFILT_USER_IDENT: usize = 1;
     /// Darwin limits single `pread`/`pwrite` length to `INT_MAX` (`i32::MAX`).
@@ -3318,10 +3326,6 @@ mod macos_kqueue {
             self.head.0.store(head.wrapping_add(1), Ordering::Release);
             Some(op)
         }
-
-        fn is_empty(&self) -> bool {
-            self.head.0.load(Ordering::Acquire) == self.tail.0.load(Ordering::Acquire)
-        }
     }
 
     struct AtomicCompletionSlot {
@@ -3466,16 +3470,32 @@ mod macos_kqueue {
         }
     }
 
+    struct DropWait {
+        shutdown: AtomicBool,
+        mu: parking_lot::Mutex<()>,
+        cv: parking_lot::Condvar,
+    }
+
+    impl DropWait {
+        const fn new() -> Self {
+            Self {
+                shutdown: AtomicBool::new(false),
+                mu: parking_lot::Mutex::new(()),
+                cv: parking_lot::Condvar::new(),
+            }
+        }
+    }
+
     struct SharedWorkerState {
         files: Box<[std::fs::File]>,
         slabs: SlabBankRegistry,
         sq: SubmitSpsc,
         cq: CompletionSpsc,
-        sq_wake: EventBellWake,
         cq_wake: KqueueUserWake,
         sync_mode: SyncMode,
         full_metadata_barriers: AtomicU64,
-        shutdown: AtomicBool,
+        worker_state: AtomicU8,
+        drop_wait: Arc<DropWait>,
     }
 
     fn worker_execute(shared: &SharedWorkerState, op: QueuedOp) -> IoCompletion {
@@ -3591,38 +3611,154 @@ mod macos_kqueue {
         }
     }
 
-    fn worker_loop(shared: Arc<SharedWorkerState>) {
-        loop {
-            let mut processed_any = false;
-            while let Some(op) = shared.sq.try_pop() {
-                processed_any = true;
-                let completion = worker_execute(&shared, op);
-                // `cq` capacity >= `config.queue_depth` and owner caps `in_flight <= queue_depth`.
-                let _ = shared.cq.try_push(completion, op.slice.buf_idx);
-                shared.cq_wake.wake();
+    /// Process-wide lazy bounded macOS async I/O worker pool (`AC-T1.14.8`,
+    /// `no-picked-constants`, `event-driven`): spawns `0` threads at startup and scales up to
+    /// `available_parallelism()` `amphora-macos-ioring` workers shared across all open
+    /// [`MacOsRingBackend`] channels so 256+ active groups stay within `O(cores)` OS threads.
+    struct MacOsIoPool {
+        state: parking_lot::Mutex<MacOsIoPoolState>,
+        cv: parking_lot::Condvar,
+        queued: AtomicUsize,
+        max_workers: usize,
+    }
+
+    struct MacOsIoPoolState {
+        queue: VecDeque<Arc<SharedWorkerState>>,
+        spawned: usize,
+        idle: usize,
+    }
+
+    impl MacOsIoPool {
+        fn global() -> &'static Self {
+            static POOL: OnceLock<MacOsIoPool> = OnceLock::new();
+            POOL.get_or_init(|| {
+                let max_workers = thread::available_parallelism()
+                    .map(std::num::NonZeroUsize::get)
+                    .unwrap_or(1);
+                MacOsIoPool {
+                    state: parking_lot::Mutex::new(MacOsIoPoolState {
+                        queue: VecDeque::new(),
+                        spawned: 0,
+                        idle: 0,
+                    }),
+                    cv: parking_lot::Condvar::new(),
+                    queued: AtomicUsize::new(0),
+                    max_workers,
+                }
+            })
+        }
+
+        #[inline]
+        fn has_queued(&self) -> bool {
+            self.queued.load(Ordering::Relaxed) > 0
+        }
+
+        fn enqueue(&'static self, shared: Arc<SharedWorkerState>) -> Result<()> {
+            let shared_ptr = Arc::as_ptr(&shared);
+            let should_spawn = {
+                let mut st = self.state.lock();
+                st.queue.push_back(shared);
+                self.queued.store(st.queue.len(), Ordering::Relaxed);
+                if st.queue.len() > st.idle && st.spawned < self.max_workers {
+                    st.spawned = st.spawned.saturating_add(1);
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_spawn {
+                let spawn_res = thread::Builder::new()
+                    .name("amphora-macos-ioring".into())
+                    .spawn(move || self.worker_loop());
+                if let Err(err) = spawn_res {
+                    let mut st = self.state.lock();
+                    st.spawned = st.spawned.saturating_sub(1);
+                    if st.spawned == 0 {
+                        if let Some(pos) = st
+                            .queue
+                            .iter()
+                            .rposition(|item| Arc::as_ptr(item) == shared_ptr)
+                        {
+                            if let Some(popped) = st.queue.remove(pos) {
+                                popped.worker_state.store(STATE_IDLE, Ordering::SeqCst);
+                            }
+                        }
+                        self.queued.store(st.queue.len(), Ordering::Relaxed);
+                        return Err(LimboError::IoBackendUnavailable(format!(
+                            "macos io worker: {err}"
+                        )));
+                    }
+                }
             }
-            if shared.shutdown.load(Ordering::Acquire) && shared.sq.is_empty() {
-                break;
+            self.cv.notify_one();
+            Ok(())
+        }
+
+        fn worker_loop(&'static self) {
+            loop {
+                let shared = {
+                    let mut st = self.state.lock();
+                    loop {
+                        if let Some(item) = st.queue.pop_front() {
+                            self.queued.store(st.queue.len(), Ordering::Relaxed);
+                            break item;
+                        }
+                        st.idle = st.idle.saturating_add(1);
+                        self.cv.wait(&mut st);
+                        st.idle = st.idle.saturating_sub(1);
+                    }
+                };
+                self.run_channel(shared);
             }
-            if processed_any {
-                continue;
+        }
+
+        fn run_channel(&'static self, shared: Arc<SharedWorkerState>) {
+            shared.worker_state.store(STATE_RUNNING, Ordering::Release);
+            loop {
+                while let Some(op) = shared.sq.try_pop() {
+                    let completion = worker_execute(&shared, op);
+                    // `cq` capacity >= `config.queue_depth` and owner caps `in_flight <= queue_depth`.
+                    let _ = shared.cq.try_push(completion, op.slice.buf_idx);
+                    shared.cq_wake.wake();
+                }
+                match shared.worker_state.compare_exchange(
+                    STATE_RUNNING,
+                    STATE_IDLE,
+                    Ordering::SeqCst,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(STATE_RUNNING_AGAIN) => {
+                        if self.has_queued() && !shared.drop_wait.shutdown.load(Ordering::Acquire) {
+                            shared.worker_state.store(STATE_QUEUED, Ordering::Release);
+                            let _ = self.enqueue(shared);
+                            return;
+                        }
+                        shared.worker_state.store(STATE_RUNNING, Ordering::Release);
+                    }
+                    Err(_) => break,
+                }
             }
-            let seen = shared.sq_wake.epoch();
-            if !shared.sq.is_empty() || shared.shutdown.load(Ordering::Acquire) {
-                continue;
+            // Drop the worker's `Arc<SharedWorkerState>` before checking `shutdown` (Dekker pair
+            // with `MacOsRingBackend::drop`) so all OS file handles close inside `Drop`.
+            let wait = Arc::clone(&shared.drop_wait);
+            drop(shared);
+            atomic::fence(Ordering::SeqCst);
+            if wait.shutdown.load(Ordering::SeqCst) {
+                let _g = wait.mu.lock();
+                wait.cv.notify_all();
             }
-            let _ = shared.sq_wake.wait_since(seen);
         }
     }
 
     /// Apple Silicon macOS `arm64` registered-buffer [`IoRingBackend`]:
     /// 16 KiB-aligned registered contiguous slab banks, optional `F_NOCACHE`, `F_FULLFSYNC` /
-    /// `F_BARRIERFSYNC` durability, lock-free SPSC queues to one bounded async worker thread,
-    /// and `kqueue` `EVFILT_USER` event-driven completion wakeups (zero polling, zero hot-path allocs).
+    /// `F_BARRIERFSYNC` durability, lock-free SPSC queues dispatched onto the lazy bounded
+    /// [`MacOsIoPool`], and `kqueue` `EVFILT_USER` event-driven completion wakeups (zero polling,
+    /// zero hot-path allocs).
     pub struct MacOsRingBackend {
         shared: Arc<SharedWorkerState>,
         config: IoRingConfig,
-        worker: Option<JoinHandle<()>>,
         in_flight: u32,
         unflushed: u32,
     }
@@ -3687,26 +3823,16 @@ mod macos_kqueue {
                 slabs,
                 sq,
                 cq,
-                sq_wake: EventBellWake::new(),
                 cq_wake,
                 sync_mode: config.sync_mode,
                 full_metadata_barriers: AtomicU64::new(0),
-                shutdown: AtomicBool::new(false),
+                worker_state: AtomicU8::new(STATE_IDLE),
+                drop_wait: Arc::new(DropWait::new()),
             });
-            let worker_shared = Arc::clone(&shared);
-            let worker = thread::Builder::new()
-                .name("amphora-macos-ioring".into())
-                .spawn(move || worker_loop(worker_shared))
-                .map_err(|e| {
-                    super::NativeOpenError::Fatal(LimboError::IoBackendUnavailable(format!(
-                        "macos io worker: {e}"
-                    )))
-                })?;
 
             Ok(Self {
                 shared,
                 config,
-                worker: Some(worker),
                 in_flight: 0,
                 unflushed: 0,
             })
@@ -3716,6 +3842,34 @@ mod macos_kqueue {
         #[must_use]
         pub fn wake(&self) -> &KqueueUserWake {
             &self.shared.cq_wake
+        }
+
+        fn schedule(&self) -> Result<()> {
+            let mut cur = self.shared.worker_state.load(Ordering::Acquire);
+            loop {
+                match cur {
+                    STATE_IDLE => match self.shared.worker_state.compare_exchange_weak(
+                        STATE_IDLE,
+                        STATE_QUEUED,
+                        Ordering::SeqCst,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return MacOsIoPool::global().enqueue(Arc::clone(&self.shared)),
+                        Err(next) => cur = next,
+                    },
+                    STATE_QUEUED | STATE_RUNNING_AGAIN => return Ok(()),
+                    STATE_RUNNING => match self.shared.worker_state.compare_exchange_weak(
+                        STATE_RUNNING,
+                        STATE_RUNNING_AGAIN,
+                        Ordering::SeqCst,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return Ok(()),
+                        Err(next) => cur = next,
+                    },
+                    _ => return Ok(()),
+                }
+            }
         }
 
         fn drain_ready(&mut self, out: &mut [IoCompletion], written: &mut usize) {
@@ -3735,10 +3889,13 @@ mod macos_kqueue {
 
     impl Drop for MacOsRingBackend {
         fn drop(&mut self) {
-            self.shared.shutdown.store(true, Ordering::Release);
-            let _ = self.shared.sq_wake.wake();
-            if let Some(handle) = self.worker.take() {
-                let _ = handle.join();
+            let wait = Arc::clone(&self.shared.drop_wait);
+            wait.shutdown.store(true, Ordering::SeqCst);
+            let mut g = wait.mu.lock();
+            while self.shared.worker_state.load(Ordering::SeqCst) != STATE_IDLE
+                || Arc::strong_count(&self.shared) > 1
+            {
+                wait.cv.wait(&mut g);
             }
         }
     }
@@ -3811,8 +3968,8 @@ mod macos_kqueue {
             out: &mut [IoCompletion],
         ) -> Result<usize> {
             if self.unflushed > 0 {
+                self.schedule()?;
                 self.unflushed = 0;
-                let _ = self.shared.sq_wake.wake();
             }
             if out.is_empty() {
                 return Ok(0);
@@ -3914,7 +4071,6 @@ mod macos_kqueue {
                 slabs,
                 sq,
                 cq,
-                sq_wake: EventBellWake::new(),
                 cq_wake: KqueueUserWake {
                     kq: -1,
                     epoch: AtomicU64::new(0),
@@ -3924,12 +4080,12 @@ mod macos_kqueue {
                 },
                 sync_mode: config.sync_mode,
                 full_metadata_barriers: AtomicU64::new(0),
-                shutdown: AtomicBool::new(false),
+                worker_state: AtomicU8::new(STATE_IDLE),
+                drop_wait: Arc::new(DropWait::new()),
             });
             let mut backend = MacOsRingBackend {
                 shared,
                 config,
-                worker: None,
                 in_flight: 2,
                 unflushed: 0,
             };
