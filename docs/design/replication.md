@@ -6829,7 +6829,8 @@ flowchart TD
 ### Evidence & Falsified by
 
 - Measured `--release` (`tests/w49_scale_proof.rs::w49_8_256_groups_per_node_bounded_threads_and_rss`, Apple M5 Max): `wal_cap = 512`, `threads_256 = 55` (down from `831` before `DurableFlushPool` + `MacOsIoPool`, and `~2,048` pre-W49-8), `rss_delta = 454.38 MiB` (`1,817 KiB/group`), cold restart + persisted row verification PASS.
-- Unit & integration suites PASS (`--release`): `w49_scale_proof` (2/2), `w49_multirange_exec` (4/4), `w49_local_adds` (3/3), `w48a_pg_databases` (16/16), `amphora --lib` W49 tests (11/11), `amphora-engine --lib` durable/io_ring/flusher/regroup tests (18/18).
+- Over-the-wire 3-node replicated `1/2/4/8`-range scaling (`bench/w49_multirange_bench.py`, raw JSON `~/.astack/amphora/logging/metrics/w49-8-multirange-scale.json`): threads stay bounded at `61` (`r=1`) -> `77` (`r=2`) -> `84` (`r=4`) -> `97` (`r=8`) per node (`< 128`), with `bal = OK` across all 24/24 UDS+TCP cells, steady-state `xgroup_commits_delta == 0` on `tpcb_like`, and explicitly `modeled` 3-host projection of `175.2k` `simple_update` / `125.6k` `tpcb_like` / `9.93M` `select_only` TPS (see `docs/design/postgres.md` for full table and remaining Extended `40001` retry wall on `r=4/8`).
+- Unit & integration suites PASS (`--release`): `w49_scale_proof` (3/3 including Extended escrow balance/rollback/post-fold verification across all 3 nodes), `w49_multirange_exec` (4/4), `w49_local_adds` (3/3), `amphora --lib` W49 tests (including exact `0` allocs unsplit).
 - **Falsified by:** 256 active groups exceeding `128` OS threads, standalone startup spawning idle pool threads, `max_segments` scaling past `22` on 4 KiB blocks, any lost wakeup in `w18b_dekker_three_state_kick_loses_zero_wakeups_under_burst_sleep_races`, or any FD outliving `MacOsRingBackend::drop`.
 
 

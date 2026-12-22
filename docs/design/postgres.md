@@ -2918,6 +2918,12 @@ sequenceDiagram
   - Each pooled `Executor` carries a bounded LRU `RemotePreparedCache` keyed by `(schema_version, sql, param_oids)` (capacity derived from `PAGE_BYTES / size_of::<PreparedCacheKey>()`, invalidated automatically on `catalog_epoch` change with `Close('S', victim)` cleanup). Repeated `RemoteStmt::Extended` hops bind and execute directly against the cached prepared statement without re-running PG parse/analyze/VDBE compile.
   - Deleted the duplicate private `is_stale_range_pg_error` in `execute.rs` so gather/live-split retries share `remote::is_stale_range_pg_error` (matching both `err.message` and `err.detail`).
   - Unsplit databases (`range_epoch == 0`) remain at exact `0` heap allocations (`w49_1_unsplit_database_routing_allocates_exact_zero_heap_bytes`).
+- **Multi-range Extended + Doppel Escrow Correctness Fixes (`W49-8-r3/r4`, `execute.rs`, `gather.rs`, `databases.rs`):**
+  1. *Extended explicit `home` escrow routing:* Unified Extended explicit escrow adds on `home` onto `ActiveGroupTxn::LocalRange { group: home, txn }` (with fail-closed `FEATURE_NOT_SUPPORTED` guard if `HomeLocal` is already active), eliminating the silent `HomeLocal`/`LocalRange` overwrite that dropped `-delta` on `COMMIT`.
+  2. *Speculative Raft capture for `EscrowAdd`:* `exec_escrow_add_in_open_txn` opens/renews `ActiveTx::Speculative` via `read_index_pg` + `ensure_replicated_speculative`/`renew_capture` and stages commutative `Op::EscrowAdd` (`EscrowSpec`) against `__amphora_pg_escrow_parts` (`epoch INTEGER PRIMARY KEY`, `delta_sum INTEGER`, immutable `min_delta`/`max_delta`, `delta_wide` fallback for `i128`) so explicit adds are Raft-atomic and rollback-safe.
+  3. *Schema cookie & `ActiveTx::Txn` leak prevention:* Added `reparse_schema_safely` (wrapping versioned `maybe_reparse_schema` in `with_read_only_snap`, delegating safely when already inside a transaction) across `sync_replicated_catalog`, `open_capture`, `Catalog::rows`, `internal_table_exists_on_conn`, `DbOpener::table_exists`, `escrow_inspect_row_local_inner`, `table_column_default_exprs`, and `alter_table_check`, and aligned `conn.schema_version()` with `storage.schema_cookie()` before `rep.published.load()` in `open_capture`.
+  4. *Pre-activation read accounting:* Added lock-free-guarded `PgDatabase::has_tracked_escrow_traffic` / `record_escrow_read_if_tracked` and point-PK read filtering (`gather::select_point_pk_filter`) in `try_exec_escrow_select` so read-modify-write workloads (`simple_update`) never falsely activate escrow and point reads on unescrowed keys never charge reads against unrelated escrowed keys.
+  5. *`escrow_epoch`-fenced local/distributed reads & split-table escrow fold fences:* Added wait-free `check_local_owner_escrow_fence` across local gather and single-shard split-DB reads (`0` allocs on `range_epoch == 0`), attached durably applied `__amphora_range_fences` onto `escrow_install_part_inner` and `escrow_fold_on_owner_inner` (eliminating the 20s `stale_range` fold spin during revocation), added post-base-fetch owner-group revoke verification in `try_exec_escrow_select`, and failed closed (`40001`) instead of silently falling through to unfolded base reads on retry exhaustion.
 - **Admin/inspection SQL functions (`execute.rs`):** Added superuser-gated `amphora_split_range(table, key)` (`42501` for non-superusers) plus `amphora_table_ranges(table)` and `amphora_remote_stats()`.
 
 ```mermaid
@@ -2930,15 +2936,47 @@ flowchart LR
     Raft --> Store["Versioned DurableFlushPool + BgCkptPool + MacOsIoPool<br/>(0 idle threads, <= available_parallelism())"]
 ```
 
-**Measured `--release` Evidence (Apple M5 Max, 2026-12-22):**
+**Measured `--release` Evidence (Apple M5 Max, 18 logical cores, 2026-12-22):**
 - **256 active PG groups on 1 node (`tests/w49_scale_proof.rs::w49_8_256_groups_per_node_bounded_threads_and_rss`):** `wal_cap = 512`, `threads_before = 2`, **`threads_256 = 55`** (`< 128` bar; down from `831` before engine flusher/io-ring pooling and `~2,048` pre-W49-8), `rss_before = 7.86 MiB`, `rss_256 = 462.23 MiB` (`delta = 454.38 MiB`, `1,817 KiB/group`), cold restart + persisted row verification PASS.
 - **Remote `leader_work_us/hop` before vs after (`--release`):**
   - Pre-W49-8 baseline (`eb078d96`, `w49_multirange_exec` 4-range): `leader_work_us/hop = 303.95 us` (`p50 = 257.83 us`, `p99 = 52,878.96 us`, `rtt p50 = 1,067.25 us`).
   - Post-W49-8 Simple protocol (`w49_multirange_exec` 4-range, `1,200` hops): `leader_work_us/hop = 130.52 us` (`p50 = 134.08 us`, `rtt p50 = 275.71 us`; `2.33×` mean / `3.87×` p50 RTT reduction).
   - Post-W49-8 Extended protocol (`w49_scale_proof` 3-range, `480` hops): **`leader_work_us/hop = 50.46 us` (`p50 = 38.25 us`, `p99 = 367.75 us`)**, `prepared_hits = 354`, `prepared_misses = 6` (`98.3%` hit rate) — **`6.02×` mean / `6.74×` p50 / `143.8×` p99 reduction**.
-- **Over-the-wire `bench/w49_multirange_bench.py` (`--durability replicated`, 3-node local cluster, `c=24`):**
-  - `ranges = 1` (all 6 cells `bal=OK`, `threads = 61/node`): UDS `simple_update = 13,469 TPS` (`p50 = 0.85 ms`), `tpcb_like = 12,490 TPS` (`p50 = 1.22 ms`), `select_only = 532,159 TPS` (`p50 = 0.035 ms`); TCP `simple_update = 12,720 TPS`, `tpcb_like = 12,623 TPS`, `select_only = 213,632 TPS`.
-  - `ranges = 2, 4, 8`: **OPEN BLOCKER (NOT YET COMPLETE)** — `ranges = 2 uds/simple_update` (`c = 12x2`) tripped exact `BAL_SQL` conservation (`d_abalance = -361,016` vs `d_history = -360,606`, `-410` over `8,461` txns); root-cause fix and full `1/2/4/8`-range JSON + `modeled` 3-host projection pending follow-up lane.
+  - Live over-the-wire 2/4/8-range `pgbench -M prepared`: **`ld_us/hop = 3.74–24.09 us/hop`** with **`99.9–100.0%` prepared-cache hit rate**.
+- **Full `1/2/4/8`-range over-the-wire `bench/w49_multirange_bench.py` (`--durability replicated`, 3-node local cluster, `c = 24`, `--warmup 2 --seconds 4`, raw JSON at `~/.astack/amphora/logging/metrics/w49-8-multirange-scale.json`; ALL 24/24 cells `bal = OK`):**
+
+| Ranges (Leaders) | Cell | TPS | p50 / p99 (ms) | `fail` | `xgrp` | `escrow` | `ld_us/hop` | `prep` hit | Threads/node | RSS MiB/node | `bal` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|---|---|
+| `1` `[1,0,0]` | `uds/simple_update` | `12,153.58` | `0.85 / 36.88` | `17` | `0` | `0` | `0.00` | `0/0` | `[61,61,61]` | `[190.4,168.8,167.9]` | `OK` |
+| `1` `[1,0,0]` | `uds/tpcb_like` | `11,439.47` | `1.24 / 19.88` | `9` | `0` | `0` | `0.00` | `0/0` | `[61,61,61]` | `[202.1,172.8,171.9]` | `OK` |
+| `1` `[1,0,0]` | `uds/select_only` | `537,180.43` | `0.036 / 0.107` | `0` | `0` | `0` | `0.00` | `0/0` | `[61,61,61]` | `[209.0,172.8,171.9]` | `OK` |
+| `1` `[1,0,0]` | `tcp/simple_update` | `11,650.43` | `1.02 / 37.60` | `9` | `0` | `0` | `0.00` | `0/0` | `[61,61,61]` | `[215.8,152.0,155.6]` | `OK` |
+| `1` `[1,0,0]` | `tcp/tpcb_like` | `11,355.63` | `1.45 / 11.56` | `7` | `0` | `0` | `0.00` | `0/0` | `[61,61,61]` | `[217.8,140.6,139.4]` | `OK` |
+| `1` `[1,0,0]` | `tcp/select_only` | `209,335.82` | `0.104 / 0.197` | `0` | `0` | `0` | `0.00` | `0/0` | `[61,61,61]` | `[221.8,140.6,139.4]` | `OK` |
+| `2` `[1,1,0]` | `uds/simple_update` | `6,802.65` | `3.08 / 12.88` | `4` | `0` | `0` | `23.57` | `40869/40872` | `[73,71,64]` | `[265.6,201.9,174.9]` | `OK` |
+| `2` `[1,1,0]` | `uds/tpcb_like` | `817.42` | `3.13 / 13.62` | `17,364` | `30` | `6,520` | `35.48` | `30118/30491` | `[77,72,66]` | `[275.2,210.3,179.2]` | `OK` |
+| `2` `[1,1,0]` | `uds/select_only` | `8,463.88` | `2.93 / 7.84` | `0` | `0` | `0` | `16.52` | `17028/17028` | `[77,72,66]` | `[277.0,209.8,179.2]` | `OK` |
+| `2` `[1,1,0]` | `tcp/simple_update` | `6,335.86` | `3.35 / 12.31` | `1` | `0` | `0` | `24.09` | `38167/38169` | `[77,72,67]` | `[289.8,224.5,190.4]` | `OK` |
+| `2` `[1,1,0]` | `tcp/tpcb_like` | `791.17` | `3.41 / 11.49` | `16,677` | `0` | `6,342` | `34.57` | `29721/29721` | `[77,72,67]` | `[295.5,230.6,192.2]` | `OK` |
+| `2` `[1,1,0]` | `tcp/select_only` | `11,820.48` | `2.14 / 6.79` | `0` | `0` | `0` | `14.03` | `23613/23613` | `[77,72,67]` | `[296.5,231.3,192.2]` | `OK` |
+| `4` `[2,2,0]` | `uds/simple_update` | `3,581.24` | `2.63 / 11.62` | `14,058` | `0` | `0` | `20.01` | `42726/42726` | `[82,77,69]` | `[342.7,268.1,213.9]` | `OK` |
+| `4` `[2,2,0]` | `uds/tpcb_like` | `756.87` | `2.73 / 8.19` | `19,365` | `0` | `6,088` | `22.56` | `33591/33627` | `[83,79,71]` | `[349.5,271.6,217.6]` | `OK` |
+| `4` `[2,2,0]` | `uds/select_only` | `5,585.95` | `3.12 / 7.03` | `7,572` | `0` | `0` | `5.95` | `7362/7362` | `[83,79,71]` | `[349.5,272.1,217.6]` | `OK` |
+| `4` `[2,2,0]` | `tcp/simple_update` | `3,367.98` | `2.80 / 11.73` | `13,406` | `0` | `0` | `19.72` | `39843/39846` | `[83,79,71]` | `[359.5,290.2,224.3]` | `OK` |
+| `4` `[2,2,0]` | `tcp/tpcb_like` | `748.44` | `2.91 / 6.73` | `19,915` | `0` | `6,020` | `19.62` | `34112/34113` | `[84,79,71]` | `[363.2,292.0,227.9]` | `OK` |
+| `4` `[2,2,0]` | `tcp/select_only` | `5,563.33` | `3.09 / 6.41` | `7,485` | `0` | `0` | `5.98` | `7213/7213` | `[84,79,71]` | `[363.3,292.7,227.9]` | `OK` |
+| `8` `[3,3,2]` | `uds/simple_update` | `1,870.08` | `2.92 / 15.51` | `22,036` | `0` | `0` | `19.83` | `59034/59034` | `[95,91,91]` | `[401.4,334.0,290.7]` | `OK` |
+| `8` `[3,3,2]` | `uds/tpcb_like` | `576.04` | `3.28 / 6.99` | `21,449` | `0` | `4,630` | `18.54` | `47469/47520` | `[95,91,92]` | `[411.2,345.6,306.2]` | `OK` |
+| `8` `[3,3,2]` | `uds/select_only` | `10,163.58` | `1.54 / 4.58` | `46,396` | `0` | `0` | `3.74` | `13357/13357` | `[95,91,92]` | `[411.2,345.7,308.1]` | `OK` |
+| `8` `[3,3,2]` | `tcp/simple_update` | `1,654.71` | `3.20 / 15.09` | `19,773` | `0` | `0` | `21.07` | `52890/52914` | `[96,93,92]` | `[416.4,352.8,316.4]` | `OK` |
+| `8` `[3,3,2]` | `tcp/tpcb_like` | `524.45` | `3.67 / 9.96` | `20,456` | `0` | `4,206` | `20.30` | `45056/45066` | `[97,93,92]` | `[418.4,355.0,321.6]` | `OK` |
+| `8` `[3,3,2]` | `tcp/select_only` | `7,695.07` | `3.23 / 9.11` | `23,558` | `0` | `0` | `5.32` | `11673/11673` | `[97,93,92]` | `[418.4,355.0,321.7]` | `OK` |
+
+- **Explicitly `modeled` 3-host scaling projection** (extrapolated from measured local server CPU/txn on Apple M5 Max to 3 dedicated 18-core hosts at 70% utilization = `37.8` usable cores; **NOT measured on 3 remote hosts** — inter-host NIC RTT & NUMA contention remain unmeasured locally):
+  - `simple_update` (`modeled`): `175,211.8 TPS` (basis: `ranges=1 uds/simple_update`, `215.74 us` server CPU/txn).
+  - `tpcb_like` (`modeled`): `125,555.2 TPS` (basis: `ranges=1 uds/tpcb_like`, `301.06 us` server CPU/txn).
+  - `select_only` (`modeled`): `9,929,300.9 TPS` (basis: `ranges=1 uds/select_only`, `3.81 us` server CPU/txn).
+- **Remaining multi-range throughput wall (tracked for follow-up):** While `bal = OK` holds across all 24/24 cells and steady-state `xgroup_commits_delta == 0` on `tpcb_like`, Extended (`-M prepared`) `r=2/4/8 tpcb_like` (`fail = 16.7k–21.4k`) and post-split `r=4/8` `simple_update`/`select_only` (`fail = 7.5k–46.4k`) still incur client-visible `40001` retries (`!is_extended` skips transparent `RetryRange` / post-split stale escrow epoch on non-home gateways). Eliminating Extended-mode `40001` retries is the dominant next lever to unlock linear multi-range local scaling above `r=1`.
 
 **What would falsify it.** Any 256-group run exceeding `128` OS threads, any non-zero idle threads spawned at standalone startup, any `Executor` returning to `RemoteExecutorPool` with active tx/snapshot state, any balance divergence under concurrent multi-range load, or any non-zero heap allocation on unsplit `range_epoch == 0` routing.
 

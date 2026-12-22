@@ -799,6 +799,71 @@ pub fn select_referenced_table_oids(
     oids.into_iter().collect()
 }
 
+/// Extracts `(table_oid, canonical_pk_text)` when `stmt_node` is a single-table `SELECT`
+/// constrained by a top-level conjunction `pk_col = literal/$n` on its single-column primary key
+/// (`AC-T1.14.7`). Returns `None` for joins, set ops, CTEs, multi-column PKs, or scans.
+#[must_use]
+pub fn select_point_pk_filter(
+    tree: &Tree,
+    stmt_node: NodeId,
+    catalog: &dyn Relations,
+    params: &[Option<PgValue>],
+) -> Option<(u32, String)> {
+    let Ok(Node::SelectStmt(select)) = tree.get(stmt_node) else {
+        return None;
+    };
+    if select.from_clause.len() != 1
+        || select.larg.is_some()
+        || select.rarg.is_some()
+        || select.with_clause.is_some()
+    {
+        return None;
+    }
+    let where_node = select.where_clause?;
+    let (tables, edges) = extract_from_tables_and_joins(tree, &select.from_clause, catalog).ok()?;
+    if tables.len() != 1 || !edges.is_empty() {
+        return None;
+    }
+    let table = tables.first()?;
+    let &[pk_attnum] = table.pk_attnums.as_slice() else {
+        return None;
+    };
+    let pk_col = table.columns.get(pk_attnum.checked_sub(1)?)?;
+    for conj in split_and_conjuncts(tree, where_node) {
+        let Ok(Node::AExprOp {
+            name,
+            lexpr: Some(l),
+            rexpr: Some(r),
+            ..
+        }) = tree.get(conj)
+        else {
+            continue;
+        };
+        if !op_name_eq(tree, name, "=") {
+            continue;
+        }
+        let kv_opt = if is_table_pk_col(tree, *l, table, &pk_col.name) {
+            extract_ast_key_value(tree, *r, pk_col.type_oid, params)
+        } else if is_table_pk_col(tree, *r, table, &pk_col.name) {
+            extract_ast_key_value(tree, *l, pk_col.type_oid, params)
+        } else {
+            None
+        };
+        if let Some(kv) = kv_opt {
+            let pk_text = match kv {
+                KeyValue::Int2(v) => v.to_string(),
+                KeyValue::Int4(v) => v.to_string(),
+                KeyValue::Int8(v) => v.to_string(),
+                KeyValue::Oid(v) => v.to_string(),
+                KeyValue::Text(s) | KeyValue::Varchar(s) | KeyValue::Bpchar(s) => s,
+                _ => continue,
+            };
+            return Some((table.oid, pk_text));
+        }
+    }
+    None
+}
+
 /// Every clause of a `SELECT` that can name a relation: its `FROM` list, its expressions'
 /// sublinks, its CTEs and both arms of a set operation.
 fn push_select_children(select: &SelectStmt, stack: &mut Vec<NodeId>) {

@@ -1799,4 +1799,48 @@ fn w49_8_escrow_active_extended_explicit_txn_conserves_balances_and_rollback() {
         );
         assert_eq!(sum_h, total_expected, "node {} sum(delta) mismatch", ni + 1);
     }
+
+    // 7. Trigger revocation & base-row fold on a split fenced table (`aid = 75` via non-additive
+    //    `UPDATE`) and verify folding completes cleanly and conserves balances across all 3 nodes.
+    let mut fold_cli = PgTcpClient::connect(cluster.pg_port(node_b_idx), "escrowextdb").unwrap();
+    fold_cli.query("UPDATE pgbench_accounts SET abalance = 470 WHERE aid = 75");
+    let ctrl_db = cluster
+        .daemon(ctrl)
+        .pg_databases()
+        .unwrap()
+        .open_database_by_name("escrowextdb")
+        .unwrap();
+    assert!(
+        !ctrl_db
+            .live_escrow()
+            .grants
+            .keys()
+            .any(|k| k.pk_key == "75"),
+        "non-additive UPDATE on aid=75 must revoke and fold its escrow grant onto base row"
+    );
+    for ni in 0..3 {
+        let mut c = PgTcpClient::connect(cluster.pg_port(ni), "escrowextdb").unwrap();
+        let got_75: i64 = c.query("SELECT abalance FROM pgbench_accounts WHERE aid = 75")[0][0]
+            .as_ref()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let sum_a: i64 = c.query("SELECT coalesce(sum(abalance), 0) FROM pgbench_accounts")[0][0]
+            .as_ref()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            got_75,
+            expected_75,
+            "post-fold node {} aid=75 mismatch",
+            ni + 1
+        );
+        assert_eq!(
+            sum_a,
+            total_expected,
+            "post-fold node {} sum(abalance) mismatch",
+            ni + 1
+        );
+    }
 }

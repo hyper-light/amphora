@@ -30,7 +30,7 @@ use amphora_engine::storage::versioned::txn_policy::TxnPolicy;
 use amphora_engine::storage::versioned::version::{
     OverlayLookup, ResolvedCommit, SharedSpeculative, VersionedOverlay,
 };
-use amphora_engine::types::ImmutableRecord;
+use amphora_engine::types::{ImmutableRecord, ImmutableRecordRef};
 use amphora_engine::{
     BulkInsertOpts, CompletionError, ConnectOpts, Connection, FkCheckMode, LimboError, PlatformIO,
     PostgresDialect, Statement, StepResult, Value,
@@ -73,7 +73,7 @@ use super::gather::{
     GatherPlan, GatherPlanRequest, GatherPortalCursor, GatheredResult, ShardFanoutPlan,
     describe_gather_select, execute_coordinator_join, merge_shard_fanout, needs_gather_rewrite,
     needs_gather_rewrite_sql, plan_escrow_gather_select, plan_gather_select,
-    select_referenced_table_oids, validate_gather_supported,
+    select_point_pk_filter, select_referenced_table_oids, validate_gather_supported,
 };
 use super::host::{
     ActivateEscrowRequest, CATALOG_TABLE_NAME, DatabaseOpDone, EscrowReplenishOutcome,
@@ -86,10 +86,9 @@ use super::portal::{
     TxnPlanScratch, bind_lowered, collect, setting_field, stored_row_bytes,
 };
 use super::ranges::{
-    EscrowCheckEligibility, ExtractedEscrowUpdate, KeyValue, LocalApplyOutcome, RangePlan,
-    RouteDecision, RouteInputs, StatementKeyExtractor, apply_local_escrow_delta,
-    canonical_escrow_fold_key, canonical_escrow_storage_key, encode_key_pos, encode_unique_key,
-    extract_additive_update, hex_encode_lower, key_value_from_pg_text,
+    EscrowCheckEligibility, ExtractedEscrowUpdate, KeyValue, RangePlan, RouteDecision, RouteInputs,
+    StatementKeyExtractor, canonical_escrow_fold_key, canonical_escrow_storage_key, encode_key_pos,
+    encode_unique_key, extract_additive_update, hex_encode_lower, key_value_from_pg_text,
     parse_check_bounds_for_column, route_statement_with_inputs, unique_index_id, unique_index_key,
     unique_key_owner_group, unique_key_slot,
 };
@@ -1546,13 +1545,30 @@ fn next_sequence_epoch(prev: i64) -> i64 {
     clamped.max(prev.saturating_add(1)).max(1)
 }
 
+/// Safely reparses `conn`'s cached schema on versioned storage inside a wait-free sealed
+/// `ReadOnlySnapGuard` so `Switch::state.tx` is unconditionally restored to `ActiveTx::None` on
+/// return and never leaks an open `ActiveTx::Txn` into subsequent `with_read_only_snap_at` or
+/// `begin_speculative_at` calls (`AC-T1.14.8`). When `conn` is already inside an active
+/// transaction (`TxError`), leaves the active transaction intact and delegates directly.
+fn reparse_schema_safely(conn: &Arc<Connection>) -> Result<(), LimboError> {
+    if conn.versioned_storage().is_some() {
+        match conn.with_read_only_snap(|c| c.maybe_reparse_schema()) {
+            Ok(()) => Ok(()),
+            Err(LimboError::TxError(_)) => conn.maybe_reparse_schema(),
+            Err(err) => Err(err),
+        }
+    } else {
+        conn.maybe_reparse_schema()
+    }
+}
+
 fn internal_table_exists_on_conn(
     conn: &Arc<Connection>,
     table_name: &str,
 ) -> Result<bool, PgError> {
     if let Some(storage) = conn.versioned_storage() {
         if conn.schema_version() != storage.schema_cookie() {
-            conn.maybe_reparse_schema().map_err(engine)?;
+            reparse_schema_safely(conn).map_err(engine)?;
         }
     } else {
         conn.maybe_reparse_schema().map_err(engine)?;
@@ -1619,11 +1635,12 @@ fn ensure_internal_escrow_parts_table(conn: &Arc<Connection>) -> Result<bool, Pg
     change_schema_on_conn(
         conn,
         "CREATE TABLE IF NOT EXISTS \"__amphora_pg_escrow_parts\" (\
-         escrow_key TEXT PRIMARY KEY, \
-         epoch TEXT NOT NULL, \
-         delta_sum TEXT NOT NULL, \
-         pos_remaining TEXT NOT NULL, \
-         neg_remaining TEXT NOT NULL)",
+         epoch INTEGER PRIMARY KEY, \
+         escrow_key TEXT NOT NULL UNIQUE, \
+         delta_sum INTEGER NOT NULL, \
+         min_delta TEXT NOT NULL, \
+         max_delta TEXT NOT NULL, \
+         delta_wide TEXT NOT NULL)",
     )?;
     Ok(true)
 }
@@ -2563,7 +2580,7 @@ impl Database {
         let conn = self.connect()?;
         if let Some(storage) = conn.versioned_storage() {
             if conn.schema_version() != storage.schema_cookie() {
-                conn.maybe_reparse_schema()?;
+                reparse_schema_safely(&conn)?;
             }
         } else {
             conn.maybe_reparse_schema()?;
@@ -2766,12 +2783,7 @@ impl Catalog {
                     // `catalog_epoch` advanced, renew alone leaves `conn`'s cached schema cookie
                     // stale; reparse inside a sealed read-only snapshot on versioned storage so
                     // no `ActiveTx::Txn` can leak onto `Switch`.
-                    let reparse_res = if conn.versioned_storage().is_some() {
-                        conn.with_read_only_snap(|c| c.maybe_reparse_schema())
-                    } else {
-                        conn.maybe_reparse_schema()
-                    };
-                    if reparse_res.is_err() {
+                    if reparse_schema_safely(conn).is_err() {
                         return None;
                     }
                     conn.maybe_update_schema();
@@ -5043,6 +5055,30 @@ impl Executor {
         ok
     }
 
+    /// Validates a local shard's applied owner-group Doppel escrow epoch against the caller's
+    /// observed `catalog_escrow_epoch` (`0` allocs, single `AtomicU64::load(Acquire)`; `AC-T1.14.7`).
+    fn check_local_owner_escrow_fence(
+        group: GroupId,
+        rt: &super::runtime::PgRuntime,
+        caller_escrow_epoch: u64,
+    ) -> Result<(), PgError> {
+        let Some(rep) = rt.replica.as_ref() else {
+            return Ok(());
+        };
+        let owner_epoch = rep.published_read_point().max_active_owner_escrow_epoch();
+        if owner_epoch > caller_escrow_epoch {
+            return Err(PgError::error(
+                SqlState::new("40001"),
+                format!(
+                    "stale escrow epoch on group {}: caller {caller_escrow_epoch} < owner {owner_epoch}",
+                    group.0
+                ),
+            )
+            .with_detail(STALE_RANGE_WHAT));
+        }
+        Ok(())
+    }
+
     /// Validates a local shard's applied F1 schema version and lease expiry against the coordinator's
     /// `(expected_schema_version, lease_expiry_hlc)` fence before executing (`AC-T1.14.5`).
     fn check_local_shard_schema_fence(
@@ -6078,16 +6114,7 @@ impl Executor {
         }
         self.catalog.in_recovery = rep.handle.in_recovery();
         if let Some(conn) = &self.conn {
-            // Run versioned schema reparsing inside a wait-free sealed `ReadOnlySnapGuard` so
-            // `Switch::state.tx` is unconditionally restored to `ActiveTx::None` on return and
-            // can never leak an open `ActiveTx::Txn` into subsequent `with_read_only_snap_at` or
-            // `begin_speculative_at` calls (`AC-T1.14.8`).
-            let reparse_res = if conn.versioned_storage().is_some() {
-                conn.with_read_only_snap(|c| c.maybe_reparse_schema())
-            } else {
-                conn.maybe_reparse_schema()
-            };
-            if let Err(error) = reparse_res {
+            if let Err(error) = reparse_schema_safely(conn) {
                 tracing::warn!(
                     target: "amphora.postgres.execute",
                     event = "replicated_catalog_reparse_failed",
@@ -6195,6 +6222,11 @@ impl Executor {
         let mut refused: Option<AppliedReadPoint> = None;
         loop {
             self.sync_replicated_catalog();
+            let orig_schema_cookie = storage.schema_cookie();
+            if conn.schema_version() != orig_schema_cookie {
+                let _ = reparse_schema_safely(&conn);
+                conn.maybe_update_schema();
+            }
             let (at, _) = rep.published.load();
             if refused == Some(at) {
                 return Err(PgError::error(
@@ -6202,25 +6234,17 @@ impl Executor {
                     "the schema or storage generation changed past the published read point before the replica published the next one",
                 ));
             }
-            let orig_schema_cookie = storage.schema_cookie();
-            if conn.schema_version() != orig_schema_cookie {
-                let _ = if conn.versioned_storage().is_some() {
-                    conn.with_read_only_snap(|c| c.maybe_reparse_schema())
-                } else {
-                    conn.maybe_reparse_schema()
-                };
-                conn.maybe_update_schema();
-                if conn.schema_version() != storage.schema_cookie() {
-                    refused = Some(at);
-                    continue;
-                }
+            let latest_cookie = storage.schema_cookie();
+            if conn.schema_version() != latest_cookie {
+                refused = Some(at);
+                continue;
             }
             let initial_pg_next_oid = conn.dialect().current_next_oid();
             if let Some(ov) = conn
                 .begin_speculative_at(overlay.map(Arc::clone), at.gen_id, at.mvcc_ts)
                 .map_err(engine)?
             {
-                return Ok((at, orig_schema_cookie, initial_pg_next_oid, ov));
+                return Ok((at, latest_cookie, initial_pg_next_oid, ov));
             }
             refused = Some(at);
         }
@@ -7187,6 +7211,172 @@ impl Executor {
         }
     }
 
+    /// Fast path for `exec_escrow_add_in_open_txn` on replicated versioned storage: reads the
+    /// `__amphora_pg_escrow_parts` row directly at `rowid = epoch` without recording a table
+    /// read-set entry, validates `min_delta <= cur_delta + delta <= max_delta`, and stages a
+    /// commutative `EscrowSpec` (`Op::EscrowAdd`) on `delta_sum` so concurrent transactions on hot
+    /// rows (`pgbench_branches`, `pgbench_tellers`) rebase with zero `40001` conflicts
+    /// (`AC-T1.14.7`, `AC-T1.14.8`).
+    fn try_exec_escrow_add_commutative(
+        &mut self,
+        table_oid: u32,
+        pk_key: &str,
+        col_lower: &str,
+        storage_key: &str,
+        epoch: u64,
+        delta: i128,
+    ) -> Result<Option<EscrowAddExecOutcome>, PgError> {
+        let (Ok(epoch_i64), Ok(delta_i64)) = (i64::try_from(epoch), i64::try_from(delta)) else {
+            return Ok(None);
+        };
+        let (Some(storage), Some(spec)) = (self.storage.as_ref(), self.replicated_spec.as_ref())
+        else {
+            return Ok(None);
+        };
+        let conn = Arc::clone(self.conn()?);
+        let schema = conn.current_schema();
+        let Some(bt) = schema.get_btree_table("__amphora_pg_escrow_parts") else {
+            return Ok(None);
+        };
+        if !bt.has_rowid || bt.root_page <= 0 || bt.columns().len() < 6 {
+            return Ok(None);
+        }
+        let Ok(table_tree) = u64::try_from(bt.root_page) else {
+            return Ok(None);
+        };
+        let key_col = bt.logical_to_physical_column(1);
+        let Ok(delta_col) = u16::try_from(bt.logical_to_physical_column(2)) else {
+            return Ok(None);
+        };
+        let min_col = bt.logical_to_physical_column(3);
+        let max_col = bt.logical_to_physical_column(4);
+        let wide_col = bt.logical_to_physical_column(5);
+        let rowid8 = rowid_key(epoch_i64);
+
+        let row_bytes = {
+            let guard = spec.active_overlay.lock();
+            let Some(overlay) = guard.as_ref() else {
+                return Ok(None);
+            };
+            let generation = storage.current_generation();
+            if generation.gen_id != overlay.base_gen() {
+                return Ok(None);
+            }
+            let snap = overlay.base_snapshot();
+            let mut desc = Descender::new();
+            match overlay.lookup(table_tree, &rowid8) {
+                OverlayLookup::Put(bytes) => bytes.to_vec(),
+                OverlayLookup::Removed | OverlayLookup::TreeNewEmpty => return Ok(None),
+                OverlayLookup::Fallthrough => {
+                    let Some(bytes) = generation
+                        .db
+                        .get(&mut desc, &snap, table_tree, &rowid8)
+                        .map_err(engine)?
+                    else {
+                        return Ok(None);
+                    };
+                    bytes
+                }
+            }
+        };
+
+        if overflow::continues(&rowid8, &row_bytes) {
+            return Ok(None);
+        }
+        let values = ImmutableRecordRef::from_bin_record(&row_bytes)
+            .get_values_owned()
+            .map_err(engine)?;
+        let Some(Value::Text(found_key)) = values.get(key_col) else {
+            return Ok(None);
+        };
+        if found_key.as_str() != storage_key {
+            return Ok(None);
+        }
+        let Some(Value::Text(wide_text)) = values.get(wide_col) else {
+            return Ok(None);
+        };
+        if !wide_text.as_str().is_empty() {
+            return Ok(None);
+        }
+        let min_i128 = parse_escrow_i128_cell(values.get(min_col), "min_delta")?;
+        let max_i128 = parse_escrow_i128_cell(values.get(max_col), "max_delta")?;
+        let (Ok(min_bound), Ok(max_bound)) = (i64::try_from(min_i128), i64::try_from(max_i128))
+        else {
+            return Ok(None);
+        };
+        let Some(cur_delta) = read_record_int_column(&row_bytes, delta_col).map_err(engine)? else {
+            return Ok(None);
+        };
+        let Some(post_i128) = i128::from(cur_delta).checked_add(i128::from(delta_i64)) else {
+            return Ok(Some(EscrowAddExecOutcome::AllowanceExhausted));
+        };
+        if post_i128 < i128::from(min_bound) || post_i128 > i128::from(max_bound) {
+            return Ok(Some(EscrowAddExecOutcome::AllowanceExhausted));
+        }
+        let Ok(post_i64) = i64::try_from(post_i128) else {
+            return Ok(Some(EscrowAddExecOutcome::AllowanceExhausted));
+        };
+        let resolved_record =
+            patch_record_int_column(&row_bytes, delta_col, |_| Ok(post_i64)).map_err(engine)?;
+        let Some(max_inline_bytes) = overflow::inline_len(&rowid8).map(|n| n.saturating_sub(1))
+        else {
+            return Ok(None);
+        };
+        if resolved_record.len() > max_inline_bytes {
+            return Ok(None);
+        }
+        let prior_step_read_or_wrote = spec.written.iter().any(|w| {
+            w.read_set
+                .read_keys
+                .iter()
+                .any(|(t, k)| *t == table_tree && k.as_slice() == rowid8.as_slice())
+                || w.read_set.read_ranges.iter().any(|r| r.tree == table_tree)
+                || w.ops.iter().any(|op| {
+                    matches!(
+                        op,
+                        RedoOp::Put { tree, key, .. } | RedoOp::Remove { tree, key }
+                        if *tree == table_tree && key.as_slice() == rowid8.as_slice()
+                    )
+                })
+        });
+        let escrow_spec = EscrowSpec {
+            tree: table_tree,
+            key: rowid8.to_vec(),
+            col_idx: delta_col,
+            delta: delta_i64,
+            domain: IntDomain::Int8,
+            min_bound: Some(min_bound),
+            max_bound: Some(max_bound),
+            where_min: None,
+            where_max: None,
+            max_inline_bytes,
+        };
+        let eligibility = EscrowEligibility {
+            has_returning: false,
+            read_col_before: prior_step_read_or_wrote,
+            read_col_after: false,
+            has_triggers: false,
+            has_secondary_index_on_col: false,
+            has_foreign_key: false,
+            is_generated_col: false,
+            has_multi_col_check: false,
+            is_non_null_int_cell: true,
+            affected_rows: 1,
+        };
+        conn.record_speculative_escrow(escrow_spec, resolved_record, eligibility)
+            .map_err(engine)?;
+        let guard_op = RangeFenceOp::CheckEscrowFence {
+            table_id: table_oid,
+            pk_key: pk_key.to_owned(),
+            col_name: col_lower.to_owned(),
+            epoch,
+        };
+        if !self.escrow_fences.contains(&guard_op) {
+            self.escrow_fences.push(guard_op);
+        }
+        Ok(Some(EscrowAddExecOutcome::Applied))
+    }
+
     /// Applies one local Doppel escrow delta against `__amphora_pg_escrow_parts` inside the
     /// currently open transaction and attaches a Raft-enforced `CheckEscrowFence` guard
     /// (`AC-T1.14.7`). Leaves the open transaction untouched on `AllowanceExhausted`/`StaleEpoch`.
@@ -7242,9 +7432,19 @@ impl Executor {
             ));
         }
         let storage_key = canonical_escrow_storage_key(table_oid, pk_key, &col_lower);
+        if let Some(outcome) = self.try_exec_escrow_add_commutative(
+            table_oid,
+            pk_key,
+            &col_lower,
+            &storage_key,
+            epoch,
+            delta,
+        )? {
+            return Ok(outcome);
+        }
         let rows = {
             let mut sel = self.prepare(
-                "SELECT epoch, delta_sum, pos_remaining, neg_remaining \
+                "SELECT epoch, delta_sum, min_delta, max_delta, delta_wide \
                  FROM \"__amphora_pg_escrow_parts\" WHERE escrow_key = ?1 LIMIT 1",
             )?;
             sel.bind_at(
@@ -7265,45 +7465,49 @@ impl Executor {
                 "local escrow part epoch {row_epoch} != expected {epoch}"
             )));
         }
-        let delta_sum = parse_escrow_i128_cell(row.get(1), "delta_sum")?;
-        let pos_remaining = parse_escrow_i128_cell(row.get(2), "pos_remaining")?;
-        let neg_remaining = parse_escrow_i128_cell(row.get(3), "neg_remaining")?;
-        let Some(LocalApplyOutcome::Applied {
-            new_delta_sum,
-            new_pos_remaining,
-            new_neg_remaining,
-        }) = apply_local_escrow_delta(delta_sum, pos_remaining, neg_remaining, delta)
-        else {
+        let cur_delta = match row.get(4) {
+            Some(Value::Text(t)) if !t.as_str().is_empty() => {
+                parse_escrow_i128_cell(Some(&Value::Text(t.clone())), "delta_wide")?
+            }
+            _ => parse_escrow_i128_cell(row.get(1), "delta_sum")?,
+        };
+        let min_delta = parse_escrow_i128_cell(row.get(2), "min_delta")?;
+        let max_delta = parse_escrow_i128_cell(row.get(3), "max_delta")?;
+        let Some(new_delta) = cur_delta.checked_add(delta) else {
             return Ok(EscrowAddExecOutcome::AllowanceExhausted);
         };
+        if new_delta < min_delta || new_delta > max_delta {
+            return Ok(EscrowAddExecOutcome::AllowanceExhausted);
+        }
+        let (new_i64, new_wide) = match i64::try_from(new_delta) {
+            Ok(v) => (v, String::new()),
+            Err(_) => (0, new_delta.to_string()),
+        };
+        let epoch_i64 =
+            i64::try_from(epoch).map_err(|_| internal("escrow epoch exceeds i64 range"))?;
         let mut upd = self.prepare(
             "UPDATE \"__amphora_pg_escrow_parts\" \
-             SET delta_sum = ?1, pos_remaining = ?2, neg_remaining = ?3 \
-             WHERE escrow_key = ?4 AND epoch = ?5",
+             SET delta_sum = ?1, delta_wide = ?2 \
+             WHERE escrow_key = ?3 AND epoch = ?4",
         )?;
         upd.bind_at(
             NonZero::<usize>::MIN,
-            Value::build_text(new_delta_sum.to_string()),
+            Value::Numeric(amphora_engine::Numeric::Integer(new_i64)),
         )
         .map_err(engine)?;
         upd.bind_at(
             NonZero::new(2).unwrap_or(NonZero::<usize>::MIN),
-            Value::build_text(new_pos_remaining.to_string()),
+            Value::build_text(new_wide),
         )
         .map_err(engine)?;
         upd.bind_at(
             NonZero::new(3).unwrap_or(NonZero::<usize>::MIN),
-            Value::build_text(new_neg_remaining.to_string()),
-        )
-        .map_err(engine)?;
-        upd.bind_at(
-            NonZero::new(4).unwrap_or(NonZero::<usize>::MIN),
             Value::build_text(storage_key),
         )
         .map_err(engine)?;
         upd.bind_at(
-            NonZero::new(5).unwrap_or(NonZero::<usize>::MIN),
-            Value::build_text(epoch.to_string()),
+            NonZero::new(4).unwrap_or(NonZero::<usize>::MIN),
+            Value::Numeric(amphora_engine::Numeric::Integer(epoch_i64)),
         )
         .map_err(engine)?;
         let _ = upd.run_collect_rows().map_err(engine)?;
@@ -7437,7 +7641,7 @@ impl Executor {
     ) -> Result<EscrowRowInspection, PgError> {
         let conn = self.conn()?;
         if self.replica.is_none() {
-            conn.maybe_reparse_schema().map_err(engine)?;
+            reparse_schema_safely(conn).map_err(engine)?;
         }
         let schema = conn.current_schema();
         let Some(bt) = schema.get_btree_table(&args.table_name) else {
@@ -7590,6 +7794,51 @@ impl Executor {
         }
     }
 
+    /// Reads this group's durably applied [`RouteFence`] for `table_oid` from
+    /// `__amphora_range_fences` so owner-group escrow install/fold writes on split tables carry
+    /// the exact applied fence epoch and owned span (`AC-T1.14.7`, `AC-T1.14.8`).
+    fn load_applied_route_fence_for_table(
+        &self,
+        table_oid: u32,
+    ) -> Result<Option<RouteFence>, PgError> {
+        if !self.internal_table_exists("__amphora_range_fences")? {
+            return Ok(None);
+        }
+        let mut sel = self.prepare(
+            "SELECT has_span, span_lo, span_hi, version, conf_version \
+             FROM \"__amphora_range_fences\" WHERE table_id = ?1 LIMIT 1",
+        )?;
+        sel.bind_at(
+            NonZero::<usize>::MIN,
+            Value::Numeric(amphora_engine::Numeric::Integer(i64::from(table_oid))),
+        )
+        .map_err(engine)?;
+        let rows = sel.run_collect_rows().map_err(engine)?;
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        let has_span = match row.first() {
+            Some(Value::Numeric(amphora_engine::Numeric::Integer(n))) => *n != 0,
+            _ => false,
+        };
+        if !has_span {
+            return Ok(None);
+        }
+        let lo = parse_escrow_u64_cell(row.get(1), "span_lo")?;
+        let hi = parse_escrow_u64_cell(row.get(2), "span_hi")?;
+        let version = parse_escrow_u64_cell(row.get(3), "version")?;
+        let conf_version = parse_escrow_u64_cell(row.get(4), "conf_version")?;
+        let span = Span::new(lo, hi).ok_or_else(|| internal("corrupt applied range fence span"))?;
+        Ok(Some(RouteFence {
+            table_id: table_oid,
+            span,
+            epoch: super::catalog::TableRangeEpoch {
+                version,
+                conf_version,
+            },
+        }))
+    }
+
     /// Durably installs one participant's local escrow allowance row in
     /// `__amphora_pg_escrow_parts`, and on `owner_group` atomically verifies and OCC-touches the
     /// base row inside the same Raft transaction (`AC-T1.14.7`, `no-shared-writes`).
@@ -7605,6 +7854,7 @@ impl Executor {
         let col_lower = args.col_name.to_ascii_lowercase();
         loop {
             self.escrow_fences.clear();
+            self.route_fences.clear();
             if Instant::now() >= until {
                 return Err(PgError::error(
                     SqlState::new("57014"),
@@ -7688,6 +7938,9 @@ impl Executor {
         let conn = Arc::clone(self.conn()?);
         let _ = ensure_internal_escrow_parts_table(&conn)?;
         if let Some(expected_base) = args.expected_owner_base {
+            if let Some(rf) = self.load_applied_route_fence_for_table(args.table_oid)? {
+                self.set_route_fences(vec![rf]);
+            }
             let pk_val = engine_pk_value_from_key(args.pk_type_oid, &args.pk_key)?;
             let sel_sql = format!(
                 "SELECT {} FROM {} WHERE {} = ?1 LIMIT 1",
@@ -7732,34 +7985,50 @@ impl Executor {
         }
         let col_lower = args.col_name.to_ascii_lowercase();
         let storage_key = canonical_escrow_storage_key(args.table_oid, &args.pk_key, &col_lower);
-        let mut del =
-            self.prepare("DELETE FROM \"__amphora_pg_escrow_parts\" WHERE escrow_key = ?1")?;
+        let epoch_i64 =
+            i64::try_from(args.epoch).map_err(|_| internal("escrow epoch exceeds i64 range"))?;
+        let min_delta = args
+            .neg_remaining
+            .checked_neg()
+            .ok_or_else(|| internal("escrow negative allowance overflow"))?;
+        let max_delta = args.pos_remaining;
+        let mut del = self.prepare(
+            "DELETE FROM \"__amphora_pg_escrow_parts\" WHERE escrow_key = ?1 OR epoch = ?2",
+        )?;
         del.bind_at(
             NonZero::<usize>::MIN,
             Value::build_text(storage_key.clone()),
         )
         .map_err(engine)?;
+        del.bind_at(
+            NonZero::new(2).unwrap_or(NonZero::<usize>::MIN),
+            Value::Numeric(amphora_engine::Numeric::Integer(epoch_i64)),
+        )
+        .map_err(engine)?;
         let _ = del.run_collect_rows().map_err(engine)?;
         let mut ins = self.prepare(
             "INSERT INTO \"__amphora_pg_escrow_parts\" \
-             (escrow_key, epoch, delta_sum, pos_remaining, neg_remaining) \
-             VALUES (?1, ?2, '0', ?3, ?4)",
+             (epoch, escrow_key, delta_sum, min_delta, max_delta, delta_wide) \
+             VALUES (?1, ?2, 0, ?3, ?4, '')",
         )?;
-        ins.bind_at(NonZero::<usize>::MIN, Value::build_text(storage_key))
-            .map_err(engine)?;
+        ins.bind_at(
+            NonZero::<usize>::MIN,
+            Value::Numeric(amphora_engine::Numeric::Integer(epoch_i64)),
+        )
+        .map_err(engine)?;
         ins.bind_at(
             NonZero::new(2).unwrap_or(NonZero::<usize>::MIN),
-            Value::build_text(args.epoch.to_string()),
+            Value::build_text(storage_key),
         )
         .map_err(engine)?;
         ins.bind_at(
             NonZero::new(3).unwrap_or(NonZero::<usize>::MIN),
-            Value::build_text(args.pos_remaining.to_string()),
+            Value::build_text(min_delta.to_string()),
         )
         .map_err(engine)?;
         ins.bind_at(
             NonZero::new(4).unwrap_or(NonZero::<usize>::MIN),
-            Value::build_text(args.neg_remaining.to_string()),
+            Value::build_text(max_delta.to_string()),
         )
         .map_err(engine)?;
         let _ = ins.run_collect_rows().map_err(engine)?;
@@ -7816,7 +8085,8 @@ impl Executor {
         }
         let storage_key = canonical_escrow_storage_key(table_oid, pk_key, &col_lower);
         let mut sel = self.prepare(
-            "SELECT epoch, delta_sum FROM \"__amphora_pg_escrow_parts\" WHERE escrow_key = ?1 LIMIT 1",
+            "SELECT epoch, delta_sum, delta_wide \
+             FROM \"__amphora_pg_escrow_parts\" WHERE escrow_key = ?1 LIMIT 1",
         )?;
         sel.bind_at(NonZero::<usize>::MIN, Value::build_text(storage_key))
             .map_err(engine)?;
@@ -7828,7 +8098,12 @@ impl Executor {
         if row_epoch != epoch {
             return Ok((0, false, folded));
         }
-        let delta_sum = parse_escrow_i128_cell(row.get(1), "delta_sum")?;
+        let delta_sum = match row.get(2) {
+            Some(Value::Text(t)) if !t.as_str().is_empty() => {
+                parse_escrow_i128_cell(Some(&Value::Text(t.clone())), "delta_wide")?
+            }
+            _ => parse_escrow_i128_cell(row.get(1), "delta_sum")?,
+        };
         Ok((delta_sum, true, folded))
     }
 
@@ -7844,8 +8119,10 @@ impl Executor {
             return self.escrow_fold_on_owner_inner(args);
         };
         self.ensure_internal_table_own_entry(&rep, ensure_internal_escrow_folded_table, until)?;
+        let mut stale_range_retries = 0u32;
         loop {
             self.escrow_fences.clear();
+            self.route_fences.clear();
             if Instant::now() >= until {
                 return Err(PgError::error(
                     SqlState::new("57014"),
@@ -7886,6 +8163,12 @@ impl Executor {
                             Ok(_) => {
                                 self.sync_replicated_catalog();
                                 return Ok(new_val);
+                            }
+                            Err(ref refusal) if is_stale_range_refusal(refusal) => {
+                                stale_range_retries = stale_range_retries.saturating_add(1);
+                                if stale_range_retries > 2 {
+                                    return Err(refusal_to_pg_error(refusal.clone()));
+                                }
                             }
                             Err(
                                 amphora_api::Refusal::Serialization { .. }
@@ -7942,6 +8225,9 @@ impl Executor {
             }
         }
         let _ = ensure_internal_escrow_folded_table(&conn)?;
+        if let Some(rf) = self.load_applied_route_fence_for_table(args.table_oid)? {
+            self.set_route_fences(vec![rf]);
+        }
         let sel_sql = format!(
             "SELECT {} FROM {} WHERE {} = ?1 LIMIT 1",
             quote_sql_ident(&args.col_name),
@@ -8000,6 +8286,8 @@ impl Executor {
         if self.internal_table_exists("__amphora_pg_escrow_parts")? {
             let storage_key =
                 canonical_escrow_storage_key(args.table_oid, &args.pk_key, &col_lower);
+            let epoch_i64 = i64::try_from(args.epoch)
+                .map_err(|_| internal("escrow epoch exceeds i64 range"))?;
             let mut del = self.prepare(
                 "DELETE FROM \"__amphora_pg_escrow_parts\" WHERE escrow_key = ?1 AND epoch = ?2",
             )?;
@@ -8007,7 +8295,7 @@ impl Executor {
                 .map_err(engine)?;
             del.bind_at(
                 NonZero::new(2).unwrap_or(NonZero::<usize>::MIN),
-                Value::build_text(args.epoch.to_string()),
+                Value::Numeric(amphora_engine::Numeric::Integer(epoch_i64)),
             )
             .map_err(engine)?;
             let _ = del.run_collect_rows().map_err(engine)?;
@@ -8109,6 +8397,8 @@ impl Executor {
         }
         let col_lower = args.col_name.to_ascii_lowercase();
         let storage_key = canonical_escrow_storage_key(args.table_oid, &args.pk_key, &col_lower);
+        let epoch_i64 =
+            i64::try_from(args.epoch).map_err(|_| internal("escrow epoch exceeds i64 range"))?;
         let mut del = self.prepare(
             "DELETE FROM \"__amphora_pg_escrow_parts\" WHERE escrow_key = ?1 AND epoch = ?2",
         )?;
@@ -8116,7 +8406,7 @@ impl Executor {
             .map_err(engine)?;
         del.bind_at(
             NonZero::new(2).unwrap_or(NonZero::<usize>::MIN),
-            Value::build_text(args.epoch.to_string()),
+            Value::Numeric(amphora_engine::Numeric::Integer(epoch_i64)),
         )
         .map_err(engine)?;
         let _ = del.run_collect_rows().map_err(engine)?;
@@ -18637,6 +18927,31 @@ impl Executor {
         let has_hub = databases.remote_hub().is_some();
         let local_leader = is_group_local_leader(&databases, group);
         if group == home && (local_leader || !has_hub) {
+            if !matches!(stmt, RemoteStmt::EscrowAdd { .. })
+                && let Some(rt) = databases.group_runtime(group)
+                && let Err(err) = Self::check_local_owner_escrow_fence(
+                    group,
+                    &rt,
+                    self.current_catalog_escrow_epoch(),
+                )
+            {
+                if !is_extended
+                    && self.block == Block::None
+                    && self.group_txn.is_none()
+                    && Instant::now() < until
+                    && let Some(sql) = retry_sql
+                {
+                    return Ok(RoutedStepOutcome::RetryRange {
+                        sql,
+                        observed_epoch: live.epoch,
+                        observed_escrow_epoch: self.current_catalog_escrow_epoch(),
+                        schema_retries,
+                        next_range_retries: range_retries.saturating_add(1),
+                    });
+                }
+                self.record_routed_error(&err, out)?;
+                return Ok(RoutedStepOutcome::Done(refused_flow));
+            }
             if self.block == Block::Explicit
                 && read_ts.is_some()
                 && let Some(rt) = databases.group_runtime(group)
@@ -18687,6 +19002,16 @@ impl Executor {
                 return Ok(RoutedStepOutcome::Done(refused_flow));
             }
             if self.block == Block::Explicit {
+                if !matches!(stmt, RemoteStmt::EscrowAdd { .. })
+                    && let Err(err) = Self::check_local_owner_escrow_fence(
+                        group,
+                        &rt,
+                        self.current_catalog_escrow_epoch(),
+                    )
+                {
+                    self.record_routed_error(&err, out)?;
+                    return Ok(RoutedStepOutcome::Done(refused_flow));
+                }
                 if prior_read_ts.is_some()
                     && let Err(err) = check_local_read_snapshot_ts(&rt, group, prior_read_ts, until)
                 {
@@ -18767,6 +19092,30 @@ impl Executor {
             }
             let hub_opt = databases.remote_hub().cloned();
             let db_opt = databases.open_database_by_name(self.session_database_name());
+            if !matches!(stmt, RemoteStmt::EscrowAdd { .. })
+                && let Err(err) = Self::check_local_owner_escrow_fence(
+                    group,
+                    &rt,
+                    self.current_catalog_escrow_epoch(),
+                )
+            {
+                if !is_extended
+                    && self.block == Block::None
+                    && self.group_txn.is_none()
+                    && Instant::now() < until
+                    && let Some(sql) = retry_sql
+                {
+                    return Ok(RoutedStepOutcome::RetryRange {
+                        sql,
+                        observed_epoch: live.epoch,
+                        observed_escrow_epoch: self.current_catalog_escrow_epoch(),
+                        schema_retries,
+                        next_range_retries: range_retries.saturating_add(1),
+                    });
+                }
+                self.record_routed_error(&err, out)?;
+                return Ok(RoutedStepOutcome::Done(refused_flow));
+            }
             if let Err(err) = Self::check_local_shard_schema_fence(
                 db_opt.as_deref(),
                 &rt,
@@ -21116,6 +21465,21 @@ impl Executor {
                         if !is_extended
                             && self.block == Block::None
                             && self.group_txn.is_none()
+                            && is_stale_range_pg_error(&err)
+                            && Instant::now() < until
+                            && let Some(sql) = retry_sql
+                        {
+                            return Ok(RoutedStepOutcome::RetryRange {
+                                sql,
+                                observed_epoch: live.epoch,
+                                observed_escrow_epoch: self.current_catalog_escrow_epoch(),
+                                schema_retries,
+                                next_range_retries: range_retries.saturating_add(1),
+                            });
+                        }
+                        if !is_extended
+                            && self.block == Block::None
+                            && self.group_txn.is_none()
                             && is_stale_schema_pg_error(&err)
                             && schema_retries < max_schema_retries
                             && let Some(sql) = retry_sql
@@ -21206,6 +21570,14 @@ impl Executor {
                             group,
                             expected_schema_version,
                             lease_expiry_hlc,
+                        ) {
+                            shards.push(GatherShardSlot::Done(Err(err)));
+                            continue;
+                        }
+                        if let Err(err) = Self::check_local_owner_escrow_fence(
+                            group,
+                            &rt,
+                            self.current_catalog_escrow_epoch(),
                         ) {
                             shards.push(GatherShardSlot::Done(Err(err)));
                             continue;
@@ -21515,6 +21887,7 @@ impl Executor {
             expected_schema_version,
             lease_expiry_hlc,
         )?;
+        Self::check_local_owner_escrow_fence(group, &rt, self.current_catalog_escrow_epoch())?;
         let mut txn = LocalGroupTxn::open_at(LocalGroupOpenAtArgs {
             database: self.session_database_name(),
             group,
@@ -28262,7 +28635,7 @@ impl Executor {
         let conn = self.conn()?;
         if let Some(storage) = conn.versioned_storage() {
             if conn.schema_version() != storage.schema_cookie() {
-                conn.maybe_reparse_schema().map_err(engine)?;
+                reparse_schema_safely(conn).map_err(engine)?;
             }
         } else {
             conn.maybe_reparse_schema().map_err(engine)?;
@@ -29944,7 +30317,7 @@ impl Executor {
         }
         let conn = self.conn()?;
         if self.replica.is_none() {
-            conn.maybe_reparse_schema().map_err(engine)?;
+            reparse_schema_safely(conn).map_err(engine)?;
         }
         let schema = conn.current_schema();
         let Some(bt) = schema.get_btree_table(&table_name) else {
@@ -31396,17 +31769,19 @@ impl Executor {
         if referenced_oids.is_empty() {
             return Ok(None);
         }
+        let point_pk = select_point_pk_filter(tree, stmt_node, &self.catalog, params);
+        let key_matches = |k: &EscrowKey| -> bool {
+            referenced_oids.contains(&k.table_oid)
+                && point_pk
+                    .as_ref()
+                    .is_none_or(|(oid, pk)| k.table_oid == *oid && k.pk_key == *pk)
+        };
         let has_matching = (has_active
-            && self.database_target.as_ref().is_some_and(|t| {
-                t.live_escrow()
-                    .grants
-                    .keys()
-                    .any(|k| referenced_oids.contains(&k.table_oid))
-            }))
-            || self
-                .uncommitted_escrow_deltas
-                .keys()
-                .any(|k| referenced_oids.contains(&k.table_oid));
+            && self
+                .database_target
+                .as_ref()
+                .is_some_and(|t| t.live_escrow().grants.keys().any(&key_matches)))
+            || self.uncommitted_escrow_deltas.keys().any(&key_matches);
         if !has_matching {
             return Ok(None);
         }
@@ -31459,7 +31834,7 @@ impl Executor {
             let matching_grants: Vec<(EscrowKey, EscrowGrant)> = live_escrow
                 .grants
                 .iter()
-                .filter(|(k, _)| referenced_oids.contains(&k.table_oid))
+                .filter(|(k, _)| key_matches(k))
                 .map(|(k, g)| (k.clone(), g.clone()))
                 .collect();
 
@@ -31468,7 +31843,14 @@ impl Executor {
                 if g.state == EscrowGrantState::Revoking
                     && !self.uncommitted_escrow_deltas.contains_key(k)
                 {
-                    let _ = revoke_escrow_grant(&databases, &db_name, k, until);
+                    if let Err(err) = revoke_escrow_grant(&databases, &db_name, k, until) {
+                        self.record_routed_error(&err, out)?;
+                        return Ok(Some(if is_extended {
+                            Flow::Refused
+                        } else {
+                            Flow::Done
+                        }));
+                    }
                     revoking_any = true;
                 }
             }
@@ -31477,10 +31859,7 @@ impl Executor {
                 continue;
             }
             if matching_grants.is_empty()
-                && !self
-                    .uncommitted_escrow_deltas
-                    .keys()
-                    .any(|k| referenced_oids.contains(&k.table_oid))
+                && !self.uncommitted_escrow_deltas.keys().any(&key_matches)
             {
                 return Ok(None);
             }
@@ -31490,17 +31869,25 @@ impl Executor {
             let mut read_dominated_keys: Vec<EscrowKey> = Vec::new();
             let mut epoch_raced = false;
 
-            for (key, grant) in &matching_grants {
-                if let Some(t) = self.database_target.as_ref() {
-                    let dominated = t
-                        .database()
-                        .record_escrow_read(key.table_oid, Some(&key.pk_key));
-                    for dk in dominated {
+            if let Some(t) = self.database_target.as_ref() {
+                if let Some((oid, ref pk)) = point_pk {
+                    for dk in t.database().record_escrow_read(oid, Some(pk)) {
                         if !read_dominated_keys.contains(&dk) {
                             read_dominated_keys.push(dk);
                         }
                     }
+                } else {
+                    for &oid in &referenced_oids {
+                        for dk in t.database().record_escrow_read(oid, None) {
+                            if !read_dominated_keys.contains(&dk) {
+                                read_dominated_keys.push(dk);
+                            }
+                        }
+                    }
                 }
+            }
+
+            for (key, grant) in &matching_grants {
                 escrowed_cols.insert((key.table_oid, key.col_name.clone()));
                 let mut sum_committed: i128 = 0;
                 for participant in grant.all_participants() {
@@ -31545,7 +31932,7 @@ impl Executor {
 
             // Add this session's uncommitted escrow deltas ONCE for exact read-your-own-writes.
             for (k, &own_delta) in &self.uncommitted_escrow_deltas {
-                if referenced_oids.contains(&k.table_oid) {
+                if key_matches(k) {
                     escrowed_cols.insert((k.table_oid, k.col_name.clone()));
                     let entry = escrow_deltas
                         .entry((k.table_oid, k.pk_key.clone(), k.col_name.clone()))
@@ -31614,13 +32001,59 @@ impl Executor {
                 Ok(rows)
             });
 
-            // Re-verify escrow epoch did not change while fetching base rows (prevents double-counting
-            // if a concurrent revocation folded deltas onto the base row mid-read).
+            // Re-verify escrow epoch did not change AND no matching grant was concurrently fenced
+            // or folded on its owner group while fetching base rows (prevents double-counting even
+            // on a lagging Group-1 follower).
             if self
                 .database_target
                 .as_ref()
                 .is_some_and(|t| t.escrow_epoch() != observed_escrow_epoch)
             {
+                let _ = refresh_linearizable_catalog(&databases, until);
+                continue;
+            }
+            let mut post_fetch_raced = false;
+            for (key, grant) in &matching_grants {
+                if let Some(rt) = databases.group_runtime(grant.owner_group)
+                    && is_group_local_leader(&databases, grant.owner_group)
+                {
+                    if rt.replica.as_ref().is_some_and(|rep| {
+                        rep.published_read_point().escrow_fence_epoch(
+                            key.table_oid,
+                            &key.pk_key,
+                            &key.col_name,
+                        ) > grant.epoch
+                    }) {
+                        post_fetch_raced = true;
+                        break;
+                    }
+                } else {
+                    match self.read_escrow_part_from_group(ReadEscrowPartCall {
+                        databases: &databases,
+                        db_name: &db_name,
+                        group: grant.owner_group,
+                        key,
+                        epoch: grant.epoch,
+                        check_folded: true,
+                        until,
+                    }) {
+                        Ok((_, found, folded, fenced)) if !found || folded || fenced => {
+                            post_fetch_raced = true;
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            self.record_routed_error(&err, out)?;
+                            return Ok(Some(if is_extended {
+                                Flow::Refused
+                            } else {
+                                Flow::Done
+                            }));
+                        }
+                    }
+                }
+            }
+            if post_fetch_raced {
                 let _ = refresh_linearizable_catalog(&databases, until);
                 continue;
             }
@@ -31657,7 +32090,17 @@ impl Executor {
             }
             return Ok(Some(flow));
         }
-        Ok(None)
+        let err = PgError::error(
+            SqlState::new("40001"),
+            "concurrent escrow epoch change prevented consistent read; retry transaction",
+        )
+        .with_detail(STALE_RANGE_WHAT);
+        self.record_routed_error(&err, out)?;
+        Ok(Some(if is_extended {
+            Flow::Refused
+        } else {
+            Flow::Done
+        }))
     }
 }
 
