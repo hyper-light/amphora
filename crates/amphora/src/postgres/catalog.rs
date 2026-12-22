@@ -943,6 +943,9 @@ impl EscrowIntType {
 /// `no-implicit-states`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EscrowGrantState {
+    /// Epoch reserved exclusively in Group 1 while parts are installed on participants; not yet
+    /// readable/writable as an active grant (`safe-to-rerun`, `no-shared-writes`).
+    Preparing,
     /// Standing rights active: each group in `holders ∪ {owner_group}` holds a durable row in
     /// `__amphora_pg_escrow_parts` fenced at `epoch`.
     Active,
@@ -1031,6 +1034,10 @@ pub struct RangeMap {
     /// Strictly monotonic per-database escrow epoch allocator (`>= 1` once any grant activates).
     #[serde(default)]
     pub escrow_next_epoch: u64,
+    /// Non-home `local_holders` currently draining `KeyMap::Local` rows to `home`; routers stop
+    /// sending new local writes here before the final fenced drain (`AC-T1.14.6`).
+    #[serde(default)]
+    pub draining_local_holders: BTreeSet<GroupId>,
 }
 
 impl RangeMap {
@@ -1041,6 +1048,7 @@ impl RangeMap {
         self.tables.is_empty()
             && self.active_reshard_jobs.is_empty()
             && self.escrow_grants.is_empty()
+            && self.draining_local_holders.is_empty()
     }
 
     /// Every physical group referenced by any table or escrow grant in this map.
@@ -1851,6 +1859,14 @@ impl PgCatalog {
                 reason: "CONTROL_GROUP_ID cannot be recorded in local_holders".to_owned(),
             });
         }
+        if row.ranges.draining_local_holders.contains(&group) {
+            return Err(CatalogError::InvalidRange {
+                reason: format!(
+                    "group {} is draining KeyMap::Local rows and cannot accept new local writes",
+                    group.0
+                ),
+            });
+        }
         if group == row.home || row.local_holders.contains(&group) {
             return Ok(self.clone());
         }
@@ -1877,16 +1893,49 @@ impl PgCatalog {
         Ok(next)
     }
 
+    /// Marks `group` as draining `KeyMap::Local` rows to `home` so routers stop assigning new
+    /// `KeyMap::Local` writes to `group` while readers keep scanning it until drained (`AC-T1.14.6`).
+    pub fn begin_drain_local_holder(
+        &self,
+        database: &str,
+        group: GroupId,
+    ) -> Result<Option<Self>, CatalogError> {
+        let Some(row) = self.databases.get(database) else {
+            return Err(CatalogError::DoesNotExist {
+                name: database.to_owned(),
+            });
+        };
+        if !row.local_holders.contains(&group) {
+            return Ok(None);
+        }
+        if row.ranges.draining_local_holders.contains(&group) {
+            return Ok(None);
+        }
+        let epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or(CatalogError::Overflow { what: "epoch" })?;
+        let mut updated = (**row).clone();
+        updated.ranges.draining_local_holders.insert(group);
+        let mut next = self.clone();
+        next.epoch = epoch;
+        next.databases
+            .insert(database.to_owned(), Arc::new(updated));
+        Ok(Some(next))
+    }
+
     /// Removes `group` from `database`'s durable `local_holders` once drained (`AC-T1.14.2`).
     #[must_use]
     pub fn remove_local_holder(&self, database: &str, group: GroupId) -> Option<Self> {
         let row = self.databases.get(database)?;
-        if !row.local_holders.contains(&group) {
+        if !row.local_holders.contains(&group) && !row.ranges.draining_local_holders.contains(&group)
+        {
             return None;
         }
         let epoch = self.epoch.checked_add(1)?;
         let mut updated = (**row).clone();
         updated.local_holders.remove(&group);
+        updated.ranges.draining_local_holders.remove(&group);
         let mut next = self.clone();
         next.epoch = epoch;
         next.databases
@@ -2032,6 +2081,157 @@ impl PgCatalog {
         next.epoch = epoch;
         next.databases.insert(args.database, Arc::new(updated));
         Ok((next, grant))
+    }
+
+    /// Atomically reserves a globally unique monotonic escrow `epoch` and records
+    /// `EscrowGrantState::Preparing` in Group 1 so two nodes can NEVER concurrently allocate the
+    /// same `epoch` or race part installation/cleanup on the same `EscrowKey` (`AC-T1.14.7`,
+    /// `no-shared-writes`).
+    pub fn begin_prepare_escrow_grant(
+        &self,
+        args: ActivateEscrowGrantArgs,
+    ) -> Result<(Self, EscrowGrant), CatalogError> {
+        let Some(row) = self.databases.get(&args.database) else {
+            return Err(CatalogError::DoesNotExist {
+                name: args.database,
+            });
+        };
+        if row.state != DatabaseState::Ready {
+            return Err(CatalogError::ObjectInUse {
+                message: format!(
+                    "database \"{}\" is not ready for escrow grant",
+                    args.database
+                ),
+            });
+        }
+        if row.ranges.escrow_grants.contains_key(&args.key) {
+            return Err(CatalogError::ObjectInUse {
+                message: format!(
+                    "escrow grant already exists for ({}, {}, {})",
+                    args.key.table_oid, args.key.pk_key, args.key.col_name
+                ),
+            });
+        }
+        if args.holders.is_empty() || args.holders.contains(&args.owner_group) {
+            return Err(CatalogError::InvalidRange {
+                reason: "escrow grant requires at least one non-owner holder group".to_owned(),
+            });
+        }
+        let (type_min, type_max) = args.int_type.type_bounds();
+        if args.eff_min < type_min
+            || args.eff_max > type_max
+            || args.eff_min > args.eff_max
+            || args.base_value < args.eff_min
+            || args.base_value > args.eff_max
+        {
+            return Err(CatalogError::InvalidRange {
+                reason: "escrow grant bounds violate SQL integer or CHECK invariants".to_owned(),
+            });
+        }
+        let allocated_epoch = row
+            .ranges
+            .escrow_next_epoch
+            .checked_add(1)
+            .ok_or(CatalogError::Overflow {
+                what: "escrow_next_epoch",
+            })?
+            .max(1);
+        let epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or(CatalogError::Overflow { what: "epoch" })?;
+        let grant = EscrowGrant {
+            key: args.key.clone(),
+            table_name: args.table_name,
+            pk_column: args.pk_column,
+            pk_type_oid: args.pk_type_oid,
+            int_type: args.int_type,
+            epoch: allocated_epoch,
+            owner_group: args.owner_group,
+            holders: args.holders,
+            type_min,
+            type_max,
+            eff_min: args.eff_min,
+            eff_max: args.eff_max,
+            base_value: args.base_value,
+            state: EscrowGrantState::Preparing,
+        };
+        let mut updated = (**row).clone();
+        updated.ranges.escrow_next_epoch = allocated_epoch;
+        updated.ranges.escrow_grants.insert(args.key, grant.clone());
+        let mut next = self.clone();
+        next.epoch = epoch;
+        next.databases.insert(args.database, Arc::new(updated));
+        Ok((next, grant))
+    }
+
+    /// Atomically publishes `Preparing(expected_epoch) -> Active(expected_epoch)` once every
+    /// participant has installed its local part (`AC-T1.14.7`, `no-shared-writes`).
+    pub fn publish_active_escrow_grant(
+        &self,
+        database: &str,
+        key: &EscrowKey,
+        expected_epoch: u64,
+    ) -> Result<Option<(Self, EscrowGrant)>, CatalogError> {
+        let Some(row) = self.databases.get(database) else {
+            return Err(CatalogError::DoesNotExist {
+                name: database.to_owned(),
+            });
+        };
+        let Some(existing) = row.ranges.escrow_grants.get(key) else {
+            return Ok(None);
+        };
+        if existing.epoch != expected_epoch || existing.state != EscrowGrantState::Preparing {
+            return Ok(None);
+        }
+        let epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or(CatalogError::Overflow { what: "epoch" })?;
+        let mut updated = (**row).clone();
+        let mut active = existing.clone();
+        active.state = EscrowGrantState::Active;
+        updated
+            .ranges
+            .escrow_grants
+            .insert(key.clone(), active.clone());
+        let mut next = self.clone();
+        next.epoch = epoch;
+        next.databases
+            .insert(database.to_owned(), Arc::new(updated));
+        Ok(Some((next, active)))
+    }
+
+    /// Aborts a `Preparing(expected_epoch)` reservation that was never published `Active`
+    /// (`safe-to-rerun`, `AC-T1.14.7`).
+    pub fn abort_prepare_escrow_grant(
+        &self,
+        database: &str,
+        key: &EscrowKey,
+        expected_epoch: u64,
+    ) -> Result<Option<Self>, CatalogError> {
+        let Some(row) = self.databases.get(database) else {
+            return Err(CatalogError::DoesNotExist {
+                name: database.to_owned(),
+            });
+        };
+        let Some(existing) = row.ranges.escrow_grants.get(key) else {
+            return Ok(None);
+        };
+        if existing.epoch != expected_epoch || existing.state != EscrowGrantState::Preparing {
+            return Ok(None);
+        }
+        let epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or(CatalogError::Overflow { what: "epoch" })?;
+        let mut updated = (**row).clone();
+        updated.ranges.escrow_grants.remove(key);
+        let mut next = self.clone();
+        next.epoch = epoch;
+        next.databases
+            .insert(database.to_owned(), Arc::new(updated));
+        Ok(Some(next))
     }
 
     /// Transitions an escrow grant `Active(epoch) -> Revoking(epoch)` (or returns the existing
@@ -3002,6 +3202,67 @@ impl PgCatalog {
         next.databases.insert(args.database, Arc::new(updated));
         next.validate_ranges()?;
         Ok(next)
+    }
+
+    /// Clears a failed/timed-out F1 online schema job from `active_jobs` (optionally restoring the
+    /// element's F1 state to `restore_state`, e.g. `Public` when a `Drop` physical phase fails)
+    /// and returns `(next_catalog, schema_version, lease_horizon_hlc, prior_lease_horizon_hlc)` so
+    /// callers can propagate a fence-only `SetSchemaFence` to every group before returning `Err`
+    /// (`safe-to-rerun`, `fail-safely`, `AC-T1.14.5`).
+    pub fn abort_failed_schema_job(
+        &self,
+        database: &str,
+        table_id: u64,
+        element_id: u64,
+        job_id: u64,
+        restore_state: Option<SchemaElementState>,
+    ) -> Result<(Self, u64, u64, u64), CatalogError> {
+        let Some(row) = self.databases.get(database) else {
+            return Err(CatalogError::DoesNotExist {
+                name: database.to_owned(),
+            });
+        };
+        let epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or(CatalogError::Overflow { what: "epoch" })?;
+        let mut updated = (**row).clone();
+        let f1 = &mut updated.ranges.schema_f1;
+        if let Some(active) = f1.active_jobs.get(&(table_id, element_id))
+            && active.job.job_id == job_id
+        {
+            f1.active_jobs.remove(&(table_id, element_id));
+            if let Some(table) = f1.tables.get_mut(&table_id) {
+                match restore_state {
+                    Some(SchemaElementState::Absent) => {
+                        table.elements.retain(|e| e.element_id != element_id);
+                        f1.element_specs.remove(&(table_id, element_id));
+                    }
+                    Some(state) => {
+                        if let Some(elem) =
+                            table.elements.iter_mut().find(|e| e.element_id == element_id)
+                        {
+                            elem.state = state;
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        let schema_version = updated.ranges.schema_version;
+        let lease_horizon_hlc = updated.ranges.schema_f1.lease_horizon_hlc;
+        let prior_lease_horizon_hlc = updated.ranges.schema_f1.prior_lease_horizon_hlc;
+        let mut next = self.clone();
+        next.epoch = epoch;
+        next.databases
+            .insert(database.to_owned(), Arc::new(updated));
+        next.validate_ranges()?;
+        Ok((
+            next,
+            schema_version,
+            lease_horizon_hlc,
+            prior_lease_horizon_hlc,
+        ))
     }
 
     /// Reverts an in-flight `Add` schema job (before `Public`) to `JobGoal::Revert(reason)` so

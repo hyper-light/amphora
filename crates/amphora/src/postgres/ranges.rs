@@ -2561,11 +2561,19 @@ pub fn route_statement_with_inputs(
                 || table_ranges.is_some_and(|tr| matches!(tr.key, KeyMap::Local));
             if is_local {
                 return match table.command {
-                    Command::Insert => RouteDecision::SingleGroup {
-                        group: txn_group.unwrap_or(home),
-                        table_oid: Some(table.table_oid),
-                        epoch: table_ranges.map(|tr| tr.epoch),
-                    },
+                    Command::Insert => {
+                        let preferred = txn_group.unwrap_or(home);
+                        let target = if ranges.draining_local_holders.contains(&preferred) {
+                            home
+                        } else {
+                            preferred
+                        };
+                        RouteDecision::SingleGroup {
+                            group: target,
+                            table_oid: Some(table.table_oid),
+                            epoch: table_ranges.map(|tr| tr.epoch),
+                        }
+                    }
                     Command::Select | Command::Update | Command::Delete => {
                         let mut groups = BTreeSet::new();
                         groups.insert(home);
@@ -2597,11 +2605,19 @@ pub fn route_statement_with_inputs(
 
             match &table.kind {
                 TablePlanKind::Unsupported { reason } => RouteDecision::UnsupportedSplit { reason },
-                TablePlanKind::LocalInsert => RouteDecision::SingleGroup {
-                    group: txn_group.unwrap_or(home),
-                    table_oid: Some(table.table_oid),
-                    epoch: Some(tr.epoch),
-                },
+                TablePlanKind::LocalInsert => {
+                    let preferred = txn_group.unwrap_or(home);
+                    let target = if ranges.draining_local_holders.contains(&preferred) {
+                        home
+                    } else {
+                        preferred
+                    };
+                    RouteDecision::SingleGroup {
+                        group: target,
+                        table_oid: Some(table.table_oid),
+                        epoch: Some(tr.epoch),
+                    }
+                }
                 TablePlanKind::LocalScan => RouteDecision::FullScan {
                     groups: ordered_span_groups(&tr.directory),
                 },

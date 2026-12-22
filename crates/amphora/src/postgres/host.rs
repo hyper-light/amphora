@@ -948,17 +948,33 @@ pub(crate) fn ensure_local_holder_durable(
     until: Instant,
 ) -> Result<(), PgError> {
     let max_groups = databases.shared_log_capacity();
-    let _ = mutate_persisted_catalog(databases, until, |cat| {
-        if let Some(row) = cat.databases.get(database)
-            && (group == row.home || row.local_holders.contains(&group))
-        {
-            return Ok(CatalogStep::NoOp(()));
+    let res = mutate_persisted_catalog(databases, until, |cat| {
+        if let Some(row) = cat.databases.get(database) {
+            if row.ranges.draining_local_holders.contains(&group) {
+                return Err(CatalogError::InvalidRange {
+                    reason: format!(
+                        "group {} is draining KeyMap::Local rows; route local writes to home",
+                        group.0
+                    ),
+                });
+            }
+            if group == row.home || row.local_holders.contains(&group) {
+                return Ok(CatalogStep::NoOp(()));
+            }
         }
         let next = cat.add_local_holder(database, group, max_groups)?;
         Ok(CatalogStep::Write(next, ()))
-    })
-    .map_err(|e| e.to_pg_error())?;
-    Ok(())
+    });
+    match res {
+        Ok(_) => Ok(()),
+        Err(CatalogMutationError::Catalog(CatalogError::InvalidRange { reason }))
+            if reason.contains("draining KeyMap::Local") =>
+        {
+            Err(PgError::error(SqlState::new("40001"), reason)
+                .with_detail(crate::replication::STALE_RANGE_WHAT))
+        }
+        Err(e) => Err(e.to_pg_error()),
+    }
 }
 
 /// Explicit ownership-claim mode for [`drive_sql_reshard_job`] (`no-implicit-states`).
@@ -2210,83 +2226,117 @@ fn drive_sql_reshard_job_with_guard(
                 }
             }
             ReshardJobPhase::Fenced => {
-                let (fence_seq, active_intents) =
-                    call_control_with_leader_wait(databases, job.from, until, || {
-                        hub.reshard_fence_control_on_group(
-                            database,
-                            job.from,
-                            ReshardFenceControlOp::FenceSubSpan {
-                                table_id: job.table_oid,
-                                span: job.span,
-                                key_map: info.key_map.clone(),
-                            },
-                            until,
-                        )
-                    })?;
-                let drained_seq = if active_intents.is_empty() {
-                    fence_seq
-                } else {
-                    resolve_all_active_intents(
-                        databases,
-                        &hub,
-                        database,
-                        job.from,
-                        active_intents,
-                        until,
-                    )?
-                };
-                let (tail_seq, _) = sync_span_exact(databases, &hub, database, &job, &info, until)?;
                 let PostFlipSpans {
                     dst_span: dst_new_span,
                     src_span: src_new_span,
                     active_groups: post_flip_groups,
                 } = preview_post_flip_spans(&row, &job)?;
-                if !job.unique_keys_migrated {
-                    migrate_unique_keys_pre_flip(
+                // Crash-recovery idempotency (`B4`, `safe-to-rerun`): if a prior driver already
+                // applied `InstallRangeFence(dst_new_span, post_flip_epoch)` on `job.to` before
+                // crashing prior to `flip_sql_reshard`, `job.to` already owns `job.span` and
+                // cleared `incoming_span`. Re-running `sync_span_exact` would permanently fail
+                // `validate_reshard_maintenance_ops`; skip straight to idempotent fence + flip!
+                let to_applied_epoch =
+                    call_control_with_leader_wait(databases, job.to, until, || {
+                        hub.reshard_query_table_range_epoch_on_group(
+                            database,
+                            job.to,
+                            job.table_oid,
+                            until,
+                        )
+                    })?;
+                let pre_flip_fences_already_started =
+                    to_applied_epoch.is_some_and(|ep| ep >= job.post_flip_epoch);
+
+                if !pre_flip_fences_already_started {
+                    let (fence_seq, active_intents) =
+                        call_control_with_leader_wait(databases, job.from, until, || {
+                            hub.reshard_fence_control_on_group(
+                                database,
+                                job.from,
+                                ReshardFenceControlOp::FenceSubSpan {
+                                    table_id: job.table_oid,
+                                    span: job.span,
+                                    key_map: info.key_map.clone(),
+                                },
+                                until,
+                            )
+                        })?;
+                    let drained_seq = if active_intents.is_empty() {
+                        fence_seq
+                    } else {
+                        resolve_all_active_intents(
+                            databases,
+                            &hub,
+                            database,
+                            job.from,
+                            active_intents,
+                            until,
+                        )?
+                    };
+                    // Re-revoke any escrow grants AFTER `FenceSubSpan` (while `active_reshard_jobs`
+                    // already blocks new activations!) and BEFORE `sync_span_exact`, so zero escrow
+                    // deltas activated right before `FenceSubSpan` survive across `Flip` (`B4`).
+                    revoke_escrow_grants_for_groups(
                         databases,
-                        &hub,
                         database,
-                        &row,
-                        &job,
-                        &post_flip_groups,
+                        &[job.from, job.to],
+                        Some(job.table_oid),
                         until,
                     )?;
-                    let _ = mutate_persisted_catalog(databases, until, |cur| {
-                        let (next, j) = cur.update_sql_reshard_progress(
+                    let (tail_seq, _) =
+                        sync_span_exact(databases, &hub, database, &job, &info, until)?;
+                    if !job.unique_keys_migrated {
+                        migrate_unique_keys_pre_flip(
+                            databases,
+                            &hub,
                             database,
-                            table_oid,
-                            op_id,
-                            SqlReshardProgressUpdate {
-                                last_synced_seq: Some(tail_seq.max(drained_seq)),
-                                unique_keys_migrated: Some(true),
-                                ..SqlReshardProgressUpdate::default()
-                            },
+                            &row,
+                            &job,
+                            &post_flip_groups,
+                            until,
                         )?;
-                        Ok(CatalogStep::Write(next, j))
-                    })
-                    .map_err(|e| e.to_pg_error())?;
-                }
-
-                match databases.invoke_reshard_phase_hook(ReshardPhaseEvent::PostFencePreFlip {
-                    database: database.to_owned(),
-                    table_oid,
-                    op_id,
-                    kind: job.kind,
-                    fence_seq: drained_seq,
-                }) {
-                    ReshardHookAction::Continue => {}
-                    ReshardHookAction::StopDriver => {
-                        driver_guard.mark_paused(op_id);
-                        return Ok(job);
-                    }
-                    ReshardHookAction::Fail(reason) => {
                         let _ = mutate_persisted_catalog(databases, until, |cur| {
-                            let (next, j) =
-                                cur.abort_sql_reshard(database, table_oid, op_id, reason.clone())?;
+                            let (next, j) = cur.update_sql_reshard_progress(
+                                database,
+                                table_oid,
+                                op_id,
+                                SqlReshardProgressUpdate {
+                                    last_synced_seq: Some(tail_seq.max(drained_seq)),
+                                    unique_keys_migrated: Some(true),
+                                    ..SqlReshardProgressUpdate::default()
+                                },
+                            )?;
                             Ok(CatalogStep::Write(next, j))
                         })
                         .map_err(|e| e.to_pg_error())?;
-                        continue;
+                    }
+
+                    match databases.invoke_reshard_phase_hook(ReshardPhaseEvent::PostFencePreFlip {
+                        database: database.to_owned(),
+                        table_oid,
+                        op_id,
+                        kind: job.kind,
+                        fence_seq: drained_seq,
+                    }) {
+                        ReshardHookAction::Continue => {}
+                        ReshardHookAction::StopDriver => {
+                            driver_guard.mark_paused(op_id);
+                            return Ok(job);
+                        }
+                        ReshardHookAction::Fail(reason) => {
+                            let _ = mutate_persisted_catalog(databases, until, |cur| {
+                                let (next, j) = cur.abort_sql_reshard(
+                                    database,
+                                    table_oid,
+                                    op_id,
+                                    reason.clone(),
+                                )?;
+                                Ok(CatalogStep::Write(next, j))
+                            })
+                            .map_err(|e| e.to_pg_error())?;
+                            continue;
+                        }
                     }
                 }
 
@@ -2303,6 +2353,18 @@ fn drive_sql_reshard_job_with_guard(
                         until,
                     )
                 })?;
+                if matches!(
+                    databases.invoke_reshard_phase_hook(ReshardPhaseEvent::PostInstallToPreFlip {
+                        database: database.to_owned(),
+                        table_oid,
+                        op_id,
+                        kind: job.kind,
+                    }),
+                    ReshardHookAction::StopDriver
+                ) {
+                    driver_guard.mark_paused(op_id);
+                    return Ok(job);
+                }
                 call_control_with_leader_wait(databases, job.from, until, || {
                     hub.reshard_fence_control_on_group(
                         database,
@@ -2316,6 +2378,18 @@ fn drive_sql_reshard_job_with_guard(
                         until,
                     )
                 })?;
+                if matches!(
+                    databases.invoke_reshard_phase_hook(ReshardPhaseEvent::PostInstallFromPreFlip {
+                        database: database.to_owned(),
+                        table_oid,
+                        op_id,
+                        kind: job.kind,
+                    }),
+                    ReshardHookAction::StopDriver
+                ) {
+                    driver_guard.mark_paused(op_id);
+                    return Ok(job);
+                }
                 let (_, flipped_job) = mutate_persisted_catalog(databases, until, |cur| {
                     let (next, j) = cur.flip_sql_reshard(database, table_oid, op_id)?;
                     Ok(CatalogStep::Write(next, j))
@@ -2551,6 +2625,35 @@ pub(crate) fn run_drain_local_holder_to_home(
         return Ok(0);
     }
     let home = row.home;
+    // Step 1 (`B4`, `safe-to-rerun`): mark `source_group` as draining in Group 1 so routers stop
+    // routing new `KeyMap::Local` writes to `source_group` while readers keep scanning it.
+    let _ = mutate_persisted_catalog(databases, until, |cur| {
+        match cur.begin_drain_local_holder(database, source_group)? {
+            Some(next) => Ok(CatalogStep::Write(next, ())),
+            None => Ok(CatalogStep::NoOp(())),
+        }
+    })
+    .map_err(|e| e.to_pg_error())?;
+    // Step 2: install a durable Raft fence blocking any late `KeyMap::Local` user writes on
+    // `source_group` and resolve any in-flight PG intents before the final export.
+    let (_, active_intents) = call_control_with_leader_wait(databases, source_group, until, || {
+        hub.reshard_fence_control_on_group(
+            database,
+            source_group,
+            ReshardFenceControlOp::FenceLocalDrain,
+            until,
+        )
+    })?;
+    if !active_intents.is_empty() {
+        let _ = resolve_all_active_intents(
+            databases,
+            &hub,
+            database,
+            source_group,
+            active_intents,
+            until,
+        )?;
+    }
     let local_tables = call_control_with_leader_wait(databases, source_group, until, || {
         hub.reshard_list_local_tables_on_group(database, source_group, until)
     })?;
@@ -2823,6 +2926,7 @@ fn activate_escrow_grant_locked(
     if let Some(grant) = existing {
         match grant.state {
             EscrowGrantState::Active => return Ok(Some(grant)),
+            EscrowGrantState::Preparing => return Ok(None),
             EscrowGrantState::Revoking => {
                 let _ = revoke_escrow_grant_locked(databases, &req.database, &req.key, until)?;
             }
@@ -2868,14 +2972,90 @@ fn activate_escrow_grant_locked(
         return Ok(None);
     };
 
-    let epoch = sync_linearizable_catalog(databases, until).next_escrow_epoch(&req.database);
+    // Step 0 (`B3`, `no-shared-writes`): atomically reserve a cluster-wide unique monotonic
+    // `epoch` and record `EscrowGrantState::Preparing` in Group 1 BEFORE installing any parts so
+    // two nodes can never pick the same `epoch` or race cleanup on the same `EscrowKey`.
+    enum PrepareOutcome {
+        Reserved(u64),
+        AlreadyActive(EscrowGrant),
+        Skip,
+    }
+    let (_, prep_outcome) = mutate_persisted_catalog(databases, until, |cur| {
+        if let Some(existing) = cur
+            .databases
+            .get(&req.database)
+            .and_then(|r| r.ranges.escrow_grants.get(&req.key))
+        {
+            return Ok(CatalogStep::NoOp(
+                if existing.state == EscrowGrantState::Active {
+                    PrepareOutcome::AlreadyActive(existing.clone())
+                } else {
+                    PrepareOutcome::Skip
+                },
+            ));
+        }
+        if cur.databases.get(&req.database).is_some_and(|r| {
+            escrow_blocked_by_active_reshard(r, req.key.table_oid, req.owner_group, &req.holders)
+        }) {
+            return Ok(CatalogStep::NoOp(PrepareOutcome::Skip));
+        }
+        let (next, prepared) = cur.begin_prepare_escrow_grant(ActivateEscrowGrantArgs {
+            database: req.database.clone(),
+            key: req.key.clone(),
+            table_name: req.table_name.clone(),
+            pk_column: req.pk_column.clone(),
+            pk_type_oid: req.pk_type_oid,
+            int_type: req.int_type,
+            epoch: 0,
+            owner_group: req.owner_group,
+            holders: req.holders.clone(),
+            eff_min,
+            eff_max,
+            base_value,
+        })?;
+        Ok(CatalogStep::Write(
+            next,
+            PrepareOutcome::Reserved(prepared.epoch),
+        ))
+    })
+    .map_err(|e| e.to_pg_error())?;
 
-    // 1. Install local parts on all non-owner holder groups FIRST (idempotent for `epoch`).
+    let epoch = match prep_outcome {
+        PrepareOutcome::Reserved(ep) => ep,
+        PrepareOutcome::AlreadyActive(grant) => return Ok(Some(grant)),
+        PrepareOutcome::Skip => return Ok(None),
+    };
+
+    let cleanup_prepared = |groups: &[GroupId]| {
+        for &g in groups {
+            let _ = hub.escrow_delete_part_on_group(
+                &req.database,
+                g,
+                EscrowDeletePartArgs {
+                    table_oid: req.key.table_oid,
+                    pk_key: req.key.pk_key.clone(),
+                    col_name: req.key.col_name.clone(),
+                    epoch,
+                },
+                until,
+            );
+        }
+        let _ = mutate_persisted_catalog(databases, until, |cur| {
+            match cur.abort_prepare_escrow_grant(&req.database, &req.key, epoch)? {
+                Some(next) => Ok(CatalogStep::Write(next, ())),
+                None => Ok(CatalogStep::NoOp(())),
+            }
+        });
+    };
+
+    // 1. Install local parts on all non-owner holder groups FIRST (exclusively for our reserved `epoch`).
+    let mut installed_holders = Vec::with_capacity(req.holders.len());
     for &holder in &req.holders {
         let Some(allow) = allowances.get(&holder) else {
+            cleanup_prepared(&installed_holders);
             return Ok(None);
         };
-        call_control_with_leader_wait(databases, holder, until, || {
+        if let Err(err) = call_control_with_leader_wait(databases, holder, until, || {
             hub.escrow_install_part_on_group(
                 &req.database,
                 holder,
@@ -2893,12 +3073,20 @@ fn activate_escrow_grant_locked(
                 },
                 until,
             )
-        })?;
+        }) {
+            cleanup_prepared(&installed_holders);
+            if crate::postgres::remote::is_stale_range_pg_error(&err) {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+        installed_holders.push(holder);
     }
 
     // 2. Install local part on `owner_group` verifying `base_value` atomically inside the same
     //    Raft transaction so any concurrent direct write to `owner_group` causes clean retry.
     let Some(owner_allow) = allowances.get(&req.owner_group) else {
+        cleanup_prepared(&installed_holders);
         return Ok(None);
     };
     let owner_res = call_control_with_leader_wait(databases, req.owner_group, until, || {
@@ -2921,86 +3109,30 @@ fn activate_escrow_grant_locked(
         )
     });
     if let Err(err) = owner_res {
+        cleanup_prepared(&installed_holders);
         if crate::postgres::remote::is_stale_range_pg_error(&err) {
-            // Concurrent direct write mutated base_value; clean up installed parts and fall back.
-            for &holder in &req.holders {
-                let _ = hub.escrow_delete_part_on_group(
-                    &req.database,
-                    holder,
-                    EscrowDeletePartArgs {
-                        table_oid: req.key.table_oid,
-                        pk_key: req.key.pk_key.clone(),
-                        col_name: req.key.col_name.clone(),
-                        epoch,
-                    },
-                    until,
-                );
-            }
             return Ok(None);
         }
         return Err(err);
     }
+    installed_holders.push(req.owner_group);
 
-    // 3. Publish `Active(epoch)` atomically in the control catalog (Group 1 Raft log).
+    // 3. Publish `Preparing(epoch) -> Active(epoch)` atomically in Group 1 Raft log.
     let (_, published) = mutate_persisted_catalog(databases, until, |cur| {
-        if let Some(existing) = cur
-            .databases
-            .get(&req.database)
-            .and_then(|r| r.ranges.escrow_grants.get(&req.key))
-        {
-            return Ok(CatalogStep::NoOp(
-                if existing.state == EscrowGrantState::Active {
-                    Some(existing.clone())
-                } else {
-                    None
-                },
-            ));
-        }
         if cur.databases.get(&req.database).is_some_and(|r| {
             escrow_blocked_by_active_reshard(r, req.key.table_oid, req.owner_group, &req.holders)
         }) {
             return Ok(CatalogStep::NoOp(None));
         }
-        if cur.next_escrow_epoch(&req.database) > epoch {
-            return Ok(CatalogStep::NoOp(None));
+        match cur.publish_active_escrow_grant(&req.database, &req.key, epoch)? {
+            Some((next, grant)) => Ok(CatalogStep::Write(next, Some(grant))),
+            None => Ok(CatalogStep::NoOp(None)),
         }
-        let (next, grant) = cur.activate_escrow_grant(ActivateEscrowGrantArgs {
-            database: req.database.clone(),
-            key: req.key.clone(),
-            table_name: req.table_name.clone(),
-            pk_column: req.pk_column.clone(),
-            pk_type_oid: req.pk_type_oid,
-            int_type: req.int_type,
-            epoch,
-            owner_group: req.owner_group,
-            holders: req.holders.clone(),
-            eff_min,
-            eff_max,
-            base_value,
-        })?;
-        Ok(CatalogStep::Write(next, Some(grant)))
     })
     .map_err(|e| e.to_pg_error())?;
 
     if published.is_none() {
-        for g in req
-            .holders
-            .iter()
-            .copied()
-            .chain(std::iter::once(req.owner_group))
-        {
-            let _ = hub.escrow_delete_part_on_group(
-                &req.database,
-                g,
-                EscrowDeletePartArgs {
-                    table_oid: req.key.table_oid,
-                    pk_key: req.key.pk_key.clone(),
-                    col_name: req.key.col_name.clone(),
-                    epoch,
-                },
-                until,
-            );
-        }
+        cleanup_prepared(&installed_holders);
     }
     Ok(published)
 }
@@ -4523,8 +4655,82 @@ fn drive_schema_job_to_completion(
         .get(&args.database)
         .map(|r| r.home);
 
+    let cleanup_failed_job = |restore_state: Option<SchemaElementState>, fallback_version: u64| {
+        let cleanup_until = args
+            .until
+            .max(Instant::now() + Duration::from_nanos(lease_term_ns.max(1)));
+        let db_for_cat = args.database.clone();
+        let table_id = args.table_id;
+        let element_id = args.element_id;
+        let job_id = args.job_id;
+        let cleared = commit_catalog_update(databases, cleanup_until, move |cat| {
+            let (next, sv, lh, plh) = cat.abort_failed_schema_job(
+                &db_for_cat,
+                table_id,
+                element_id,
+                job_id,
+                restore_state,
+            )?;
+            Ok(Some((next, (sv, lh, plh))))
+        });
+        let (sv, lh, plh) = match cleared {
+            Ok((_, triple)) => triple,
+            Err(_) => {
+                let cat = databases.catalog();
+                cat.databases.get(&args.database).map_or((fallback_version, 0, 0), |r| {
+                    let f1 = r.schema_f1();
+                    (r.schema_version(), f1.lease_horizon_hlc, f1.prior_lease_horizon_hlc)
+                })
+            }
+        };
+        let cat = databases.catalog();
+        let mut all_groups: Vec<GroupId> = Vec::new();
+        if let Some(row) = cat.databases.get(&args.database) {
+            let mut set = BTreeSet::new();
+            set.insert(row.home);
+            set.extend(args.target_groups.iter().copied());
+            set.extend(row.ranges.active_span_groups());
+            set.extend(row.local_holders.iter().copied());
+            all_groups.extend(set);
+        } else {
+            all_groups.extend(args.target_groups.iter().copied());
+        }
+        let fence_only = ApplySchemaPhaseArgs {
+            schema_version: sv,
+            lease_horizon_hlc: lh,
+            prior_lease_horizon_hlc: plh,
+            ddl_sql: None,
+        };
+        let _ = propagate_schema_phase_to_groups(
+            databases,
+            hub.as_ref(),
+            &args.database,
+            &all_groups,
+            &fence_only,
+            cleanup_until,
+        );
+        let now_hlc = advance_hlc_ns(0);
+        let expiry_hlc = now_hlc.saturating_add(lease_term_ns).min(u64::MAX - 1);
+        let voters = live_cluster_voters(databases);
+        if let Some(ref hub) = hub {
+            let lease_group = home_group.unwrap_or(CONTROL_GROUP_ID);
+            let _ = hub.broadcast_adopt_schema_lease(
+                &args.database,
+                lease_group,
+                sv,
+                expiry_hlc,
+                &voters,
+                cleanup_until,
+            );
+        } else {
+            databases.adopt_schema_lease(&args.database, sv, expiry_hlc);
+        }
+        let _ = wait_local_catalog_schema_version(databases, &args.database, sv, cleanup_until);
+    };
+
     loop {
         if Instant::now() >= args.until {
+            cleanup_failed_job(None, last_applied_version);
             return Err(PgError::error(
                 SqlState::new("57014"),
                 "online schema change timed out",
@@ -4620,6 +4826,12 @@ fn drive_schema_job_to_completion(
                         let _ = coordinator.cancel(args.table_id, args.element_id);
                         continue;
                     }
+                    let restore = if current_goal == JobGoal::Drop {
+                        Some(SchemaElementState::Public)
+                    } else {
+                        None
+                    };
+                    cleanup_failed_job(restore, last_applied_version);
                     return Err(err);
                 }
                 if to == SchemaElementState::WriteOnly {
@@ -4834,6 +5046,7 @@ fn drive_schema_job_to_completion(
                 });
             }
             Err(err) => {
+                cleanup_failed_job(None, last_applied_version);
                 if let Some(pg_err) = target.take_last_error() {
                     return Err(pg_err);
                 }

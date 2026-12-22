@@ -7992,20 +7992,65 @@ impl Executor {
             .checked_neg()
             .ok_or_else(|| internal("escrow negative allowance overflow"))?;
         let max_delta = args.pos_remaining;
-        let mut del = self.prepare(
-            "DELETE FROM \"__amphora_pg_escrow_parts\" WHERE escrow_key = ?1 OR epoch = ?2",
+        // Monotonic install guard (`B3`, `no-shared-writes`, `safe-to-rerun`): never overwrite or
+        // reset an existing part at an equal/higher epoch OR any part holding non-zero unfolded
+        // deltas. Only a stale zero-delta row from a strictly older aborted preparation may be
+        // replaced, and NEVER match by `OR epoch = ?2` across distinct keys.
+        let mut check = self.prepare(
+            "SELECT epoch, delta_sum, delta_wide FROM \"__amphora_pg_escrow_parts\" \
+             WHERE escrow_key = ?1 LIMIT 1",
         )?;
-        del.bind_at(
-            NonZero::<usize>::MIN,
-            Value::build_text(storage_key.clone()),
-        )
-        .map_err(engine)?;
-        del.bind_at(
-            NonZero::new(2).unwrap_or(NonZero::<usize>::MIN),
-            Value::Numeric(amphora_engine::Numeric::Integer(epoch_i64)),
-        )
-        .map_err(engine)?;
-        let _ = del.run_collect_rows().map_err(engine)?;
+        check
+            .bind_at(
+                NonZero::<usize>::MIN,
+                Value::build_text(storage_key.clone()),
+            )
+            .map_err(engine)?;
+        let existing_rows = check.run_collect_rows().map_err(engine)?;
+        if let Some(row) = existing_rows.first() {
+            let existing_epoch = match row.first() {
+                Some(Value::Numeric(amphora_engine::Numeric::Integer(ep))) => *ep,
+                _ => i64::MAX,
+            };
+            let existing_delta = match row.get(1) {
+                Some(Value::Numeric(amphora_engine::Numeric::Integer(d))) => *d,
+                _ => 0,
+            };
+            let existing_wide = text_of(row.get(2)).unwrap_or_default();
+            if existing_epoch >= epoch_i64 {
+                return Err(PgError::error(
+                    SqlState::new("40001"),
+                    format!(
+                        "escrow part for {storage_key} already exists at epoch {existing_epoch} >= {epoch_i64}"
+                    ),
+                )
+                .with_detail(crate::replication::STALE_RANGE_WHAT));
+            }
+            if existing_delta != 0 || !existing_wide.is_empty() {
+                return Err(PgError::error(
+                    SqlState::new("40001"),
+                    format!(
+                        "escrow part for {storage_key} at epoch {existing_epoch} still holds unfolded deltas"
+                    ),
+                )
+                .with_detail(crate::replication::STALE_RANGE_WHAT));
+            }
+            let mut del = self.prepare(
+                "DELETE FROM \"__amphora_pg_escrow_parts\" \
+                 WHERE escrow_key = ?1 AND epoch < ?2 AND delta_sum = 0 AND delta_wide = ''",
+            )?;
+            del.bind_at(
+                NonZero::<usize>::MIN,
+                Value::build_text(storage_key.clone()),
+            )
+            .map_err(engine)?;
+            del.bind_at(
+                NonZero::new(2).unwrap_or(NonZero::<usize>::MIN),
+                Value::Numeric(amphora_engine::Numeric::Integer(epoch_i64)),
+            )
+            .map_err(engine)?;
+            let _ = del.run_collect_rows().map_err(engine)?;
+        }
         let mut ins = self.prepare(
             "INSERT INTO \"__amphora_pg_escrow_parts\" \
              (epoch, escrow_key, delta_sum, min_delta, max_delta, delta_wide) \
@@ -9941,6 +9986,10 @@ impl Executor {
             }
             engine_ast::AlterTableBody::DropColumn(drop_col) => {
                 let drop_name = drop_col.as_str();
+                let orig_col_names: Vec<(String, u32)> = columns
+                    .iter()
+                    .map(|c| (c.col_name.as_str().to_owned(), 0))
+                    .collect();
                 let Some(dropped_idx) = columns
                     .iter()
                     .position(|c| c.col_name.as_str().eq_ignore_ascii_case(drop_name))
@@ -9955,13 +10004,35 @@ impl Executor {
                     let quoted = format!("\"{}\"", c.col_name.as_str().replace('"', "\"\""));
                     proj_cols.push(quoted);
                 }
+                let rowid_expr = if let Some(alias) = try_choose_rowid_alias(&orig_col_names) {
+                    alias.to_owned()
+                } else if let Some(pk_alias) = conn
+                    .current_schema()
+                    .get_table(&stored_name)
+                    .and_then(|t| t.btree())
+                    .and_then(|bt| {
+                        bt.get_rowid_alias_column()
+                            .and_then(|(_, c)| c.name.as_deref())
+                            .map(quote_sql_ident)
+                    })
+                {
+                    pk_alias
+                } else {
+                    return Err(PgError::error(
+                        SqlState::FEATURE_NOT_SUPPORTED,
+                        format!(
+                            "online DROP COLUMN on \"{stored_name}\" requires an unshadowed rowid alias or integer primary key"
+                        ),
+                    ));
+                };
                 let q_tbl = format!("\"{}\"", stored_name.replace('"', "\"\""));
-                let select_sql = format!("SELECT _rowid_, {} FROM {q_tbl}", proj_cols.join(", "));
+                let select_sql =
+                    format!("SELECT {rowid_expr}, {} FROM {q_tbl}", proj_cols.join(", "));
                 let rows = self.catalog.rows(&select_sql, &[]).unwrap_or_default();
                 for row in rows {
                     let Some(Value::Numeric(amphora_engine::Numeric::Integer(rid))) = row.first()
                     else {
-                        return Err(internal("non-integer _rowid_ during DROP COLUMN rewrite"));
+                        return Err(internal("non-integer rowid during DROP COLUMN rewrite"));
                     };
                     let vals = row.get(1..).unwrap_or_default();
                     let rec = ImmutableRecord::from_values(vals, vals.len()).map_err(engine)?;
@@ -17187,7 +17258,14 @@ impl Executor {
         self.deferred_escrow_activations.clear();
         let until = self.effective_deadline();
         match std::mem::replace(&mut self.group_txn, ActiveGroupTxn::None) {
-            ActiveGroupTxn::None | ActiveGroupTxn::HomeLocal { .. } => {}
+            ActiveGroupTxn::None => {}
+            ActiveGroupTxn::HomeLocal { .. } => {
+                if self.replica.is_some() {
+                    let _ = self.abort_replicated_speculative();
+                } else if self.in_active_txn() {
+                    let _ = self.run_txn_control(TxnOp::Rollback);
+                }
+            }
             ActiveGroupTxn::LocalRange { txn, .. } => {
                 let _ = txn.rollback(until);
             }
@@ -17220,7 +17298,11 @@ impl Executor {
                 for (group, part) in mg.participants {
                     match part {
                         MultiGroupParticipant::HomeSelf { .. } => {
-                            let _ = self.abort_replicated_speculative();
+                            if self.replica.is_some() {
+                                let _ = self.abort_replicated_speculative();
+                            } else if self.in_active_txn() {
+                                let _ = self.run_txn_control(TxnOp::Rollback);
+                            }
                         }
                         MultiGroupParticipant::Local { txn } => {
                             let _ = txn.rollback(until);
@@ -18662,6 +18744,14 @@ impl Executor {
             return Ok(Flow::Done);
         }
         if self.block == Block::Explicit {
+            if !self.in_active_txn()
+                && self.replica.is_none()
+                && !is_pure_tx_control(stmt_sql)
+                && let Err(err) = self.begin()
+            {
+                self.record_routed_error(&err, out)?;
+                return Ok(Flow::Done);
+            }
             if let Some(home) = self
                 .database_target
                 .as_ref()
@@ -18675,13 +18765,6 @@ impl Executor {
                         merge_route_fences(active_fences, &fences);
                     }
                     ActiveGroupTxn::None => {
-                        if !self.in_active_txn()
-                            && self.replica.is_none()
-                            && let Err(err) = self.begin()
-                        {
-                            self.record_routed_error(&err, out)?;
-                            return Ok(Flow::Done);
-                        }
                         self.group_txn = ActiveGroupTxn::HomeLocal {
                             group: home,
                             fences: fences.clone(),
@@ -19409,34 +19492,39 @@ impl Executor {
         } else {
             Flow::Done
         };
-        let Some(databases) = self.databases.clone() else {
+        let databases_opt = self.databases.clone();
+        if databases_opt.is_none() && group != home {
             let err = PgError::error(
                 SqlState::FEATURE_NOT_SUPPORTED,
                 "cross-group transactions require a bound database registry",
             );
             self.record_routed_error(&err, out)?;
             return Ok(refused_flow);
-        };
-        let hub_opt = databases.remote_hub().cloned();
-        let local_leader = is_group_local_leader(&databases, group);
-        if !local_leader && hub_opt.is_none() && databases.group_runtime(group).is_none() {
-            let err = PgError::error(
-                SqlState::FEATURE_NOT_SUPPORTED,
-                format!(
-                    "statement routed to non-home range group {}; remote execution is not enabled yet",
-                    group.0
-                ),
-            );
-            self.record_routed_error(&err, out)?;
-            return Ok(refused_flow);
         }
-        if local_write
-            && group != home
-            && !live.local_holders.contains(&group)
-            && let Err(err) = databases.ensure_local_holder(self.session_database_name(), group)
-        {
-            self.record_routed_error(&err, out)?;
-            return Ok(refused_flow);
+        let hub_opt = databases_opt
+            .as_ref()
+            .and_then(|dbs| dbs.remote_hub().cloned());
+        if let Some(databases) = databases_opt.as_ref() {
+            let local_leader = is_group_local_leader(databases, group);
+            if !local_leader && hub_opt.is_none() && databases.group_runtime(group).is_none() {
+                let err = PgError::error(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    format!(
+                        "statement routed to non-home range group {}; remote execution is not enabled yet",
+                        group.0
+                    ),
+                );
+                self.record_routed_error(&err, out)?;
+                return Ok(refused_flow);
+            }
+            if local_write
+                && group != home
+                && !live.local_holders.contains(&group)
+                && let Err(err) = databases.ensure_local_holder(self.session_database_name(), group)
+            {
+                self.record_routed_error(&err, out)?;
+                return Ok(refused_flow);
+            }
         }
 
         // Promote existing single-group affinity into `MultiGroup` once.
@@ -19484,7 +19572,7 @@ impl Executor {
                 let ts = u64::try_from(self.began).unwrap_or(seq).max(1);
                 (
                     PgIntentTxnId {
-                        coordinator: databases.node_id().0,
+                        coordinator: databases_opt.as_ref().map_or(0, |dbs| dbs.node_id().0),
                         epoch: 1,
                         seq,
                     },
@@ -19686,12 +19774,16 @@ impl Executor {
         // Open a brand-new participant for `group` inside the active `MultiGroupTxn`.
         let read_ts = self.ensure_txn_read_ts();
         loop {
-            let local_leader = is_group_local_leader(&databases, group);
+            let local_leader = databases_opt
+                .as_ref()
+                .is_none_or(|dbs| is_group_local_leader(dbs, group));
             if group == home
                 && (local_leader || hub_opt.is_none())
-                && matches!(stmt, RemoteStmt::Simple { .. })
+                && matches!(stmt, RemoteStmt::Simple { .. } | RemoteStmt::UniqueOps { .. })
             {
-                if let Some(rt) = databases.group_runtime(group) {
+                if let Some(databases) = databases_opt.as_ref()
+                    && let Some(rt) = databases.group_runtime(group)
+                {
                     if let Some(hub) = &hub_opt
                         && let Err(err) = hub.ensure_read_visibility_barrier(
                             self.session_database_name(),
@@ -19716,11 +19808,32 @@ impl Executor {
                         },
                     );
                 }
-                if let RemoteStmt::Simple { sql } = stmt {
-                    return self.run_home_local_simple_stmt(&sql, fences, out);
-                }
+                return match stmt {
+                    RemoteStmt::Simple { sql } => {
+                        self.run_home_local_simple_stmt(&sql, fences, out)
+                    }
+                    RemoteStmt::UniqueOps { ops } => match self.exec_unique_ops_in_open_txn(&ops) {
+                        Ok(_) => {
+                            complete(out, "UNIQUE")?;
+                            Ok(Flow::Done)
+                        }
+                        Err(err) => {
+                            self.record_routed_error(&err, out)?;
+                            Ok(refused_flow)
+                        }
+                    },
+                    _ => Ok(refused_flow),
+                };
             }
 
+            let Some(databases) = databases_opt.as_ref() else {
+                let err = PgError::error(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    "cross-group transactions require a bound database registry",
+                );
+                self.record_routed_error(&err, out)?;
+                return Ok(refused_flow);
+            };
             if (local_leader || hub_opt.is_none())
                 && let Some(rt) = databases.group_runtime(group)
             {
@@ -23924,17 +24037,23 @@ fn quote_sql_ident(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
 }
 
-fn choose_rowid_alias(columns: &[(String, u32)]) -> &'static str {
+fn try_choose_rowid_alias(columns: &[(String, u32)]) -> Option<&'static str> {
     if !columns.iter().any(|(c, _)| c.eq_ignore_ascii_case("rowid")) {
-        "rowid"
+        Some("rowid")
     } else if !columns
         .iter()
         .any(|(c, _)| c.eq_ignore_ascii_case("_rowid_"))
     {
-        "_rowid_"
+        Some("_rowid_")
+    } else if !columns.iter().any(|(c, _)| c.eq_ignore_ascii_case("oid")) {
+        Some("oid")
     } else {
-        "oid"
+        None
     }
+}
+
+fn choose_rowid_alias(columns: &[(String, u32)]) -> &'static str {
+    try_choose_rowid_alias(columns).unwrap_or("oid")
 }
 
 fn engine_row_key_pos(key_map: &KeyMap, columns: &[(String, u32)], vals: &[Value]) -> Option<Pos> {
@@ -26424,10 +26543,9 @@ impl Executor {
                         .set_cached_table_seq_defaults(&ct.table_name, all_defaults);
                 }
             }
-            // Register durable GlobalUniqueIndexSpec in PgCatalog for every non-PK UNIQUE constraint.
-            if !ct.unique_constraints.is_empty()
-                && let Some(dbs) = self.databases.clone()
-            {
+            // Register durable GlobalUniqueIndexSpec in PgCatalog (and local metadata when
+            // embedded/standalone) for every non-PK UNIQUE constraint (`B2`).
+            if !ct.unique_constraints.is_empty() {
                 let db_name = self.session_database_name().to_owned();
                 let home = self
                     .database_target
@@ -26455,13 +26573,19 @@ impl Executor {
                         columns: typed_cols,
                         nulls_not_distinct: uc.nulls_not_distinct,
                     };
-                    let db_c = db_name.clone();
-                    let _ = commit_catalog_update(&dbs, until, move |cat| {
-                        let next = cat.register_unique_index(&db_c, spec.clone())?;
-                        Ok(Some((next, ())))
-                    });
+                    if let Some(dbs) = self.databases.clone() {
+                        let db_c = db_name.clone();
+                        let spec_cat = spec.clone();
+                        let _ = commit_catalog_update(&dbs, until, move |cat| {
+                            let next = cat.register_unique_index(&db_c, spec_cat.clone())?;
+                            Ok(Some((next, ())))
+                        });
+                    }
                     if uc.nulls_not_distinct {
                         let _ = self.ensure_unique_keys_table_on_group(home, home, until);
+                        if self.databases.is_none() || self.replica.is_none() {
+                            let _ = self.persist_local_unique_index_meta(&spec);
+                        }
                     }
                 }
             }
@@ -27302,15 +27426,75 @@ impl Executor {
                     || !matches!(self.group_txn, ActiveGroupTxn::None)
                     || !self.is_home_local_leader()
             });
+            let unique_indexes = self.resolve_table_global_unique_indexes(table_oid, &table_name);
+            let table_cols = self.catalog.columns(table_oid);
+            let pk_attnums = self.catalog.read_primary_key(table_oid);
+            let pk_cols: Vec<(String, u32)> = pk_attnums
+                .iter()
+                .filter_map(|att| {
+                    att.checked_sub(1)
+                        .and_then(|i| table_cols.get(i))
+                        .map(|c| (c.name.clone(), c.type_oid))
+                })
+                .collect();
+            let touches_unique = query.targets.iter().any(|t| {
+                t.attnum
+                    .checked_sub(1)
+                    .and_then(|i| table_cols.get(i))
+                    .is_some_and(|col| {
+                        unique_indexes.iter().any(|u| {
+                            u.columns
+                                .iter()
+                                .any(|(uc, _)| uc.eq_ignore_ascii_case(&col.name))
+                        })
+                    })
+            });
             if !use_group_txn {
-                // Local unsplit execution: capture matching engine `_rowid_`s BEFORE the UPDATE
-                // so mutating columns referenced by `WHERE` still returns every mutated row
-                // (works for both keyed and keyless tables, `W49-5c` B7).
+                // Local unsplit execution: capture matching engine rowids BEFORE the UPDATE so
+                // mutating columns referenced by `WHERE` still returns every mutated row, and
+                // enforce global/NULLS-NOT-DISTINCT unique indexes atomically inside the same
+                // transaction (`B2`, `W49-5c` B7).
+                let home = target_info
+                    .as_ref()
+                    .map_or(super::catalog::CONTROL_GROUP_ID, |(_, h)| *h);
+                let until = self.effective_deadline();
+                if touches_unique {
+                    self.ensure_unique_keys_table_on_group(home, home, until)?;
+                }
+                let mut unique_col_list: Vec<(String, u32)> = Vec::new();
+                let mut unique_sel_list = String::new();
+                if touches_unique {
+                    for idx in &unique_indexes {
+                        for (cn, oid) in &idx.columns {
+                            if !unique_col_list
+                                .iter()
+                                .any(|(n, _)| n.eq_ignore_ascii_case(cn))
+                            {
+                                unique_col_list.push((cn.clone(), *oid));
+                            }
+                        }
+                    }
+                    let mut cols_sql =
+                        Vec::with_capacity(pk_cols.len().saturating_add(unique_col_list.len()));
+                    for (c, _) in &pk_cols {
+                        cols_sql.push(quote_sql_ident(c));
+                    }
+                    for (c, _) in &unique_col_list {
+                        cols_sql.push(quote_sql_ident(c));
+                    }
+                    unique_sel_list = cols_sql.join(", ");
+                }
                 let was_autocommit = matches!(self.block, Block::None | Block::Started);
                 if was_autocommit {
                     let mut b_out = Vec::new();
                     self.exec_local_pg_sql("BEGIN", &mut b_out)?;
                 }
+                let rollback_if_autocommit = |exec: &mut Self| {
+                    if was_autocommit {
+                        let mut r_out = Vec::new();
+                        let _ = exec.exec_local_pg_sql("ROLLBACK", &mut r_out);
+                    }
+                };
                 let matched_rowids = match self.capture_matching_rowids_local(
                     &table_name,
                     where_clause.as_deref(),
@@ -27318,10 +27502,7 @@ impl Executor {
                 ) {
                     Ok(r) => r,
                     Err(err) => {
-                        if was_autocommit {
-                            let mut r_out = Vec::new();
-                            let _ = self.exec_local_pg_sql("ROLLBACK", &mut r_out);
-                        }
+                        rollback_if_autocommit(self);
                         self.record_routed_error(&err, out)?;
                         return Ok(Some(Flow::Done));
                     }
@@ -27330,22 +27511,117 @@ impl Executor {
                 let ret_check =
                     self.select_returning_by_rowids_local(&table_name, ret_list, &[], now);
                 if let Err(err) = ret_check {
-                    if was_autocommit {
-                        let mut r_out = Vec::new();
-                        let _ = self.exec_local_pg_sql("ROLLBACK", &mut r_out);
-                    }
+                    rollback_if_autocommit(self);
                     self.record_routed_error(&err, out)?;
                     return Ok(Some(Flow::Done));
                 }
+                let pre_unique_rows = if touches_unique && !matched_rowids.is_empty() {
+                    match self.select_returning_by_rowids_local(
+                        &table_name,
+                        &unique_sel_list,
+                        &matched_rowids,
+                        now,
+                    ) {
+                        Ok((_, rows)) => rows,
+                        Err(err) => {
+                            rollback_if_autocommit(self);
+                            self.record_routed_error(&err, out)?;
+                            return Ok(Some(Flow::Done));
+                        }
+                    }
+                } else {
+                    Vec::new()
+                };
                 let mut upd_out = Vec::new();
                 self.exec_local_pg_sql(plain_update_sql, &mut upd_out)?;
                 if let Some(err) = extract_wire_error(&upd_out) {
-                    if was_autocommit {
-                        let mut r_out = Vec::new();
-                        let _ = self.exec_local_pg_sql("ROLLBACK", &mut r_out);
-                    }
+                    rollback_if_autocommit(self);
                     self.record_routed_error(&err, out)?;
                     return Ok(Some(Flow::Done));
+                }
+                if touches_unique && !matched_rowids.is_empty() {
+                    let post_unique_rows = match self.select_returning_by_rowids_local(
+                        &table_name,
+                        &unique_sel_list,
+                        &matched_rowids,
+                        now,
+                    ) {
+                        Ok((_, rows)) => rows,
+                        Err(err) => {
+                            rollback_if_autocommit(self);
+                            self.record_routed_error(&err, out)?;
+                            return Ok(Some(Flow::Done));
+                        }
+                    };
+                    let mut releases = Vec::new();
+                    let mut claims = Vec::new();
+                    let diff_res: Result<(), PgError> = (|| {
+                        for ((&rid, pre_row), post_row) in matched_rowids
+                            .iter()
+                            .zip(pre_unique_rows.iter())
+                            .zip(post_unique_rows.iter())
+                        {
+                            let owner_pk = if pk_cols.is_empty() {
+                                rid.to_string()
+                            } else {
+                                pre_row
+                                    .get(..pk_cols.len())
+                                    .unwrap_or_default()
+                                    .iter()
+                                    .map(|c| c.clone().unwrap_or_default())
+                                    .collect::<Vec<_>>()
+                                    .join("\0")
+                            };
+                            for idx_spec in &unique_indexes {
+                                let old_norm = extract_row_unique_key(
+                                    pre_row,
+                                    pk_cols.len(),
+                                    &unique_col_list,
+                                    idx_spec,
+                                )?;
+                                let new_norm = extract_row_unique_key(
+                                    post_row,
+                                    pk_cols.len(),
+                                    &unique_col_list,
+                                    idx_spec,
+                                )?;
+                                if old_norm == new_norm {
+                                    continue;
+                                }
+                                let idx_key =
+                                    unique_index_key(&idx_spec.table_name, &idx_spec.index_name);
+                                if let Some(old_bytes) = old_norm {
+                                    releases.push(UniqueKeyOp::Release {
+                                        index_key: idx_key.clone(),
+                                        ukey_hex: hex_encode_lower(&old_bytes),
+                                    });
+                                }
+                                if let Some(new_bytes) = new_norm {
+                                    let ukey_hex = hex_encode_lower(&new_bytes);
+                                    let key_slot = unique_key_slot(&idx_key, &ukey_hex);
+                                    claims.push(UniqueKeyOp::Claim {
+                                        index_key: idx_key,
+                                        constraint_name: idx_spec.index_name.clone(),
+                                        ukey_hex,
+                                        key_slot,
+                                        owner_pk: owner_pk.clone(),
+                                    });
+                                }
+                            }
+                        }
+                        if !releases.is_empty() {
+                            let _ = self.exec_unique_ops_in_open_txn(&releases)?;
+                        }
+                        if !claims.is_empty() {
+                            let _ = self.exec_unique_ops_in_open_txn(&claims)?;
+                        }
+                        Ok(())
+                    })();
+                    if let Err(err) = diff_res {
+                        rollback_if_autocommit(self);
+                        self.record_routed_error(&err, out)?;
+                        return Ok(Some(Flow::Done));
+                    }
                 }
                 let (col_descs, ret_rows) = match self.select_returning_by_rowids_local(
                     &table_name,
@@ -27355,10 +27631,7 @@ impl Executor {
                 ) {
                     Ok(pair) => pair,
                     Err(err) => {
-                        if was_autocommit {
-                            let mut r_out = Vec::new();
-                            let _ = self.exec_local_pg_sql("ROLLBACK", &mut r_out);
-                        }
+                        rollback_if_autocommit(self);
                         self.record_routed_error(&err, out)?;
                         return Ok(Some(Flow::Done));
                     }
@@ -27402,30 +27675,7 @@ impl Executor {
             };
             let fences = Self::fences_for_table_on_group(&live, table_oid, target_group);
             let was_autocommit = matches!(self.block, Block::None | Block::Started);
-            let unique_indexes = self.resolve_table_global_unique_indexes(table_oid, &table_name);
-            let table_cols = self.catalog.columns(table_oid);
-            let pk_attnums = self.catalog.read_primary_key(table_oid);
-            let pk_cols: Vec<(String, u32)> = pk_attnums
-                .iter()
-                .filter_map(|att| {
-                    att.checked_sub(1)
-                        .and_then(|i| table_cols.get(i))
-                        .map(|c| (c.name.clone(), c.type_oid))
-                })
-                .collect();
             let mutates_pk = query.targets.iter().any(|t| pk_attnums.contains(&t.attnum));
-            let touches_unique = query.targets.iter().any(|t| {
-                t.attnum
-                    .checked_sub(1)
-                    .and_then(|i| table_cols.get(i))
-                    .is_some_and(|col| {
-                        unique_indexes.iter().any(|u| {
-                            u.columns
-                                .iter()
-                                .any(|(uc, _)| uc.eq_ignore_ascii_case(&col.name))
-                        })
-                    })
-            });
             let sel_wire_res: Result<Vec<u8>, PgError> = (|| {
                 let post_select_sql = if !pk_cols.is_empty() && !mutates_pk {
                     let q_pks = pk_cols
@@ -27532,8 +27782,9 @@ impl Executor {
                 }
             };
             if was_autocommit {
+                let until = self.effective_deadline();
                 let mut commit_scratch = Vec::new();
-                let flow = self.commit_active_multi_or_single(&mut commit_scratch)?;
+                let flow = self.commit_autocommit_group_txn(until, &mut commit_scratch)?;
                 if let Some(err) = extract_wire_error(&commit_scratch) {
                     wire::error_response(out, &err)?;
                     return Ok(Some(flow));
@@ -27747,21 +27998,30 @@ impl Executor {
         if elevated {
             self.block = Block::Explicit;
         }
-        let dispatch_res = self.dispatch_multi_group_stmt(
-            SingleGroupCall {
-                group,
-                home,
-                live,
-                fences,
-                local_write: false,
-                stmt,
-                origin: RemoteRpcOrigin::Simple,
-                retry_sql: None,
-                schema_retries: 0,
-                range_retries: 0,
-            },
-            &mut scratch,
-        );
+        let dispatch_res = self
+            .dispatch_multi_group_stmt(
+                SingleGroupCall {
+                    group,
+                    home,
+                    live,
+                    fences,
+                    local_write: false,
+                    stmt,
+                    origin: RemoteRpcOrigin::Simple,
+                    retry_sql: None,
+                    schema_retries: 0,
+                    range_retries: 0,
+                },
+                &mut scratch,
+            )
+            .and_then(|flow| {
+                if flow == Flow::Committing {
+                    let until = self.effective_deadline();
+                    drive_executor_flow(self, flow, &mut scratch, until).map(|(f, _)| f)
+                } else {
+                    Ok(flow)
+                }
+            });
         if elevated {
             self.block = prev_block;
         }
@@ -28085,7 +28345,7 @@ impl Executor {
 
                 if was_autocommit {
                     let mut commit_scratch = Vec::new();
-                    let flow = self.commit_active_multi_or_single(&mut commit_scratch)?;
+                    let flow = self.commit_autocommit_group_txn(until, &mut commit_scratch)?;
                     if let Some(err) = extract_wire_error(&commit_scratch) {
                         if err.code == SqlState::new("40001") && Instant::now() < until {
                             continue;
@@ -28350,7 +28610,7 @@ impl Executor {
             }
             if was_autocommit {
                 let mut commit_scratch = Vec::new();
-                let flow = self.commit_active_multi_or_single(&mut commit_scratch)?;
+                let flow = self.commit_autocommit_group_txn(until, &mut commit_scratch)?;
                 if let Some(err) = extract_wire_error(&commit_scratch) {
                     if err.code == SqlState::new("40001") && Instant::now() < until {
                         continue;
@@ -28501,7 +28761,7 @@ impl Executor {
             }
             if was_autocommit {
                 let mut commit_scratch = Vec::new();
-                let flow = self.commit_active_multi_or_single(&mut commit_scratch)?;
+                let flow = self.commit_autocommit_group_txn(until, &mut commit_scratch)?;
                 if let Some(err) = extract_wire_error(&commit_scratch) {
                     if err.code == SqlState::new("40001") && Instant::now() < until {
                         continue;
@@ -28514,6 +28774,21 @@ impl Executor {
         }
         out.extend_from_slice(&del_wire);
         Ok(Flow::Done)
+    }
+
+    /// Commits an autocommit multi-group or single-group transaction AND drives any async
+    /// `Flow::Committing` Raft proposal strictly to consensus before returning (`B2`, `fail-safely`).
+    fn commit_autocommit_group_txn(
+        &mut self,
+        until: Instant,
+        commit_scratch: &mut Vec<u8>,
+    ) -> Result<Flow, PgError> {
+        let flow = self.commit_active_multi_or_single(commit_scratch)?;
+        let (flow, _) = drive_executor_flow(self, flow, commit_scratch, until)?;
+        if self.block != Block::None {
+            self.end();
+        }
+        Ok(flow)
     }
 
     fn commit_active_multi_or_single(&mut self, out: &mut Vec<u8>) -> Result<Flow, PgError> {
@@ -28535,11 +28810,20 @@ impl Executor {
                 self.pending_unique_claims.clear();
                 match part {
                     MultiGroupParticipant::HomeSelf { .. } => {
-                        let res = self.run_home_local_simple_stmt("COMMIT", Vec::new(), out);
-                        if self.block != Block::None {
-                            self.end();
+                        let prev_block = self.block;
+                        if self.block == Block::None && self.in_active_txn() {
+                            self.block = Block::Explicit;
                         }
-                        res
+                        let res = self.run_home_local_simple_stmt("COMMIT", Vec::new(), out);
+                        match res {
+                            Ok(Flow::Committing) => Ok(Flow::Committing),
+                            other => {
+                                if self.block != Block::None || prev_block != Block::None {
+                                    self.end();
+                                }
+                                other
+                            }
+                        }
                     }
                     MultiGroupParticipant::Local { txn } => {
                         let res = txn.commit(until);
@@ -29366,8 +29650,7 @@ impl Executor {
             }
             if args.own {
                 let mut commit_scratch = Vec::new();
-                let flow = self.commit_active_multi_or_single(&mut commit_scratch)?;
-                let _ = drive_executor_flow(self, flow, &mut commit_scratch, until)?;
+                let _ = self.commit_autocommit_group_txn(until, &mut commit_scratch)?;
                 if let Some(err) = extract_wire_error(&commit_scratch) {
                     if err.code == SqlState::new("40001") && Instant::now() < until {
                         continue;
@@ -30797,6 +31080,9 @@ impl Executor {
                 }
             };
             match grant_opt {
+                Some(grant) if grant.state == EscrowGrantState::Preparing => {
+                    return Ok(EscrowAddRoute::OnOwner);
+                }
                 Some(grant) if grant.state == EscrowGrantState::Revoking => {
                     let _ = revoke_escrow_grant(&databases, &db_name, &key, until);
                     let _ = refresh_linearizable_catalog(&databases, until);

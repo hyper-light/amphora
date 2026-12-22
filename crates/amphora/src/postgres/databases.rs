@@ -306,6 +306,18 @@ pub enum ReshardPhaseEvent {
         kind: Kind,
         fence_seq: u64,
     },
+    PostInstallToPreFlip {
+        database: String,
+        table_oid: u32,
+        op_id: OpId,
+        kind: Kind,
+    },
+    PostInstallFromPreFlip {
+        database: String,
+        table_oid: u32,
+        op_id: OpId,
+        kind: Kind,
+    },
     PostFlipPreRetire {
         database: String,
         table_oid: u32,
@@ -1116,8 +1128,9 @@ impl PgDatabase {
             .live_ranges
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        let routing_changed =
-            guard.ranges.tables != row.ranges.tables || guard.local_holders != row.local_holders;
+        let routing_changed = guard.ranges.tables != row.ranges.tables
+            || guard.local_holders != row.local_holders
+            || guard.ranges.draining_local_holders != row.ranges.draining_local_holders;
         if routing_changed || guard.ranges != row.ranges {
             let next_epoch = if routing_changed {
                 guard.epoch.saturating_add(1).max(1)

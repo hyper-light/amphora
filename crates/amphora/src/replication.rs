@@ -754,6 +754,19 @@ impl PublishedReadPoint {
         self.has_range_fences.store(true, Ordering::Release);
     }
 
+    /// Returns this group's durably applied `(span, epoch)` for `table_id`, if any (`AC-T1.14.6`).
+    #[must_use]
+    pub(crate) fn applied_range_fence(&self, table_id: u32) -> Option<(Option<Span>, TableRangeEpoch)> {
+        if !self.has_range_fences.load(Ordering::Acquire) {
+            return None;
+        }
+        let guard = self
+            .range_fences
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.get(&table_id).copied()
+    }
+
     /// Checks a read request's cached `route_fences` against this group's durably applied range
     /// ownership (`0` locks, `0` heap allocs when `!has_range_fences`; `AC-T1.14.6`).
     pub(crate) fn check_read_route_fences(&self, fences: &[RouteFence]) -> Result<(), String> {
@@ -6382,7 +6395,13 @@ impl Machine {
 
         // 2. Validate EVERY op touching a fenced table: any touched fenced table absent from
         // `route_fences` is treated as `epoch == (0, 0)` (unsplit), and every primary-table key
-        // position must lie inside the group's durably applied owned span.
+        // position must lie inside the group's durably applied owned span. When sentinel
+        // `table_id == 0` carries an active `fenced_span`, reject any non-keyed (`KeyMap::Local`)
+        // user write so draining local holders cannot accept late writes before retirement.
+        let local_drain_fenced = self
+            .applied_fences
+            .get(&0)
+            .is_some_and(|f| f.fenced_span.is_some());
         for op in ops {
             let (tree, key_bytes, put_value) = match op {
                 Op::Put { tree, key, value } => (*tree, key.as_slice(), Some(value.as_slice())),
@@ -6392,11 +6411,26 @@ impl Machine {
                 _ => continue,
             };
             let Some(info) = self.fenced_trees.get(&tree) else {
+                if local_drain_fenced
+                    && tree != 1
+                    && tree != amphora_engine::storage::versioned::redo::HEADER_DELTA_TREE
+                    && !self.internal_trees.contains(&tree)
+                {
+                    return Err(stale_range_refusal(
+                        "group is draining KeyMap::Local rows; route local writes to home"
+                            .to_owned(),
+                    ));
+                }
                 continue;
             };
             let Some(applied) = self.applied_fences.get(&info.table_id) else {
                 continue;
             };
+            if local_drain_fenced && matches!(applied.key_map, Some(KeyMap::Local)) {
+                return Err(stale_range_refusal(
+                    "group is draining KeyMap::Local rows; route local writes to home".to_owned(),
+                ));
+            }
             let carried = route_fences.iter().find(|f| f.table_id == info.table_id);
             match carried {
                 None => {

@@ -409,6 +409,13 @@ pub enum ReshardFenceControlOp {
         table_id: u32,
     },
     QueryAppliedAndIntents,
+    /// Queries a group's durably applied `TableRangeEpoch` for `table_id` (`AC-T1.14.6`).
+    QueryTableRangeEpoch {
+        table_id: u32,
+    },
+    /// Durably fences all `KeyMap::Local` writes on a draining local-holder group before final
+    /// export and retirement (`AC-T1.14.6`).
+    FenceLocalDrain,
 }
 
 /// Parameters for [`RemotePgHub::reshard_prepare_target_on_group`].
@@ -872,6 +879,8 @@ pub enum RemotePgReply {
     ReshardFenceStatus {
         applied_index: u64,
         active_intents: Vec<ActivePgIntentSummary>,
+        #[serde(default)]
+        applied_range_epoch: Option<TableRangeEpoch>,
     },
     /// Bounded garbage sweep outcome returned by `ReshardSweepChunk` (`AC-T1.14.6`).
     ReshardSweptChunk {
@@ -6309,7 +6318,12 @@ impl RemotePgHub {
             return RemotePgReply::ReshardFenceStatus {
                 applied_index: 0,
                 active_intents: Vec::new(),
+                applied_range_epoch: None,
             };
+        };
+        let query_table_id = match op {
+            ReshardFenceControlOp::QueryTableRangeEpoch { table_id } => Some(*table_id),
+            _ => None,
         };
         let res = match op {
             ReshardFenceControlOp::FenceSubSpan {
@@ -6373,13 +6387,31 @@ impl RemotePgHub {
                     until,
                 )
             }
-            ReshardFenceControlOp::QueryAppliedAndIntents => replica.read_index_pg(until),
+            ReshardFenceControlOp::QueryAppliedAndIntents
+            | ReshardFenceControlOp::QueryTableRangeEpoch { .. } => replica.read_index_pg(until),
+            ReshardFenceControlOp::FenceLocalDrain => {
+                crate::postgres::host::install_range_fence_sync(
+                    replica,
+                    vec![RangeFenceOp::SetSubSpanFence {
+                        table_id: 0,
+                        fenced_span: Some(Span::ALL),
+                        key_map: Some(KeyMap::Local),
+                    }],
+                    until,
+                )
+            }
         };
         match res {
-            Ok(rp) => RemotePgReply::ReshardFenceStatus {
-                applied_index: rp.applied_index,
-                active_intents: replica.published_read_point().pg_active_intents(),
-            },
+            Ok(rp) => {
+                let applied_range_epoch = query_table_id
+                    .and_then(|tid| replica.published_read_point().applied_range_fence(tid))
+                    .map(|(_, ep)| ep);
+                RemotePgReply::ReshardFenceStatus {
+                    applied_index: rp.applied_index,
+                    active_intents: replica.published_read_point().pg_active_intents(),
+                    applied_range_epoch,
+                }
+            }
             Err(amphora_api::Refusal::NotLeader { leader }) => RemotePgReply::NotLeader {
                 leader: leader.or_else(|| self.current_leader_hint(group)),
             },
@@ -6582,11 +6614,41 @@ impl RemotePgHub {
             RemotePgReply::ReshardFenceStatus {
                 applied_index,
                 active_intents,
+                ..
             } => Ok((applied_index, active_intents)),
             RemotePgReply::PgError(err) => Err(err.into_pg()),
             other => Err(PgError::error(
                 SqlState::INTERNAL_ERROR,
                 format!("unexpected ReshardFenceControl reply: {other:?}"),
+            )),
+        }
+    }
+
+    /// Queries a group leader's linearizable durably applied [`TableRangeEpoch`] for `table_id`
+    /// (`AC-T1.14.6`).
+    pub fn reshard_query_table_range_epoch_on_group(
+        self: &Arc<Self>,
+        database: &str,
+        group: GroupId,
+        table_id: u32,
+        until: Instant,
+    ) -> Result<Option<TableRangeEpoch>, PgError> {
+        match self.send_control_to_group(
+            database,
+            group,
+            RemoteReqKind::ReshardFenceControl {
+                op: ReshardFenceControlOp::QueryTableRangeEpoch { table_id },
+            },
+            until,
+        )? {
+            RemotePgReply::ReshardFenceStatus {
+                applied_range_epoch,
+                ..
+            } => Ok(applied_range_epoch),
+            RemotePgReply::PgError(err) => Err(err.into_pg()),
+            other => Err(PgError::error(
+                SqlState::INTERNAL_ERROR,
+                format!("unexpected QueryTableRangeEpoch reply: {other:?}"),
             )),
         }
     }
