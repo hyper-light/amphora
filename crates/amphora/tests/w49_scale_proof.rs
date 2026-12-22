@@ -1538,3 +1538,265 @@ fn w49_8_multirange_scaling_leader_kill_and_live_split_conserve_balances() {
         );
     }
 }
+
+/// W49-8 (`AC-T1.14.8`, `T-T1.14.8`): deterministic regression test for the 2-range Extended
+/// Protocol + Doppel local escrow balance-conservation bugs:
+/// 1. Extended explicit txn doing an escrowed `UPDATE` on `home` followed by `INSERT INTO
+///    pgbench_history` (Extended) MUST execute both inside the SAME `LocalGroupTxn` and commit
+///    atomically (never silently overwriting `HomeLocal` and aborting the `UPDATE`).
+/// 2. Explicit `LocalRange`/`Remote` `EscrowAdd` MUST execute inside `ActiveTx::Speculative`
+///    (Raft-replicated & atomic with `COMMIT`/`ROLLBACK`), never mutating local storage directly.
+/// 3. Read-modify-write (`UPDATE` + `SELECT` on the same key) MUST record reads in
+///    `EscrowTrafficTracker` so read-heavy keys never falsely activate escrow.
+#[test]
+fn w49_8_escrow_active_extended_explicit_txn_conserves_balances_and_rollback() {
+    let cluster = ThreeNodeCluster::start();
+    let ctrl = cluster.wait_control_leader();
+    let mut admin = PgTcpClient::connect(cluster.pg_port(ctrl), "postgres").unwrap();
+    admin.query("CREATE DATABASE escrowextdb");
+    drop(admin);
+    cluster.wait_db_ready("escrowextdb");
+
+    let home = cluster
+        .daemon(ctrl)
+        .pg_databases()
+        .unwrap()
+        .catalog()
+        .databases
+        .get("escrowextdb")
+        .unwrap()
+        .home;
+    let home_leader = cluster.wait_group_ready(home, None);
+    let node_b_idx = (home_leader + 1) % 3;
+    let node_b = NodeId(u64::try_from(node_b_idx + 1).unwrap());
+
+    let mut setup = PgTcpClient::connect(cluster.pg_port(home_leader), "escrowextdb").unwrap();
+    setup.query(pgbench_accounts_ddl());
+    setup.query(pgbench_history_ddl());
+    let acct_oid: u32 = setup.query("SELECT oid FROM pg_class WHERE relname = 'pgbench_accounts'")
+        [0][0]
+        .as_ref()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let (_, tr, groups) =
+        install_ordered_splits(&cluster, "escrowextdb", acct_oid, &[(51, node_b)]);
+    assert_eq!(groups.len(), 2);
+    cluster.exec_on_group_leader("escrowextdb", groups[1], pgbench_accounts_ddl());
+    cluster.exec_on_group_leader("escrowextdb", groups[1], pgbench_history_ddl());
+    for (idx, &g) in groups.iter().enumerate() {
+        let lo = i32::try_from(idx * 50 + 1).unwrap();
+        let hi = lo + 49;
+        let mut sql =
+            String::from("INSERT INTO pgbench_accounts (aid, bid, abalance, filler) VALUES ");
+        for aid in lo..=hi {
+            if aid > lo {
+                sql.push(',');
+            }
+            use std::fmt::Write as _;
+            let _ = write!(sql, "({aid}, 1, 0, 'seed')");
+        }
+        cluster.exec_on_group_leader("escrowextdb", g, &sql);
+    }
+    install_table_fences(&cluster, acct_oid, &tr, &groups);
+    drop(setup);
+
+    // 1. Activate Doppel local escrow on `aid = 75` (owned by `groups[1]` on `node_b`, with
+    //    `home` on `home_leader` as a non-owner local holder) via add-only updates on `home_leader`.
+    let mut home_cli = PgTcpClient::connect(cluster.pg_port(home_leader), "escrowextdb").unwrap();
+    home_cli.parse_named(
+        "s_upd",
+        "UPDATE pgbench_accounts SET abalance = abalance + $1 WHERE aid = $2",
+        &[type_oid::INT4, type_oid::INT4],
+    );
+    home_cli.parse_named(
+        "s_sel",
+        "SELECT abalance FROM pgbench_accounts WHERE aid = $1",
+        &[type_oid::INT4],
+    );
+    home_cli.parse_named(
+        "s_ins",
+        "INSERT INTO pgbench_history (tid, bid, aid, delta, mtime) VALUES ($1, 1, $2, $3, $4)",
+        &[
+            type_oid::INT4,
+            type_oid::INT4,
+            type_oid::INT4,
+            type_oid::INT4,
+        ],
+    );
+
+    let mut expected_75: i64 = 0;
+    let mut expected_hist: i64 = 0;
+    for step in 1..=6i32 {
+        let d = 10;
+        home_cli.query("BEGIN");
+        home_cli
+            .exec_prepared("s_upd", &[Some("10"), Some("75")])
+            .unwrap();
+        let step_s = step.to_string();
+        home_cli
+            .exec_prepared("s_ins", &[Some("1"), Some("75"), Some("10"), Some(&step_s)])
+            .unwrap();
+        home_cli.query("END");
+        expected_75 += i64::from(d);
+        expected_hist += i64::from(d);
+    }
+    let home_db = cluster
+        .daemon(home_leader)
+        .pg_databases()
+        .unwrap()
+        .open_database_by_name("escrowextdb")
+        .unwrap();
+    assert!(
+        home_db
+            .live_escrow()
+            .grants
+            .keys()
+            .any(|k| k.pk_key == "75"),
+        "add-only cross-group updates on aid=75 must activate Doppel escrow"
+    );
+
+    // 2. Now run an Extended explicit txn on `home_leader` while escrow is ACTIVE on `aid = 75`:
+    //    `UPDATE (+410)` followed by `INSERT INTO pgbench_history (+410)` + `END`.
+    home_cli.query("BEGIN");
+    home_cli
+        .exec_prepared("s_upd", &[Some("410"), Some("75")])
+        .unwrap();
+    home_cli
+        .exec_prepared("s_ins", &[Some("1"), Some("75"), Some("410"), Some("100")])
+        .unwrap();
+    home_cli.query("END");
+    expected_75 += 410;
+    expected_hist += 410;
+
+    // 3. Also test rolled-back Extended escrow add on `home_leader` (MUST NOT leak `+999`).
+    home_cli.query("BEGIN");
+    home_cli
+        .exec_prepared("s_upd", &[Some("999"), Some("75")])
+        .unwrap();
+    home_cli.query("ROLLBACK");
+
+    let got_75: i64 = home_cli.query("SELECT abalance FROM pgbench_accounts WHERE aid = 75")[0][0]
+        .as_ref()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        got_75, expected_75,
+        "Extended explicit escrow UPDATE + INSERT on home must commit atomically and ROLLBACK must not leak (got {got_75} != expected {expected_75})"
+    );
+
+    // 4. Activate Doppel local escrow on `aid = 10` (owned by `home` on `home_leader`, with
+    //    `groups[1]` on `node_b` as non-owner local holder) and test BOTH ROLLBACK and COMMIT
+    //    via Extended explicit txn on `node_b` (`LocalRange(groups[1])`).
+    let mut b_cli = PgTcpClient::connect(cluster.pg_port(node_b_idx), "escrowextdb").unwrap();
+    b_cli.parse_named(
+        "s_upd",
+        "UPDATE pgbench_accounts SET abalance = abalance + $1 WHERE aid = $2",
+        &[type_oid::INT4, type_oid::INT4],
+    );
+    b_cli.parse_named(
+        "s_ins",
+        "INSERT INTO pgbench_history (tid, bid, aid, delta, mtime) VALUES ($1, 1, $2, $3, $4)",
+        &[
+            type_oid::INT4,
+            type_oid::INT4,
+            type_oid::INT4,
+            type_oid::INT4,
+        ],
+    );
+    let mut expected_10: i64 = 0;
+    for step in 1..=6i32 {
+        let step_s = (200 + step).to_string();
+        b_cli.query("BEGIN");
+        b_cli
+            .exec_prepared("s_upd", &[Some("15"), Some("10")])
+            .unwrap();
+        b_cli
+            .exec_prepared("s_ins", &[Some("1"), Some("10"), Some("15"), Some(&step_s)])
+            .unwrap();
+        b_cli.query("END");
+        expected_10 += 15;
+        expected_hist += 15;
+    }
+    b_cli.query("BEGIN");
+    b_cli
+        .exec_prepared("s_upd", &[Some("555"), Some("10")])
+        .unwrap();
+    b_cli.query("ROLLBACK");
+
+    b_cli.query("BEGIN");
+    b_cli
+        .exec_prepared("s_upd", &[Some("123"), Some("10")])
+        .unwrap();
+    b_cli
+        .exec_prepared("s_ins", &[Some("1"), Some("10"), Some("123"), Some("300")])
+        .unwrap();
+    b_cli.query("END");
+    expected_10 += 123;
+    expected_hist += 123;
+
+    // 5. Read-modify-write (`UPDATE` + `SELECT` on every txn for `aid = 80` from `home_leader`)
+    //    must conserve balance AND never falsely activate Doppel escrow on `aid = 80`.
+    let mut expected_80: i64 = 0;
+    for step in 1..=10i32 {
+        let step_s = (400 + step).to_string();
+        home_cli.query("BEGIN");
+        home_cli
+            .exec_prepared("s_upd", &[Some("7"), Some("80")])
+            .unwrap();
+        let (rows, _) = home_cli.exec_prepared("s_sel", &[Some("80")]).unwrap();
+        assert_eq!(rows.len(), 1);
+        home_cli
+            .exec_prepared("s_ins", &[Some("1"), Some("80"), Some("7"), Some(&step_s)])
+            .unwrap();
+        home_cli.query("END");
+        expected_80 += 7;
+        expected_hist += 7;
+    }
+    assert!(
+        !home_db
+            .live_escrow()
+            .grants
+            .keys()
+            .any(|k| k.pk_key == "80"),
+        "read-modify-write key aid=80 (reads == adds) must not activate Doppel escrow"
+    );
+
+    // 6. Verify exact balances across ALL 3 nodes!
+    let total_expected = expected_75 + expected_10 + expected_80;
+    assert_eq!(total_expected, expected_hist);
+    for ni in 0..3 {
+        let mut c = PgTcpClient::connect(cluster.pg_port(ni), "escrowextdb").unwrap();
+        let got_10: i64 = c.query("SELECT abalance FROM pgbench_accounts WHERE aid = 10")[0][0]
+            .as_ref()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let got_80: i64 = c.query("SELECT abalance FROM pgbench_accounts WHERE aid = 80")[0][0]
+            .as_ref()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let sum_a: i64 = c.query("SELECT coalesce(sum(abalance), 0) FROM pgbench_accounts")[0][0]
+            .as_ref()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let sum_h: i64 = c.query("SELECT coalesce(sum(delta), 0) FROM pgbench_history")[0][0]
+            .as_ref()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(got_10, expected_10, "node {} aid=10 mismatch", ni + 1);
+        assert_eq!(got_80, expected_80, "node {} aid=80 mismatch", ni + 1);
+        assert_eq!(
+            sum_a,
+            total_expected,
+            "node {} sum(abalance) mismatch",
+            ni + 1
+        );
+        assert_eq!(sum_h, total_expected, "node {} sum(delta) mismatch", ni + 1);
+    }
+}

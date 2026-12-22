@@ -665,6 +665,17 @@ fn parse_single_quoted_ident(raw: &str) -> Option<String> {
     Some(inner.to_owned())
 }
 
+fn key_value_to_escrow_pk_text(kv: &KeyValue) -> Option<String> {
+    match kv {
+        KeyValue::Int2(v) => Some(v.to_string()),
+        KeyValue::Int4(v) => Some(v.to_string()),
+        KeyValue::Int8(v) => Some(v.to_string()),
+        KeyValue::Oid(v) => Some(v.to_string()),
+        KeyValue::Text(s) | KeyValue::Varchar(s) | KeyValue::Bpchar(s) => Some(s.clone()),
+        _ => None,
+    }
+}
+
 fn is_reserved_amphora_name(name: &str) -> bool {
     const RESERVED: &str = "__amphora_";
     name.get(..RESERVED.len())
@@ -2753,8 +2764,14 @@ impl Catalog {
                     }
                     // When a concurrent Raft follower DDL bumped the schema cookie before
                     // `catalog_epoch` advanced, renew alone leaves `conn`'s cached schema cookie
-                    // stale; reparse here (a no-op if already current or inside a transaction).
-                    if conn.maybe_reparse_schema().is_err() {
+                    // stale; reparse inside a sealed read-only snapshot on versioned storage so
+                    // no `ActiveTx::Txn` can leak onto `Switch`.
+                    let reparse_res = if conn.versioned_storage().is_some() {
+                        conn.with_read_only_snap(|c| c.maybe_reparse_schema())
+                    } else {
+                        conn.maybe_reparse_schema()
+                    };
+                    if reparse_res.is_err() {
                         return None;
                     }
                     conn.maybe_update_schema();
@@ -6047,19 +6064,30 @@ impl Executor {
         }
         let gen_id = self.storage.as_ref().map_or(0, |s| s.storage_gen());
         let schema_ver = self.current_schema_version();
+        let cookie_stale = self
+            .storage
+            .as_ref()
+            .zip(self.conn.as_ref())
+            .is_some_and(|(s, c)| c.schema_version() != s.schema_cookie());
         if epoch == self.replicated_catalog_epoch
             && gen_id == self.replicated_storage_gen
             && schema_ver == self.replicated_schema_version
+            && !cookie_stale
         {
             return;
         }
         self.catalog.in_recovery = rep.handle.in_recovery();
         if let Some(conn) = &self.conn {
-            // `maybe_reparse_schema` runs `Switch::refresh_if_needed()`, adopts or reparses any
-            // new snapshot generation cleanly, and synchronizes `schema_gen_stale` without
-            // tripping `CheckSchemaCookie -> SchemaUpdated`. Only advance the observed epoch/gen
-            // AFTER reparsing succeeds so a transient error retries on the next call.
-            if let Err(error) = conn.maybe_reparse_schema() {
+            // Run versioned schema reparsing inside a wait-free sealed `ReadOnlySnapGuard` so
+            // `Switch::state.tx` is unconditionally restored to `ActiveTx::None` on return and
+            // can never leak an open `ActiveTx::Txn` into subsequent `with_read_only_snap_at` or
+            // `begin_speculative_at` calls (`AC-T1.14.8`).
+            let reparse_res = if conn.versioned_storage().is_some() {
+                conn.with_read_only_snap(|c| c.maybe_reparse_schema())
+            } else {
+                conn.maybe_reparse_schema()
+            };
+            if let Err(error) = reparse_res {
                 tracing::warn!(
                     target: "amphora.postgres.execute",
                     event = "replicated_catalog_reparse_failed",
@@ -6175,6 +6203,18 @@ impl Executor {
                 ));
             }
             let orig_schema_cookie = storage.schema_cookie();
+            if conn.schema_version() != orig_schema_cookie {
+                let _ = if conn.versioned_storage().is_some() {
+                    conn.with_read_only_snap(|c| c.maybe_reparse_schema())
+                } else {
+                    conn.maybe_reparse_schema()
+                };
+                conn.maybe_update_schema();
+                if conn.schema_version() != storage.schema_cookie() {
+                    refused = Some(at);
+                    continue;
+                }
+            }
             let initial_pg_next_oid = conn.dialect().current_next_oid();
             if let Some(ov) = conn
                 .begin_speculative_at(overlay.map(Arc::clone), at.gen_id, at.mvcc_ts)
@@ -7157,7 +7197,34 @@ impl Executor {
         col_name: &str,
         epoch: u64,
         delta: i128,
+        until: Instant,
     ) -> Result<EscrowAddExecOutcome, PgError> {
+        // Ensure replicated escrow mutations execute inside `ActiveTx::Speculative` (and renew
+        // under `READ COMMITTED`) so writes are atomic with Raft `COMMIT`/`ROLLBACK` and never
+        // mutate local storage outside consensus (`AC-T1.14.7`, `AC-T1.14.8`).
+        if let Some(rep) = self.replica.clone() {
+            if self.replicated_spec.is_none() {
+                let rp = rep
+                    .handle
+                    .read_index_pg(until)
+                    .map_err(refusal_to_pg_error)?;
+                self.replicated_rp = Some(rp);
+                self.sync_replicated_catalog();
+                if let Err(err) = self.ensure_replicated_speculative() {
+                    self.replicated_rp = None;
+                    return Err(err);
+                }
+            } else if self.renews_in_block() {
+                let rp = rep
+                    .handle
+                    .read_index_pg(until)
+                    .map_err(refusal_to_pg_error)?;
+                self.replicated_rp = Some(rp);
+                self.renew_capture()?;
+            }
+        } else {
+            self.ensure_transaction()?;
+        }
         let col_lower = col_name.to_ascii_lowercase();
         if let Some(rep) = &self.replica
             && rep
@@ -7265,7 +7332,8 @@ impl Executor {
         until: Instant,
     ) -> Result<EscrowAddExecOutcome, PgError> {
         let Some(rep) = self.replica.clone() else {
-            return self.exec_escrow_add_in_open_txn(table_oid, pk_key, col_name, epoch, delta);
+            return self
+                .exec_escrow_add_in_open_txn(table_oid, pk_key, col_name, epoch, delta, until);
         };
         loop {
             self.escrow_fences.clear();
@@ -7291,7 +7359,8 @@ impl Executor {
                 self.replicated_rp = None;
                 return Err(err);
             }
-            match self.exec_escrow_add_in_open_txn(table_oid, pk_key, col_name, epoch, delta) {
+            match self.exec_escrow_add_in_open_txn(table_oid, pk_key, col_name, epoch, delta, until)
+            {
                 Ok(EscrowAddExecOutcome::Applied) => match self.finish_replicated_speculative() {
                     SpeculativeFinish::ReadOnly => {
                         self.replicated_rp = None;
@@ -17676,6 +17745,9 @@ impl Executor {
             return Ok(RoutedStepOutcome::Done(Flow::Done));
         }
         let range_plan = StatementKeyExtractor::extract(&query, &self.catalog);
+        if query.command == Command::Select {
+            self.record_routed_select_escrow_read(&range_plan, &[]);
+        }
         let Some(target) = self.database_target.as_ref() else {
             return self
                 .run_home_local_simple_stmt(stmt_sql, Vec::new(), out)
@@ -19115,9 +19187,9 @@ impl Executor {
                         col_name,
                         epoch,
                         delta,
-                    } => match self
-                        .exec_escrow_add_in_open_txn(table_oid, &pk_key, &col_name, epoch, delta)
-                    {
+                    } => match self.exec_escrow_add_in_open_txn(
+                        table_oid, &pk_key, &col_name, epoch, delta, until,
+                    ) {
                         Ok(EscrowAddExecOutcome::Applied) => {
                             complete(out, "UPDATE 1")?;
                             Ok(Flow::Done)
@@ -20189,7 +20261,9 @@ impl Executor {
             } => {
                 let until = self.effective_deadline();
                 let res = if self.block == Block::Explicit {
-                    self.exec_escrow_add_in_open_txn(table_oid, &pk_key, &col_name, epoch, delta)
+                    self.exec_escrow_add_in_open_txn(
+                        table_oid, &pk_key, &col_name, epoch, delta, until,
+                    )
                 } else {
                     self.exec_escrow_add_autocommit(
                         table_oid, &pk_key, &col_name, epoch, delta, until,
@@ -20265,6 +20339,14 @@ impl Executor {
                     return Ok(refused_flow);
                 }
                 if self.block == Block::Explicit {
+                    if matches!(self.group_txn, ActiveGroupTxn::HomeLocal { .. }) {
+                        let err = PgError::error(
+                            SqlState::FEATURE_NOT_SUPPORTED,
+                            "mixing Simple and Extended statements on home group inside one explicit transaction is not supported",
+                        );
+                        self.record_routed_error(&err, out)?;
+                        return Ok(refused_flow);
+                    }
                     // Use `LocalGroupTxn` on `home_rt` so Extended explicit transactions run on
                     // one unified code path (`no-bolt-ons`) with zero duplicate bind/portal state.
                     let until = self.effective_deadline();
@@ -22632,6 +22714,13 @@ impl Executor {
                 out,
             )?
         {
+            self.record_escrow_select_point_read(
+                &tree,
+                raw_id,
+                &spec.params,
+                &spec.resolved_types,
+                &spec.requested_types,
+            );
             return Ok(flow);
         }
 
@@ -22721,6 +22810,9 @@ impl Executor {
         }
         let array_slices: Vec<Option<&[Option<KeyValue>]>> =
             array_storage.iter().map(|opt| opt.as_deref()).collect();
+        if query.command == Command::Select {
+            self.record_routed_select_escrow_read(&range_plan, &key_params);
+        }
         let decision = route_statement_with_inputs(
             &live.ranges,
             &live.local_holders,
@@ -30038,6 +30130,136 @@ impl Executor {
         Ok(Some(Flow::Done))
     }
 
+    /// Records a routed `SELECT` against `EscrowTrafficTracker` whenever cross-group additive
+    /// traffic is being tracked (`R48 §5.6`, `AC-T1.14.8`), preventing read-modify-write keys
+    /// (`reads >= adds`) from falsely activating Doppel escrow while keeping zero overhead when
+    /// no cross-group adds have occurred (`OnceLock::get().is_none()`).
+    fn record_routed_select_escrow_read(&self, plan: &RangePlan, key_params: &[Option<KeyValue>]) {
+        let Some(target) = self.database_target.as_ref() else {
+            return;
+        };
+        let db = target.database();
+        if !db.has_tracked_escrow_traffic() {
+            return;
+        }
+        let RangePlan::SingleTable(table) = plan else {
+            return;
+        };
+        if table.command != Command::Select {
+            return;
+        }
+        let pk_attnum = match &table.key_map {
+            KeyMap::Ordered { column, .. } => Some(*column),
+            KeyMap::Hashed { columns } if columns.len() == 1 => {
+                columns.first().map(|col| col.attnum)
+            }
+            _ => None,
+        };
+        let pk_text = match (&table.kind, pk_attnum) {
+            (
+                super::ranges::TablePlanKind::KeyedPredicate {
+                    branches: Some(branches),
+                },
+                Some(pk_att),
+            ) if branches.len() == 1 => branches.first().and_then(|branch| {
+                branch.iter().find_map(|pred| match pred {
+                    super::ranges::ColPredicate::Cmp {
+                        attnum,
+                        op: super::ranges::CmpOp::Eq,
+                        rhs,
+                    } if *attnum == pk_att => match rhs {
+                        super::ranges::KeyExpr::Const(Some(kv)) => key_value_to_escrow_pk_text(kv),
+                        super::ranges::KeyExpr::Param { index, .. } => key_params
+                            .get(*index)
+                            .and_then(Option::as_ref)
+                            .and_then(key_value_to_escrow_pk_text),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+            }),
+            _ => None,
+        };
+        db.record_escrow_read_if_tracked(table.table_oid, pk_text.as_deref());
+    }
+
+    fn record_escrow_select_point_read(
+        &self,
+        tree: &Tree,
+        raw_id: NodeId,
+        params: &[Option<PgValue>],
+        resolved_types: &[u32],
+        requested_types: &[u32],
+    ) {
+        let Some(target) = self.database_target.as_ref() else {
+            return;
+        };
+        let db = target.database();
+        if !db.has_tracked_escrow_traffic() {
+            return;
+        }
+        let now = if self.block == Block::None {
+            (self.clock)()
+        } else {
+            self.began
+        };
+        let session = self.analysis(Some(now));
+        let Ok(query) = analyze(tree, raw_id, &session, requested_types) else {
+            return;
+        };
+        let plan = StatementKeyExtractor::extract(&query, &self.catalog);
+        let RangePlan::SingleTable(table) = &plan else {
+            return;
+        };
+        if table.command != Command::Select {
+            return;
+        }
+        let pk_attnum = match &table.key_map {
+            KeyMap::Ordered { column, .. } => Some(*column),
+            KeyMap::Hashed { columns } if columns.len() == 1 => {
+                columns.first().map(|col| col.attnum)
+            }
+            _ => None,
+        };
+        let (
+            super::ranges::TablePlanKind::KeyedPredicate {
+                branches: Some(branches),
+            },
+            Some(pk_att),
+        ) = (&table.kind, pk_attnum)
+        else {
+            return;
+        };
+        if branches.len() != 1 {
+            return;
+        }
+        let pk_text = branches.first().and_then(|branch| {
+            branch.iter().find_map(|pred| match pred {
+                super::ranges::ColPredicate::Cmp {
+                    attnum,
+                    op: super::ranges::CmpOp::Eq,
+                    rhs,
+                } if *attnum == pk_att => match rhs {
+                    super::ranges::KeyExpr::Const(Some(kv)) => key_value_to_escrow_pk_text(kv),
+                    super::ranges::KeyExpr::Param { index, .. } => {
+                        let oid = resolved_types.get(*index).copied().unwrap_or(0);
+                        params
+                            .get(*index)
+                            .and_then(Option::as_ref)
+                            .and_then(|val| KeyValue::from_analysis(oid, val))
+                            .as_ref()
+                            .and_then(key_value_to_escrow_pk_text)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+        });
+        if let Some(pk) = pk_text {
+            db.record_escrow_read_if_tracked(table.table_oid, Some(&pk));
+        }
+    }
+
     /// Selects the local execution group for a Doppel escrow additive update so explicit
     /// transactions stay pinned to their single Raft group (zero cross-group commits) and
     /// autocommit updates execute on a locally-led shard whenever available (`AC-T1.14.7`).
@@ -30567,6 +30789,7 @@ impl Executor {
                         &grant.key.col_name,
                         grant.epoch,
                         delta,
+                        until,
                     ) {
                         Ok(EscrowAddExecOutcome::Applied) => {
                             complete(out, "UPDATE 1")?;
@@ -30597,6 +30820,7 @@ impl Executor {
                                     &grant.key.col_name,
                                     grant.epoch,
                                     delta,
+                                    until,
                                 ) {
                                     Ok(EscrowAddExecOutcome::Applied) => {
                                         complete(out, "UPDATE 1")?;
@@ -30728,35 +30952,20 @@ impl Executor {
                 }
                 ActiveGroupTxn::None => {
                     // First statement inside an explicit `BEGIN`: open single-group txn on `exec_group`.
+                    // Extended explicit statements on `home` ALWAYS open `LocalRange(home)` so they
+                    // share the exact same `LocalGroupTxn` as subsequent Extended statements on `home`
+                    // (`no-bolt-ons`, `AC-T1.14.8`).
                     loop {
                         let local_leader = is_group_local_leader(databases, exec_group);
-                        if exec_group == home && (local_leader || hub_opt.is_none()) {
-                            if let Some(rep) = self.replica.clone() {
-                                let rp = match rep
-                                    .handle
-                                    .read_index_pg(until)
-                                    .map_err(refusal_to_pg_error)
-                                {
-                                    Ok(rp) => rp,
-                                    Err(err) => {
-                                        self.record_routed_error(&err, out)?;
-                                        return Ok(EscrowDispatchOutcome::Errored(refused_flow));
-                                    }
-                                };
-                                self.replicated_rp = Some(rp);
-                                self.sync_replicated_catalog();
-                                if let Err(err) = self.ensure_replicated_speculative() {
-                                    self.replicated_rp = None;
-                                    self.record_routed_error(&err, out)?;
-                                    return Ok(EscrowDispatchOutcome::Errored(refused_flow));
-                                }
-                            }
+                        if exec_group == home && !is_extended && (local_leader || hub_opt.is_none())
+                        {
                             return match self.exec_escrow_add_in_open_txn(
                                 grant.key.table_oid,
                                 &grant.key.pk_key,
                                 &grant.key.col_name,
                                 grant.epoch,
                                 delta,
+                                until,
                             ) {
                                 Ok(EscrowAddExecOutcome::Applied) => {
                                     self.group_txn = ActiveGroupTxn::HomeLocal {
@@ -30764,9 +30973,6 @@ impl Executor {
                                         fences: Vec::new(),
                                     };
                                     complete(out, "UPDATE 1")?;
-                                    if is_extended {
-                                        self.pipelining = true;
-                                    }
                                     Ok(EscrowDispatchOutcome::Applied(Flow::Done))
                                 }
                                 Ok(EscrowAddExecOutcome::AllowanceExhausted) => {
@@ -30787,7 +30993,18 @@ impl Executor {
                                 }
                             };
                         }
-                        if local_leader && let Some(rt) = databases.group_runtime(exec_group) {
+                        let local_rt = if local_leader {
+                            databases.group_runtime(exec_group)
+                        } else if exec_group == home && hub_opt.is_none() {
+                            databases.group_runtime(exec_group).or_else(|| {
+                                self.database_target
+                                    .as_ref()
+                                    .map(|t| t.database().home_arc())
+                            })
+                        } else {
+                            None
+                        };
+                        if let Some(rt) = local_rt {
                             let budget = self.effective_budget();
                             let tz = self.time_zone_name();
                             let mut txn = match LocalGroupTxn::open_at(LocalGroupOpenAtArgs {

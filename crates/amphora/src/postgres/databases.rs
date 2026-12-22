@@ -785,6 +785,23 @@ impl PgDatabase {
             .record_read(table_oid, pk_key)
     }
 
+    /// Whether any cross-group additive updates have been tracked on this database (`0` locks).
+    #[must_use]
+    pub fn has_tracked_escrow_traffic(&self) -> bool {
+        self.escrow_traffic.get().is_some()
+    }
+
+    /// Records a read targeting `(table_oid, pk_key)` when cross-group additive traffic is being
+    /// tracked so read-modify-write keys (`reads >= adds`) never falsely activate escrow (`R48 §5.6`).
+    pub fn record_escrow_read_if_tracked(&self, table_oid: u32, pk_key: Option<&str>) {
+        if let Some(tracker) = self.escrow_traffic.get() {
+            let _ = tracker
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .record_read(table_oid, pk_key);
+        }
+    }
+
     /// Resets workload-activation traffic counters for one revoked escrow key.
     pub fn reset_escrow_traffic_key(&self, key: &EscrowKey) {
         if let Some(tracker) = self.escrow_traffic.get() {

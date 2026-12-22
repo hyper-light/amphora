@@ -1813,7 +1813,9 @@ impl LocalGroupTxn {
                 let exec = self.exec_mut()?;
                 let t0 = Instant::now();
                 let res = if in_explicit {
-                    exec.exec_escrow_add_in_open_txn(*table_oid, pk_key, col_name, *epoch, *delta)
+                    exec.exec_escrow_add_in_open_txn(
+                        *table_oid, pk_key, col_name, *epoch, *delta, until,
+                    )
                 } else {
                     exec.exec_escrow_add_autocommit(
                         *table_oid, pk_key, col_name, *epoch, *delta, until,
