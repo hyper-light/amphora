@@ -2994,7 +2994,7 @@ fn activate_escrow_grant_locked(
     // two nodes can never pick the same `epoch` or race cleanup on the same `EscrowKey`.
     enum PrepareOutcome {
         Reserved(u64),
-        AlreadyActive(EscrowGrant),
+        AlreadyActive(Box<EscrowGrant>),
         Skip,
     }
     let (_, prep_outcome) = mutate_persisted_catalog(databases, until, |cur| {
@@ -3005,7 +3005,7 @@ fn activate_escrow_grant_locked(
         {
             return Ok(CatalogStep::NoOp(
                 if existing.state == EscrowGrantState::Active {
-                    PrepareOutcome::AlreadyActive(existing.clone())
+                    PrepareOutcome::AlreadyActive(Box::new(existing.clone()))
                 } else {
                     PrepareOutcome::Skip
                 },
@@ -3039,7 +3039,7 @@ fn activate_escrow_grant_locked(
 
     let epoch = match prep_outcome {
         PrepareOutcome::Reserved(ep) => ep,
-        PrepareOutcome::AlreadyActive(grant) => return Ok(Some(grant)),
+        PrepareOutcome::AlreadyActive(grant) => return Ok(Some(*grant)),
         PrepareOutcome::Skip => return Ok(None),
     };
 
@@ -4717,9 +4717,9 @@ fn drive_schema_job_to_completion(
     sweep_unconfirmed_backfill(args.until);
 
     let cleanup_failed_job = |restore_state: Option<SchemaElementState>, fallback_version: u64| {
-        let cleanup_until = args
-            .until
-            .max(Instant::now() + Duration::from_nanos(lease_term_ns.max(1)));
+        let cleanup_until = Instant::now()
+            .checked_add(Duration::from_nanos(lease_term_ns.max(1)))
+            .map_or(args.until, |d| args.until.max(d));
         sweep_unconfirmed_backfill(cleanup_until);
         let db_for_cat = args.database.clone();
         let table_id = args.table_id;

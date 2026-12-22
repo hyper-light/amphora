@@ -18864,10 +18864,9 @@ impl Executor {
         if !self.prepare_home_local_schema_fence(out)? {
             return Ok(Flow::Done);
         }
-        if self.block == Block::Explicit {
+        if self.block == Block::Explicit && !is_pure_tx_control(stmt_sql) {
             if !self.in_active_txn()
                 && self.replica.is_none()
-                && !is_pure_tx_control(stmt_sql)
                 && let Err(err) = self.begin()
             {
                 self.record_routed_error(&err, out)?;
@@ -19725,6 +19724,13 @@ impl Executor {
                 _ => false,
             };
             if is_home_self {
+                if let ActiveGroupTxn::MultiGroup(mg) = &mut self.group_txn
+                    && let Some(MultiGroupParticipant::HomeSelf {
+                        fences: active_fences,
+                    }) = mg.participants.get_mut(&group)
+                {
+                    merge_route_fences(active_fences, &fences);
+                }
                 return match stmt {
                     RemoteStmt::Simple { sql } => {
                         self.run_home_local_simple_stmt(&sql, fences, out)
@@ -20047,7 +20053,7 @@ impl Executor {
                 self.record_routed_error(&err, out)?;
                 return Ok(refused_flow);
             };
-            let candidates = candidate_peers_for_group(&databases, live, home, group, hub);
+            let candidates = candidate_peers_for_group(databases, live, home, group, hub);
             let txn_id = hub.next_txn_id();
             let request = RemotePgRequest {
                 txn_id,
@@ -27039,11 +27045,12 @@ impl Executor {
                     }
                 }
             }
-            if in_replicated_explicit && home_local {
-                if let Err(err) = self.ensure_replicated_txn_ready_for_ddl(until) {
-                    self.record_routed_error(&err, out)?;
-                    return Ok(Some(Flow::Done));
-                }
+            if in_replicated_explicit
+                && home_local
+                && let Err(err) = self.ensure_replicated_txn_ready_for_ddl(until)
+            {
+                self.record_routed_error(&err, out)?;
+                return Ok(Some(Flow::Done));
             }
             for stmt_ddl in &ddl_stmts {
                 let res = if in_replicated_explicit && home_local {
@@ -29417,12 +29424,12 @@ impl Executor {
                 };
                 self.pending_unique_claims.clear();
                 match part {
-                    MultiGroupParticipant::HomeSelf { .. } => {
+                    MultiGroupParticipant::HomeSelf { fences } => {
                         let prev_block = self.block;
                         if self.block == Block::None && self.in_active_txn() {
                             self.block = Block::Explicit;
                         }
-                        let res = self.run_home_local_simple_stmt("COMMIT", Vec::new(), out);
+                        let res = self.run_home_local_simple_stmt("COMMIT", fences, out);
                         match res {
                             Ok(Flow::Committing) => Ok(Flow::Committing),
                             other => {
@@ -36190,6 +36197,8 @@ ORDER BY 1";
         assert!(clean_insp.eligible);
         // Add an incoming FK from child table referencing accts(bal).
         exec.conn
+            .as_ref()
+            .unwrap()
             .execute(
                 "CREATE TABLE child_fk (cid INT PRIMARY KEY, ref_bal INT REFERENCES accts(bal))",
             )
@@ -36207,9 +36216,15 @@ ORDER BY 1";
             !fk_insp.eligible,
             "B5: incoming FK referencing escrowed column must be rejected"
         );
-        exec.conn.execute("DROP TABLE child_fk").unwrap();
+        exec.conn
+            .as_ref()
+            .unwrap()
+            .execute("DROP TABLE child_fk")
+            .unwrap();
         // Add an AFTER UPDATE trigger on accts.
         exec.conn
+            .as_ref()
+            .unwrap()
             .execute("CREATE TRIGGER trg_accts AFTER UPDATE ON accts BEGIN SELECT 1; END")
             .unwrap();
         let trg_insp = exec
