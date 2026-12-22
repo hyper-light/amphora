@@ -1804,12 +1804,36 @@ fn w49_8_escrow_active_extended_explicit_txn_conserves_balances_and_rollback() {
     //    `UPDATE`) and verify folding completes cleanly and conserves balances across all 3 nodes.
     let mut fold_cli = PgTcpClient::connect(cluster.pg_port(node_b_idx), "escrowextdb").unwrap();
     fold_cli.query("UPDATE pgbench_accounts SET abalance = 470 WHERE aid = 75");
+    let node_b_db = cluster
+        .daemon(node_b_idx)
+        .pg_databases()
+        .unwrap()
+        .open_database_by_name("escrowextdb")
+        .unwrap();
+    assert!(
+        !node_b_db
+            .live_escrow()
+            .grants
+            .keys()
+            .any(|k| k.pk_key == "75"),
+        "non-additive UPDATE on aid=75 must synchronously revoke and fold its escrow grant on the executing node"
+    );
     let ctrl_db = cluster
         .daemon(ctrl)
         .pg_databases()
         .unwrap()
         .open_database_by_name("escrowextdb")
         .unwrap();
+    let sync_deadline = Instant::now() + Duration::from_secs(10);
+    while ctrl_db
+        .live_escrow()
+        .grants
+        .keys()
+        .any(|k| k.pk_key == "75")
+        && Instant::now() < sync_deadline
+    {
+        std::thread::park_timeout(Duration::from_millis(10));
+    }
     assert!(
         !ctrl_db
             .live_escrow()

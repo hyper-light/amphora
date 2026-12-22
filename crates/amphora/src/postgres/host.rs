@@ -2781,6 +2781,21 @@ pub fn activate_escrow_grant(
     activate_escrow_grant_locked(databases, req, until)
 }
 
+fn escrow_blocked_by_active_reshard(
+    row: &DatabaseRow,
+    table_oid: u32,
+    owner_group: GroupId,
+    holders: &BTreeSet<GroupId>,
+) -> bool {
+    row.ranges.active_reshard_jobs.values().any(|job| {
+        job.table_oid == table_oid
+            || job.from == owner_group
+            || job.to == owner_group
+            || holders.contains(&job.from)
+            || holders.contains(&job.to)
+    })
+}
+
 fn activate_escrow_grant_locked(
     databases: &Arc<PgDatabases>,
     req: ActivateEscrowRequest,
@@ -2793,8 +2808,14 @@ fn activate_escrow_grant_locked(
         return Ok(None);
     }
 
-    // Check existing catalog state linearizably; resume any interrupted revocation cleanly.
+    // Check existing catalog state linearizably; skip activation during an active online reshard
+    // touching this table or any participant group, and resume any interrupted revocation cleanly.
     let fresh_cat = sync_linearizable_catalog(databases, until);
+    if let Some(row) = fresh_cat.databases.get(&req.database)
+        && escrow_blocked_by_active_reshard(row, req.key.table_oid, req.owner_group, &req.holders)
+    {
+        return Ok(None);
+    }
     let existing = fresh_cat
         .databases
         .get(&req.database)
@@ -2934,6 +2955,11 @@ fn activate_escrow_grant_locked(
                     None
                 },
             ));
+        }
+        if cur.databases.get(&req.database).is_some_and(|r| {
+            escrow_blocked_by_active_reshard(r, req.key.table_oid, req.owner_group, &req.holders)
+        }) {
+            return Ok(CatalogStep::NoOp(None));
         }
         if cur.next_escrow_epoch(&req.database) > epoch {
             return Ok(CatalogStep::NoOp(None));
@@ -3152,8 +3178,7 @@ pub fn revoke_escrow_grants_for_groups(
     table_oid: Option<u32>,
     until: Instant,
 ) -> Result<(), PgError> {
-    let keys: Vec<EscrowKey> = databases
-        .catalog()
+    let keys: Vec<EscrowKey> = sync_linearizable_catalog(databases, until)
         .databases
         .get(database)
         .map(|row| {

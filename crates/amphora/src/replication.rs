@@ -6452,6 +6452,56 @@ impl Machine {
         Ok(())
     }
 
+    /// Validates `PgIntentOp::Commit` materialization against durably applied owned spans
+    /// (`Holding::owned` invariant, `AC-T1.14.6`/`AC-T1.14.8`): `PgIntentOp::Stage` already
+    /// validated exact `(span, epoch)` and `fenced_span` before accepting the intent into
+    /// `active_pg_intents`. Once the anchor commits, materializing staged ops MUST succeed across
+    /// both `SetSubSpanFence` pre-tail intent drains and post-flip surviving-span `SetRangeFence`
+    /// epoch bumps, while still failing closed if any primary-table key is no longer owned.
+    fn validate_committed_intent_owned_spans(&self, ops: &[Op]) -> Result<(), Refusal> {
+        for op in ops {
+            let (tree, key_bytes, put_value) = match op {
+                Op::Put { tree, key, value } => (*tree, key.as_slice(), Some(value.as_slice())),
+                Op::Remove { tree, key } | Op::EscrowAdd { tree, key, .. } => {
+                    (*tree, key.as_slice(), None)
+                }
+                _ => continue,
+            };
+            let Some(info) = self.fenced_trees.get(&tree) else {
+                continue;
+            };
+            let Some(applied) = self.applied_fences.get(&info.table_id) else {
+                continue;
+            };
+            let Some(owned_span) = applied.span else {
+                return Err(stale_range_refusal(format!(
+                    "table {} span is fenced/released on this group",
+                    info.table_id
+                )));
+            };
+            if info.is_primary_table
+                && let Some(key_map) = applied.key_map.as_ref()
+                && !matches!(key_map, KeyMap::Local)
+            {
+                let pos = self
+                    .extract_op_key_pos(info, key_map, tree, key_bytes, put_value)
+                    .ok_or_else(|| {
+                        stale_range_refusal(format!(
+                            "could not verify key position on fenced table {}",
+                            info.table_id
+                        ))
+                    })?;
+                if !owned_span.contains(pos) {
+                    return Err(stale_range_refusal(format!(
+                        "table {} key position {pos} lies outside applied owned span {:?}",
+                        info.table_id, owned_span
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Validates an internal `ReshardMaintenance` import or post-flip garbage sweep proposal
     /// (`Holding::garbage` invariant: sweeps NEVER delete a currently owned key; imports ONLY
     /// touch keys inside `allowed_span` / `incoming_span`; `AC-T1.14.6`).
@@ -6979,7 +7029,7 @@ impl Machine {
                 let materialized_ops = if let Some(stored) = self.active_pg_intents.get(txn) {
                     let ops: Vec<Op> = stored.ops.iter().cloned().map(Op::from).collect();
                     if !self.applied_fences.is_empty() {
-                        self.validate_ops_range_fences(&stored.route_fences, &ops)?;
+                        self.validate_committed_intent_owned_spans(&ops)?;
                     }
                     ops
                 } else {
@@ -12051,5 +12101,442 @@ mod batch_tests {
             "follower must apply ALTER TABLE ALTER COLUMN without duplicate __amphora_range_fences",
         );
         assert_eq!(schema_rows(&n1), schema_rows(&n2));
+    }
+
+    /// AC-T1.14.6 / AC-T1.14.8: already-staged 2PC intents (`PgIntentOp::Commit`) MUST materialize
+    /// cleanly across surviving-span `SetRangeFence` epoch bumps and `SetSubSpanFence` pre-tail
+    /// drains (while new `Stage` ops inside `fenced_span` stay blocked), and MUST still fail
+    /// closed when `applied.span` no longer owns the intent's key or has been released (`None`).
+    #[test]
+    fn w49_8_pg_intent_commit_survives_subspan_fence_and_surviving_epoch_bump_while_refusing_unowned_span()
+     {
+        use crate::postgres::catalog::{KeyMap, KeyType, TableRangeEpoch};
+        use crate::postgres::ranges::signed_to_pos;
+        use crate::reshard::Span;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("intent_live_split.db");
+        let conf = ConfState {
+            voters: vec![1],
+            ..Default::default()
+        };
+        let mut machine = Machine::open(&path, conf).unwrap();
+
+        let base = machine.session_base().unwrap();
+        let ddl = staged(
+            &mut machine,
+            &base,
+            None,
+            "CREATE TABLE accts (id INTEGER PRIMARY KEY, bal INTEGER)",
+        )
+        .encode()
+        .unwrap();
+        apply(&mut machine, Point { index: 1, term: 1 }, &ddl).unwrap();
+
+        let table_id = machine.db.root_page("accts").unwrap();
+        let key_map = KeyMap::Ordered {
+            column: 1,
+            ty: KeyType::Int4,
+        };
+        let span_v2 = Span::new(signed_to_pos(801), u64::MAX).unwrap();
+        let epoch_v2 = TableRangeEpoch {
+            version: 2,
+            conf_version: 2,
+        };
+        let span_v3 = Span::new(signed_to_pos(801), signed_to_pos(1000)).unwrap();
+        let epoch_v3 = TableRangeEpoch {
+            version: 3,
+            conf_version: 2,
+        };
+        let span_v4 = Span::new(signed_to_pos(801), signed_to_pos(900)).unwrap();
+        let epoch_v4 = TableRangeEpoch {
+            version: 4,
+            conf_version: 2,
+        };
+        let epoch_v5 = TableRangeEpoch {
+            version: 5,
+            conf_version: 2,
+        };
+
+        // Install initial range fence [801..=MAX] at epoch (2, 2).
+        let mut idx = 2u64;
+        let base = machine.session_base().unwrap();
+        let f_v2 = Prepared::set_range_fence(
+            base.point(),
+            vec![RangeFenceOp::SetRangeFence {
+                table_id,
+                span: Some(span_v2),
+                epoch: epoch_v2,
+                key_map: Some(key_map.clone()),
+            }],
+        )
+        .encode()
+        .unwrap();
+        apply(
+            &mut machine,
+            Point {
+                index: idx,
+                term: 1,
+            },
+            &f_v2,
+        )
+        .unwrap();
+        idx += 1;
+
+        let stage_intent = |m: &mut Machine,
+                            txn: PgIntentTxnId,
+                            sql: &str,
+                            span: Span,
+                            epoch: TableRangeEpoch|
+         -> Prepared {
+            let b = m.session_base().unwrap();
+            let mut p = staged(m, &b, None, sql).with_route_fences(vec![RouteFence {
+                table_id,
+                span,
+                epoch,
+            }]);
+            p.pg_intent = Some(Box::new(PgIntentOp::Stage {
+                txn,
+                anchor_group: 2,
+                priority: PgIntentPriority { begin_hlc: 1, txn },
+                commit_ts: 100,
+                staging_participants: None,
+                validate_reads: false,
+                snapshot_index: 0,
+            }));
+            p
+        };
+
+        // 1. Stage txn1 on surviving key 850 at epoch (2, 2), then bump fence to ([801..=1000], (3, 2)).
+        let txn1 = PgIntentTxnId {
+            coordinator: 1,
+            epoch: 1,
+            seq: 1,
+        };
+        let s1 = stage_intent(
+            &mut machine,
+            txn1,
+            "INSERT INTO accts VALUES (850, 10)",
+            span_v2,
+            epoch_v2,
+        );
+        apply(
+            &mut machine,
+            Point {
+                index: idx,
+                term: 1,
+            },
+            &s1.encode().unwrap(),
+        )
+        .unwrap();
+        idx += 1;
+
+        let base = machine.session_base().unwrap();
+        let f_v3 = Prepared::set_range_fence(
+            base.point(),
+            vec![RangeFenceOp::SetRangeFence {
+                table_id,
+                span: Some(span_v3),
+                epoch: epoch_v3,
+                key_map: Some(key_map.clone()),
+            }],
+        )
+        .encode()
+        .unwrap();
+        apply(
+            &mut machine,
+            Point {
+                index: idx,
+                term: 1,
+            },
+            &f_v3,
+        )
+        .unwrap();
+        idx += 1;
+
+        // Commit txn1 after epoch moved (2, 2) -> (3, 2): MUST succeed because 850 is still owned.
+        let base = machine.session_base().unwrap();
+        let c1 = Prepared::pg_intent_control(
+            base.point(),
+            PgIntentOp::Commit {
+                txn: txn1,
+                commit_ts: 100,
+                finalize_anchor: false,
+            },
+        );
+        apply(
+            &mut machine,
+            Point {
+                index: idx,
+                term: 1,
+            },
+            &c1.encode().unwrap(),
+        )
+        .expect("committed intent on surviving span must materialize after epoch bump");
+        idx += 1;
+        assert!(!machine.published.has_active_pg_intents());
+
+        // 2. Stage txn2 on key 950 at epoch (3, 2), then apply SetSubSpanFence([901..=1000]).
+        let txn2 = PgIntentTxnId {
+            coordinator: 1,
+            epoch: 1,
+            seq: 2,
+        };
+        let s2 = stage_intent(
+            &mut machine,
+            txn2,
+            "INSERT INTO accts VALUES (950, 20)",
+            span_v3,
+            epoch_v3,
+        );
+        apply(
+            &mut machine,
+            Point {
+                index: idx,
+                term: 1,
+            },
+            &s2.encode().unwrap(),
+        )
+        .unwrap();
+        idx += 1;
+
+        let sub_fence = Span::new(signed_to_pos(901), signed_to_pos(1000)).unwrap();
+        let base = machine.session_base().unwrap();
+        let sf = Prepared::set_range_fence(
+            base.point(),
+            vec![RangeFenceOp::SetSubSpanFence {
+                table_id,
+                fenced_span: Some(sub_fence),
+                key_map: Some(key_map.clone()),
+            }],
+        )
+        .encode()
+        .unwrap();
+        apply(
+            &mut machine,
+            Point {
+                index: idx,
+                term: 1,
+            },
+            &sf,
+        )
+        .unwrap();
+        idx += 1;
+
+        // A NEW Stage inside the fenced sub-span MUST still be rejected with StaleRange.
+        let txn_blocked = PgIntentTxnId {
+            coordinator: 1,
+            epoch: 1,
+            seq: 99,
+        };
+        let s_blocked = stage_intent(
+            &mut machine,
+            txn_blocked,
+            "INSERT INTO accts VALUES (960, 99)",
+            span_v3,
+            epoch_v3,
+        );
+        let err_blocked = apply(
+            &mut machine,
+            Point {
+                index: idx,
+                term: 1,
+            },
+            &s_blocked.encode().unwrap(),
+        )
+        .unwrap_err();
+        assert!(is_stale_range_refusal(&err_blocked));
+        idx += 1;
+
+        // Pre-fence staged txn2 MUST drain cleanly via Commit before final tail sync.
+        let base = machine.session_base().unwrap();
+        let c2 = Prepared::pg_intent_control(
+            base.point(),
+            PgIntentOp::Commit {
+                txn: txn2,
+                commit_ts: 200,
+                finalize_anchor: false,
+            },
+        );
+        apply(
+            &mut machine,
+            Point {
+                index: idx,
+                term: 1,
+            },
+            &c2.encode().unwrap(),
+        )
+        .expect("pre-fence staged intent must commit cleanly during SetSubSpanFence drain");
+        idx += 1;
+        assert!(!machine.published.has_active_pg_intents());
+
+        // Clear sub-span fence, stage txn3 on 980, then shrink owned span to [801..=900].
+        let base = machine.session_base().unwrap();
+        let unf = Prepared::set_range_fence(
+            base.point(),
+            vec![RangeFenceOp::SetSubSpanFence {
+                table_id,
+                fenced_span: None,
+                key_map: None,
+            }],
+        )
+        .encode()
+        .unwrap();
+        apply(
+            &mut machine,
+            Point {
+                index: idx,
+                term: 1,
+            },
+            &unf,
+        )
+        .unwrap();
+        idx += 1;
+
+        let txn3 = PgIntentTxnId {
+            coordinator: 1,
+            epoch: 1,
+            seq: 3,
+        };
+        let s3 = stage_intent(
+            &mut machine,
+            txn3,
+            "INSERT INTO accts VALUES (980, 30)",
+            span_v3,
+            epoch_v3,
+        );
+        apply(
+            &mut machine,
+            Point {
+                index: idx,
+                term: 1,
+            },
+            &s3.encode().unwrap(),
+        )
+        .unwrap();
+        idx += 1;
+
+        let base = machine.session_base().unwrap();
+        let f_v4 = Prepared::set_range_fence(
+            base.point(),
+            vec![RangeFenceOp::SetRangeFence {
+                table_id,
+                span: Some(span_v4),
+                epoch: epoch_v4,
+                key_map: Some(key_map.clone()),
+            }],
+        )
+        .encode()
+        .unwrap();
+        apply(
+            &mut machine,
+            Point {
+                index: idx,
+                term: 1,
+            },
+            &f_v4,
+        )
+        .unwrap();
+        idx += 1;
+
+        // 3. Commit txn3 on key 980 outside [801..=900]: MUST fail closed with StaleRange.
+        let base = machine.session_base().unwrap();
+        let c3 = Prepared::pg_intent_control(
+            base.point(),
+            PgIntentOp::Commit {
+                txn: txn3,
+                commit_ts: 300,
+                finalize_anchor: false,
+            },
+        );
+        let err_oos = apply(
+            &mut machine,
+            Point {
+                index: idx,
+                term: 1,
+            },
+            &c3.encode().unwrap(),
+        )
+        .unwrap_err();
+        assert!(is_stale_range_refusal(&err_oos));
+        idx += 1;
+
+        // 4. Stage txn4 on 820, then release span (`None`, Move/Merge) -> Commit MUST fail closed.
+        let txn4 = PgIntentTxnId {
+            coordinator: 1,
+            epoch: 1,
+            seq: 4,
+        };
+        let s4 = stage_intent(
+            &mut machine,
+            txn4,
+            "INSERT INTO accts VALUES (820, 40)",
+            span_v4,
+            epoch_v4,
+        );
+        apply(
+            &mut machine,
+            Point {
+                index: idx,
+                term: 1,
+            },
+            &s4.encode().unwrap(),
+        )
+        .unwrap();
+        idx += 1;
+
+        let base = machine.session_base().unwrap();
+        let f_v5 = Prepared::set_range_fence(
+            base.point(),
+            vec![RangeFenceOp::SetRangeFence {
+                table_id,
+                span: None,
+                epoch: epoch_v5,
+                key_map: Some(key_map),
+            }],
+        )
+        .encode()
+        .unwrap();
+        apply(
+            &mut machine,
+            Point {
+                index: idx,
+                term: 1,
+            },
+            &f_v5,
+        )
+        .unwrap();
+        idx += 1;
+
+        let base = machine.session_base().unwrap();
+        let c4 = Prepared::pg_intent_control(
+            base.point(),
+            PgIntentOp::Commit {
+                txn: txn4,
+                commit_ts: 400,
+                finalize_anchor: false,
+            },
+        );
+        let err_rel = apply(
+            &mut machine,
+            Point {
+                index: idx,
+                term: 1,
+            },
+            &c4.encode().unwrap(),
+        )
+        .unwrap_err();
+        assert!(is_stale_range_refusal(&err_rel));
+
+        // Verify exact visible rows: ONLY (850, 10) and (950, 20) materialized.
+        let mut rows = Vec::new();
+        machine
+            .db
+            .query("SELECT id, bal FROM accts ORDER BY id", [], |r| {
+                rows.push((r.get::<i64>(0)?, r.get::<i64>(1)?));
+                Ok(true)
+            })
+            .unwrap();
+        assert_eq!(rows, vec![(850, 10), (950, 20)]);
     }
 }
