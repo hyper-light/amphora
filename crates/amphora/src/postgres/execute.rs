@@ -9287,7 +9287,8 @@ impl Executor {
                             }
                             Err(
                                 amphora_api::Refusal::Serialization { .. }
-                                | amphora_api::Refusal::Conflict { .. },
+                                | amphora_api::Refusal::Conflict { .. }
+                                | amphora_api::Refusal::UnknownOutcome,
                             ) => {}
                             Err(other) => return Err(refusal_to_pg_error(other)),
                         }

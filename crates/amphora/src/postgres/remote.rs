@@ -4566,27 +4566,48 @@ impl RemotePgHub {
     /// Waits for `group`'s next leader once every candidate refused a control request: until this
     /// node's member of `group` names a leader in a later term (any leader when it knows none),
     /// bounded by one election timeout and `until` (`event-driven`; the caller's next pass
-    /// observes the outcome). Returns `false` when there is no election to wait for: this node
-    /// holds no member of `group`, or its member ended or was fenced.
+    /// observes the outcome). When `group` exists in `PgCatalog` but this node has not finished
+    /// opening its local runtime yet (e.g. right after full cluster restart), waits up to one
+    /// control-group election timeout for `GroupHost` to register it before retrying. Returns
+    /// `false` when there is no election to wait for (`group` is unknown to `PgCatalog`, host is
+    /// shutting down, or the local member ended/fenced).
     fn wait_next_group_leader(&self, group: GroupId, until: Instant) -> bool {
         let Some(dbs) = self.databases.upgrade() else {
             return false;
         };
-        let Some(rt) = dbs.group_runtime(group) else {
+        if let Some(rt) = dbs.group_runtime(group) {
+            let Some(rep) = rt.replica.as_ref() else {
+                return false;
+            };
+            let step_cap = Instant::now()
+                .checked_add(rep.election_timeout())
+                .map_or(until, |t| t.min(until));
+            let past = rep
+                .status()
+                .map_or(0, |st| if st.leader == 0 { 0 } else { st.term });
+            return match rep.wait_leader(past, step_cap) {
+                Ok(_) | Err(amphora_api::Refusal::Timeout) => true,
+                Err(_) => false,
+            };
+        }
+        let cat = dbs.catalog();
+        let known_group = cat.databases.values().any(|d| {
+            d.home == group
+                || d.ranges.all_groups().contains(&group)
+                || d.local_holders.contains(&group)
+        });
+        if !known_group {
             return false;
-        };
-        let Some(rep) = rt.replica.as_ref() else {
+        }
+        let Some(ctrl_rep) = dbs.control().home().replica.as_ref() else {
             return false;
         };
         let step_cap = Instant::now()
-            .checked_add(rep.election_timeout())
+            .checked_add(ctrl_rep.election_timeout())
             .map_or(until, |t| t.min(until));
-        let past = rep
-            .status()
-            .map_or(0, |st| if st.leader == 0 { 0 } else { st.term });
-        match rep.wait_leader(past, step_cap) {
-            Ok(_) | Err(amphora_api::Refusal::Timeout) => true,
-            Err(_) => false,
+        match dbs.wait_catalog_until(step_cap, |_| dbs.group_runtime(group).map(|_| Ok(()))) {
+            Ok(()) => true,
+            Err(err) => err.code != ADMIN_SHUTDOWN,
         }
     }
 
