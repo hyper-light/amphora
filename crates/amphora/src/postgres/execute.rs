@@ -4637,16 +4637,22 @@ pub struct Executor {
     /// Grants this open explicit transaction earned but could not use, its participants having
     /// opened before any install; activated after `COMMIT`, dropped on rollback (one per cell).
     deferred_escrow_activations: Vec<ActivateEscrowRequest>,
+    /// Nested savepoint snapshots of `(uncommitted_escrow_deltas, pending_escrow_adds_in_txn)` so
+    /// `ROLLBACK TO SAVEPOINT` restores escrow delta state cleanly (`empty Vec` -> `0` allocs, `B5`).
+    escrow_savepoints: Vec<(String, BTreeMap<EscrowKey, i128>, u64)>,
 }
 
 #[derive(Default)]
 struct SessionSequenceState {
     currval: BTreeMap<String, i64>,
-    lastval: Option<i64>,
+    lastval: Option<(String, i64)>,
     /// Sequences created/altered/dropped inside this session's uncommitted explicit transaction.
     uncommitted_ddl_seqs: BTreeSet<String>,
     /// Tables whose sequence defaults were modified inside this session's uncommitted explicit txn.
     uncommitted_default_tables: BTreeSet<String>,
+    /// Remaining cached `(next_val, end_val, inc)` values for sequences allocated inside this
+    /// session's uncommitted explicit transaction (`B7`, avoids discarding `CACHE` block slots).
+    uncommitted_seq_blocks: BTreeMap<String, (i64, i64, i64)>,
 }
 
 /// A Query's statements, the next one to run at `at`.
@@ -4872,6 +4878,7 @@ impl Executor {
             uncommitted_escrow_deltas: BTreeMap::new(),
             pending_escrow_adds_in_txn: 0,
             deferred_escrow_activations: Vec::new(),
+            escrow_savepoints: Vec::new(),
         }
         .at_level(Level::ReadCommitted)
     }
@@ -4938,7 +4945,8 @@ impl Executor {
     }
 
     /// Ensures this session's local home replica has caught up to at least `target.schema_version()`
-    /// before analyzing a statement after online DDL (`AC-T1.14.5`). No-op when `schema_version == 0`.
+    /// before analyzing a statement after online DDL (`AC-T1.14.5`, `B11`, `event-driven`).
+    /// No-op when `schema_version == 0`.
     fn sync_live_schema_barrier(&mut self) {
         let target_ver = self.current_schema_version();
         if target_ver == 0 {
@@ -4948,21 +4956,7 @@ impl Executor {
             && rep.published.schema_version() < target_ver
         {
             let until = self.effective_deadline();
-            let bound = Instant::now()
-                .checked_add(Duration::from_secs(2))
-                .map_or(until, |cap| cap.min(until));
-            let pause = self
-                .databases
-                .as_ref()
-                .map_or(Duration::from_millis(5), |dbs| {
-                    dbs.deadline()
-                        .checked_div(4000)
-                        .unwrap_or(Duration::from_millis(5))
-                        .max(Duration::from_millis(1))
-                });
-            while rep.published.schema_version() < target_ver && Instant::now() < bound {
-                thread::park_timeout(pause);
-            }
+            let _ = rep.published.wait_schema_version(target_ver, until);
         }
         self.sync_replicated_catalog();
     }
@@ -5415,6 +5409,7 @@ impl Executor {
         self.uncommitted_escrow_deltas.clear();
         self.pending_escrow_adds_in_txn = 0;
         self.deferred_escrow_activations.clear();
+        self.escrow_savepoints.clear();
         self.clear_uncommitted_seq_txn_state();
         self.fresh.clear();
         self.change_settings(Transactional::rollback);
@@ -6858,6 +6853,7 @@ impl Executor {
         let Some(st) = self.seq_state.as_mut() else {
             return;
         };
+        st.uncommitted_seq_blocks.clear();
         if !st.uncommitted_ddl_seqs.is_empty() {
             let seqs = std::mem::take(&mut st.uncommitted_ddl_seqs);
             for seq in seqs {
@@ -7067,6 +7063,68 @@ impl Executor {
                     del.bind_at(
                         NonZero::new(3).unwrap_or(NonZero::<usize>::MIN),
                         Value::build_text(owner_pk.clone()),
+                    )
+                    .map_err(engine)?;
+                    let _ = del.run_collect_rows().map_err(engine)?;
+                }
+                UniqueKeyOp::ConfirmBackfill {
+                    index_key,
+                    ukey_hex,
+                    temp_owner_pk,
+                    real_owner_pk,
+                } => {
+                    if !self.internal_table_exists("__amphora_pg_unique_keys")? {
+                        continue;
+                    }
+                    let mut upd = self.prepare(
+                        "UPDATE \"__amphora_pg_unique_keys\" SET owner_pk = ?1 \
+                         WHERE index_key = ?2 AND ukey = ?3 AND owner_pk = ?4",
+                    )?;
+                    upd.bind_at(
+                        NonZero::<usize>::MIN,
+                        Value::build_text(real_owner_pk.clone()),
+                    )
+                    .map_err(engine)?;
+                    upd.bind_at(
+                        NonZero::new(2).unwrap_or(NonZero::<usize>::MIN),
+                        Value::build_text(index_key.clone()),
+                    )
+                    .map_err(engine)?;
+                    upd.bind_at(
+                        NonZero::new(3).unwrap_or(NonZero::<usize>::MIN),
+                        Value::build_text(ukey_hex.clone()),
+                    )
+                    .map_err(engine)?;
+                    upd.bind_at(
+                        NonZero::new(4).unwrap_or(NonZero::<usize>::MIN),
+                        Value::build_text(temp_owner_pk.clone()),
+                    )
+                    .map_err(engine)?;
+                    let _ = upd.run_collect_rows().map_err(engine)?;
+                }
+                UniqueKeyOp::SweepUnconfirmedBackfill {
+                    index_key,
+                    owner_prefix,
+                } => {
+                    if !self.internal_table_exists("__amphora_pg_unique_keys")? {
+                        continue;
+                    }
+                    let base = owner_prefix.strip_suffix(':').unwrap_or(owner_prefix);
+                    let upper = format!("{base};");
+                    let mut del = self.prepare(
+                        "DELETE FROM \"__amphora_pg_unique_keys\" \
+                         WHERE index_key = ?1 AND owner_pk >= ?2 AND owner_pk < ?3",
+                    )?;
+                    del.bind_at(NonZero::<usize>::MIN, Value::build_text(index_key.clone()))
+                        .map_err(engine)?;
+                    del.bind_at(
+                        NonZero::new(2).unwrap_or(NonZero::<usize>::MIN),
+                        Value::build_text(owner_prefix.clone()),
+                    )
+                    .map_err(engine)?;
+                    del.bind_at(
+                        NonZero::new(3).unwrap_or(NonZero::<usize>::MIN),
+                        Value::build_text(upper),
                     )
                     .map_err(engine)?;
                     let _ = del.run_collect_rows().map_err(engine)?;
@@ -7652,6 +7710,47 @@ impl Executor {
                 check_max: None,
             });
         };
+        // Reject tables with any triggers (including BEFORE/AFTER UPDATE triggers), generated
+        // columns, or incoming foreign keys referencing `args.table_name` / `args.col_name` (`B5`).
+        if schema
+            .get_triggers_for_table(&args.table_name)
+            .next()
+            .is_some()
+        {
+            return Ok(EscrowRowInspection {
+                eligible: false,
+                base_value: None,
+                check_min: None,
+                check_max: None,
+            });
+        }
+        if bt.columns().iter().any(|c| c.is_generated()) {
+            return Ok(EscrowRowInspection {
+                eligible: false,
+                base_value: None,
+                check_min: None,
+                check_max: None,
+            });
+        }
+        if schema.tables.values().any(|tbl| {
+            tbl.btree().is_some_and(|child_bt| {
+                child_bt.foreign_keys.iter().any(|fk| {
+                    fk.parent_table.eq_ignore_ascii_case(&args.table_name)
+                        && (fk.parent_columns.is_empty()
+                            || fk
+                                .parent_columns
+                                .iter()
+                                .any(|c| c.eq_ignore_ascii_case(&args.col_name)))
+                })
+            })
+        }) {
+            return Ok(EscrowRowInspection {
+                eligible: false,
+                base_value: None,
+                check_min: None,
+                check_max: None,
+            });
+        }
         if self
             .catalog
             .column_referenced_by_index(&args.table_name, &args.col_name)
@@ -8164,7 +8263,9 @@ impl Executor {
             return self.escrow_fold_on_owner_inner(args);
         };
         self.ensure_internal_table_own_entry(&rep, ensure_internal_escrow_folded_table, until)?;
-        let mut stale_range_retries = 0u32;
+        let mut prev_applied_fence: Option<
+            Option<(Option<Span>, super::catalog::TableRangeEpoch)>,
+        > = None;
         loop {
             self.escrow_fences.clear();
             self.route_fences.clear();
@@ -8210,10 +8311,14 @@ impl Executor {
                                 return Ok(new_val);
                             }
                             Err(ref refusal) if is_stale_range_refusal(refusal) => {
-                                stale_range_retries = stale_range_retries.saturating_add(1);
-                                if stale_range_retries > 2 {
+                                // Retry ONLY while the group's durably applied range fence
+                                // actually changed since the previous attempt (`B11`,
+                                // `no-picked-constants`).
+                                let now_fence = rep.published.applied_range_fence(args.table_oid);
+                                if prev_applied_fence == Some(now_fence) {
                                     return Err(refusal_to_pg_error(refusal.clone()));
                                 }
+                                prev_applied_fence = Some(now_fence);
                             }
                             Err(
                                 amphora_api::Refusal::Serialization { .. }
@@ -11785,7 +11890,49 @@ impl Executor {
             databases.record_local_escrow_adds(count);
         }
         self.uncommitted_escrow_deltas.clear();
+        self.escrow_savepoints.clear();
         self.activate_deferred_escrow_grants();
+    }
+
+    /// Snapshots uncommitted escrow deltas for a named `SAVEPOINT` (`B5`).
+    pub(crate) fn snapshot_escrow_savepoint(&mut self, name: &str) {
+        self.escrow_savepoints.push((
+            name.to_ascii_lowercase(),
+            self.uncommitted_escrow_deltas.clone(),
+            self.pending_escrow_adds_in_txn,
+        ));
+    }
+
+    /// Restores uncommitted escrow deltas to the most recent matching `SAVEPOINT` (`B5`).
+    pub(crate) fn rollback_escrow_savepoint(&mut self, name: &str) -> bool {
+        let key = name.to_ascii_lowercase();
+        let Some(pos) = self
+            .escrow_savepoints
+            .iter()
+            .rposition(|(n, _, _)| *n == key)
+        else {
+            return false;
+        };
+        if let Some((_, deltas, count)) = self.escrow_savepoints.get(pos).cloned() {
+            self.uncommitted_escrow_deltas = deltas;
+            self.pending_escrow_adds_in_txn = count;
+        }
+        self.escrow_savepoints.truncate(pos.saturating_add(1));
+        true
+    }
+
+    /// Releases a named `SAVEPOINT` (and any inner savepoints) while keeping accumulated deltas (`B5`).
+    pub(crate) fn release_escrow_savepoint(&mut self, name: &str) -> bool {
+        let key = name.to_ascii_lowercase();
+        let Some(pos) = self
+            .escrow_savepoints
+            .iter()
+            .rposition(|(n, _, _)| *n == key)
+        else {
+            return false;
+        };
+        self.escrow_savepoints.truncate(pos);
+        true
     }
 
     /// Activates the grants the committed transaction earned but could not use. The commit
@@ -11896,6 +12043,15 @@ impl Executor {
         if self.replica.is_some() {
             return Ok(());
         }
+        if let Ok(conn) = self.conn() {
+            if let Some(storage) = conn.versioned_storage() {
+                if conn.schema_version() != storage.schema_cookie() {
+                    reparse_schema_safely(conn).map_err(engine)?;
+                }
+            } else {
+                conn.maybe_reparse_schema().map_err(engine)?;
+            }
+        }
         self.run_txn_control(TxnOp::Begin).map_err(engine)
     }
 
@@ -11922,6 +12078,7 @@ impl Executor {
         self.uncommitted_escrow_deltas.clear();
         self.pending_escrow_adds_in_txn = 0;
         self.deferred_escrow_activations.clear();
+        self.escrow_savepoints.clear();
         self.clear_uncommitted_seq_txn_state();
         self.fresh.clear();
         self.replicated_rp = None;
@@ -13503,59 +13660,19 @@ impl Executor {
                     wire::error_response(out, &err)?;
                     return Ok(Flow::Done);
                 }
-                if leading_ascii_word(sql).eq_ignore_ascii_case("create")
-                    && has_ascii_substr_ci(sql, "table")
-                {
-                    match parse_extended_create_table(sql) {
-                        Ok(Some(ct)) => {
-                            if let Err(err) = self.writable("CREATE TABLE") {
-                                return self.refuse_or_replicate_oid(&err, Flow::Done, out);
-                            }
-                            if ct.table_name.starts_with("__amphora_") {
-                                let err = PgError::error(
-                                    SqlState::new("42939"),
-                                    format!(
-                                        "unacceptable relation name \"{}\": \"__amphora_*\" names are reserved",
-                                        ct.table_name
-                                    ),
-                                );
-                                return self.refuse_or_replicate_oid(&err, Flow::Done, out);
-                            }
-                            if let Some(public_ns) = self.catalog.namespace("public")
-                                && self.catalog.relation(public_ns, &ct.table_name).is_some()
-                            {
-                                if ct.if_not_exists {
-                                    wire::notice_response(
-                                        out,
-                                        "NOTICE",
-                                        "00000",
-                                        &format!(
-                                            "relation \"{}\" already exists, skipping",
-                                            ct.table_name
-                                        ),
-                                    )?;
-                                    complete(out, "CREATE TABLE")?;
-                                    return Ok(Flow::Done);
-                                }
-                                let err = PgError::error(
-                                    SqlState::new("42P07"),
-                                    format!("relation \"{}\" already exists", ct.table_name),
-                                );
-                                return self.refuse_or_replicate_oid(&err, Flow::Done, out);
-                            }
-                            for stmt_ddl in build_extended_create_table_ddl_stmts(&ct) {
-                                if let Err(err) = self.exec_home_engine_ddl_autocommit(&stmt_ddl) {
-                                    return self.refuse_or_replicate_oid(&err, Flow::Done, out);
-                                }
-                            }
-                            complete(out, "CREATE TABLE")?;
-                            return Ok(Flow::Done);
-                        }
-                        Ok(None) => {}
+                // Delegate sequence DDL and extended `CREATE TABLE` (`SERIAL`/`IDENTITY`/`UNIQUE`
+                // `NULLS NOT DISTINCT`) to the single canonical W49-5b handler so forwarded
+                // explicit-txn statements stage inside `replicated_spec` cleanly (`B7`, `yagni`).
+                if is_w49_5b_special_candidate(sql)
+                    && let Some(flow) = match self.try_handle_w49_5b_special_stmt(sql, out) {
+                        Ok(flow) => flow,
                         Err(err) => {
-                            return self.refuse_or_replicate_oid(&err, Flow::Done, out);
+                            self.record_routed_error(&err, out)?;
+                            Some(Flow::Done)
                         }
                     }
+                {
+                    return Ok(flow);
                 }
                 let err = PgError::error(
                     SqlState::FEATURE_NOT_SUPPORTED,
@@ -17221,10 +17338,13 @@ impl Executor {
         if self.replica.is_some() {
             self.replicated_deadline()
         } else {
-            let base = self
-                .databases
-                .as_ref()
-                .map_or(Duration::from_secs(30), |dbs| dbs.deadline());
+            let base = self.databases.as_ref().map_or_else(
+                || {
+                    let limits = self.settings.current().wait_limits();
+                    limits.lock.unwrap_or(limits.deadlock)
+                },
+                |dbs| dbs.deadline(),
+            );
             Instant::now()
                 .checked_add(base)
                 .unwrap_or_else(Instant::now)
@@ -17256,6 +17376,7 @@ impl Executor {
         self.uncommitted_escrow_deltas.clear();
         self.pending_escrow_adds_in_txn = 0;
         self.deferred_escrow_activations.clear();
+        self.escrow_savepoints.clear();
         let until = self.effective_deadline();
         match std::mem::replace(&mut self.group_txn, ActiveGroupTxn::None) {
             ActiveGroupTxn::None => {}
@@ -19779,7 +19900,10 @@ impl Executor {
                 .is_none_or(|dbs| is_group_local_leader(dbs, group));
             if group == home
                 && (local_leader || hub_opt.is_none())
-                && matches!(stmt, RemoteStmt::Simple { .. } | RemoteStmt::UniqueOps { .. })
+                && matches!(
+                    stmt,
+                    RemoteStmt::Simple { .. } | RemoteStmt::UniqueOps { .. }
+                )
             {
                 if let Some(databases) = databases_opt.as_ref()
                     && let Some(rt) = databases.group_runtime(group)
@@ -22558,26 +22682,102 @@ impl Executor {
                         Err(err) => {
                             if can_reroute
                                 && err.code.code() == "08006"
-                                && attempts_left > 1
-                                && let Some(hub) = &hub_opt
-                                && let Some(np) =
-                                    next_remote_candidate(&candidates, peer, hub.node_id(), None)
-                                && let Ok(w) = hub.send_request(np, request.clone())
+                                && let (Some(hub), Some(dbs)) = (&hub_opt, &databases)
                             {
-                                re_queued = true;
-                                next_shards.push(GatherShardSlot::Pending(Box::new(
-                                    GatherPendingShard {
-                                        group,
-                                        peer: np,
-                                        candidates,
-                                        attempts_left: attempts_left.saturating_sub(1),
-                                        can_reroute: true,
-                                        request,
-                                        waiter: w,
-                                        settled: None,
-                                    },
-                                )));
-                                continue;
+                                if attempts_left > 1
+                                    && let Some(np) = next_remote_candidate(
+                                        &candidates,
+                                        peer,
+                                        hub.node_id(),
+                                        None,
+                                    )
+                                    && let Ok(w) = hub.send_request(np, request.clone())
+                                {
+                                    re_queued = true;
+                                    next_shards.push(GatherShardSlot::Pending(Box::new(
+                                        GatherPendingShard {
+                                            group,
+                                            peer: np,
+                                            candidates,
+                                            attempts_left: attempts_left.saturating_sub(1),
+                                            can_reroute: true,
+                                            request,
+                                            waiter: w,
+                                            settled: None,
+                                        },
+                                    )));
+                                    continue;
+                                }
+                                // On the final `08006` attempt (`attempts_left == 1`), wait for
+                                // `group`'s next leader election just like `NotLeader` (`S2`).
+                                let mut resolved_slot: Option<GatherShardSlot> = None;
+                                let mut cur_candidates = candidates;
+                                while Instant::now() < until {
+                                    if is_group_local_leader(dbs, group)
+                                        && let Some(unwrapped) =
+                                            unwrap_gather_read_request(&request)
+                                    {
+                                        match self.exec_gather_shard_local(LocalGatherShardArgs {
+                                            databases: dbs,
+                                            hub_opt: Some(hub),
+                                            group,
+                                            stmt: unwrapped.stmt,
+                                            read_ts: unwrapped.read_ts,
+                                            expected_schema_version: unwrapped
+                                                .expected_schema_version,
+                                            lease_expiry_hlc: unwrapped.lease_expiry_hlc,
+                                            until,
+                                            budget: &budget,
+                                            tz: &tz,
+                                        }) {
+                                            Ok(bytes) => {
+                                                resolved_slot =
+                                                    Some(GatherShardSlot::Done(Ok(bytes)));
+                                                break;
+                                            }
+                                            Err(e) if e.code.code() != "25006" => {
+                                                resolved_slot = Some(GatherShardSlot::Done(Err(e)));
+                                                break;
+                                            }
+                                            Err(_) => {}
+                                        }
+                                    }
+                                    if !hub.wait_next_group_leader(group, until)
+                                        || Instant::now() >= until
+                                    {
+                                        break;
+                                    }
+                                    cur_candidates =
+                                        hub.refreshed_remote_candidates(group, &cur_candidates);
+                                    if let Some(&first) = cur_candidates.first() {
+                                        let fresh_attempts = cur_candidates.len().max(1);
+                                        match hub.send_request(first, request.clone()) {
+                                            Ok(w) => {
+                                                re_queued = true;
+                                                resolved_slot = Some(GatherShardSlot::Pending(
+                                                    Box::new(GatherPendingShard {
+                                                        group,
+                                                        peer: first,
+                                                        candidates: cur_candidates,
+                                                        attempts_left: fresh_attempts,
+                                                        can_reroute: true,
+                                                        request,
+                                                        waiter: w,
+                                                        settled: None,
+                                                    }),
+                                                ));
+                                            }
+                                            Err(e) => {
+                                                resolved_slot = Some(GatherShardSlot::Done(Err(e)));
+                                            }
+                                        }
+                                        break;
+                                    }
+                                }
+                                if let Some(slot) = resolved_slot {
+                                    next_shards.push(slot);
+                                    continue;
+                                }
                             }
                             next_shards.push(GatherShardSlot::Done(Err(err)));
                         }
@@ -24022,6 +24222,12 @@ fn is_w49_5b_special_candidate(sql: &str) -> bool {
             || has_ascii_substr_ci(sql, "currval")
             || has_ascii_substr_ci(sql, "lastval")
             || has_ascii_substr_ci(sql, "setval");
+    }
+    if word.eq_ignore_ascii_case("savepoint")
+        || word.eq_ignore_ascii_case("release")
+        || (word.eq_ignore_ascii_case("rollback") && has_ascii_substr_ci(sql, "to"))
+    {
+        return true;
     }
     false
 }
@@ -25678,6 +25884,56 @@ impl Executor {
         self.replica.is_none() && matches!(self.block, Block::Explicit | Block::Implicit)
     }
 
+    fn in_open_explicit_txn(&self) -> bool {
+        matches!(self.block, Block::Explicit | Block::Implicit)
+    }
+
+    /// Ensures this home-leader session has an active `replicated_spec` ready to stage DDL /
+    /// sequence mutations inside the caller's open explicit transaction (`B7`, `safe-to-rerun`).
+    fn ensure_replicated_txn_ready_for_ddl(&mut self, until: Instant) -> Result<(), PgError> {
+        let Some(rep) = self.replica.clone() else {
+            return Ok(());
+        };
+        if self.replicated_rp.is_none() {
+            let rp = rep
+                .handle
+                .read_index_pg(until)
+                .map_err(refusal_to_pg_error)?;
+            self.replicated_rp = Some(rp);
+        }
+        self.sync_replicated_catalog();
+        let applied_schema = rep.published.schema_version();
+        if applied_schema > 0 {
+            self.set_expected_schema_version(Some(applied_schema));
+        }
+        self.ensure_replicated_speculative()?;
+        if matches!(self.group_txn, ActiveGroupTxn::None)
+            && let Some(home) = self
+                .database_target
+                .as_ref()
+                .map(DatabaseTarget::home_group)
+        {
+            self.group_txn = ActiveGroupTxn::HomeLocal {
+                group: home,
+                fences: Vec::new(),
+            };
+        }
+        Ok(())
+    }
+
+    fn invalidate_session_seq_entry(&mut self, name: &str, drop_currval: bool) {
+        let Some(st) = self.seq_state.as_mut() else {
+            return;
+        };
+        st.uncommitted_seq_blocks.remove(name);
+        if drop_currval {
+            st.currval.remove(name);
+            if st.lastval.as_ref().is_some_and(|(s, _)| s == name) {
+                st.lastval = None;
+            }
+        }
+    }
+
     fn invalidate_local_sequence_cache(&self, seq_name: Option<&str>, epoch: u64) {
         if let Some(target) = self.database_target.as_ref() {
             target.database().invalidate_sequence_cache(seq_name, epoch);
@@ -25691,6 +25947,54 @@ impl Executor {
         op: SequenceControlOp,
     ) -> Result<SequenceControlOutcome, PgError> {
         let until = self.effective_deadline();
+        let in_explicit = self.in_open_explicit_txn();
+        let stage_in_replicated_txn = self.replica.is_some()
+            && in_explicit
+            && self.is_home_local_leader()
+            && match &op {
+                SequenceControlOp::SetVal { name, .. } => self
+                    .seq_state
+                    .as_ref()
+                    .is_some_and(|st| st.uncommitted_ddl_seqs.contains(name)),
+                SequenceControlOp::FetchTableDefaults { table_name } => self
+                    .seq_state
+                    .as_ref()
+                    .is_some_and(|st| st.uncommitted_default_tables.contains(table_name)),
+                SequenceControlOp::Create { .. }
+                | SequenceControlOp::Alter { .. }
+                | SequenceControlOp::Drop { .. }
+                | SequenceControlOp::RegisterTableDefaults { .. }
+                | SequenceControlOp::DropTableDefaults { .. } => true,
+            };
+        if stage_in_replicated_txn {
+            self.ensure_replicated_txn_ready_for_ddl(until)?;
+            let outcome = self.run_sequence_control_on_conn(&op)?;
+            match &op {
+                SequenceControlOp::Create { name, .. }
+                | SequenceControlOp::Alter { name, .. }
+                | SequenceControlOp::Drop { name, .. } => {
+                    let st = self
+                        .seq_state
+                        .get_or_insert_with(|| Box::new(SessionSequenceState::default()));
+                    st.uncommitted_ddl_seqs.insert(name.clone());
+                    st.uncommitted_seq_blocks.remove(name);
+                }
+                SequenceControlOp::RegisterTableDefaults { table_name, .. }
+                | SequenceControlOp::DropTableDefaults { table_name } => {
+                    let st = self
+                        .seq_state
+                        .get_or_insert_with(|| Box::new(SessionSequenceState::default()));
+                    st.uncommitted_default_tables.insert(table_name.clone());
+                }
+                SequenceControlOp::SetVal { name, .. } => {
+                    if let Some(st) = self.seq_state.as_mut() {
+                        st.uncommitted_seq_blocks.remove(name);
+                    }
+                }
+                SequenceControlOp::FetchTableDefaults { .. } => {}
+            }
+            return Ok(outcome);
+        }
         if let (Some(dbs), Some(target)) = (self.databases.clone(), self.database_target.as_ref()) {
             let db_name = self.session_database_name().to_owned();
             let home = target.home_group();
@@ -25737,6 +26041,7 @@ impl Executor {
                             .seq_state
                             .get_or_insert_with(|| Box::new(SessionSequenceState::default()));
                         st.uncommitted_ddl_seqs.insert(name.clone());
+                        st.uncommitted_seq_blocks.remove(name);
                     }
                     SequenceControlOp::RegisterTableDefaults { table_name, .. }
                     | SequenceControlOp::DropTableDefaults { table_name } => {
@@ -25745,8 +26050,12 @@ impl Executor {
                             .get_or_insert_with(|| Box::new(SessionSequenceState::default()));
                         st.uncommitted_default_tables.insert(table_name.clone());
                     }
-                    SequenceControlOp::SetVal { .. }
-                    | SequenceControlOp::FetchTableDefaults { .. } => {}
+                    SequenceControlOp::SetVal { name, .. } => {
+                        if let Some(st) = self.seq_state.as_mut() {
+                            st.uncommitted_seq_blocks.remove(name);
+                        }
+                    }
+                    SequenceControlOp::FetchTableDefaults { .. } => {}
                 }
             } else if let SequenceControlOutcome::Done {
                 epoch,
@@ -25774,14 +26083,52 @@ impl Executor {
     /// (`W49-5b`), updating session-local `currval`/`lastval`.
     pub(super) fn allocate_nextval(&mut self, seq_name: &str) -> Result<i64, PgError> {
         let normalized = normalize_seq_name_arg(seq_name);
-        let uncommitted_in_txn = self.replica.is_none()
-            && self
-                .seq_state
-                .as_ref()
-                .is_some_and(|st| st.uncommitted_ddl_seqs.contains(&normalized));
+        let uncommitted_in_txn = self
+            .seq_state
+            .as_ref()
+            .is_some_and(|st| st.uncommitted_ddl_seqs.contains(&normalized));
         let val = if uncommitted_in_txn {
-            let (first, _, _, _) = self.run_allocate_sequence_block_on_conn(&normalized, 1)?;
-            first
+            let cached_val = self.seq_state.as_mut().and_then(|st| {
+                let (next_v, end_v, inc) = st.uncommitted_seq_blocks.get(&normalized).copied()?;
+                let next_after = if next_v == end_v {
+                    None
+                } else {
+                    next_v
+                        .checked_add(inc)
+                        .filter(|&v| if inc > 0 { v <= end_v } else { v >= end_v })
+                };
+                match next_after {
+                    Some(v) => {
+                        st.uncommitted_seq_blocks
+                            .insert(normalized.clone(), (v, end_v, inc));
+                    }
+                    None => {
+                        st.uncommitted_seq_blocks.remove(&normalized);
+                    }
+                }
+                Some(next_v)
+            });
+            if let Some(v) = cached_val {
+                v
+            } else {
+                let (first, end, inc, _) =
+                    self.run_allocate_sequence_block_on_conn(&normalized, 1)?;
+                if first != end
+                    && let Some(next_v) = first.checked_add(inc)
+                    && (if inc > 0 {
+                        next_v <= end
+                    } else {
+                        next_v >= end
+                    })
+                {
+                    let st = self
+                        .seq_state
+                        .get_or_insert_with(|| Box::new(SessionSequenceState::default()));
+                    st.uncommitted_seq_blocks
+                        .insert(normalized.clone(), (next_v, end, inc));
+                }
+                first
+            }
         } else if let Some((db, home)) = self
             .database_target
             .as_ref()
@@ -25830,8 +26177,8 @@ impl Executor {
         let state = self
             .seq_state
             .get_or_insert_with(|| Box::new(SessionSequenceState::default()));
-        state.currval.insert(normalized, val);
-        state.lastval = Some(val);
+        state.currval.insert(normalized.clone(), val);
+        state.lastval = Some((normalized, val));
         Ok(val)
     }
 
@@ -26275,6 +26622,133 @@ impl Executor {
         Ok(None)
     }
 
+    fn try_handle_escrow_savepoint_stmt(
+        &mut self,
+        sql: &str,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<Flow>, PgError> {
+        let escrow_relevant = !self.uncommitted_escrow_deltas.is_empty()
+            || !self.escrow_savepoints.is_empty()
+            || self
+                .database_target
+                .as_ref()
+                .is_some_and(|t| t.escrow_active_count() > 0);
+        if !escrow_relevant {
+            return Ok(None);
+        }
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        let mut lex = PgLexer::new(trimmed.as_bytes());
+        let mut toks = Vec::new();
+        while let Ok(Some(tok)) = lex.next_token() {
+            toks.push(tok);
+        }
+        let Some(first) = toks.first() else {
+            return Ok(None);
+        };
+        enum SpKind {
+            Save(String),
+            RollbackTo(String),
+            Release(String),
+        }
+        let parsed = if pg_token_is_kw(first, "savepoint") && toks.len() == 2 {
+            toks.get(1).and_then(pg_token_ident).map(SpKind::Save)
+        } else if pg_token_is_kw(first, "release") {
+            let idx = if toks.get(1).is_some_and(|t| pg_token_is_kw(t, "savepoint")) {
+                2usize
+            } else {
+                1usize
+            };
+            if toks.len() == idx.saturating_add(1) {
+                toks.get(idx).and_then(pg_token_ident).map(SpKind::Release)
+            } else {
+                None
+            }
+        } else if pg_token_is_kw(first, "rollback") {
+            let mut idx = 1usize;
+            if toks
+                .get(idx)
+                .is_some_and(|t| pg_token_is_kw(t, "work") || pg_token_is_kw(t, "transaction"))
+            {
+                idx = idx.saturating_add(1);
+            }
+            if toks.get(idx).is_some_and(|t| pg_token_is_kw(t, "to")) {
+                idx = idx.saturating_add(1);
+                if toks
+                    .get(idx)
+                    .is_some_and(|t| pg_token_is_kw(t, "savepoint"))
+                {
+                    idx = idx.saturating_add(1);
+                }
+                if toks.len() == idx.saturating_add(1) {
+                    toks.get(idx)
+                        .and_then(pg_token_ident)
+                        .map(SpKind::RollbackTo)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let Some(kind) = parsed else {
+            return Ok(None);
+        };
+        if !matches!(self.block, Block::Explicit | Block::Failed) {
+            let err = PgError::error(
+                SqlState::new("25P01"),
+                "SAVEPOINT can only be used in transaction blocks",
+            );
+            wire::error_response(out, &err)?;
+            return Ok(Some(Flow::Done));
+        }
+        match kind {
+            SpKind::Save(name) => {
+                if self.block == Block::Failed {
+                    let err = aborted();
+                    wire::error_response(out, &err)?;
+                    return Ok(Some(Flow::Done));
+                }
+                self.snapshot_escrow_savepoint(&name);
+                complete(out, "SAVEPOINT")?;
+                Ok(Some(Flow::Done))
+            }
+            SpKind::RollbackTo(name) => {
+                if !self.rollback_escrow_savepoint(&name) {
+                    let err = PgError::error(
+                        SqlState::new("3B001"),
+                        format!("savepoint \"{name}\" does not exist"),
+                    );
+                    self.record_routed_error(&err, out)?;
+                    return Ok(Some(Flow::Done));
+                }
+                if self.block == Block::Failed {
+                    self.block = Block::Explicit;
+                }
+                complete(out, "ROLLBACK")?;
+                Ok(Some(Flow::Done))
+            }
+            SpKind::Release(name) => {
+                if self.block == Block::Failed {
+                    let err = aborted();
+                    wire::error_response(out, &err)?;
+                    return Ok(Some(Flow::Done));
+                }
+                if !self.release_escrow_savepoint(&name) {
+                    let err = PgError::error(
+                        SqlState::new("3B001"),
+                        format!("savepoint \"{name}\" does not exist"),
+                    );
+                    self.record_routed_error(&err, out)?;
+                    return Ok(Some(Flow::Done));
+                }
+                complete(out, "RELEASE")?;
+                Ok(Some(Flow::Done))
+            }
+        }
+    }
+
     /// Handles W49-5b sequence DDL, sequence functions (`nextval`/`currval`/`lastval`/`setval`),
     /// extended `CREATE TABLE` (`SERIAL`/`IDENTITY`/`UNIQUE`/`CHECK`), unsplit `NULLS NOT
     /// DISTINCT` unique indexes, and `DROP TABLE` cleanup.
@@ -26283,6 +26757,9 @@ impl Executor {
         sql: &str,
         out: &mut Vec<u8>,
     ) -> Result<Option<Flow>, PgError> {
+        if let Some(sp_flow) = self.try_handle_escrow_savepoint_stmt(sql, out)? {
+            return Ok(Some(sp_flow));
+        }
         if self.block == Block::Failed {
             let err = aborted();
             self.routed_remaining.clear();
@@ -26292,8 +26769,50 @@ impl Executor {
         // 1. Sequence DDL (`CREATE SEQUENCE`, `ALTER SEQUENCE`, `DROP SEQUENCE`)
         if let Some(seq_op) = parse_sequence_ddl(sql)? {
             self.writable("SEQUENCE DDL")?;
+            let invalidate_target: Option<(String, bool)> = match &seq_op {
+                SequenceControlOp::Drop { name, .. } | SequenceControlOp::Create { name, .. } => {
+                    Some((name.clone(), true))
+                }
+                SequenceControlOp::Alter { name, .. } => Some((name.clone(), false)),
+                _ => None,
+            };
+            // On a replicated follower inside an explicit transaction (`BEGIN`), forward sequence
+            // DDL into the open home-leader transaction so `ROLLBACK` leaves zero leaked sequences
+            // (`B7`, `safe-to-rerun`).
+            if self.replica.is_some()
+                && self.in_open_explicit_txn()
+                && !self.is_home_local_leader()
+                && let Some(target) = self.database_target.as_ref()
+            {
+                let live = target.live_ranges();
+                let home = target.home_group();
+                match self.exec_in_multi_group_participant(
+                    home,
+                    home,
+                    &live,
+                    Vec::new(),
+                    RemoteStmt::Simple {
+                        sql: sql.to_owned(),
+                    },
+                ) {
+                    Ok(wire_bytes) => {
+                        if let Some((ref name, drop_curr)) = invalidate_target {
+                            self.invalidate_session_seq_entry(name, drop_curr);
+                        }
+                        out.extend_from_slice(&wire_bytes);
+                        return Ok(Some(Flow::Done));
+                    }
+                    Err(err) => {
+                        self.record_routed_error(&err, out)?;
+                        return Ok(Some(Flow::Done));
+                    }
+                }
+            }
             match self.run_sequence_control_op(seq_op) {
                 Ok(SequenceControlOutcome::Done { notice, tag, .. }) => {
+                    if let Some((ref name, drop_curr)) = invalidate_target {
+                        self.invalidate_session_seq_entry(name, drop_curr);
+                    }
                     if let Some(msg) = notice {
                         wire::notice_response(out, "NOTICE", "00000", &msg)?;
                     }
@@ -26301,6 +26820,9 @@ impl Executor {
                     return Ok(Some(Flow::Done));
                 }
                 Ok(SequenceControlOutcome::TableDefaults(_)) => {
+                    if let Some((ref name, drop_curr)) = invalidate_target {
+                        self.invalidate_session_seq_entry(name, drop_curr);
+                    }
                     complete(out, "SEQUENCE")?;
                     return Ok(Some(Flow::Done));
                 }
@@ -26372,7 +26894,10 @@ impl Executor {
                         row_cells.push(Some(val.to_string()));
                     }
                     SeqSelectExpr::Last { alias } => {
-                        let got = self.seq_state.as_ref().and_then(|st| st.lastval);
+                        let got = self
+                            .seq_state
+                            .as_ref()
+                            .and_then(|st| st.lastval.as_ref().map(|(_, v)| *v));
                         let Some(val) = got else {
                             let err = PgError::error(
                                 SqlState::new("55000"),
@@ -26411,14 +26936,14 @@ impl Executor {
                                 return Ok(Some(Flow::Done));
                             }
                         };
-                        // PostgreSQL 19 (`do_setval`, sequence.c): `setval(seq, val, false)` does
-                        // NOT change the session's `currval` or `lastval`.
+                        // PostgreSQL 19 (`do_setval`, sequence.c): `setval(seq, val, true)`
+                        // updates `currval` ONLY (NEVER `lastval`!), and `is_called = false`
+                        // updates neither (`B7`).
                         if is_called {
                             let st = self
                                 .seq_state
                                 .get_or_insert_with(|| Box::new(SessionSequenceState::default()));
                             st.currval.insert(seq, val);
-                            st.lastval = Some(val);
                         }
                         col_descs.push(super::remote::WireColumnDesc {
                             name: alias,
@@ -26476,7 +27001,10 @@ impl Executor {
             }
             // Build base engine CREATE TABLE SQL (with CHECKs preserved, SERIAL/IDENTITY lowered).
             let ddl_stmts = build_extended_create_table_ddl_stmts(&ct);
-            // Execute table + index DDL on `home` (forwarding to home leader if needed).
+            // Execute table + index DDL on `home`. Inside a replicated explicit transaction,
+            // stage inside the active transaction (on home leader's `replicated_spec`, or
+            // forwarded to home leader's open participant on a follower) so `ROLLBACK` leaves zero
+            // leaked tables or backing sequences (`B7`, `safe-to-rerun`).
             let until = self.effective_deadline();
             let home_local = self
                 .database_target
@@ -26485,8 +27013,46 @@ impl Executor {
                 .is_none_or(|(t, dbs)| {
                     dbs.remote_hub().is_none() || is_group_local_leader(dbs, t.home_group())
                 });
+            let in_replicated_explicit = self.replica.is_some() && self.in_open_explicit_txn();
+            if in_replicated_explicit
+                && !home_local
+                && let Some(target) = self.database_target.as_ref()
+            {
+                let live = target.live_ranges();
+                let home = target.home_group();
+                match self.exec_in_multi_group_participant(
+                    home,
+                    home,
+                    &live,
+                    Vec::new(),
+                    RemoteStmt::Simple {
+                        sql: sql.to_owned(),
+                    },
+                ) {
+                    Ok(wire_bytes) => {
+                        out.extend_from_slice(&wire_bytes);
+                        return Ok(Some(Flow::Done));
+                    }
+                    Err(err) => {
+                        self.record_routed_error(&err, out)?;
+                        return Ok(Some(Flow::Done));
+                    }
+                }
+            }
+            if in_replicated_explicit && home_local {
+                if let Err(err) = self.ensure_replicated_txn_ready_for_ddl(until) {
+                    self.record_routed_error(&err, out)?;
+                    return Ok(Some(Flow::Done));
+                }
+            }
             for stmt_ddl in &ddl_stmts {
-                let res = if home_local {
+                let res = if in_replicated_explicit && home_local {
+                    self.change_schema(stmt_ddl).map(|()| {
+                        if let Some(spec) = self.replicated_spec.as_mut() {
+                            spec.changed_catalog = true;
+                        }
+                    })
+                } else if home_local {
                     self.exec_home_engine_ddl_autocommit(stmt_ddl)
                 } else if let (Some(dbs), Some(target)) =
                     (self.databases.as_ref(), self.database_target.as_ref())
@@ -26535,7 +27101,7 @@ impl Executor {
                     self.record_routed_error(&err, out)?;
                     return Ok(Some(Flow::Done));
                 }
-                if !self.in_open_standalone_txn()
+                if !self.in_open_explicit_txn()
                     && let Some(target) = self.database_target.as_ref()
                 {
                     target
@@ -26710,7 +27276,7 @@ impl Executor {
                             })
                             .collect()
                     } else {
-                        self.scan_keyless_unique_index_rows_local(&table, &typed_cols)?
+                        self.scan_keyless_unique_index_rows_local(oid, &table, &typed_cols)?
                     };
                     let idx_key = unique_index_key(&table, &index);
                     let mut seen = BTreeSet::new();
@@ -27415,7 +27981,32 @@ impl Executor {
             let Some((_, table_name)) = self.catalog.name(table_oid) else {
                 return Ok(None);
             };
+            let table_alias: Option<String> = tree
+                .get(raw_id)
+                .ok()
+                .and_then(|n| match n {
+                    Node::RawStmt { stmt: Some(s), .. } => tree.get(*s).ok(),
+                    _ => None,
+                })
+                .and_then(|n| match n {
+                    Node::UpdateStmt {
+                        relation: Some(r), ..
+                    } => tree.get(*r).ok(),
+                    _ => None,
+                })
+                .and_then(|n| match n {
+                    Node::RangeVar { alias: Some(a), .. } => tree.get(*a).ok(),
+                    _ => None,
+                })
+                .and_then(|n| match n {
+                    Node::Alias { aliasname, .. } => Some(aliasname.clone()),
+                    _ => None,
+                });
             let q_tbl = quote_sql_ident(&table_name);
+            let from_target = match table_alias.as_deref() {
+                Some(alias) => format!("{q_tbl} AS {}", quote_sql_ident(alias)),
+                None => q_tbl.clone(),
+            };
             let where_clause = extract_top_level_where_clause(plain_update_sql);
             let target_info = self
                 .database_target
@@ -27496,7 +28087,9 @@ impl Executor {
                     }
                 };
                 let matched_rowids = match self.capture_matching_rowids_local(
+                    table_oid,
                     &table_name,
+                    table_alias.as_deref(),
                     where_clause.as_deref(),
                     now,
                 ) {
@@ -27508,8 +28101,14 @@ impl Executor {
                     }
                 };
                 // Validate RETURNING projection BEFORE mutating so unknown columns never modify rows.
-                let ret_check =
-                    self.select_returning_by_rowids_local(&table_name, ret_list, &[], now);
+                let ret_check = self.select_returning_by_rowids_local(
+                    table_oid,
+                    &table_name,
+                    table_alias.as_deref(),
+                    ret_list,
+                    &[],
+                    now,
+                );
                 if let Err(err) = ret_check {
                     rollback_if_autocommit(self);
                     self.record_routed_error(&err, out)?;
@@ -27517,7 +28116,9 @@ impl Executor {
                 }
                 let pre_unique_rows = if touches_unique && !matched_rowids.is_empty() {
                     match self.select_returning_by_rowids_local(
+                        table_oid,
                         &table_name,
+                        None,
                         &unique_sel_list,
                         &matched_rowids,
                         now,
@@ -27541,7 +28142,9 @@ impl Executor {
                 }
                 if touches_unique && !matched_rowids.is_empty() {
                     let post_unique_rows = match self.select_returning_by_rowids_local(
+                        table_oid,
                         &table_name,
+                        None,
                         &unique_sel_list,
                         &matched_rowids,
                         now,
@@ -27624,7 +28227,9 @@ impl Executor {
                     }
                 }
                 let (col_descs, ret_rows) = match self.select_returning_by_rowids_local(
+                    table_oid,
                     &table_name,
+                    table_alias.as_deref(),
                     ret_list,
                     &matched_rowids,
                     now,
@@ -27684,8 +28289,8 @@ impl Executor {
                         .collect::<Vec<_>>()
                         .join(", ");
                     let pre_pk_sql = match where_clause {
-                        Some(ref w) => format!("SELECT {q_pks} FROM {q_tbl} WHERE {w}"),
-                        None => format!("SELECT {q_pks} FROM {q_tbl}"),
+                        Some(ref w) => format!("SELECT {q_pks} FROM {from_target} WHERE {w}"),
+                        None => format!("SELECT {q_pks} FROM {from_target}"),
                     };
                     let pre_wire = self.exec_in_multi_group_participant(
                         target_group,
@@ -27696,7 +28301,7 @@ impl Executor {
                     )?;
                     let pre_dec = decode_wire_select_result(&pre_wire)?;
                     if pre_dec.rows.is_empty() {
-                        format!("SELECT {ret_list} FROM {q_tbl} WHERE false")
+                        format!("SELECT {ret_list} FROM {from_target} WHERE false")
                     } else {
                         let mut ors = Vec::with_capacity(pre_dec.rows.len());
                         for row in &pre_dec.rows {
@@ -27713,12 +28318,15 @@ impl Executor {
                             }
                             ors.push(format!("({})", ands.join(" AND ")));
                         }
-                        format!("SELECT {ret_list} FROM {q_tbl} WHERE {}", ors.join(" OR "))
+                        format!(
+                            "SELECT {ret_list} FROM {from_target} WHERE {}",
+                            ors.join(" OR ")
+                        )
                     }
                 } else {
                     match where_clause {
-                        Some(ref w) => format!("SELECT {ret_list} FROM {q_tbl} WHERE {w}"),
-                        None => format!("SELECT {ret_list} FROM {q_tbl}"),
+                        Some(ref w) => format!("SELECT {ret_list} FROM {from_target} WHERE {w}"),
+                        None => format!("SELECT {ret_list} FROM {from_target}"),
                     }
                 };
                 if touches_unique {
@@ -28974,16 +29582,57 @@ impl Executor {
         }
     }
 
+    fn resolve_table_rowid_expr(
+        &self,
+        table_oid: u32,
+        table_name: &str,
+    ) -> Result<String, PgError> {
+        let col_pairs: Vec<(String, u32)> = self
+            .catalog
+            .columns(table_oid)
+            .into_iter()
+            .map(|c| (c.name, c.type_oid))
+            .collect();
+        if let Some(alias) = try_choose_rowid_alias(&col_pairs) {
+            return Ok(alias.to_owned());
+        }
+        if let Ok(conn) = self.conn()
+            && let Some(pk_alias) = conn
+                .current_schema()
+                .get_table(table_name)
+                .and_then(|t| t.btree())
+                .and_then(|bt| {
+                    bt.get_rowid_alias_column()
+                        .and_then(|(_, c)| c.name.as_deref())
+                        .map(quote_sql_ident)
+                })
+        {
+            return Ok(pk_alias);
+        }
+        Err(PgError::error(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            format!(
+                "table \"{table_name}\" shadows rowid, _rowid_, and oid without an integer primary key"
+            ),
+        ))
+    }
+
     fn capture_matching_rowids_local(
         &self,
+        table_oid: u32,
         table_name: &str,
+        table_alias: Option<&str>,
         where_clause: Option<&str>,
         now: i64,
     ) -> Result<Vec<i64>, PgError> {
         let q_tbl = quote_sql_ident(table_name);
+        let from_target = match table_alias {
+            Some(alias) => format!("{q_tbl} AS {}", quote_sql_ident(alias)),
+            None => q_tbl,
+        };
         let sel_sql = match where_clause {
-            Some(w) => format!("SELECT 1 FROM {q_tbl} WHERE {w}"),
-            None => format!("SELECT 1 FROM {q_tbl}"),
+            Some(w) => format!("SELECT 1 FROM {from_target} WHERE {w}"),
+            None => format!("SELECT 1 FROM {from_target}"),
         };
         let (tree, stmts) = gram::parse(sel_sql.as_bytes()).map_err(unparsed)?;
         let Some(&raw_id) = stmts.first() else {
@@ -28998,7 +29647,8 @@ impl Executor {
             .strip_prefix("SELECT ")
             .or_else(|| lowered.sql.strip_prefix("select "))
             .ok_or_else(|| internal("unexpected lowered SELECT prefix in UPDATE RETURNING"))?;
-        let rowid_sql = format!("SELECT _rowid_, {rest}");
+        let rowid_expr = self.resolve_table_rowid_expr(table_oid, table_name)?;
+        let rowid_sql = format!("SELECT {rowid_expr}, {rest}");
         let mut stmt = self.prepare(&rowid_sql)?;
         for (idx, (oid, val_opt)) in lowered.binds.iter().enumerate() {
             let pos = NonZero::new(idx.saturating_add(1)).unwrap_or(NonZero::<usize>::MIN);
@@ -29020,13 +29670,19 @@ impl Executor {
 
     fn select_returning_by_rowids_local(
         &self,
+        table_oid: u32,
         table_name: &str,
+        table_alias: Option<&str>,
         ret_list: &str,
         rowids: &[i64],
         now: i64,
     ) -> Result<LocalReturningResult, PgError> {
         let q_tbl = quote_sql_ident(table_name);
-        let sel_sql = format!("SELECT {ret_list} FROM {q_tbl}");
+        let from_target = match table_alias {
+            Some(alias) => format!("{q_tbl} AS {}", quote_sql_ident(alias)),
+            None => q_tbl,
+        };
+        let sel_sql = format!("SELECT {ret_list} FROM {from_target}");
         let (tree, stmts) = gram::parse(sel_sql.as_bytes()).map_err(unparsed)?;
         let Some(&raw_id) = stmts.first() else {
             return Err(internal("empty RETURNING projection"));
@@ -29051,8 +29707,9 @@ impl Executor {
         if rowids.is_empty() {
             return Ok((col_descs, Vec::new()));
         }
+        let rowid_expr = self.resolve_table_rowid_expr(table_oid, table_name)?;
         let rid_param_pos = lowered.binds.len().saturating_add(1);
-        let by_rid_sql = format!("{} WHERE _rowid_ = ?{rid_param_pos}", lowered.sql);
+        let by_rid_sql = format!("{} WHERE {rowid_expr} = ?{rid_param_pos}", lowered.sql);
         let mut stmt = self.prepare(&by_rid_sql)?;
         for (idx, (oid, val_opt)) in lowered.binds.iter().enumerate() {
             let pos = NonZero::new(idx.saturating_add(1)).unwrap_or(NonZero::<usize>::MIN);
@@ -29092,11 +29749,13 @@ impl Executor {
 
     fn scan_keyless_unique_index_rows_local(
         &self,
+        table_oid: u32,
         table_name: &str,
         typed_cols: &[(String, u32)],
     ) -> Result<Vec<(String, WireTextRow)>, PgError> {
+        let rowid_expr = self.resolve_table_rowid_expr(table_oid, table_name)?;
         let mut sel_cols = Vec::with_capacity(typed_cols.len().saturating_add(1));
-        sel_cols.push("_rowid_".to_owned());
+        sel_cols.push(rowid_expr);
         for (cn, _) in typed_cols {
             sel_cols.push(quote_sql_ident(cn));
         }
@@ -32012,6 +32671,90 @@ impl Executor {
         Ok((delta_sum, found, folded, fenced))
     }
 
+    fn has_open_txn_participant_for_group(&self, group: GroupId, home: GroupId) -> bool {
+        match &self.group_txn {
+            ActiveGroupTxn::None => group == home && self.in_active_txn(),
+            ActiveGroupTxn::HomeLocal { group: g, .. } => *g == group,
+            ActiveGroupTxn::LocalRange { group: g, .. } => *g == group,
+            ActiveGroupTxn::Remote {
+                group: g,
+                started_remote: true,
+                ..
+            } => *g == group,
+            ActiveGroupTxn::Remote {
+                started_remote: false,
+                ..
+            } => false,
+            ActiveGroupTxn::MultiGroup(mg) => mg.participants.contains_key(&group),
+        }
+    }
+
+    fn exec_in_open_txn_participant_read(
+        &mut self,
+        group: GroupId,
+        home: GroupId,
+        live: &LiveRanges,
+        stmt: &RemoteStmt,
+        until: Instant,
+    ) -> Result<Vec<u8>, PgError> {
+        let is_home_local = match &self.group_txn {
+            ActiveGroupTxn::None => group == home && self.in_active_txn(),
+            ActiveGroupTxn::HomeLocal { group: g, .. } => *g == group,
+            ActiveGroupTxn::MultiGroup(mg) => matches!(
+                mg.participants.get(&group),
+                Some(MultiGroupParticipant::HomeSelf { .. })
+            ),
+            ActiveGroupTxn::LocalRange { .. } | ActiveGroupTxn::Remote { .. } => false,
+        };
+        if is_home_local {
+            let sql_owned = match stmt {
+                RemoteStmt::Simple { sql } => sql.clone(),
+                RemoteStmt::Extended {
+                    sql,
+                    param_oids,
+                    raw_bind_bytes,
+                    ..
+                } => {
+                    let source = RemotePreparedSource {
+                        sql: sql.clone(),
+                        requested_types: param_oids.clone(),
+                    };
+                    let resolved_types = self.resolve_remote_param_types(&source)?;
+                    let (params, _) =
+                        decode_bind_routing_params(self, &resolved_types, raw_bind_bytes)?;
+                    let now = if self.block == Block::None {
+                        (self.clock)()
+                    } else {
+                        self.began
+                    };
+                    let session = self.analysis(Some(now));
+                    materialize_bound_params_sql(sql, &params, &resolved_types, &session)?
+                }
+                _ => {
+                    return Err(internal(
+                        "unexpected non-query statement in open-txn escrow SELECT read",
+                    ));
+                }
+            };
+            let mut wire = Vec::new();
+            let _ = self.exec_local_pg_sql(&sql_owned, &mut wire)?;
+            if let Some(err) = extract_wire_error(&wire) {
+                return Err(err);
+            }
+            return Ok(wire);
+        }
+        if let ActiveGroupTxn::LocalRange { group: g, txn } = &mut self.group_txn
+            && *g == group
+        {
+            let (wire, _) = txn.exec_stmt(stmt, until)?;
+            if let Some(err) = extract_wire_error(&wire) {
+                return Err(err);
+            }
+            return Ok(wire);
+        }
+        self.exec_in_multi_group_participant(group, home, live, Vec::new(), stmt.clone())
+    }
+
     /// Evaluates a `SELECT` referencing any table with active Doppel local escrow grants or
     /// session uncommitted escrow deltas, folding committed holder deltas + own uncommitted deltas
     /// onto base rows BEFORE `WHERE`, joins, aggregates, `GROUP BY`, `HAVING`, `ORDER BY`,
@@ -32267,20 +33010,32 @@ impl Executor {
             let join_res = execute_coordinator_join(&join_plan, &budget, |fetch| {
                 let mut rows = Vec::new();
                 for &group in &fetch.groups {
-                    let wire = self.exec_gather_shard_sync(SyncShardExecArgs {
-                        databases: &databases,
-                        hub_opt: hub_opt.as_ref(),
-                        live,
-                        home,
-                        group,
-                        stmt: &fetch.stmt,
-                        read_ts,
-                        expected_schema_version,
-                        lease_expiry_hlc,
-                        until,
-                        budget: &budget,
-                        tz: &tz,
-                    })?;
+                    let wire = if self.block == Block::Explicit
+                        && self.has_open_txn_participant_for_group(group, home)
+                    {
+                        self.exec_in_open_txn_participant_read(
+                            group,
+                            home,
+                            live,
+                            &fetch.stmt,
+                            until,
+                        )?
+                    } else {
+                        self.exec_gather_shard_sync(SyncShardExecArgs {
+                            databases: &databases,
+                            hub_opt: hub_opt.as_ref(),
+                            live,
+                            home,
+                            group,
+                            stmt: &fetch.stmt,
+                            read_ts,
+                            expected_schema_version,
+                            lease_expiry_hlc,
+                            until,
+                            budget: &budget,
+                            tz: &tz,
+                        })?
+                    };
                     let decoded = decode_wire_select_result(&wire)?;
                     rows.extend(decoded.rows);
                 }
@@ -32288,8 +33043,8 @@ impl Executor {
             });
 
             // Re-verify escrow epoch did not change AND no matching grant was concurrently fenced
-            // or folded on its owner group while fetching base rows (prevents double-counting even
-            // on a lagging Group-1 follower).
+            // or folded on its owner group (always linearizable via `read_escrow_part_from_group`,
+            // even on a potentially stale local leader, preventing double-counting; `B5`).
             if self
                 .database_target
                 .as_ref()
@@ -32300,42 +33055,27 @@ impl Executor {
             }
             let mut post_fetch_raced = false;
             for (key, grant) in &matching_grants {
-                if let Some(rt) = databases.group_runtime(grant.owner_group)
-                    && is_group_local_leader(&databases, grant.owner_group)
-                {
-                    if rt.replica.as_ref().is_some_and(|rep| {
-                        rep.published_read_point().escrow_fence_epoch(
-                            key.table_oid,
-                            &key.pk_key,
-                            &key.col_name,
-                        ) > grant.epoch
-                    }) {
+                match self.read_escrow_part_from_group(ReadEscrowPartCall {
+                    databases: &databases,
+                    db_name: &db_name,
+                    group: grant.owner_group,
+                    key,
+                    epoch: grant.epoch,
+                    check_folded: true,
+                    until,
+                }) {
+                    Ok((_, found, folded, fenced)) if !found || folded || fenced => {
                         post_fetch_raced = true;
                         break;
                     }
-                } else {
-                    match self.read_escrow_part_from_group(ReadEscrowPartCall {
-                        databases: &databases,
-                        db_name: &db_name,
-                        group: grant.owner_group,
-                        key,
-                        epoch: grant.epoch,
-                        check_folded: true,
-                        until,
-                    }) {
-                        Ok((_, found, folded, fenced)) if !found || folded || fenced => {
-                            post_fetch_raced = true;
-                            break;
-                        }
-                        Ok(_) => {}
-                        Err(err) => {
-                            self.record_routed_error(&err, out)?;
-                            return Ok(Some(if is_extended {
-                                Flow::Refused
-                            } else {
-                                Flow::Done
-                            }));
-                        }
+                    Ok(_) => {}
+                    Err(err) => {
+                        self.record_routed_error(&err, out)?;
+                        return Ok(Some(if is_extended {
+                            Flow::Refused
+                        } else {
+                            Flow::Done
+                        }));
                     }
                 }
             }
@@ -35371,5 +36111,184 @@ ORDER BY 1";
         );
 
         hub.shutdown();
+    }
+
+    #[test]
+    fn w49_8b_b3_b5_b10_escrow_monotonic_inspect_savepoint_and_backfill_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = crate::memory::process();
+        let rt =
+            super::super::runtime::PgRuntime::open(&dir.path().join("audit.db"), &budget, 4, false)
+                .unwrap();
+        let dbs = super::super::databases::PgDatabases::standalone(rt, Duration::from_secs(10));
+        let mut exec = dbs
+            .control()
+            .home()
+            .db
+            .session(
+                SessionRole {
+                    name: "postgres",
+                    superuser: true,
+                },
+                "UTC",
+                1,
+            )
+            .unwrap();
+        let mut out = Vec::new();
+        // 1. B3: monotonic escrow_install_part_inner never overwrites equal epoch or non-zero delta.
+        exec.simple_query(
+            "CREATE TABLE accts (id INT NOT NULL, bal INT NOT NULL, PRIMARY KEY(id)); \
+             INSERT INTO accts VALUES (1, 100);",
+            &mut out,
+        )
+        .unwrap();
+        let install_ep1 = EscrowInstallPartArgs {
+            table_oid: 16384,
+            table_name: "accts".to_owned(),
+            pk_column: "id".to_owned(),
+            pk_type_oid: amphora_pg_catalog::data::type_oid::INT4,
+            pk_key: "1".to_owned(),
+            col_name: "bal".to_owned(),
+            epoch: 1,
+            pos_remaining: 500,
+            neg_remaining: 100,
+            expected_owner_base: Some(100),
+        };
+        exec.escrow_install_part_inner(&install_ep1).unwrap();
+        // Mutate committed delta_sum to +50.
+        let until = Instant::now() + Duration::from_secs(5);
+        assert!(matches!(
+            exec.exec_escrow_add_in_open_txn(16384, "1", "bal", 1, 50, until)
+                .unwrap(),
+            EscrowAddExecOutcome::Applied
+        ));
+        // Duplicate install at epoch 1 MUST fail with 40001 and preserve delta_sum == +50!
+        let dup_err = exec.escrow_install_part_inner(&install_ep1).unwrap_err();
+        assert_eq!(dup_err.code.code(), "40001");
+        let (delta_after_dup, found, _) = exec
+            .escrow_read_part_local(16384, "1", "bal", 1, false, until)
+            .unwrap();
+        assert!(found);
+        assert_eq!(delta_after_dup, 50);
+        // Higher epoch 2 install while non-zero delta_sum exists MUST also refuse!
+        let mut install_ep2 = install_ep1.clone();
+        install_ep2.epoch = 2;
+        install_ep2.expected_owner_base = None;
+        let ep2_err = exec.escrow_install_part_inner(&install_ep2).unwrap_err();
+        assert_eq!(ep2_err.code.code(), "40001");
+
+        // 2. B5: escrow_inspect_row_local_inner rejects triggers & incoming foreign keys.
+        let clean_insp = exec
+            .escrow_inspect_row_local_inner(&EscrowInspectRowArgs {
+                table_name: "accts".to_owned(),
+                pk_column: "id".to_owned(),
+                pk_type_oid: amphora_pg_catalog::data::type_oid::INT4,
+                pk_key: "1".to_owned(),
+                col_name: "bal".to_owned(),
+            })
+            .unwrap();
+        assert!(clean_insp.eligible);
+        // Add an incoming FK from child table referencing accts(bal).
+        exec.conn
+            .execute(
+                "CREATE TABLE child_fk (cid INT PRIMARY KEY, ref_bal INT REFERENCES accts(bal))",
+            )
+            .unwrap();
+        let fk_insp = exec
+            .escrow_inspect_row_local_inner(&EscrowInspectRowArgs {
+                table_name: "accts".to_owned(),
+                pk_column: "id".to_owned(),
+                pk_type_oid: amphora_pg_catalog::data::type_oid::INT4,
+                pk_key: "1".to_owned(),
+                col_name: "bal".to_owned(),
+            })
+            .unwrap();
+        assert!(
+            !fk_insp.eligible,
+            "B5: incoming FK referencing escrowed column must be rejected"
+        );
+        exec.conn.execute("DROP TABLE child_fk").unwrap();
+        // Add an AFTER UPDATE trigger on accts.
+        exec.conn
+            .execute("CREATE TRIGGER trg_accts AFTER UPDATE ON accts BEGIN SELECT 1; END")
+            .unwrap();
+        let trg_insp = exec
+            .escrow_inspect_row_local_inner(&EscrowInspectRowArgs {
+                table_name: "accts".to_owned(),
+                pk_column: "id".to_owned(),
+                pk_type_oid: amphora_pg_catalog::data::type_oid::INT4,
+                pk_key: "1".to_owned(),
+                col_name: "bal".to_owned(),
+            })
+            .unwrap();
+        assert!(
+            !trg_insp.eligible,
+            "B5: table with UPDATE trigger must be rejected for escrow"
+        );
+
+        // 3. B5: savepoint snapshot/rollback restores uncommitted_escrow_deltas cleanly.
+        let ek = EscrowKey {
+            table_oid: 16384,
+            pk_key: "1".to_owned(),
+            col_name: "bal".to_owned(),
+        };
+        exec.uncommitted_escrow_deltas.insert(ek.clone(), 10);
+        exec.pending_escrow_adds_in_txn = 1;
+        exec.snapshot_escrow_savepoint("sp1");
+        exec.uncommitted_escrow_deltas.insert(ek.clone(), 35);
+        exec.pending_escrow_adds_in_txn = 2;
+        assert!(exec.rollback_escrow_savepoint("sp1"));
+        assert_eq!(exec.uncommitted_escrow_deltas.get(&ek), Some(&10));
+        assert_eq!(exec.pending_escrow_adds_in_txn, 1);
+        assert!(exec.release_escrow_savepoint("sp1"));
+
+        // 4. B10: mid-backfill crash sweep removes unconfirmed `__bf:{job_id}:` claims while
+        //    preserving confirmed backfill claims and allowing reuse of deleted-row keys!
+        exec.exec_unique_ops_in_open_txn(&[
+            UniqueKeyOp::EnsureTable,
+            UniqueKeyOp::Claim {
+                index_key: "accts:u_bal".to_owned(),
+                constraint_name: "u_bal".to_owned(),
+                ukey_hex: "aa01".to_owned(),
+                key_slot: 101,
+                owner_pk: "__bf:42:pk_deleted".to_owned(),
+            },
+            UniqueKeyOp::Claim {
+                index_key: "accts:u_bal".to_owned(),
+                constraint_name: "u_bal".to_owned(),
+                ukey_hex: "aa02".to_owned(),
+                key_slot: 102,
+                owner_pk: "__bf:42:pk_live".to_owned(),
+            },
+            UniqueKeyOp::ConfirmBackfill {
+                index_key: "accts:u_bal".to_owned(),
+                ukey_hex: "aa02".to_owned(),
+                temp_owner_pk: "__bf:42:pk_live".to_owned(),
+                real_owner_pk: "pk_live".to_owned(),
+            },
+        ])
+        .unwrap();
+        // Simulated crash before ReleaseIfOwner on pk_deleted -> restart sweeps `__bf:42:`.
+        exec.exec_unique_ops_in_open_txn(&[UniqueKeyOp::SweepUnconfirmedBackfill {
+            index_key: "accts:u_bal".to_owned(),
+            owner_prefix: "__bf:42:".to_owned(),
+        }])
+        .unwrap();
+        // Phantom key `aa01` is gone (future insert succeeds!); confirmed key `aa02` stays enforced!
+        assert!(
+            !exec
+                .exec_unique_ops_in_open_txn(&[UniqueKeyOp::Probe {
+                    index_key: "accts:u_bal".to_owned(),
+                    ukey_hex: "aa01".to_owned(),
+                }])
+                .unwrap()
+        );
+        assert!(
+            exec.exec_unique_ops_in_open_txn(&[UniqueKeyOp::Probe {
+                index_key: "accts:u_bal".to_owned(),
+                ukey_hex: "aa02".to_owned(),
+            }])
+            .unwrap()
+        );
     }
 }

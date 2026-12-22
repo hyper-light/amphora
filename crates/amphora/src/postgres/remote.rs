@@ -86,6 +86,21 @@ pub enum UniqueKeyOp {
         ukey_hex: String,
         owner_pk: String,
     },
+    /// Atomically promotes a verified backfill claim from its temporary job-tagged owner
+    /// (`temp_owner_pk`) to the row's real `real_owner_pk` (`B10`, `safe-to-rerun`, append-only).
+    ConfirmBackfill {
+        index_key: String,
+        ukey_hex: String,
+        temp_owner_pk: String,
+        real_owner_pk: String,
+    },
+    /// Sweeps any unconfirmed backfill claims left behind by a crashed/aborted online backfill
+    /// job (`owner_pk LIKE owner_prefix || '%'`), leaving confirmed & foreground claims untouched
+    /// (`B10`, `safe-to-rerun`, append-only).
+    SweepUnconfirmedBackfill {
+        index_key: String,
+        owner_prefix: String,
+    },
 }
 
 /// Authoritative sequence DDL / control operation routed to the database's `home` group (`W49-5b`).
@@ -5211,6 +5226,15 @@ impl RemotePgHub {
         let Some(ctrl_rep) = dbs.control().home().replica.as_ref() else {
             return false;
         };
+        // Only wait for `dbs.group_runtime(group)` to register locally when this node is actually
+        // a voter or learner member of the cluster; on a non-member coordinator node a local
+        // replica runtime for `group` can never appear (`B11`, `event-driven`).
+        let is_local_member = ctrl_rep.status().is_ok_and(|st| {
+            st.voters.contains(&self.node_id.0) || st.learners.contains(&self.node_id.0)
+        });
+        if !is_local_member {
+            return false;
+        }
         let step_cap = Instant::now()
             .checked_add(ctrl_rep.election_timeout())
             .map_or(until, |t| t.min(until));
@@ -8729,5 +8753,54 @@ mod tests {
         let drained = cache.drain_all();
         assert_eq!(drained.len(), cap);
         assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn w49_8b_b11_wait_next_group_leader_returns_immediately_for_non_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = crate::memory::process();
+        let rt = crate::postgres::runtime::PgRuntime::open(
+            &dir.path().join("ctrl.db"),
+            &budget,
+            4,
+            false,
+        )
+        .unwrap();
+        let dbs = crate::postgres::databases::PgDatabases::standalone(rt, Duration::from_secs(5));
+        let (next, _) = dbs
+            .catalog()
+            .begin_create("app", "postgres", NodeId(1), None)
+            .unwrap();
+        let cat = next.finish_create("app", 1).unwrap();
+        let app_group = cat.databases.get("app").unwrap().home;
+        dbs.set_catalog(Arc::new(cat));
+
+        let peer_hub = MuxPeerHub::start(
+            99,
+            &[],
+            &crate::serve::Keys::plain(vec![0u8; 32]),
+            Duration::from_secs(5),
+            "w49-8b-b11-unit",
+            crate::serve::MuxHubPolicy {
+                cut: None,
+                log_target: TARGET,
+                on_shed: None,
+            },
+        )
+        .unwrap();
+        let hub = RemotePgHub::new(
+            NodeId(99),
+            Duration::from_secs(5),
+            2,
+            budget,
+            Arc::downgrade(&dbs),
+            peer_hub,
+        );
+        let until = Instant::now() + Duration::from_secs(5);
+        assert!(
+            !hub.wait_next_group_leader_after(app_group, ObservedLeader::Unknown, until),
+            "non-member node must not wait for a local runtime that can never appear"
+        );
+        hub.shutdown();
     }
 }

@@ -201,7 +201,11 @@ pub enum Held {
         reported_clear_op: Option<u64>,
     },
     /// On-disk `<data_dir>/pg/<group>/` directory or `SharedPgLog` entry with no open replica.
-    Stale { reported_clear_op: Option<u64> },
+    Stale {
+        reported_clear_op: Option<u64>,
+        /// `true` when on-disk `__amphora_pg_intents` still holds unresolved intents (S1 / B8 #3).
+        has_active_intents: bool,
+    },
     /// This node already reported `DropClear` for `Dropping { op, force: false }` with no open group.
     Cleared { op: u64 },
     /// This node already closed, removed files & WAL group, and reported `DropRemoved` for `op`.
@@ -314,6 +318,10 @@ pub fn reconcile(want: &PgCatalog, have: &BTreeMap<GroupId, Held>) -> Vec<HostAc
             Held::Open {
                 has_active_intents: true,
                 ..
+            }
+            | Held::Stale {
+                has_active_intents: true,
+                ..
             } => {}
             Held::Open {
                 has_active_intents: false,
@@ -322,7 +330,11 @@ pub fn reconcile(want: &PgCatalog, have: &BTreeMap<GroupId, Held>) -> Vec<HostAc
                 actions.push(HostAction::Close(group));
                 actions.push(HostAction::Remove(group));
             }
-            Held::Failed { .. } | Held::Stale { .. } => {
+            Held::Failed { .. }
+            | Held::Stale {
+                has_active_intents: false,
+                ..
+            } => {
                 actions.push(HostAction::Remove(group));
             }
             Held::Cleared { .. } | Held::Dropped { .. } => {}
@@ -526,7 +538,9 @@ pub fn reconcile(want: &PgCatalog, have: &BTreeMap<GroupId, Held>) -> Vec<HostAc
                         Held::Failed {
                             reported_clear_op, ..
                         }
-                        | Held::Stale { reported_clear_op },
+                        | Held::Stale {
+                            reported_clear_op, ..
+                        },
                     ) => {
                         if *reported_clear_op != Some(op) {
                             actions.push(HostAction::Report(Seen::DropClear {
@@ -2379,12 +2393,14 @@ fn drive_sql_reshard_job_with_guard(
                     )
                 })?;
                 if matches!(
-                    databases.invoke_reshard_phase_hook(ReshardPhaseEvent::PostInstallFromPreFlip {
-                        database: database.to_owned(),
-                        table_oid,
-                        op_id,
-                        kind: job.kind,
-                    }),
+                    databases.invoke_reshard_phase_hook(
+                        ReshardPhaseEvent::PostInstallFromPreFlip {
+                            database: database.to_owned(),
+                            table_oid,
+                            op_id,
+                            kind: job.kind,
+                        }
+                    ),
                     ReshardHookAction::StopDriver
                 ) {
                     driver_guard.mark_paused(op_id);
@@ -2636,14 +2652,15 @@ pub(crate) fn run_drain_local_holder_to_home(
     .map_err(|e| e.to_pg_error())?;
     // Step 2: install a durable Raft fence blocking any late `KeyMap::Local` user writes on
     // `source_group` and resolve any in-flight PG intents before the final export.
-    let (_, active_intents) = call_control_with_leader_wait(databases, source_group, until, || {
-        hub.reshard_fence_control_on_group(
-            database,
-            source_group,
-            ReshardFenceControlOp::FenceLocalDrain,
-            until,
-        )
-    })?;
+    let (_, active_intents) =
+        call_control_with_leader_wait(databases, source_group, until, || {
+            hub.reshard_fence_control_on_group(
+                database,
+                source_group,
+                ReshardFenceControlOp::FenceLocalDrain,
+                until,
+            )
+        })?;
     if !active_intents.is_empty() {
         let _ = resolve_all_active_intents(
             databases,
@@ -4195,20 +4212,21 @@ impl BackfillTarget for MultiRangeBackfillTarget<'_> {
             };
             let ukey_hex = hex_encode_lower(&norm);
             let key_slot = unique_key_slot(&idx_key, &ukey_hex);
+            let temp_owner = format!("__bf:{}:{owner_pk}", self.job_id);
             let op = UniqueKeyOp::Claim {
                 index_key: idx_key.clone(),
                 constraint_name: index_name.clone(),
                 ukey_hex: ukey_hex.clone(),
                 key_slot,
-                owner_pk: owner_pk.clone(),
+                owner_pk: temp_owner.clone(),
             };
             match hub.unique_key_control_on_group(&self.database, owner_group, op, self.until) {
                 Ok(_) => {
-                    // Claim-then-verify (`W49-5c` B11): perform a linearizable re-read on
-                    // `source_group` strictly after `Claim` commits. If a concurrent `DELETE` or
-                    // `UPDATE` removed/mutated the source row before our claim landed, clean up
-                    // the stale claim with `ReleaseIfOwner` so zero phantom keys remain and a
-                    // newer row's claim is never disturbed.
+                    // Claim-then-verify (`B10`, `safe-to-rerun`): claim under temporary job-tagged
+                    // owner `__bf:{job_id}:{owner_pk}`, perform linearizable re-read on
+                    // `source_group`, then atomically promote to `owner_pk` (`ConfirmBackfill`) or
+                    // delete (`ReleaseIfOwner`). If the driver crashes mid-flight before verify /
+                    // release, restart/abort sweeps all `__bf:{job_id}:*` entries cleanly!
                     let still_matches = match self.verify_source_row_matches(
                         &hub,
                         source_group,
@@ -4225,7 +4243,7 @@ impl BackfillTarget for MultiRangeBackfillTarget<'_> {
                                 UniqueKeyOp::ReleaseIfOwner {
                                     index_key: idx_key.clone(),
                                     ukey_hex: ukey_hex.clone(),
-                                    owner_pk: owner_pk.clone(),
+                                    owner_pk: temp_owner.clone(),
                                 },
                                 self.until,
                             );
@@ -4233,18 +4251,31 @@ impl BackfillTarget for MultiRangeBackfillTarget<'_> {
                             return Err(SchemaRefusal::StoreUnavailable);
                         }
                     };
-                    if !still_matches
-                        && let Err(err) = hub.unique_key_control_on_group(
+                    if still_matches {
+                        if let Err(err) = hub.unique_key_control_on_group(
                             &self.database,
                             owner_group,
-                            UniqueKeyOp::ReleaseIfOwner {
+                            UniqueKeyOp::ConfirmBackfill {
                                 index_key: idx_key.clone(),
                                 ukey_hex: ukey_hex.clone(),
-                                owner_pk: owner_pk.clone(),
+                                temp_owner_pk: temp_owner,
+                                real_owner_pk: owner_pk,
                             },
                             self.until,
-                        )
-                    {
+                        ) {
+                            self.record_error(err);
+                            return Err(SchemaRefusal::StoreUnavailable);
+                        }
+                    } else if let Err(err) = hub.unique_key_control_on_group(
+                        &self.database,
+                        owner_group,
+                        UniqueKeyOp::ReleaseIfOwner {
+                            index_key: idx_key.clone(),
+                            ukey_hex: ukey_hex.clone(),
+                            owner_pk: temp_owner,
+                        },
+                        self.until,
+                    ) {
                         self.record_error(err);
                         return Err(SchemaRefusal::StoreUnavailable);
                     }
@@ -4655,10 +4686,41 @@ fn drive_schema_job_to_completion(
         .get(&args.database)
         .map(|r| r.home);
 
+    let sweep_unique_owner_groups = target.unique_owner_groups.clone();
+    let sweep_unconfirmed_backfill = |deadline: Instant| {
+        if let (
+            Some(hub),
+            OnlineDdlSpec::CreateIndex {
+                table_name,
+                index_name,
+                unique: true,
+                ..
+            },
+        ) = (&hub, &args.spec)
+        {
+            let idx_key = unique_index_key(table_name, index_name);
+            let owner_prefix = format!("__bf:{}:", args.job_id);
+            for &g in &sweep_unique_owner_groups {
+                let _ = hub.unique_key_control_on_group(
+                    &args.database,
+                    g,
+                    UniqueKeyOp::SweepUnconfirmedBackfill {
+                        index_key: idx_key.clone(),
+                        owner_prefix: owner_prefix.clone(),
+                    },
+                    deadline,
+                );
+            }
+        }
+    };
+    // Sweep any unconfirmed backfill claims left by a crashed prior driver before resuming (`B10`).
+    sweep_unconfirmed_backfill(args.until);
+
     let cleanup_failed_job = |restore_state: Option<SchemaElementState>, fallback_version: u64| {
         let cleanup_until = args
             .until
             .max(Instant::now() + Duration::from_nanos(lease_term_ns.max(1)));
+        sweep_unconfirmed_backfill(cleanup_until);
         let db_for_cat = args.database.clone();
         let table_id = args.table_id;
         let element_id = args.element_id;
@@ -4677,10 +4739,16 @@ fn drive_schema_job_to_completion(
             Ok((_, triple)) => triple,
             Err(_) => {
                 let cat = databases.catalog();
-                cat.databases.get(&args.database).map_or((fallback_version, 0, 0), |r| {
-                    let f1 = r.schema_f1();
-                    (r.schema_version(), f1.lease_horizon_hlc, f1.prior_lease_horizon_hlc)
-                })
+                cat.databases
+                    .get(&args.database)
+                    .map_or((fallback_version, 0, 0), |r| {
+                        let f1 = r.schema_f1();
+                        (
+                            r.schema_version(),
+                            f1.lease_horizon_hlc,
+                            f1.prior_lease_horizon_hlc,
+                        )
+                    })
             }
         };
         let cat = databases.catalog();
@@ -4988,6 +5056,7 @@ fn drive_schema_job_to_completion(
                 }));
             }
             Ok(StepOutcome::Finished { state, .. }) => {
+                sweep_unconfirmed_backfill(args.until);
                 if state == SchemaElementState::Absent
                     && let OnlineDdlSpec::CreateIndex {
                         table_name,
@@ -5512,9 +5581,50 @@ struct FailedGroupEntry {
 enum LocalGroup {
     Open(OpenGroupEntry),
     Failed(FailedGroupEntry),
-    Stale { reported_clear_op: Option<u64> },
-    Cleared { op: u64 },
-    Dropped { op: u64 },
+    Stale {
+        reported_clear_op: Option<u64>,
+        has_active_intents: bool,
+    },
+    Cleared {
+        op: u64,
+    },
+    Dropped {
+        op: u64,
+    },
+}
+
+/// Checks whether a stale (not currently open) on-disk group directory still holds unresolved
+/// cross-group intents in `__amphora_pg_intents` so restart recovery never deletes an un-drained
+/// group (`S1`, B8 Invariant #3, `safe-to-rerun`).
+fn stale_group_dir_has_active_intents(group_dir: &Path) -> bool {
+    let db_path = group_dir.join("db");
+    if !db_path.exists() {
+        return false;
+    }
+    let Ok(db) = crate::db::Db::open_postgres_sharing(&db_path, &crate::db::Sharing::Off) else {
+        return false;
+    };
+    let mut has_table = false;
+    if db
+        .query(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = '__amphora_pg_intents' LIMIT 1",
+            [],
+            |_| {
+                has_table = true;
+                Ok(false)
+            },
+        )
+        .is_err()
+        || !has_table
+    {
+        return false;
+    }
+    let mut has_rows = false;
+    let _ = db.query("SELECT 1 FROM __amphora_pg_intents LIMIT 1", [], |_| {
+        has_rows = true;
+        Ok(false)
+    });
+    has_rows
 }
 
 /// Explicit lifecycle state of the `amphora.pg-host` background thread (`no-implicit-states`).
@@ -5854,7 +5964,9 @@ impl HostRunner {
     }
 
     fn seed_existing_local_groups(&mut self) {
-        // 1. Scan `<data_dir>/pg/<group_id>/` directories on disk.
+        // 1. Scan `<data_dir>/pg/<group_id>/` directories on disk, probing on-disk
+        //    `__amphora_pg_intents` so stale groups with unresolved intents are never deleted
+        //    on restart (`S1`, B8 Invariant #3).
         let pg_root = self.data_dir.join("pg");
         if let Ok(entries) = std::fs::read_dir(&pg_root) {
             for entry in entries.flatten() {
@@ -5862,8 +5974,10 @@ impl HostRunner {
                     && let Ok(id) = name.parse::<u64>()
                     && id >= FIRST_USER_GROUP_ID
                 {
+                    let has_active_intents = stale_group_dir_has_active_intents(&entry.path());
                     self.local.entry(GroupId(id)).or_insert(LocalGroup::Stale {
                         reported_clear_op: None,
+                        has_active_intents,
                     });
                 }
             }
@@ -5872,8 +5986,11 @@ impl HostRunner {
         if let Ok(groups) = self.databases.shared_log_groups() {
             for group in groups {
                 if group.0 >= FIRST_USER_GROUP_ID {
+                    let group_dir = pg_root.join(group.0.to_string());
+                    let has_active_intents = stale_group_dir_has_active_intents(&group_dir);
                     self.local.entry(group).or_insert(LocalGroup::Stale {
                         reported_clear_op: None,
+                        has_active_intents,
                     });
                 }
             }
@@ -6495,8 +6612,12 @@ impl HostRunner {
                     recovery_tried: f.recovery_tried,
                     reported_clear_op: f.reported_clear_op,
                 },
-                LocalGroup::Stale { reported_clear_op } => Held::Stale {
+                LocalGroup::Stale {
+                    reported_clear_op,
+                    has_active_intents,
+                } => Held::Stale {
                     reported_clear_op: *reported_clear_op,
+                    has_active_intents: *has_active_intents,
                 },
                 LocalGroup::Cleared { op } => Held::Cleared { op: *op },
                 LocalGroup::Dropped { op } => Held::Dropped { op: *op },
@@ -6822,6 +6943,7 @@ impl HostRunner {
                 group,
                 LocalGroup::Stale {
                     reported_clear_op: None,
+                    has_active_intents: false,
                 },
             );
             self.reset_retryable_open_failures();
@@ -6875,6 +6997,7 @@ impl HostRunner {
                 group,
                 LocalGroup::Stale {
                     reported_clear_op: None,
+                    has_active_intents: false,
                 },
             );
             return false;
@@ -6978,7 +7101,9 @@ impl HostRunner {
                         match self.local.get_mut(&group) {
                             Some(LocalGroup::Open(open)) => open.reported_clear_op = Some(op),
                             Some(LocalGroup::Failed(f)) => f.reported_clear_op = Some(op),
-                            Some(LocalGroup::Stale { reported_clear_op }) => {
+                            Some(LocalGroup::Stale {
+                                reported_clear_op, ..
+                            }) => {
                                 *reported_clear_op = Some(op);
                             }
                             _ => {
@@ -7267,6 +7392,7 @@ mod tests {
             GroupId(2),
             Held::Stale {
                 reported_clear_op: None,
+                has_active_intents: false,
             },
         );
         have.insert(
@@ -8021,6 +8147,7 @@ mod tests {
             GroupId(2),
             Held::Stale {
                 reported_clear_op: None,
+                has_active_intents: false,
             },
         );
         have.insert(
@@ -8387,6 +8514,35 @@ mod tests {
                 HostAction::Remove(GroupId(9))
             ],
             "reconcile must close & remove retired group once active intents drain to zero"
+        );
+    }
+
+    #[test]
+    fn w49_8b_s1_reconcile_refuses_removing_stale_group_with_active_intents() {
+        let cat = PgCatalog::initial(NodeId(1));
+        let mut have = BTreeMap::new();
+        have.insert(
+            GroupId(10),
+            Held::Stale {
+                reported_clear_op: None,
+                has_active_intents: true,
+            },
+        );
+        assert!(
+            reconcile(&cat, &have).is_empty(),
+            "S1: reconcile must NOT emit Remove for Held::Stale while unresolved intents exist"
+        );
+        have.insert(
+            GroupId(10),
+            Held::Stale {
+                reported_clear_op: None,
+                has_active_intents: false,
+            },
+        );
+        assert_eq!(
+            reconcile(&cat, &have),
+            vec![HostAction::Remove(GroupId(10))],
+            "S1: reconcile emits Remove once stale group has zero active intents"
         );
     }
 }

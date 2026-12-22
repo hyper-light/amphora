@@ -3208,60 +3208,51 @@ fn parse_copy_out_options(tree: &Tree, options: &[NodeId]) -> Result<CopyOutOpti
 }
 
 fn extract_copy_query_sql_and_tail(sql: &str) -> Result<Option<(String, String)>, PgError> {
-    let trimmed = sql.trim();
-    let Some(prefix) = trimmed.get(..4) else {
-        return Ok(None);
+    let mut lex = amphora_pg_parser::lex::Lexer::new(sql.as_bytes());
+    let first = match lex.next_token() {
+        Ok(Some(tok)) => tok,
+        Ok(None) | Err(_) => return Ok(None),
     };
-    if !prefix.eq_ignore_ascii_case("copy") {
+    if first.token != amphora_pg_parser::scan_tokens::COPY {
         return Ok(None);
     }
-    let after_kw = trimmed.get(4..).unwrap_or_default();
-    if !after_kw
-        .as_bytes()
-        .first()
-        .is_some_and(u8::is_ascii_whitespace)
-    {
-        return Ok(None);
-    }
-    let after_ws = after_kw.trim_start();
-    if !after_ws.starts_with('(') {
-        return Ok(None);
-    }
-    let mut depth = 0usize;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut end_idx = None;
-    let bytes = after_ws.as_bytes();
-    let mut i = 0usize;
-    while let Some(&b) = bytes.get(i) {
-        if b == b'\'' && !in_double {
-            in_single = !in_single;
-        } else if b == b'"' && !in_single {
-            in_double = !in_double;
-        } else if !in_single && !in_double {
-            if b == b'(' {
-                depth = depth.saturating_add(1);
-            } else if b == b')' {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    end_idx = Some(i);
-                    break;
+    let open = match lex.next_token() {
+        Ok(Some(tok)) if tok.token == i32::from(b'(') => tok,
+        _ => return Ok(None),
+    };
+    let mut depth = 1usize;
+    let mut close_offset = None;
+    loop {
+        match lex.next_token() {
+            Ok(Some(tok)) => {
+                if tok.token == i32::from(b'(') {
+                    depth = depth.saturating_add(1);
+                } else if tok.token == i32::from(b')') {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        close_offset = Some(tok.offset);
+                        break;
+                    }
                 }
             }
+            Ok(None) => break,
+            Err(err) => {
+                return Err(PgError::error(SqlState::new(err.sqlstate), err.message));
+            }
         }
-        i = i.saturating_add(1);
     }
-    let Some(close) = end_idx else {
+    let Some(close) = close_offset else {
         return Err(PgError::error(
             SqlState::SYNTAX_ERROR,
             "unterminated parenthesized query in COPY TO",
         ));
     };
-    let inner = after_ws
-        .get(1..close)
+    let inner_start = open.offset.saturating_add(1);
+    let inner = sql
+        .get(inner_start..close)
         .map(|s| s.trim().to_owned())
         .ok_or_else(|| PgError::error(SqlState::SYNTAX_ERROR, "invalid COPY query slice"))?;
-    let tail = after_ws
+    let tail = sql
         .get(close.saturating_add(1)..)
         .map(|s| s.trim().to_owned())
         .unwrap_or_default();

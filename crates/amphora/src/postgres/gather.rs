@@ -605,6 +605,9 @@ pub struct JoinTableFetch {
     pub table: ResolvedTable,
     pub groups: Vec<GroupId>,
     pub pushed_where_sql: Option<String>,
+    /// Structural flag tracking whether any pushed predicate actually references a `$n` bind
+    /// parameter (avoids false positives on string literals like `'$100'`, `B11`).
+    pub pushed_where_has_params: bool,
     /// Columns projected from this table (all table columns in `attnum` order for exact column
     /// resolution in `ON`/`WHERE`/`SELECT`/`GROUP BY`/`ORDER BY`).
     pub col_names: Vec<String>,
@@ -1665,6 +1668,26 @@ fn conjunct_references_escrowed_column(
     false
 }
 
+fn expr_contains_param_ref(tree: &Tree, root: NodeId) -> bool {
+    let limit = tree_step_limit(tree);
+    let mut stack = vec![root];
+    let mut steps = 0usize;
+    while let Some(id) = stack.pop() {
+        steps = steps.saturating_add(1);
+        if steps > limit {
+            return true;
+        }
+        let Ok(node) = tree.get(id) else {
+            continue;
+        };
+        if matches!(node, Node::ParamRef { .. }) {
+            return true;
+        }
+        push_node_children(node, &mut stack);
+    }
+    false
+}
+
 fn build_coordinator_join_plan(
     args: BuildCoordJoinArgs<'_>,
 ) -> Result<CoordinatorJoinPlan, PgError> {
@@ -1720,6 +1743,7 @@ fn build_coordinator_join_plan(
     let mut table_fetches = Vec::with_capacity(tables.len());
     for (idx, tbl) in tables.iter().enumerate() {
         let preds = per_table_preds.get(idx).map_or(&[][..], Vec::as_slice);
+        let pushed_where_has_params = preds.iter().any(|&p| expr_contains_param_ref(tree, p));
         let pushed_where_sql = if preds.is_empty() {
             None
         } else {
@@ -1737,6 +1761,7 @@ fn build_coordinator_join_plan(
             table: tbl.clone(),
             groups,
             pushed_where_sql,
+            pushed_where_has_params,
             col_names,
             col_type_oids,
             split_ranges,
@@ -3273,7 +3298,7 @@ where
         &first.col_names,
         first.pushed_where_sql.as_deref(),
     );
-    let base_bind = if base_sql.contains('$') {
+    let base_bind = if first.pushed_where_has_params {
         plan.raw_bind_bytes.as_deref()
     } else {
         None
@@ -3319,7 +3344,7 @@ where
                 &right_fetch.col_names,
                 right_fetch.pushed_where_sql.as_deref(),
             );
-            let right_bind = if right_sql.contains('$') {
+            let right_bind = if right_fetch.pushed_where_has_params {
                 plan.raw_bind_bytes.as_deref()
             } else {
                 None
@@ -7457,5 +7482,27 @@ mod tests {
         assert!(cursor.emit_chunk(3, &mut c2).unwrap());
         assert!(!c2.ends_with(&crate::postgres::wire::PORTAL_SUSPENDED));
         assert_eq!(decode_wire_select_result(&c2).unwrap().rows.len(), 2);
+    }
+
+    #[test]
+    fn w49_8b_b11_join_fetch_literal_dollar_does_not_attach_bind_params() {
+        let (tree_lit, stmt_lit) = parse_select("SELECT a.id FROM a WHERE a.note = '$100'");
+        let Node::SelectStmt(s_lit) = tree_lit.get(stmt_lit).unwrap() else {
+            panic!("expected SelectStmt");
+        };
+        assert!(
+            !expr_contains_param_ref(&tree_lit, s_lit.where_clause.unwrap()),
+            "literal '$100' must NOT be treated as a $n bind parameter"
+        );
+
+        let (tree_param, stmt_param) =
+            parse_select("SELECT a.id FROM a WHERE a.note = '$100' AND a.amount > $1");
+        let Node::SelectStmt(s_param) = tree_param.get(stmt_param).unwrap() else {
+            panic!("expected SelectStmt");
+        };
+        assert!(
+            expr_contains_param_ref(&tree_param, s_param.where_clause.unwrap()),
+            "real $1 ParamRef must be detected structurally"
+        );
     }
 }

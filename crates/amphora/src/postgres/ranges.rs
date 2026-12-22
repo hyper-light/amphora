@@ -3046,11 +3046,12 @@ fn engine_expr_int_literal(expr: &engine_ast::Expr) -> Option<i128> {
 
 /// Iteratively checks whether `expr` mentions `col_name` anywhere (`CLAUDE.md §11`, zero recursion).
 fn engine_expr_mentions_column(expr: &engine_ast::Expr, col_name: &str) -> bool {
+    let max_steps = expr.to_string().len().max(1);
     let mut stack: Vec<&engine_ast::Expr> = vec![expr];
     let mut steps = 0usize;
     while let Some(cur) = stack.pop() {
         steps = steps.saturating_add(1);
-        if steps > 4096 {
+        if steps > max_steps {
             return true; // fail closed on unusually deep expression
         }
         match cur {
@@ -3143,6 +3144,10 @@ pub fn parse_check_bounds_for_column(
 ) -> EscrowCheckEligibility {
     let mut min_bound: Option<i128> = None;
     let mut max_bound: Option<i128> = None;
+    let max_steps: usize = checks
+        .iter()
+        .map(|chk| chk.to_string().len().max(1))
+        .fold(1usize, usize::saturating_add);
     let mut stack: Vec<&engine_ast::Expr> = Vec::with_capacity(checks.len());
     for &chk in checks {
         stack.push(chk);
@@ -3150,7 +3155,7 @@ pub fn parse_check_bounds_for_column(
     let mut steps = 0usize;
     while let Some(raw) = stack.pop() {
         steps = steps.saturating_add(1);
-        if steps > 4096 {
+        if steps > max_steps {
             return EscrowCheckEligibility::Ineligible;
         }
         let cur = peel_engine_expr_parens(raw);
@@ -3250,8 +3255,9 @@ pub fn parse_check_bounds_for_column(
 }
 
 fn pg_ast_unpeel_casts(tree: &ParseTree, mut id: ParseNodeId) -> ParseNodeId {
+    let max_steps = tree.bytes().max(1);
     let mut steps = 0usize;
-    while steps < 32 {
+    while steps < max_steps {
         steps = steps.saturating_add(1);
         match tree.get(id) {
             Ok(ParseNode::TypeCast { arg: Some(a), .. }) => id = *a,
@@ -3300,9 +3306,10 @@ fn pg_ast_int_operand(
     mut id: ParseNodeId,
     params: &[Option<PgValue>],
 ) -> Option<i128> {
+    let max_steps = tree.bytes().max(1);
     let mut neg = false;
     let mut steps = 0usize;
-    while steps < 32 {
+    while steps < max_steps {
         steps = steps.saturating_add(1);
         match tree.get(id).ok()? {
             ParseNode::TypeCast { arg: Some(a), .. } => id = *a,

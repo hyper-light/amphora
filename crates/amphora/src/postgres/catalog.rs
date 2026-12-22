@@ -1928,7 +1928,8 @@ impl PgCatalog {
     #[must_use]
     pub fn remove_local_holder(&self, database: &str, group: GroupId) -> Option<Self> {
         let row = self.databases.get(database)?;
-        if !row.local_holders.contains(&group) && !row.ranges.draining_local_holders.contains(&group)
+        if !row.local_holders.contains(&group)
+            && !row.ranges.draining_local_holders.contains(&group)
         {
             return None;
         }
@@ -3239,8 +3240,10 @@ impl PgCatalog {
                         f1.element_specs.remove(&(table_id, element_id));
                     }
                     Some(state) => {
-                        if let Some(elem) =
-                            table.elements.iter_mut().find(|e| e.element_id == element_id)
+                        if let Some(elem) = table
+                            .elements
+                            .iter_mut()
+                            .find(|e| e.element_id == element_id)
                         {
                             elem.state = state;
                         }
@@ -6145,5 +6148,140 @@ mod tests {
 
         // Normal OLTP SQL without catalog names or Unicode escapes stays zero-overhead false.
         assert!(!may_need_catalog_rewrite("SELECT v FROM kv WHERE k = $1"));
+    }
+
+    #[test]
+    fn w49_8b_b1_abort_failed_schema_job_clears_active_jobs_and_restores_public() {
+        let mut cat = PgCatalog::initial(NodeId(1));
+        let (next, _) = cat
+            .begin_create("f1db", "postgres", NodeId(1), None)
+            .unwrap();
+        cat = next.finish_create("f1db", 1).unwrap();
+        let spec = OnlineDdlSpec::DropColumn {
+            table_name: "t_drop".to_owned(),
+            column_name: "x".to_owned(),
+        };
+        let (cat, active) = cat
+            .advance_schema_job(AdvanceSchemaJobArgs {
+                database: "f1db".to_owned(),
+                table_id: 16384,
+                element_id: Some(1),
+                kind: crate::schema_f1::SchemaElementKind::Column,
+                goal: crate::schema_f1::JobGoal::Drop,
+                spec,
+                target_groups: vec![GroupId(2)],
+            })
+            .unwrap();
+        let job = active.job;
+        assert!(
+            !cat.databases
+                .get("f1db")
+                .unwrap()
+                .schema_f1()
+                .active_jobs
+                .is_empty()
+        );
+        let (cleaned, sv, _, _) = cat
+            .abort_failed_schema_job(
+                "f1db",
+                16384,
+                job.element_id,
+                job.job_id,
+                Some(SchemaElementState::Public),
+            )
+            .unwrap();
+        let row = cleaned.databases.get("f1db").unwrap();
+        assert!(row.schema_f1().active_jobs.is_empty());
+        assert_eq!(row.schema_version(), sv);
+        assert_eq!(
+            row.schema_f1()
+                .tables
+                .get(&16384)
+                .unwrap()
+                .state_of(job.element_id),
+            SchemaElementState::Public
+        );
+    }
+
+    #[test]
+    fn w49_8b_b3_escrow_prepare_reserves_unique_monotonic_epochs_and_blocks_races() {
+        let mut cat = PgCatalog::initial(NodeId(1));
+        let (next, _) = cat
+            .begin_create("escdb", "postgres", NodeId(1), None)
+            .unwrap();
+        cat = next.finish_create("escdb", 1).unwrap();
+        let key = EscrowKey {
+            table_oid: 16384,
+            pk_key: "1".to_owned(),
+            col_name: "bal".to_owned(),
+        };
+        let mut holders = BTreeSet::new();
+        holders.insert(GroupId(3));
+        let mk_args = || ActivateEscrowGrantArgs {
+            database: "escdb".to_owned(),
+            key: key.clone(),
+            table_name: "accts".to_owned(),
+            pk_column: "id".to_owned(),
+            pk_type_oid: 23,
+            int_type: EscrowIntType::Int4,
+            epoch: 0,
+            owner_group: GroupId(2),
+            holders: holders.clone(),
+            eff_min: 0,
+            eff_max: 1000,
+            base_value: 500,
+        };
+        let (cat1, g1) = cat.begin_prepare_escrow_grant(mk_args()).unwrap();
+        assert_eq!(g1.state, EscrowGrantState::Preparing);
+        assert_eq!(g1.epoch, 1);
+        // Second concurrent activator on the same key is rejected cleanly.
+        assert!(cat1.begin_prepare_escrow_grant(mk_args()).is_err());
+        // Aborting the preparation frees the key while keeping `escrow_next_epoch` monotonic!
+        let cat2 = cat1
+            .abort_prepare_escrow_grant("escdb", &key, g1.epoch)
+            .unwrap()
+            .unwrap();
+        let (cat3, g2) = cat2.begin_prepare_escrow_grant(mk_args()).unwrap();
+        assert_eq!(
+            g2.epoch, 2,
+            "next activation must receive strictly higher epoch"
+        );
+        let (cat4, active) = cat3
+            .publish_active_escrow_grant("escdb", &key, g2.epoch)
+            .unwrap()
+            .unwrap();
+        assert_eq!(active.state, EscrowGrantState::Active);
+        assert_eq!(active.epoch, 2);
+        // Stale abort of old epoch 1 cannot disturb Active(2).
+        assert!(
+            cat4.abort_prepare_escrow_grant("escdb", &key, 1)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn w49_8b_b4_draining_local_holder_blocks_new_writes_and_clears_on_remove() {
+        let mut cat = PgCatalog::initial(NodeId(1));
+        let (next, _) = cat
+            .begin_create("locdb", "postgres", NodeId(1), None)
+            .unwrap();
+        cat = next.finish_create("locdb", 1).unwrap();
+        let cat = cat.add_local_holder("locdb", GroupId(3), None).unwrap();
+        let cat = cat
+            .begin_drain_local_holder("locdb", GroupId(3))
+            .unwrap()
+            .unwrap();
+        assert!(
+            cat.databases
+                .get("locdb")
+                .unwrap()
+                .ranges
+                .draining_local_holders
+                .contains(&GroupId(3))
+        );
+        assert!(cat.add_local_holder("locdb", GroupId(3), None).is_err());
+        let cat = cat.remove_local_holder("locdb", GroupId(3)).unwrap();
+        assert!(cat.databases.get("locdb").unwrap().is_home_only());
     }
 }

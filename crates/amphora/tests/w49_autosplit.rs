@@ -1348,3 +1348,66 @@ fn w49_6_split_move_merge_crash_at_every_phase_recovers_cleanly() {
         "after merging back into home with zero local_holders, DB must return cleanly to is_home_only()"
     );
 }
+
+#[test]
+fn w49_8b_b4_reshard_crash_between_install_range_fence_and_flip_recovers_cleanly() {
+    let mut cluster = ThreeNodeCluster::start();
+    let home = cluster.create_database("b4db");
+    let home_leader = cluster.wait_group_ready(home);
+
+    let mut d = PgTcpClient::connect(cluster.pg_port(home_leader), "b4db").unwrap();
+    d.query("CREATE TABLE kv (k INT NOT NULL, v INT NOT NULL, PRIMARY KEY (k))");
+    let mut expected: BTreeMap<i64, i64> = BTreeMap::new();
+    for k in 1..=20i64 {
+        d.query(&format!("INSERT INTO kv VALUES ({k}, {})", k * 10));
+        expected.insert(k, k * 10);
+    }
+    let table_oid: u32 = d.query("SELECT oid FROM pg_class WHERE relname = 'kv'")[0][0]
+        .as_ref()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // Pause strictly AFTER `InstallRangeFence(to)` and BEFORE `InstallRangeFence(from)` + `flip_sql_reshard`.
+    let ctrl = cluster.wait_control_leader();
+    let dbs = cluster.daemon(ctrl).pg_databases().unwrap();
+    dbs.set_reshard_phase_hook(Some(Arc::new(|ev| match ev {
+        ReshardPhaseEvent::PostInstallToPreFlip { .. } => ReshardHookAction::StopDriver,
+        _ => ReshardHookAction::Continue,
+    })));
+    let paused = dbs
+        .trigger_range_split("b4db", "kv", home, Some(signed_to_pos(11)), None)
+        .expect("split pauses at PostInstallToPreFlip");
+    assert_eq!(paused.phase, ReshardJobPhase::Fenced);
+    for idx in 0..3 {
+        cluster
+            .daemon(idx)
+            .pg_databases()
+            .unwrap()
+            .set_reshard_phase_hook(None);
+    }
+    // Simulate leader crash right between InstallRangeFence(to) and flip_sql_reshard!
+    cluster.stop_node(ctrl);
+    let next_ctrl = cluster.wait_control_leader();
+    cluster.wait_no_active_reshard("b4db", table_oid);
+    cluster.start_node(ctrl);
+    cluster.wait_db_ready("b4db");
+
+    // Verify all rows intact AND writes to both halves succeed cleanly (zero wedge!).
+    let mut w = PgTcpClient::connect(cluster.pg_port(next_ctrl), "b4db").unwrap();
+    w.query("UPDATE kv SET v = v + 1 WHERE k = 5");
+    w.query("UPDATE kv SET v = v + 1 WHERE k = 15");
+    *expected.get_mut(&5).unwrap() += 1;
+    *expected.get_mut(&15).unwrap() += 1;
+    let rows = w.query("SELECT k, v FROM kv ORDER BY k");
+    let got: BTreeMap<i64, i64> = rows
+        .into_iter()
+        .map(|r| {
+            (
+                r[0].as_deref().unwrap().parse().unwrap(),
+                r[1].as_deref().unwrap().parse().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(got, expected);
+}

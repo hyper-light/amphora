@@ -17,6 +17,7 @@ use std::io::Cursor;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, mpsc};
+use std::time::Instant;
 
 use amphora_api::{self as api, Refusal};
 use amphora_engine::Value;
@@ -644,6 +645,8 @@ pub(crate) struct PublishedReadPoint {
     applied_schema_version: AtomicU64,
     schema_lease_horizon_hlc: AtomicU64,
     schema_prior_lease_horizon_hlc: AtomicU64,
+    schema_wait_mu: std::sync::Mutex<()>,
+    schema_wait_cv: std::sync::Condvar,
     has_range_fences: AtomicBool,
     range_fences: std::sync::RwLock<BTreeMap<u32, (Option<Span>, TableRangeEpoch)>>,
     has_escrow_fences: AtomicBool,
@@ -666,6 +669,8 @@ impl PublishedReadPoint {
             applied_schema_version: AtomicU64::new(0),
             schema_lease_horizon_hlc: AtomicU64::new(0),
             schema_prior_lease_horizon_hlc: AtomicU64::new(0),
+            schema_wait_mu: std::sync::Mutex::new(()),
+            schema_wait_cv: std::sync::Condvar::new(),
             has_range_fences: AtomicBool::new(false),
             range_fences: std::sync::RwLock::new(BTreeMap::new()),
             has_escrow_fences: AtomicBool::new(false),
@@ -756,7 +761,10 @@ impl PublishedReadPoint {
 
     /// Returns this group's durably applied `(span, epoch)` for `table_id`, if any (`AC-T1.14.6`).
     #[must_use]
-    pub(crate) fn applied_range_fence(&self, table_id: u32) -> Option<(Option<Span>, TableRangeEpoch)> {
+    pub(crate) fn applied_range_fence(
+        &self,
+        table_id: u32,
+    ) -> Option<(Option<Span>, TableRangeEpoch)> {
         if !self.has_range_fences.load(Ordering::Acquire) {
             return None;
         }
@@ -817,7 +825,8 @@ impl PublishedReadPoint {
         )
     }
 
-    /// Publishes the durably applied F1 schema fence from Raft apply / reopen (`0` locks, `0` allocs).
+    /// Publishes the durably applied F1 schema fence from Raft apply / reopen and wakes any
+    /// event-driven schema barrier waiters (`B11`, `event-driven`).
     #[inline]
     pub(crate) fn set_schema_fence(
         &self,
@@ -829,8 +838,45 @@ impl PublishedReadPoint {
             .store(lease_horizon_hlc, Ordering::Release);
         self.schema_prior_lease_horizon_hlc
             .store(prior_lease_horizon_hlc, Ordering::Release);
-        self.applied_schema_version
-            .store(version, Ordering::Release);
+        let prev = self.applied_schema_version.swap(version, Ordering::AcqRel);
+        if version != prev {
+            let _guard = self
+                .schema_wait_mu
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.schema_wait_cv.notify_all();
+        }
+    }
+
+    /// Event-driven wait until `applied_schema_version >= min_version` or `until` elapses
+    /// (`B11`, `event-driven`, zero polling / zero picked constants).
+    pub(crate) fn wait_schema_version(&self, min_version: u64, until: Instant) -> bool {
+        if self.applied_schema_version.load(Ordering::Acquire) >= min_version {
+            return true;
+        }
+        let mut guard = self
+            .schema_wait_mu
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if self.applied_schema_version.load(Ordering::Acquire) >= min_version {
+                return true;
+            }
+            let Some(rem) = until.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            if rem.is_zero() {
+                return false;
+            }
+            let (next_guard, wait_res) = self
+                .schema_wait_cv
+                .wait_timeout(guard, rem)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard = next_guard;
+            if wait_res.timed_out() {
+                return self.applied_schema_version.load(Ordering::Acquire) >= min_version;
+            }
+        }
     }
 
     /// Wait-free monotonic HLC timestamp of the newest visible data write committed on this group
@@ -1528,6 +1574,78 @@ fn is_contiguous_floor_step(prior: (u64, u64), cand: (u64, u64)) -> bool {
         || (cand.0 == prior.0 && prior.1.checked_add(1) == Some(cand.1))
 }
 
+/// Resolves an evicted `(epoch, seq)` against a coordinator's ordered `(aborted_floor,
+/// committed_floor)` pair (`B6`, `data-structures-first`).
+///
+/// The two floors represent disjoint contiguous prefixes: when both are non-zero, the strictly
+/// smaller floor covers `(0, 0)..=smaller` and the larger floor covers `(smaller, larger]`.
+/// Checking the smaller floor first guarantees that a higher-epoch floor of the opposite outcome
+/// NEVER flips an already-evicted entry's outcome!
+fn evicted_outcome_from_floors(
+    aborted_floor: Option<(u64, u64)>,
+    committed_floor: Option<(u64, u64)>,
+    cand: (u64, u64),
+) -> Option<PgIntentOutcome> {
+    let a = aborted_floor.unwrap_or((0, 0));
+    let c = committed_floor.unwrap_or((0, 0));
+    if a > (0, 0) && c > (0, 0) {
+        if a <= c {
+            if cand <= a {
+                return Some(PgIntentOutcome::Aborted);
+            }
+            if cand <= c {
+                return Some(PgIntentOutcome::Committed);
+            }
+        } else {
+            if cand <= c {
+                return Some(PgIntentOutcome::Committed);
+            }
+            if cand <= a {
+                return Some(PgIntentOutcome::Aborted);
+            }
+        }
+        return None;
+    }
+    if a > (0, 0) && cand <= a {
+        return Some(PgIntentOutcome::Aborted);
+    }
+    if c > (0, 0) && cand <= c {
+        return Some(PgIntentOutcome::Committed);
+    }
+    None
+}
+
+/// Returns the updated `(next_aborted_floor, next_committed_floor)` iff `(cand, outcome)` can be
+/// absorbed contiguously into the two ordered prefix floors without skipping any unseen gap or
+/// overwriting any previously evicted outcome (`B6`, `safe-to-rerun`).
+fn try_absorb_done_into_floors(
+    cur_aborted: (u64, u64),
+    cur_committed: (u64, u64),
+    cand: (u64, u64),
+    outcome: PgIntentOutcome,
+) -> Option<((u64, u64), (u64, u64))> {
+    let high = cur_aborted.max(cur_committed);
+    if !is_contiguous_floor_step(high, cand) {
+        return None;
+    }
+    match outcome {
+        PgIntentOutcome::Aborted => {
+            if cur_aborted == high || cur_aborted == (0, 0) {
+                Some((cand, cur_committed))
+            } else {
+                None
+            }
+        }
+        PgIntentOutcome::Committed => {
+            if cur_committed == high || cur_committed == (0, 0) {
+                Some((cur_aborted, cand))
+            } else {
+                None
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct PgIntentView {
     active_count: AtomicUsize,
@@ -1561,19 +1679,12 @@ impl PgIntentView {
         if let Some(&outcome) = guard.done.get(&txn) {
             return PgIntentParticipantState::Done(outcome);
         }
-        if guard
-            .aborted_floors
-            .get(&txn.coordinator)
-            .is_some_and(|&floor| (txn.epoch, txn.seq) <= floor)
-        {
-            return PgIntentParticipantState::Done(PgIntentOutcome::Aborted);
-        }
-        if guard
-            .committed_floors
-            .get(&txn.coordinator)
-            .is_some_and(|&floor| (txn.epoch, txn.seq) <= floor)
-        {
-            return PgIntentParticipantState::Done(PgIntentOutcome::Committed);
+        if let Some(outcome) = evicted_outcome_from_floors(
+            guard.aborted_floors.get(&txn.coordinator).copied(),
+            guard.committed_floors.get(&txn.coordinator).copied(),
+            (txn.epoch, txn.seq),
+        ) {
+            return PgIntentParticipantState::Done(outcome);
         }
         PgIntentParticipantState::Absent
     }
@@ -6807,21 +6918,13 @@ impl Machine {
     }
 
     fn evicted_outcome_for(&self, txn: PgIntentTxnId) -> Option<PgIntentOutcome> {
-        if self
-            .pg_intent_done_floors
-            .get(&txn.coordinator)
-            .is_some_and(|&floor| (txn.epoch, txn.seq) <= floor)
-        {
-            return Some(PgIntentOutcome::Aborted);
-        }
-        if self
-            .pg_intent_committed_floors
-            .get(&txn.coordinator)
-            .is_some_and(|&floor| (txn.epoch, txn.seq) <= floor)
-        {
-            return Some(PgIntentOutcome::Committed);
-        }
-        None
+        evicted_outcome_from_floors(
+            self.pg_intent_done_floors.get(&txn.coordinator).copied(),
+            self.pg_intent_committed_floors
+                .get(&txn.coordinator)
+                .copied(),
+            (txn.epoch, txn.seq),
+        )
     }
 
     fn plan_done_evictions(&self, inserting: PgIntentTxnId) -> DoneEvictionPlan {
@@ -6839,10 +6942,9 @@ impl Machine {
             };
         }
         // `self.pg_intent_done` is sorted by `(coordinator, epoch, seq)`. Evict oldest entries
-        // per coordinator while maintaining disjoint, strictly contiguous `aborted_floors` and
-        // `committed_floors` so:
-        // 1. Evicting a `Committed` record NEVER marks it `Aborted` (`W49-5c` B5).
-        // 2. Neither floor ever jumps over an unseen open transaction gap (`W49-5c` S1).
+        // per coordinator ONLY when the entry can be absorbed contiguously into that coordinator's
+        // ordered `(aborted_floor, committed_floor)` without skipping any unseen gap or losing its
+        // outcome (`B6`, `data-structures-first`, `safe-to-rerun`).
         let mut by_coord: BTreeMap<u64, VecDeque<(u64, PgIntentTxnId, PgIntentOutcome)>> =
             BTreeMap::new();
         for (&txn, &(outcome, idx)) in &self.pg_intent_done {
@@ -6860,42 +6962,50 @@ impl Machine {
         for _ in 0..drop_count {
             let best_coord = by_coord
                 .iter()
-                .filter_map(|(&coord, queue)| queue.front().map(|&(idx, txn, _)| (idx, txn, coord)))
-                .min()
-                .map(|(_, _, coord)| coord);
-            let Some(coord) = best_coord else {
+                .filter_map(|(&coord, queue)| {
+                    let &(idx, txn, outcome) = queue.front()?;
+                    let cur_aborted = updated_aborted
+                        .get(&coord)
+                        .copied()
+                        .or_else(|| self.pg_intent_done_floors.get(&coord).copied())
+                        .unwrap_or((0, 0));
+                    let cur_committed = updated_committed
+                        .get(&coord)
+                        .copied()
+                        .or_else(|| self.pg_intent_committed_floors.get(&coord).copied())
+                        .unwrap_or((0, 0));
+                    let next_floors = try_absorb_done_into_floors(
+                        cur_aborted,
+                        cur_committed,
+                        (txn.epoch, txn.seq),
+                        outcome,
+                    )?;
+                    Some((idx, txn, coord, next_floors))
+                })
+                .min_by_key(|&(idx, txn, coord, _)| (idx, txn, coord));
+            let Some((_, dead_txn, coord, (next_a, next_c))) = best_coord else {
                 break;
             };
-            let dead = by_coord.get_mut(&coord).and_then(VecDeque::pop_front);
-            let Some((_, dead_txn, dead_outcome)) = dead else {
-                break;
-            };
+            let _ = by_coord.get_mut(&coord).and_then(VecDeque::pop_front);
             if by_coord.get(&coord).is_some_and(VecDeque::is_empty) {
                 by_coord.remove(&coord);
             }
             evict_done.push(dead_txn);
-            let cand = (dead_txn.epoch, dead_txn.seq);
-            let cur_aborted = updated_aborted
+            let prev_a = updated_aborted
                 .get(&coord)
                 .copied()
                 .or_else(|| self.pg_intent_done_floors.get(&coord).copied())
                 .unwrap_or((0, 0));
-            let cur_committed = updated_committed
+            let prev_c = updated_committed
                 .get(&coord)
                 .copied()
                 .or_else(|| self.pg_intent_committed_floors.get(&coord).copied())
                 .unwrap_or((0, 0));
-            match dead_outcome {
-                PgIntentOutcome::Aborted => {
-                    if is_contiguous_floor_step(cur_aborted, cand) && cand > cur_committed {
-                        updated_aborted.insert(coord, cand);
-                    }
-                }
-                PgIntentOutcome::Committed => {
-                    if is_contiguous_floor_step(cur_committed, cand) && cand > cur_aborted {
-                        updated_committed.insert(coord, cand);
-                    }
-                }
+            if next_a != prev_a {
+                updated_aborted.insert(coord, next_a);
+            }
+            if next_c != prev_c {
+                updated_committed.insert(coord, next_c);
             }
         }
         let aborted_floor_updates = updated_aborted
@@ -12572,5 +12682,180 @@ mod batch_tests {
             })
             .unwrap();
         assert_eq!(rows, vec![(850, 10), (950, 20)]);
+    }
+
+    #[test]
+    fn w49_8b_b6_done_evictions_preserve_interleaved_and_epoch_bump_outcomes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b6_done.db");
+        let conf = ConfState {
+            voters: vec![1],
+            ..Default::default()
+        };
+        let mut machine = Machine::open(&path, conf.clone()).unwrap();
+        let cap = u64::try_from(pg_intent_done_cap()).unwrap();
+        let mut idx = 1u64;
+
+        // Counterexample 1: coordinator 11 resolves (1,1)=Committed, (1,2)=Aborted, (1,3)=Committed
+        // followed by > cap additional commits. Neither (1,2) nor (1,3) may lose its outcome!
+        let resolve = |m: &mut Machine, idx: &mut u64, txn: PgIntentTxnId, commit: bool| {
+            let base = m.session_base().unwrap();
+            let op = if commit {
+                PgIntentOp::Commit {
+                    txn,
+                    commit_ts: idx.saturating_mul(10),
+                    finalize_anchor: false,
+                }
+            } else {
+                PgIntentOp::Prevent { txn }
+            };
+            let prep = Prepared::pg_intent_control(base.point(), op);
+            apply(
+                m,
+                Point {
+                    index: *idx,
+                    term: 1,
+                },
+                &prep.encode().unwrap(),
+            )
+            .unwrap();
+            *idx = idx.saturating_add(1);
+        };
+
+        let t11 = PgIntentTxnId {
+            coordinator: 11,
+            epoch: 1,
+            seq: 1,
+        };
+        let t12 = PgIntentTxnId {
+            coordinator: 11,
+            epoch: 1,
+            seq: 2,
+        };
+        let t13 = PgIntentTxnId {
+            coordinator: 11,
+            epoch: 1,
+            seq: 3,
+        };
+        resolve(&mut machine, &mut idx, t11, true);
+        resolve(&mut machine, &mut idx, t12, false);
+        resolve(&mut machine, &mut idx, t13, true);
+        for seq in 4..=cap.saturating_add(10) {
+            resolve(
+                &mut machine,
+                &mut idx,
+                PgIntentTxnId {
+                    coordinator: 11,
+                    epoch: 1,
+                    seq,
+                },
+                true,
+            );
+        }
+        assert_eq!(
+            machine.published.pg_intent_participant_state(t11),
+            PgIntentParticipantState::Done(PgIntentOutcome::Committed)
+        );
+        assert_eq!(
+            machine.published.pg_intent_participant_state(t12),
+            PgIntentParticipantState::Done(PgIntentOutcome::Aborted)
+        );
+        assert_eq!(
+            machine.published.pg_intent_participant_state(t13),
+            PgIntentParticipantState::Done(PgIntentOutcome::Committed)
+        );
+
+        // Counterexample 2: coordinator 22 commits (1,1), then epoch 2 starts with (2,1)=Aborted
+        // and > cap aborts so (2,1) evicts into aborted_floor. (1,1) MUST stay Committed!
+        let c11 = PgIntentTxnId {
+            coordinator: 22,
+            epoch: 1,
+            seq: 1,
+        };
+        let a21 = PgIntentTxnId {
+            coordinator: 22,
+            epoch: 2,
+            seq: 1,
+        };
+        resolve(&mut machine, &mut idx, c11, true);
+        resolve(&mut machine, &mut idx, a21, false);
+        for seq in 2..=cap.saturating_add(10) {
+            resolve(
+                &mut machine,
+                &mut idx,
+                PgIntentTxnId {
+                    coordinator: 22,
+                    epoch: 2,
+                    seq,
+                },
+                false,
+            );
+        }
+        assert_eq!(
+            machine.published.pg_intent_participant_state(c11),
+            PgIntentParticipantState::Done(PgIntentOutcome::Committed),
+            "epoch-2 aborted_floor must NEVER flip epoch-1 (1,1) from Committed to Aborted"
+        );
+        assert_eq!(
+            machine.published.pg_intent_participant_state(a21),
+            PgIntentParticipantState::Done(PgIntentOutcome::Aborted)
+        );
+    }
+
+    #[test]
+    fn w49_8b_b4_local_drain_fence_rejects_late_keymap_local_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b4_local_drain.db");
+        let conf = ConfState {
+            voters: vec![1],
+            ..Default::default()
+        };
+        let mut machine = Machine::open(&path, conf).unwrap();
+        let base = machine.session_base().unwrap();
+        let create = staged(&mut machine, &base, None, "CREATE TABLE hist (v INT)");
+        apply(
+            &mut machine,
+            Point { index: 1, term: 1 },
+            &create.encode().unwrap(),
+        )
+        .unwrap();
+
+        let base = machine.session_base().unwrap();
+        let ins1 = staged(&mut machine, &base, None, "INSERT INTO hist VALUES (1)");
+        apply(
+            &mut machine,
+            Point { index: 2, term: 1 },
+            &ins1.encode().unwrap(),
+        )
+        .unwrap();
+
+        let base = machine.session_base().unwrap();
+        let fence = Prepared::set_range_fence(
+            base.point(),
+            vec![RangeFenceOp::SetSubSpanFence {
+                table_id: 0,
+                fenced_span: Some(Span::ALL),
+                key_map: Some(KeyMap::Local),
+            }],
+        );
+        apply(
+            &mut machine,
+            Point { index: 3, term: 1 },
+            &fence.encode().unwrap(),
+        )
+        .unwrap();
+
+        let base = machine.session_base().unwrap();
+        let late_ins = staged(&mut machine, &base, None, "INSERT INTO hist VALUES (2)");
+        let err = apply(
+            &mut machine,
+            Point { index: 4, term: 1 },
+            &late_ins.encode().unwrap(),
+        )
+        .unwrap_err();
+        assert!(
+            is_stale_range_refusal(&err),
+            "late KeyMap::Local write on draining group must be rejected with stale_range: {err:?}"
+        );
     }
 }
