@@ -7309,6 +7309,60 @@ impl Machine {
         self.db.versioned_tree_is_byte_order(tree).unwrap_or(false)
     }
 
+    /// Normalizes newly inserted `sqlite_schema` (tree 1) rowids produced locally inside
+    /// `advance_with` (`CREATE TABLE IF NOT EXISTS __amphora_*`) so every replica commits the
+    /// exact same `sqlite_schema` rowids regardless of per-node `RowidShare` striding.
+    /// Zero queries and zero allocations when `meta_ops` writes no `sqlite_schema` rows.
+    fn normalize_meta_schema_rowids(
+        db: &Db,
+        user_ops: &[Op],
+        meta_ops: &mut [Op],
+    ) -> Result<(), Fatal> {
+        if !meta_ops
+            .iter()
+            .any(|op| matches!(op, Op::Put { tree: 1, .. }))
+        {
+            return Ok(());
+        }
+        let mut pre_max: i64 = 0;
+        db.query(
+            "SELECT COALESCE(MAX(rowid), 0) FROM sqlite_schema",
+            [],
+            |row| {
+                pre_max = row.get::<i64>(0)?;
+                Ok(false)
+            },
+        )
+        .map_err(failed)?;
+        let mut next_rowid = pre_max;
+        for op in user_ops {
+            if let Op::Put { tree: 1, key, .. } = op
+                && let Ok(rowid) = key_rowid(key)
+            {
+                next_rowid = next_rowid.max(rowid);
+            }
+        }
+        let mut inserted: Vec<(usize, i64)> = Vec::new();
+        for (idx, op) in meta_ops.iter().enumerate() {
+            if let Op::Put { tree: 1, key, .. } = op {
+                let rowid = key_rowid(key).map_err(failed)?;
+                if rowid > pre_max {
+                    inserted.push((idx, rowid));
+                }
+            }
+        }
+        inserted.sort_by_key(|&(_, rowid)| rowid);
+        for (idx, _) in inserted {
+            next_rowid = next_rowid
+                .checked_add(1)
+                .ok_or_else(|| failed("sqlite_schema rowid overflow"))?;
+            if let Some(Op::Put { key, .. }) = meta_ops.get_mut(idx) {
+                *key = rowid_key(next_rowid).to_vec();
+            }
+        }
+        Ok(())
+    }
+
     /// Applies `user_ops` together with `marker` + `also` in ONE atomic `Versioned` transaction
     /// (`apply_resolved_with_raft_index`). Ordinary applies pass `flush = false` ->
     /// `CommitDurability::Deferred` (0 additional `Versioned` `F_FULLFSYNC` barriers).
@@ -7325,13 +7379,14 @@ impl Machine {
         {
             self.asked = self.asked.saturating_add(1);
         }
-        let (_, meta_commit, _, _) = self
+        let (_, mut meta_commit, _, _) = self
             .db
             .prepare_speculative(None, |db| {
                 marker(db, at, configuration)?;
                 also(db)
             })
             .map_err(failed)?;
+        Self::normalize_meta_schema_rowids(&self.db, user_ops, &mut meta_commit.ops)?;
         let mut combined = Vec::with_capacity(
             user_ops
                 .len()
@@ -11884,5 +11939,117 @@ mod batch_tests {
             &stage_lagging.encode().unwrap(),
         )
         .expect("S1: long-lived open seq=1 must stage cleanly after >1638 later txns commit");
+    }
+
+    #[test]
+    fn w49_7_meta_schema_rowids_stay_deterministic_across_strided_pg_nodes() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf = ConfState {
+            voters: vec![1, 2, 3],
+            ..ConfState::default()
+        };
+        let open_pg = |name: &str, node_id: u64| -> Machine {
+            let path = dir.path().join(name);
+            let owner = crate::database::Owned::unbudgeted(
+                Arc::new(crate::database::exclusive_file(&path).unwrap()),
+                None,
+            );
+            Machine::open_with_dialect(
+                &path,
+                conf.clone(),
+                owner,
+                node_id,
+                None,
+                true,
+                MachineDialect::Postgres,
+            )
+            .unwrap()
+        };
+        let mut n1 = open_pg("node1.db", 1);
+        let mut n2 = open_pg("node2.db", 2);
+
+        // 1. Replicate a user table creation from node 1 to both nodes.
+        let base1 = n1.session_base().unwrap();
+        let create_ledger = staged(
+            &mut n1,
+            &base1,
+            None,
+            "CREATE TABLE ledger (id INTEGER PRIMARY KEY, balance INTEGER NOT NULL CONSTRAINT chk_bal CHECK (balance >= 0))",
+        )
+        .encode()
+        .unwrap();
+        apply(&mut n1, Point { index: 1, term: 1 }, &create_ledger).unwrap();
+        apply(&mut n2, Point { index: 1, term: 1 }, &create_ledger).unwrap();
+
+        // 2. Apply fence ops that lazily create internal `__amphora_*` tables locally inside
+        //    `advance_with` while both PG nodes have distinct `RowidShare` strides (1 vs 2 mod 3).
+        let base2 = n1.session_base().unwrap();
+        let fence_bytes = Prepared::set_range_fence(
+            base2.point(),
+            vec![
+                RangeFenceOp::SetRangeFence {
+                    table_id: 16384,
+                    span: None,
+                    epoch: TableRangeEpoch {
+                        version: 1,
+                        conf_version: 0,
+                    },
+                    key_map: None,
+                },
+                RangeFenceOp::SetOwnerEscrow {
+                    table_id: 16384,
+                    pk_key: "1".to_owned(),
+                    col_name: "balance".to_owned(),
+                    epoch: 1,
+                    active: true,
+                },
+                RangeFenceOp::SetEscrowFence {
+                    table_id: 16384,
+                    pk_key: "1".to_owned(),
+                    col_name: "balance".to_owned(),
+                    min_epoch: 2,
+                },
+            ],
+        )
+        .encode()
+        .unwrap();
+        apply(&mut n1, Point { index: 2, term: 1 }, &fence_bytes).unwrap();
+        apply(&mut n2, Point { index: 2, term: 1 }, &fence_bytes).unwrap();
+
+        let schema_rows = |m: &Machine| -> Vec<(i64, String)> {
+            let mut rows = Vec::new();
+            m.db.query(
+                "SELECT rowid, name FROM sqlite_schema ORDER BY rowid",
+                [],
+                |row| {
+                    rows.push((row.get::<i64>(0)?, row.get::<String>(1)?));
+                    Ok(true)
+                },
+            )
+            .unwrap();
+            rows
+        };
+        assert_eq!(
+            schema_rows(&n1),
+            schema_rows(&n2),
+            "locally-created internal metadata tables must receive identical sqlite_schema rowids on every strided PG replica"
+        );
+
+        // 3. Replicate `ALTER TABLE ... ALTER COLUMN ... TO ...` (which rewrites every
+        //    `sqlite_schema` row by rowid from leader's tree 1) onto both nodes.
+        let base3 = n1.session_base().unwrap();
+        let alter_bytes = staged(
+            &mut n1,
+            &base3,
+            None,
+            "ALTER TABLE ledger ALTER COLUMN balance TO balance integer NOT NULL",
+        )
+        .encode()
+        .unwrap();
+        apply(&mut n1, Point { index: 3, term: 1 }, &alter_bytes).unwrap();
+        apply(&mut n2, Point { index: 3, term: 1 }, &alter_bytes).expect(
+            "follower must apply ALTER TABLE ALTER COLUMN without duplicate __amphora_range_fences",
+        );
+        assert_eq!(schema_rows(&n1), schema_rows(&n2));
     }
 }

@@ -5888,10 +5888,7 @@ impl HostRunner {
     }
 
     /// On the Group 1 leader, spawns off-loop crash-recovery drivers for any durably persisted
-    /// [`SqlReshardJob`]s in `want` (`AC-T1.14.6`). Runs asynchronously on `db_ops` so
-    /// `HostRunner::reconcile_once` NEVER blocks opening newly allocated target groups.
-    /// Returns a bounded wakeup derived from `control_replica.election_timeout()` whenever active
-    /// reshard jobs await leader election or retry (`no-picked-constants`, `event-driven`).
+    /// `Revoking` Doppel escrow grants in `want` (`AC-T1.14.7`, `safe-to-rerun`).
     fn maybe_resume_revoking_escrows_on_leader(&self, want: &PgCatalog) {
         let revoking = want.revoking_escrow_grants();
         if revoking.is_empty() {
@@ -5922,6 +5919,11 @@ impl HostRunner {
         }
     }
 
+    /// On the Group 1 leader, spawns off-loop crash-recovery drivers for any durably persisted
+    /// [`SqlReshardJob`]s in `want` (`AC-T1.14.6`). Runs asynchronously on `db_ops` so
+    /// `HostRunner::reconcile_once` NEVER blocks opening newly allocated target groups.
+    /// Returns a bounded wakeup derived from `control_replica.election_timeout()` whenever active
+    /// reshard jobs await leader election or retry (`no-picked-constants`, `event-driven`).
     fn maybe_drive_active_reshards_on_leader(&mut self, want: &PgCatalog) -> Option<Instant> {
         let Some(control_replica) = &self.databases.control().home().replica else {
             return None;

@@ -2719,6 +2719,13 @@ impl Catalog {
                     if conn.renew_snapshot().is_err() {
                         return None;
                     }
+                    // When a concurrent Raft follower DDL bumped the schema cookie before
+                    // `catalog_epoch` advanced, renew alone leaves `conn`'s cached schema cookie
+                    // stale; reparse here (a no-op if already current or inside a transaction).
+                    if conn.maybe_reparse_schema().is_err() {
+                        return None;
+                    }
+                    conn.maybe_update_schema();
                 }
                 Err(_) => return None,
             }
@@ -29751,7 +29758,10 @@ impl Executor {
                     }
                     .with_schema_fence(expected_schema_version, lease_expiry_hlc)
                     .with_escrow_fence(caller_escrow_epoch);
-                    let reply = match hub.send_request(*peer, request)?.wait_until(until) {
+                    let reply = match hub
+                        .send_request(*peer, request)
+                        .and_then(|pending| pending.wait_until(until))
+                    {
                         Ok(r) => r,
                         Err(err) => {
                             self.record_routed_error(&err, out)?;
@@ -29804,14 +29814,25 @@ impl Executor {
                 ActiveGroupTxn::HomeLocal { .. } if exec_group == home => {
                     if self.replica.is_some() && self.replicated_spec.is_none() {
                         if let Some(rep) = self.replica.clone() {
-                            let rp = rep
+                            let rp = match rep
                                 .handle
                                 .read_index_pg(until)
-                                .map_err(refusal_to_pg_error)?;
+                                .map_err(refusal_to_pg_error)
+                            {
+                                Ok(rp) => rp,
+                                Err(err) => {
+                                    self.record_routed_error(&err, out)?;
+                                    return Ok(EscrowDispatchOutcome::Errored(refused_flow));
+                                }
+                            };
                             self.replicated_rp = Some(rp);
                             self.sync_replicated_catalog();
                         }
-                        self.ensure_replicated_speculative()?;
+                        if let Err(err) = self.ensure_replicated_speculative() {
+                            self.replicated_rp = None;
+                            self.record_routed_error(&err, out)?;
+                            return Ok(EscrowDispatchOutcome::Errored(refused_flow));
+                        }
                     }
                     return match self.exec_escrow_add_in_open_txn(
                         grant.key.table_oid,
@@ -29915,9 +29936,32 @@ impl Executor {
                                 }
                                 .with_schema_fence(expected_schema_version, lease_expiry_hlc)
                                 .with_escrow_fence(caller_escrow_epoch);
-                                let reply = hub.send_request(*peer, req)?.wait_until(until)?;
+                                let reply = match hub
+                                    .send_request(*peer, req)
+                                    .and_then(|pending| pending.wait_until(until))
+                                {
+                                    Ok(r) => r,
+                                    Err(err) => {
+                                        self.record_routed_error(&err, out)?;
+                                        return Ok(EscrowDispatchOutcome::Errored(refused_flow));
+                                    }
+                                };
                                 return match reply {
                                     RemotePgReply::Wire { bytes, .. } => {
+                                        if let Some(err) = extract_wire_error(&bytes) {
+                                            if is_escrow_allowance_exhausted_pg_error(&err) {
+                                                return Ok(
+                                                    EscrowDispatchOutcome::AllowanceExhausted,
+                                                );
+                                            }
+                                            if is_escrow_stale_epoch_pg_error(&err) {
+                                                return Ok(EscrowDispatchOutcome::StaleEpoch);
+                                            }
+                                            self.record_routed_error(&err, out)?;
+                                            return Ok(EscrowDispatchOutcome::Errored(
+                                                refused_flow,
+                                            ));
+                                        }
                                         out.extend_from_slice(&bytes);
                                         if is_extended {
                                             self.pipelining = true;
@@ -29933,6 +29977,12 @@ impl Executor {
                                     }
                                     RemotePgReply::PgError(werr) => {
                                         let err = werr.into_pg();
+                                        if is_escrow_allowance_exhausted_pg_error(&err) {
+                                            return Ok(EscrowDispatchOutcome::AllowanceExhausted);
+                                        }
+                                        if is_escrow_stale_epoch_pg_error(&err) {
+                                            return Ok(EscrowDispatchOutcome::StaleEpoch);
+                                        }
                                         self.record_routed_error(&err, out)?;
                                         Ok(EscrowDispatchOutcome::Errored(refused_flow))
                                     }
@@ -29954,13 +30004,24 @@ impl Executor {
                     let local_leader = is_group_local_leader(databases, exec_group);
                     if exec_group == home && (local_leader || hub_opt.is_none()) {
                         if let Some(rep) = self.replica.clone() {
-                            let rp = rep
+                            let rp = match rep
                                 .handle
                                 .read_index_pg(until)
-                                .map_err(refusal_to_pg_error)?;
+                                .map_err(refusal_to_pg_error)
+                            {
+                                Ok(rp) => rp,
+                                Err(err) => {
+                                    self.record_routed_error(&err, out)?;
+                                    return Ok(EscrowDispatchOutcome::Errored(refused_flow));
+                                }
+                            };
                             self.replicated_rp = Some(rp);
                             self.sync_replicated_catalog();
-                            self.ensure_replicated_speculative()?;
+                            if let Err(err) = self.ensure_replicated_speculative() {
+                                self.replicated_rp = None;
+                                self.record_routed_error(&err, out)?;
+                                return Ok(EscrowDispatchOutcome::Errored(refused_flow));
+                            }
                         }
                         return match self.exec_escrow_add_in_open_txn(
                             grant.key.table_oid,
@@ -30001,7 +30062,7 @@ impl Executor {
                     if local_leader && let Some(rt) = databases.group_runtime(exec_group) {
                         let budget = self.effective_budget();
                         let tz = self.time_zone_name();
-                        let mut txn = LocalGroupTxn::open_at(LocalGroupOpenAtArgs {
+                        let mut txn = match LocalGroupTxn::open_at(LocalGroupOpenAtArgs {
                             database: &db_name,
                             group: exec_group,
                             runtime: &rt,
@@ -30013,8 +30074,19 @@ impl Executor {
                             route_fences: Vec::new(),
                             read_ts: self.txn_read_ts,
                             until,
-                        })?;
-                        txn.begin_explicit(self.remote_isolation(), self.read_only, until)?;
+                        }) {
+                            Ok(t) => t,
+                            Err(err) => {
+                                self.record_routed_error(&err, out)?;
+                                return Ok(EscrowDispatchOutcome::Errored(refused_flow));
+                            }
+                        };
+                        if let Err(err) =
+                            txn.begin_explicit(self.remote_isolation(), self.read_only, until)
+                        {
+                            self.record_routed_error(&err, out)?;
+                            return Ok(EscrowDispatchOutcome::Errored(refused_flow));
+                        }
                         return match txn.exec_stmt(&stmt, until) {
                             Ok((bytes, _)) => {
                                 self.group_txn = ActiveGroupTxn::LocalRange {
@@ -30067,9 +30139,25 @@ impl Executor {
                     .with_schema_fence(expected_schema_version, lease_expiry_hlc)
                     .with_escrow_fence(self.current_catalog_escrow_epoch());
                     let (peer, reply) =
-                        self.send_multi_group_remote_sync(&hub, &candidates, req, until)?;
+                        match self.send_multi_group_remote_sync(&hub, &candidates, req, until) {
+                            Ok(v) => v,
+                            Err(err) => {
+                                self.record_routed_error(&err, out)?;
+                                return Ok(EscrowDispatchOutcome::Errored(refused_flow));
+                            }
+                        };
                     return match reply {
                         RemotePgReply::Wire { bytes, .. } => {
+                            if let Some(err) = extract_wire_error(&bytes) {
+                                if is_escrow_allowance_exhausted_pg_error(&err) {
+                                    return Ok(EscrowDispatchOutcome::AllowanceExhausted);
+                                }
+                                if is_escrow_stale_epoch_pg_error(&err) {
+                                    return Ok(EscrowDispatchOutcome::StaleEpoch);
+                                }
+                                self.record_routed_error(&err, out)?;
+                                return Ok(EscrowDispatchOutcome::Errored(refused_flow));
+                            }
                             self.group_txn = ActiveGroupTxn::Remote {
                                 group: exec_group,
                                 peer,
@@ -30091,6 +30179,12 @@ impl Executor {
                         | RemotePgReply::StaleRange { .. } => Ok(EscrowDispatchOutcome::StaleEpoch),
                         RemotePgReply::PgError(werr) => {
                             let err = werr.into_pg();
+                            if is_escrow_allowance_exhausted_pg_error(&err) {
+                                return Ok(EscrowDispatchOutcome::AllowanceExhausted);
+                            }
+                            if is_escrow_stale_epoch_pg_error(&err) {
+                                return Ok(EscrowDispatchOutcome::StaleEpoch);
+                            }
                             self.record_routed_error(&err, out)?;
                             Ok(EscrowDispatchOutcome::Errored(refused_flow))
                         }
@@ -30138,7 +30232,7 @@ impl Executor {
         if local_leader && let Some(rt) = databases.group_runtime(exec_group) {
             let budget = self.effective_budget();
             let tz = self.time_zone_name();
-            let mut txn = LocalGroupTxn::open(
+            let mut txn = match LocalGroupTxn::open(
                 exec_group,
                 &rt,
                 &budget,
@@ -30146,7 +30240,13 @@ impl Executor {
                 self.superuser,
                 &tz,
                 Vec::new(),
-            )?;
+            ) {
+                Ok(t) => t,
+                Err(err) => {
+                    self.record_routed_error(&err, out)?;
+                    return Ok(EscrowDispatchOutcome::Errored(refused_flow));
+                }
+            };
             return match txn.exec_stmt(&stmt, until) {
                 Ok((bytes, _)) => {
                     out.extend_from_slice(&bytes);
@@ -30184,9 +30284,25 @@ impl Executor {
         }
         .with_schema_fence(expected_schema_version, lease_expiry_hlc)
         .with_escrow_fence(self.current_catalog_escrow_epoch());
-        let (_, reply) = self.send_multi_group_remote_sync(&hub, &candidates, req, until)?;
+        let (_, reply) = match self.send_multi_group_remote_sync(&hub, &candidates, req, until) {
+            Ok(v) => v,
+            Err(err) => {
+                self.record_routed_error(&err, out)?;
+                return Ok(EscrowDispatchOutcome::Errored(refused_flow));
+            }
+        };
         match reply {
             RemotePgReply::Wire { bytes, .. } => {
+                if let Some(err) = extract_wire_error(&bytes) {
+                    if is_escrow_allowance_exhausted_pg_error(&err) {
+                        return Ok(EscrowDispatchOutcome::AllowanceExhausted);
+                    }
+                    if is_escrow_stale_epoch_pg_error(&err) {
+                        return Ok(EscrowDispatchOutcome::StaleEpoch);
+                    }
+                    self.record_routed_error(&err, out)?;
+                    return Ok(EscrowDispatchOutcome::Errored(refused_flow));
+                }
                 out.extend_from_slice(&bytes);
                 if is_extended {
                     self.pipelining = true;
@@ -30201,6 +30317,12 @@ impl Executor {
             }
             RemotePgReply::PgError(werr) => {
                 let err = werr.into_pg();
+                if is_escrow_allowance_exhausted_pg_error(&err) {
+                    return Ok(EscrowDispatchOutcome::AllowanceExhausted);
+                }
+                if is_escrow_stale_epoch_pg_error(&err) {
+                    return Ok(EscrowDispatchOutcome::StaleEpoch);
+                }
                 self.record_routed_error(&err, out)?;
                 Ok(EscrowDispatchOutcome::Errored(refused_flow))
             }

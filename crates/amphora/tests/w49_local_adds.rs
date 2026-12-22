@@ -1587,21 +1587,31 @@ fn w49_7_local_add_rights_revoke_cleanly_on_read_delete_overwrite_and_retry() {
         vec![vec![Some("-50".to_owned())]]
     );
     // Restore valid row and ADD tighter CHECK constraint, then verify escrow honors new bound.
-    cli_b.query("UPDATE ledger SET balance = 100 WHERE id = 1");
-    cli_b.query(
-        "ALTER TABLE ledger ADD CONSTRAINT chk_tight CHECK (balance >= 0 AND balance <= 200)",
+    // First confirm ADD CONSTRAINT validates existing rows (row id=2 has balance=2000 > 200).
+    cli_b.query("UPDATE ledger SET balance = 2400 WHERE id = 1");
+    let (bad_code, bad_msg) = cli_b
+        .query_result(
+            "ALTER TABLE ledger ADD CONSTRAINT chk_too_tight CHECK (balance >= 0 AND balance <= 200)",
+        )
+        .expect_err("ADD CONSTRAINT violated by existing row id=2 (balance=2000) must fail with 23514");
+    assert_eq!(
+        bad_code, "23514",
+        "expected 23514 for violated ADD CONSTRAINT, got {bad_code}: {bad_msg}"
     );
-    activate_ledger_row(&mut cli_b, 1, 10, 6); // 100 + 60 = 160
+    cli_b.query(
+        "ALTER TABLE ledger ADD CONSTRAINT chk_tight CHECK (balance >= 0 AND balance <= 2500)",
+    );
+    activate_ledger_row(&mut cli_b, 1, 10, 6); // 2400 + 60 = 2460
     let (code, msg) = cli_c
         .query_result("UPDATE ledger SET balance = balance + 50 WHERE id = 1")
-        .expect_err("exceeding newly added CHECK (balance <= 200) must fail with 23514");
+        .expect_err("exceeding newly added CHECK (balance <= 2500) must fail with 23514");
     assert_eq!(
         code, "23514",
         "expected 23514 after ADD CONSTRAINT, got {code}: {msg}"
     );
     assert_eq!(
         cli_b.query("SELECT balance FROM ledger WHERE id = 1"),
-        vec![vec![Some("160".to_owned())]]
+        vec![vec![Some("2460".to_owned())]]
     );
 
     // 6. Simulated crash mid-revoke (after folding onto owner, while catalog still says `Revoking`)
@@ -1675,6 +1685,8 @@ fn w49_7_local_add_rights_revoke_cleanly_on_read_delete_overwrite_and_retry() {
     // resumes and finishes the `Revoking` grant on recovery!
     drop(cli_b);
     drop(cli_c);
+    drop(hub);
+    drop(dbs);
     cluster.stop_node(ctrl_now);
     cluster.start_node(ctrl_now);
     let ctrl_recovered = cluster.wait_control_leader();
