@@ -858,7 +858,7 @@ fn w49_8_256_groups_per_node_bounded_threads_and_rss() {
         {
             break;
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::park_timeout(Duration::from_millis(20));
     }
     let home = dbs.catalog().databases.get("scale256").unwrap().home;
     assert_eq!(home, GroupId(2));
@@ -943,7 +943,7 @@ fn w49_8_256_groups_per_node_bounded_threads_and_rss() {
             Instant::now() < open_deadline,
             "expected 255 non-control groups open & elected (256 total), got {ready_groups}"
         );
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::park_timeout(Duration::from_millis(50));
     }
 
     // Create table DDL & execute real PG wire writes/reads on sampled groups spanning 2..=256.
@@ -980,7 +980,7 @@ fn w49_8_256_groups_per_node_bounded_threads_and_rss() {
             while flow == Flow::Committing {
                 let mut cx = std::task::Context::from_waker(waker);
                 while exec.poll_commit(&mut cx).is_pending() {
-                    std::thread::sleep(Duration::from_millis(1));
+                    std::thread::park_timeout(Duration::from_millis(1));
                 }
                 flow = exec.finish_commit(&mut out).unwrap();
             }
@@ -1051,7 +1051,7 @@ fn w49_8_256_groups_per_node_bounded_threads_and_rss() {
             "sampled groups did not recover after cold restart ({ready}/{})",
             sampled_keys.len()
         );
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::park_timeout(Duration::from_millis(50));
     }
     let mut client2 = PgTcpClient::connect(pg_port2, "scale256").unwrap();
     for &(_, k, v) in &sampled_keys {
@@ -1317,7 +1317,7 @@ fn w49_8_multirange_scaling_leader_kill_and_live_split_conserve_balances() {
         let mut seq = 10_000i32;
         while !stop_w1.load(Ordering::Acquire) {
             let Ok(mut c) = PgTcpClient::connect(gw_port, "scaledb") else {
-                std::thread::sleep(Duration::from_millis(25));
+                std::thread::park_timeout(Duration::from_millis(25));
                 continue;
             };
             while !stop_w1.load(Ordering::Acquire) {
@@ -1340,7 +1340,7 @@ fn w49_8_multirange_scaling_leader_kill_and_live_split_conserve_balances() {
                     if c.query_result("ROLLBACK").is_err() {
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(10));
+                    std::thread::park_timeout(Duration::from_millis(10));
                 }
                 seq += 1;
             }
@@ -1354,7 +1354,7 @@ fn w49_8_multirange_scaling_leader_kill_and_live_split_conserve_balances() {
         let mut seq = 50_000i32;
         while !stop_w2.load(Ordering::Acquire) {
             let Ok(mut c) = PgTcpClient::connect(gw_port, "scaledb") else {
-                std::thread::sleep(Duration::from_millis(25));
+                std::thread::park_timeout(Duration::from_millis(25));
                 continue;
             };
             while !stop_w2.load(Ordering::Acquire) {
@@ -1386,7 +1386,7 @@ fn w49_8_multirange_scaling_leader_kill_and_live_split_conserve_balances() {
                     if c.query_result("ROLLBACK").is_err() {
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(10));
+                    std::thread::park_timeout(Duration::from_millis(10));
                 }
                 seq += 1;
             }
@@ -1395,7 +1395,7 @@ fn w49_8_multirange_scaling_leader_kill_and_live_split_conserve_balances() {
 
     let wait_warm = Instant::now() + Duration::from_secs(10);
     while conc_committed.load(Ordering::Relaxed) < 10 && Instant::now() < wait_warm {
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::park_timeout(Duration::from_millis(20));
     }
 
     // Fault 1: Kill the leader node of range group 2 (`groups[1]`, guaranteed != home_leader!).
@@ -1412,7 +1412,7 @@ fn w49_8_multirange_scaling_leader_kill_and_live_split_conserve_balances() {
     while conc_committed.load(Ordering::Relaxed) < committed_at_kill + 8
         && Instant::now() < wait_failover
     {
-        std::thread::sleep(Duration::from_millis(25));
+        std::thread::park_timeout(Duration::from_millis(25));
     }
     assert!(
         conc_committed.load(Ordering::Relaxed) > committed_at_kill,
@@ -1446,7 +1446,7 @@ fn w49_8_multirange_scaling_leader_kill_and_live_split_conserve_balances() {
     while conc_committed.load(Ordering::Relaxed) < committed_at_split + 15
         && Instant::now() < wait_post_split
     {
-        std::thread::sleep(Duration::from_millis(25));
+        std::thread::park_timeout(Duration::from_millis(25));
     }
 
     stop_flag.store(true, Ordering::Release);
