@@ -940,6 +940,10 @@ pub struct RemoteHopTelemetrySnapshot {
     pub leader_p99_ns: u64,
     pub queue_wait_p50_ns: u64,
     pub queue_wait_p99_ns: u64,
+    pub prepared_hits: u64,
+    pub prepared_misses: u64,
+    pub pool_checkouts: u64,
+    pub pool_creates: u64,
 }
 
 struct HopMetrics {
@@ -949,6 +953,10 @@ struct HopMetrics {
     leader_work_total_ns: AtomicU64,
     queue_wait_total_ns: AtomicU64,
     rtt_total_ns: AtomicU64,
+    prepared_hits: AtomicU64,
+    prepared_misses: AtomicU64,
+    pool_checkouts: AtomicU64,
+    pool_creates: AtomicU64,
     samples: Mutex<VecDeque<HopSample>>,
     max_samples: usize,
 }
@@ -970,6 +978,10 @@ impl HopMetrics {
             leader_work_total_ns: AtomicU64::new(0),
             queue_wait_total_ns: AtomicU64::new(0),
             rtt_total_ns: AtomicU64::new(0),
+            prepared_hits: AtomicU64::new(0),
+            prepared_misses: AtomicU64::new(0),
+            pool_checkouts: AtomicU64::new(0),
+            pool_creates: AtomicU64::new(0),
             samples: Mutex::new(VecDeque::new()),
             max_samples,
         }
@@ -1025,6 +1037,10 @@ impl HopMetrics {
             leader_p99_ns: percentile(&ld, 99),
             queue_wait_p50_ns: percentile(&qw, 50),
             queue_wait_p99_ns: percentile(&qw, 99),
+            prepared_hits: self.prepared_hits.load(Ordering::Relaxed),
+            prepared_misses: self.prepared_misses.load(Ordering::Relaxed),
+            pool_checkouts: self.pool_checkouts.load(Ordering::Relaxed),
+            pool_creates: self.pool_creates.load(Ordering::Relaxed),
         }
     }
 }
@@ -1146,14 +1162,240 @@ pub(crate) fn drive_executor_flow(
     Ok((flow, active_ns))
 }
 
+/// Cache key for idle pooled leader-side [`Executor`]s (`AC-T1.14.8`, `data-structures-first`).
+/// Includes `db_addr` (`Arc::as_ptr(&runtime.db).addr()`) so a reopened group never reuses a
+/// stale executor from a closed runtime.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ExecPoolKey {
+    group: GroupId,
+    db_addr: usize,
+    role: String,
+    superuser: bool,
+    time_zone: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct PreparedCacheKey {
+    schema_version: u64,
+    sql: String,
+    param_oids: Vec<u32>,
+}
+
+/// Bounded per-executor LRU cache of named prepared statements (`AC-T1.14.8`, `no-picked-constants`):
+/// capacity is derived from `PAGE_BYTES / size_of::<PreparedCacheKey>()` (one storage page of
+/// metadata per pooled executor), invalidated automatically on `catalog_epoch` or F1 schema bump.
+struct RemotePreparedCache {
+    entries: BTreeMap<PreparedCacheKey, String>,
+    lru: VecDeque<PreparedCacheKey>,
+    next_id: u64,
+    max_entries: usize,
+    observed_catalog_epoch: u64,
+    observed_schema_version: u64,
+}
+
+impl RemotePreparedCache {
+    fn new(catalog_epoch: u64) -> Self {
+        let entry_bytes = std::mem::size_of::<PreparedCacheKey>().max(1);
+        let max_entries = crate::replication::PAGE_BYTES
+            .checked_div(entry_bytes)
+            .unwrap_or(1)
+            .max(1);
+        Self {
+            entries: BTreeMap::new(),
+            lru: VecDeque::new(),
+            next_id: 1,
+            max_entries,
+            observed_catalog_epoch: catalog_epoch,
+            observed_schema_version: 0,
+        }
+    }
+
+    fn get(&mut self, key: &PreparedCacheKey) -> Option<String> {
+        let name = self.entries.get(key)?.clone();
+        if let Some(pos) = self.lru.iter().position(|k| k == key)
+            && let Some(moved) = self.lru.remove(pos)
+        {
+            self.lru.push_back(moved);
+        }
+        Some(name)
+    }
+
+    fn allocate_name(&mut self) -> String {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        format!("__rp{id}")
+    }
+
+    fn insert(&mut self, key: PreparedCacheKey, name: String) -> Option<String> {
+        if let Some(existing) = self.entries.insert(key.clone(), name) {
+            if let Some(pos) = self.lru.iter().position(|k| k == &key)
+                && let Some(moved) = self.lru.remove(pos)
+            {
+                self.lru.push_back(moved);
+            }
+            return Some(existing);
+        }
+        let evicted = if self.entries.len() > self.max_entries {
+            self.lru
+                .pop_front()
+                .and_then(|victim| self.entries.remove(&victim))
+        } else {
+            None
+        };
+        self.lru.push_back(key);
+        evicted
+    }
+
+    fn drain_all(&mut self) -> Vec<String> {
+        self.lru.clear();
+        std::mem::take(&mut self.entries).into_values().collect()
+    }
+}
+
+struct PooledExecutor {
+    exec: Executor,
+    prepared: RemotePreparedCache,
+}
+
+/// Bounded LRU pool of idle leader-side [`Executor`]s (`0` pre-allocated at startup,
+/// `max_per_key = available_parallelism()`, `max_total = max_sessions`; `AC-T1.14.8`).
+struct RemoteExecutorPool {
+    idle: BTreeMap<ExecPoolKey, VecDeque<PooledExecutor>>,
+    lru_keys: VecDeque<ExecPoolKey>,
+    total: usize,
+    max_per_key: usize,
+    max_total: usize,
+}
+
+impl RemoteExecutorPool {
+    fn new(max_per_key: usize, max_total: usize) -> Self {
+        Self {
+            idle: BTreeMap::new(),
+            lru_keys: VecDeque::new(),
+            total: 0,
+            max_per_key: max_per_key.max(1),
+            max_total: max_total.max(1),
+        }
+    }
+
+    fn checkout(&mut self, key: &ExecPoolKey) -> Option<PooledExecutor> {
+        let queue = self.idle.get_mut(key)?;
+        let item = queue.pop_back()?;
+        self.total = self.total.saturating_sub(1);
+        if queue.is_empty() {
+            self.idle.remove(key);
+        }
+        if let Some(pos) = self.lru_keys.iter().position(|k| k == key) {
+            let _ = self.lru_keys.remove(pos);
+        }
+        Some(item)
+    }
+
+    fn checkin(&mut self, key: ExecPoolKey, item: PooledExecutor) -> Vec<PooledExecutor> {
+        let mut to_drop = Vec::new();
+        while self.total >= self.max_total {
+            let Some(victim_key) = self.lru_keys.pop_front() else {
+                break;
+            };
+            if let Some(q) = self.idle.get_mut(&victim_key) {
+                if let Some(evicted) = q.pop_front() {
+                    self.total = self.total.saturating_sub(1);
+                    to_drop.push(evicted);
+                }
+                if q.is_empty() {
+                    self.idle.remove(&victim_key);
+                }
+            }
+        }
+        let queue = self.idle.entry(key.clone()).or_default();
+        while queue.len() >= self.max_per_key {
+            if let Some(evicted) = queue.pop_front() {
+                self.total = self.total.saturating_sub(1);
+                to_drop.push(evicted);
+                if let Some(pos) = self.lru_keys.iter().position(|k| k == &key) {
+                    let _ = self.lru_keys.remove(pos);
+                }
+            } else {
+                break;
+            }
+        }
+        queue.push_back(item);
+        self.lru_keys.push_back(key);
+        self.total = self.total.saturating_add(1);
+        to_drop
+    }
+
+    fn evict_group(&mut self, group: GroupId) -> Vec<PooledExecutor> {
+        let keys: Vec<ExecPoolKey> = self
+            .idle
+            .keys()
+            .filter(|k| k.group == group)
+            .cloned()
+            .collect();
+        let mut drained = Vec::new();
+        for key in keys {
+            if let Some(q) = self.idle.remove(&key) {
+                self.total = self.total.saturating_sub(q.len());
+                drained.extend(q);
+            }
+        }
+        self.lru_keys.retain(|k| k.group != group);
+        drained
+    }
+
+    fn drain_all(&mut self) -> Vec<PooledExecutor> {
+        self.lru_keys.clear();
+        self.total = 0;
+        let mut drained = Vec::new();
+        for (_, q) in std::mem::take(&mut self.idle) {
+            drained.extend(q);
+        }
+        drained
+    }
+}
+
+fn close_prepared_stmt_on_exec(exec: &mut Executor, name: &str, until: Instant) {
+    let mut body = Vec::with_capacity(name.len().saturating_add(2));
+    body.push(b'S');
+    body.extend_from_slice(name.as_bytes());
+    body.push(0);
+    if let Ok(msg) = Message::read(b'C', &body) {
+        let mut scratch = Vec::new();
+        if let Ok(flow) = exec.extended(msg, &mut scratch) {
+            let _ = drive_executor_flow(exec, flow, &mut scratch, until);
+        }
+    }
+}
+
 /// Stateful local single-group transaction handle executed directly against one group's
 /// [`PgRuntime`] (used BOTH in-process for locally led non-home groups AND inside remote workers
 /// on remote leaders — one unified code path, `no-bolt-ons`).
 pub(crate) struct LocalGroupTxn {
     group: GroupId,
-    exec: Executor,
+    exec: Option<Executor>,
+    prepared: Option<RemotePreparedCache>,
+    pool_hub: Option<Weak<RemotePgHub>>,
+    pool_key: Option<ExecPoolKey>,
     active_fences: Vec<RouteFence>,
+    active_schema_version: u64,
     in_explicit_block: bool,
+    poisoned: bool,
+}
+
+impl Drop for LocalGroupTxn {
+    fn drop(&mut self) {
+        if self.in_explicit_block || self.poisoned {
+            return;
+        }
+        if let (Some(exec), Some(prepared), Some(hub), Some(key)) = (
+            self.exec.take(),
+            self.prepared.take(),
+            self.pool_hub.as_ref().and_then(Weak::upgrade),
+            self.pool_key.take(),
+        ) {
+            hub.checkin_executor(key, PooledExecutor { exec, prepared });
+        }
+    }
 }
 
 /// Parameters for [`LocalGroupTxn::open_at`], bundling visibility-barrier and snapshot-timestamp
@@ -1172,6 +1414,17 @@ pub(crate) struct LocalGroupOpenAtArgs<'a> {
     pub(crate) until: Instant,
 }
 
+struct LocalGroupOpenArgs<'a> {
+    group: GroupId,
+    runtime: &'a PgRuntime,
+    hub: Option<&'a Arc<RemotePgHub>>,
+    budget: &'a Arc<Budget>,
+    role: &'a str,
+    superuser: bool,
+    time_zone: &'a str,
+    route_fences: Vec<RouteFence>,
+}
+
 impl LocalGroupTxn {
     /// Opens an [`Executor`] directly on `runtime` for `group` with session metadata and fences.
     pub(crate) fn open(
@@ -1183,34 +1436,98 @@ impl LocalGroupTxn {
         time_zone: &str,
         route_fences: Vec<RouteFence>,
     ) -> Result<Self, PgError> {
-        let mut exec = runtime
-            .db
-            .session(
-                SessionRole {
-                    name: role,
-                    superuser,
-                },
-                time_zone,
-                0,
-            )?
-            .charged_to(Arc::clone(budget));
-        if let Some(commits) = runtime.commits.clone() {
-            exec = exec.with_committer(commits);
-        }
-        if let Some(coalescer) = runtime.coalescer.clone() {
-            exec = exec.with_coalescer(coalescer);
-        }
+        Self::open_pooled(LocalGroupOpenArgs {
+            group,
+            runtime,
+            hub: None,
+            budget,
+            role,
+            superuser,
+            time_zone,
+            route_fences,
+        })
+    }
+
+    fn open_pooled(args: LocalGroupOpenArgs<'_>) -> Result<Self, PgError> {
+        let LocalGroupOpenArgs {
+            group,
+            runtime,
+            hub,
+            budget,
+            role,
+            superuser,
+            time_zone,
+            route_fences,
+        } = args;
+        let key = ExecPoolKey {
+            group,
+            db_addr: Arc::as_ptr(&runtime.db).addr(),
+            role: role.to_owned(),
+            superuser,
+            time_zone: time_zone.to_owned(),
+        };
+        let (mut exec, prepared) = if let Some(h) = hub
+            && let Some(pooled) = h.checkout_executor(&key)
+        {
+            (pooled.exec, pooled.prepared)
+        } else {
+            if let Some(h) = hub {
+                h.metrics.pool_creates.fetch_add(1, Ordering::Relaxed);
+            }
+            let mut exec = runtime
+                .db
+                .session(
+                    SessionRole {
+                        name: role,
+                        superuser,
+                    },
+                    time_zone,
+                    0,
+                )?
+                .charged_to(Arc::clone(budget));
+            if let Some(commits) = runtime.commits.clone() {
+                exec = exec.with_committer(commits);
+            }
+            if let Some(coalescer) = runtime.coalescer.clone() {
+                exec = exec.with_coalescer(coalescer);
+            }
+            let cat_epoch = exec.current_catalog_epoch();
+            (exec, RemotePreparedCache::new(cat_epoch))
+        };
         exec.set_route_fences(route_fences.clone());
         Ok(Self {
             group,
-            exec,
+            exec: Some(exec),
+            prepared: Some(prepared),
+            pool_hub: hub.map(Arc::downgrade),
+            pool_key: hub.map(|_| key),
             active_fences: route_fences,
+            active_schema_version: 0,
             in_explicit_block: false,
+            poisoned: false,
+        })
+    }
+
+    fn exec_mut(&mut self) -> Result<&mut Executor, PgError> {
+        self.exec.as_mut().ok_or_else(|| {
+            PgError::error(
+                SqlState::INTERNAL_ERROR,
+                "local group transaction executor already closed",
+            )
+        })
+    }
+
+    fn exec_ref(&self) -> Result<&Executor, PgError> {
+        self.exec.as_ref().ok_or_else(|| {
+            PgError::error(
+                SqlState::INTERNAL_ERROR,
+                "local group transaction executor already closed",
+            )
         })
     }
 
     /// Runs the fail-closed visibility barrier and optional `REPEATABLE READ`/`SERIALIZABLE`
-    /// snapshot-timestamp check at `read_ts`, then opens a [`LocalGroupTxn`] on `group`.
+    /// snapshot-timestamp check at `read_ts`, then opens a pooled [`LocalGroupTxn`] on `group`.
     pub(crate) fn open_at(args: LocalGroupOpenAtArgs<'_>) -> Result<Self, PgError> {
         if let Some(hub) = args.hub {
             hub.ensure_read_visibility_barrier(
@@ -1221,15 +1538,16 @@ impl LocalGroupTxn {
             )?;
         }
         check_local_read_snapshot_ts(args.runtime, args.group, args.read_ts, args.until)?;
-        Self::open(
-            args.group,
-            args.runtime,
-            args.budget,
-            args.role,
-            args.superuser,
-            args.time_zone,
-            args.route_fences,
-        )
+        Self::open_pooled(LocalGroupOpenArgs {
+            group: args.group,
+            runtime: args.runtime,
+            hub: args.hub,
+            budget: args.budget,
+            role: args.role,
+            superuser: args.superuser,
+            time_zone: args.time_zone,
+            route_fences: args.route_fences,
+        })
     }
 
     pub(crate) fn merge_fences(&mut self, fences: &[RouteFence]) {
@@ -1244,20 +1562,27 @@ impl LocalGroupTxn {
                 self.active_fences.push(fence.clone());
             }
         }
-        self.exec.set_route_fences(self.active_fences.clone());
+        if let Some(exec) = self.exec.as_mut() {
+            exec.set_route_fences(self.active_fences.clone());
+        }
     }
 
     /// Stamps the expected F1 schema version onto this local/remote executor so every Raft write
     /// proposal carries it into `replication.rs` (`AC-T1.14.5`).
     pub(crate) fn set_expected_schema_version(&mut self, version: Option<u64>) {
-        self.exec.set_expected_schema_version(version);
+        self.active_schema_version = version.unwrap_or(0);
+        if let Some(exec) = self.exec.as_mut() {
+            exec.set_expected_schema_version(version);
+        }
     }
 
     /// Attaches `db` as the F1 schema visibility source so non-public (`DeleteOnly`/`WriteOnly`)
     /// columns are hidden from user `SELECT *` and positional `INSERT` statements on non-home
     /// range shards (`AC-T1.14.5`).
     pub(crate) fn set_schema_source(&mut self, db: Arc<super::databases::PgDatabase>) {
-        self.exec.set_schema_source(db);
+        if let Some(exec) = self.exec.as_mut() {
+            exec.set_schema_source(db);
+        }
     }
 
     /// Starts an explicit transaction block on this group with `isolation` / `read_only`.
@@ -1283,11 +1608,15 @@ impl LocalGroupTxn {
             (RemoteIsolation::Serializable, true) => "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY",
         };
         let mut scratch = Vec::new();
+        let exec = self.exec_mut()?;
         let t0 = Instant::now();
-        let flow = self.exec.simple_query_raw(sql, &mut scratch)?;
+        let flow = exec.simple_query_raw(sql, &mut scratch)?;
         let mut work_ns = duration_ns(t0.elapsed());
-        let (_, wait_work) = drive_executor_flow(&mut self.exec, flow, &mut scratch, until)?;
+        let (flow, wait_work) = drive_executor_flow(exec, flow, &mut scratch, until)?;
         work_ns = work_ns.saturating_add(wait_work);
+        if flow == Flow::Fatal {
+            self.poisoned = true;
+        }
         if let Some(err) = extract_wire_error(&scratch) {
             return Err(err);
         }
@@ -1305,11 +1634,15 @@ impl LocalGroupTxn {
         let mut out = Vec::new();
         match stmt {
             RemoteStmt::Simple { sql } => {
+                let exec = self.exec_mut()?;
                 let t0 = Instant::now();
-                let flow = self.exec.simple_query_raw(sql, &mut out)?;
+                let flow = exec.simple_query_raw(sql, &mut out)?;
                 let mut work_ns = duration_ns(t0.elapsed());
-                let (_, wait_work) = drive_executor_flow(&mut self.exec, flow, &mut out, until)?;
+                let (flow, wait_work) = drive_executor_flow(exec, flow, &mut out, until)?;
                 work_ns = work_ns.saturating_add(wait_work);
+                if flow == Flow::Fatal {
+                    self.poisoned = true;
+                }
                 Ok((out, work_ns))
             }
             RemoteStmt::Extended {
@@ -1319,32 +1652,91 @@ impl LocalGroupTxn {
                 max_rows,
             } => {
                 let mut total_work = 0u64;
-                // Parse into unnamed statement `""`, bind into unnamed portal `""`, execute, and
-                // filter `ParseComplete`/`BindComplete` so caller receives only the Execute output.
-                let parse_body = encode_parse_body("", sql, param_oids);
-                let parse_msg = Message::read(b'P', &parse_body).map_err(|e| {
-                    PgError::error(SqlState::INTERNAL_ERROR, format!("remote parse frame: {e}"))
-                })?;
-                let mut parse_out = Vec::new();
-                let t0 = Instant::now();
-                let flow = self.exec.extended(parse_msg, &mut parse_out)?;
-                total_work = total_work.saturating_add(duration_ns(t0.elapsed()));
-                let (flow, w) = drive_executor_flow(&mut self.exec, flow, &mut parse_out, until)?;
-                total_work = total_work.saturating_add(w);
-                if flow == Flow::Refused || flow == Flow::Fatal {
-                    return Ok((filter_error_frames(&parse_out), total_work));
+                let schema_ver = self.active_schema_version;
+                let live_cat_epoch = self.exec_ref()?.current_catalog_epoch();
+                let hub_opt = self.pool_hub.as_ref().and_then(Weak::upgrade);
+                let cache_key = PreparedCacheKey {
+                    schema_version: schema_ver,
+                    sql: sql.clone(),
+                    param_oids: param_oids.clone(),
+                };
+                // Invalidate cached prepared statements whenever catalog_epoch or F1 schema moves.
+                let stale_names = if let Some(cache) = self.prepared.as_mut()
+                    && (cache.observed_catalog_epoch != live_cat_epoch
+                        || cache.observed_schema_version != schema_ver)
+                {
+                    cache.observed_catalog_epoch = live_cat_epoch;
+                    cache.observed_schema_version = schema_ver;
+                    cache.drain_all()
+                } else {
+                    Vec::new()
+                };
+                if !stale_names.is_empty() {
+                    let exec = self.exec_mut()?;
+                    for old_name in stale_names {
+                        close_prepared_stmt_on_exec(exec, &old_name, until);
+                    }
                 }
 
-                let bind_body = encode_bind_body("", "", raw_bind_bytes);
+                let cached_stmt_name = self.prepared.as_mut().and_then(|c| c.get(&cache_key));
+                let stmt_name = if let Some(hit_name) = cached_stmt_name {
+                    if let Some(h) = &hub_opt {
+                        h.metrics.prepared_hits.fetch_add(1, Ordering::Relaxed);
+                    }
+                    hit_name
+                } else {
+                    if let Some(h) = &hub_opt {
+                        h.metrics.prepared_misses.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let new_name = self
+                        .prepared
+                        .as_mut()
+                        .map_or_else(String::new, RemotePreparedCache::allocate_name);
+                    let parse_body = encode_parse_body(&new_name, sql, param_oids);
+                    let parse_msg = Message::read(b'P', &parse_body).map_err(|e| {
+                        PgError::error(SqlState::INTERNAL_ERROR, format!("remote parse frame: {e}"))
+                    })?;
+                    let mut parse_out = Vec::new();
+                    let exec = self.exec_mut()?;
+                    let t0 = Instant::now();
+                    let flow = exec.extended(parse_msg, &mut parse_out)?;
+                    total_work = total_work.saturating_add(duration_ns(t0.elapsed()));
+                    let (flow, w) = drive_executor_flow(exec, flow, &mut parse_out, until)?;
+                    total_work = total_work.saturating_add(w);
+                    if flow == Flow::Fatal {
+                        self.poisoned = true;
+                    }
+                    if flow == Flow::Refused || flow == Flow::Fatal {
+                        return Ok((filter_error_frames(&parse_out), total_work));
+                    }
+                    if !new_name.is_empty()
+                        && let Some(cache) = self.prepared.as_mut()
+                        && let Some(evicted) = cache.insert(cache_key, new_name.clone())
+                    {
+                        let exec = self.exec_mut()?;
+                        close_prepared_stmt_on_exec(exec, &evicted, until);
+                    }
+                    new_name
+                };
+
+                let bind_body = encode_bind_body("", &stmt_name, raw_bind_bytes);
                 let bind_msg = Message::read(b'B', &bind_body).map_err(|e| {
                     PgError::error(SqlState::INTERNAL_ERROR, format!("remote bind frame: {e}"))
                 })?;
                 let mut bind_out = Vec::new();
-                let t1 = Instant::now();
-                let flow = self.exec.extended(bind_msg, &mut bind_out)?;
-                total_work = total_work.saturating_add(duration_ns(t1.elapsed()));
-                let (flow, w) = drive_executor_flow(&mut self.exec, flow, &mut bind_out, until)?;
-                total_work = total_work.saturating_add(w);
+                let in_explicit = self.in_explicit_block;
+                let flow = {
+                    let exec = self.exec_mut()?;
+                    let t1 = Instant::now();
+                    let flow = exec.extended(bind_msg, &mut bind_out)?;
+                    total_work = total_work.saturating_add(duration_ns(t1.elapsed()));
+                    let (flow, w) = drive_executor_flow(exec, flow, &mut bind_out, until)?;
+                    total_work = total_work.saturating_add(w);
+                    flow
+                };
+                if flow == Flow::Fatal {
+                    self.poisoned = true;
+                }
                 if flow == Flow::Refused || flow == Flow::Fatal {
                     return Ok((filter_error_frames(&bind_out), total_work));
                 }
@@ -1356,29 +1748,45 @@ impl LocalGroupTxn {
                         format!("remote execute frame: {e}"),
                     )
                 })?;
-                let t2 = Instant::now();
-                let flow = self.exec.extended(exec_msg, &mut out)?;
-                total_work = total_work.saturating_add(duration_ns(t2.elapsed()));
-                let (flow, w) = drive_executor_flow(&mut self.exec, flow, &mut out, until)?;
-                total_work = total_work.saturating_add(w);
-
-                // In autocommit (`!self.in_explicit_block`), run `Sync` so the implicit
-                // replicated transaction commits through Raft quorum before returning.
-                if !self.in_explicit_block && flow != Flow::Refused && flow != Flow::Fatal {
-                    let t3 = Instant::now();
-                    let flow = self.exec.sync(&mut out)?;
-                    total_work = total_work.saturating_add(duration_ns(t3.elapsed()));
-                    let (_, w) = drive_executor_flow(&mut self.exec, flow, &mut out, until)?;
+                let flow = {
+                    let exec = self.exec_mut()?;
+                    let t2 = Instant::now();
+                    let flow = exec.extended(exec_msg, &mut out)?;
+                    total_work = total_work.saturating_add(duration_ns(t2.elapsed()));
+                    let (flow, w) = drive_executor_flow(exec, flow, &mut out, until)?;
                     total_work = total_work.saturating_add(w);
+                    flow
+                };
+                if flow == Flow::Fatal {
+                    self.poisoned = true;
+                }
+
+                // In autocommit (`!in_explicit`), run `Sync` so the implicit
+                // replicated transaction commits through Raft quorum before returning.
+                if !in_explicit && flow != Flow::Refused && flow != Flow::Fatal {
+                    let flow = {
+                        let exec = self.exec_mut()?;
+                        let t3 = Instant::now();
+                        let flow = exec.sync(&mut out)?;
+                        total_work = total_work.saturating_add(duration_ns(t3.elapsed()));
+                        let (flow, w) = drive_executor_flow(exec, flow, &mut out, until)?;
+                        total_work = total_work.saturating_add(w);
+                        flow
+                    };
+                    if flow == Flow::Fatal {
+                        self.poisoned = true;
+                    }
                 }
                 Ok((out, total_work))
             }
             RemoteStmt::UniqueOps { ops } => {
+                let in_explicit = self.in_explicit_block;
+                let exec = self.exec_mut()?;
                 let t0 = Instant::now();
-                let res = if self.in_explicit_block {
-                    self.exec.exec_unique_ops_in_open_txn(ops)
+                let res = if in_explicit {
+                    exec.exec_unique_ops_in_open_txn(ops)
                 } else {
-                    self.exec.exec_unique_ops_autocommit(ops, until)
+                    exec.exec_unique_ops_autocommit(ops, until)
                 };
                 let work_ns = duration_ns(t0.elapsed());
                 match res {
@@ -1401,12 +1809,13 @@ impl LocalGroupTxn {
                 epoch,
                 delta,
             } => {
+                let in_explicit = self.in_explicit_block;
+                let exec = self.exec_mut()?;
                 let t0 = Instant::now();
-                let res = if self.in_explicit_block {
-                    self.exec
-                        .exec_escrow_add_in_open_txn(*table_oid, pk_key, col_name, *epoch, *delta)
+                let res = if in_explicit {
+                    exec.exec_escrow_add_in_open_txn(*table_oid, pk_key, col_name, *epoch, *delta)
                 } else {
-                    self.exec.exec_escrow_add_autocommit(
+                    exec.exec_escrow_add_autocommit(
                         *table_oid, pk_key, col_name, *epoch, *delta, until,
                     )
                 };
@@ -1433,11 +1842,15 @@ impl LocalGroupTxn {
     /// Commits the open explicit transaction via one single-group Raft proposal (`zero 2PC`).
     pub(crate) fn commit(mut self, until: Instant) -> Result<(Vec<u8>, u64), PgError> {
         let mut out = Vec::new();
+        let exec = self.exec_mut()?;
         let t0 = Instant::now();
-        let flow = self.exec.simple_query_raw("COMMIT", &mut out)?;
+        let flow = exec.simple_query_raw("COMMIT", &mut out)?;
         let mut work_ns = duration_ns(t0.elapsed());
-        let (_, wait_work) = drive_executor_flow(&mut self.exec, flow, &mut out, until)?;
+        let (flow, wait_work) = drive_executor_flow(exec, flow, &mut out, until)?;
         work_ns = work_ns.saturating_add(wait_work);
+        if flow == Flow::Fatal {
+            self.poisoned = true;
+        }
         self.in_explicit_block = false;
         Ok((out, work_ns))
     }
@@ -1445,11 +1858,15 @@ impl LocalGroupTxn {
     /// Rolls back the open explicit transaction cleanly.
     pub(crate) fn rollback(mut self, until: Instant) -> Result<(Vec<u8>, u64), PgError> {
         let mut out = Vec::new();
+        let exec = self.exec_mut()?;
         let t0 = Instant::now();
-        let flow = self.exec.simple_query_raw("ROLLBACK", &mut out)?;
+        let flow = exec.simple_query_raw("ROLLBACK", &mut out)?;
         let mut work_ns = duration_ns(t0.elapsed());
-        let (_, wait_work) = drive_executor_flow(&mut self.exec, flow, &mut out, until)?;
+        let (flow, wait_work) = drive_executor_flow(exec, flow, &mut out, until)?;
         work_ns = work_ns.saturating_add(wait_work);
+        if flow == Flow::Fatal {
+            self.poisoned = true;
+        }
         self.in_explicit_block = false;
         Ok((out, work_ns))
     }
@@ -1461,10 +1878,13 @@ impl LocalGroupTxn {
         op: PgIntentOp,
         until: Instant,
     ) -> Result<(StageIntentOutcome, u64), PgError> {
+        let fences = self.active_fences.clone();
+        let exec = self.exec_mut()?;
         let t0 = Instant::now();
-        self.exec.set_route_fences(self.active_fences.clone());
-        let outcome = self.exec.stage_replicated_intent(op, until)?;
+        exec.set_route_fences(fences);
+        let outcome = exec.stage_replicated_intent(op, until)?;
         self.in_explicit_block = false;
+        self.poisoned = true;
         Ok((outcome, duration_ns(t0.elapsed())))
     }
 
@@ -1479,8 +1899,14 @@ impl LocalGroupTxn {
         check_folded: bool,
         until: Instant,
     ) -> Result<(i128, bool, bool), PgError> {
-        self.exec
-            .escrow_read_part_local(table_oid, pk_key, col_name, epoch, check_folded, until)
+        self.exec_ref()?.escrow_read_part_local(
+            table_oid,
+            pk_key,
+            col_name,
+            epoch,
+            check_folded,
+            until,
+        )
     }
 }
 
@@ -2110,6 +2536,7 @@ pub struct RemotePgHub {
     pending: Mutex<BTreeMap<u64, PendingEntry>>,
     active: Mutex<BTreeMap<RemoteTxnId, Arc<Mutex<ActiveRemoteSession>>>>,
     completed: Mutex<CompletedCache>,
+    executor_pool: Mutex<RemoteExecutorPool>,
     workers: Mutex<WorkerPoolState>,
     worker_cv: Condvar,
     resolve_workers: Mutex<ResolveWorkerPoolState>,
@@ -2174,6 +2601,7 @@ impl RemotePgHub {
             pending: Mutex::new(BTreeMap::new()),
             active: Mutex::new(BTreeMap::new()),
             completed: Mutex::new(CompletedCache::new(max_sessions)),
+            executor_pool: Mutex::new(RemoteExecutorPool::new(max_workers, max_sessions)),
             workers: Mutex::new(WorkerPoolState {
                 queue: VecDeque::new(),
                 stopped: false,
@@ -2211,6 +2639,47 @@ impl RemotePgHub {
             backfill_rows_updated_total: AtomicU64::new(0),
             seq_alloc_lock: Mutex::new(()),
         })
+    }
+
+    fn checkout_executor(&self, key: &ExecPoolKey) -> Option<PooledExecutor> {
+        if self.stopped.load(Ordering::Acquire) {
+            return None;
+        }
+        let item = self
+            .executor_pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .checkout(key);
+        if item.is_some() {
+            self.metrics.pool_checkouts.fetch_add(1, Ordering::Relaxed);
+        }
+        item
+    }
+
+    fn checkin_executor(&self, key: ExecPoolKey, mut pooled: PooledExecutor) {
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        if !pooled.exec.reset_for_remote_pool() {
+            return;
+        }
+        let evicted = self
+            .executor_pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .checkin(key, pooled);
+        drop(evicted);
+    }
+
+    /// Evicts and drops all idle pooled remote executors bound to `group` so `GroupHost` close
+    /// releases storage handles and file leases immediately (`AC-T1.14.8`).
+    pub(crate) fn evict_group_executors(&self, group: GroupId) {
+        let drained = self
+            .executor_pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .evict_group(group);
+        drop(drained);
     }
 
     /// Snapshot of online F1 schema fencing and backfill telemetry (`AC-T1.14.5`).
@@ -3377,15 +3846,16 @@ impl RemotePgHub {
                 let mut attempts = 0usize;
                 loop {
                     attempts = attempts.saturating_add(1);
-                    let mut txn = match LocalGroupTxn::open(
-                        req.group,
-                        &runtime,
-                        &self.budget,
-                        &req.role,
-                        req.superuser,
-                        &req.time_zone,
-                        req.route_fences.clone(),
-                    ) {
+                    let mut txn = match LocalGroupTxn::open_pooled(LocalGroupOpenArgs {
+                        group: req.group,
+                        runtime: &runtime,
+                        hub: Some(self),
+                        budget: &self.budget,
+                        role: &req.role,
+                        superuser: req.superuser,
+                        time_zone: &req.time_zone,
+                        route_fences: req.route_fences.clone(),
+                    }) {
                         Ok(mut txn) => {
                             txn.set_expected_schema_version(expected_schema_version);
                             if expected_schema_version.is_some()
@@ -6227,7 +6697,10 @@ impl RemotePgHub {
             Ok(t) => t,
             Err(err) => return RemotePgReply::PgError(WirePgError::from_pg(&err)),
         };
-        match txn.exec.escrow_inspect_row_local(args, until) {
+        match txn
+            .exec_mut()
+            .and_then(|e| e.escrow_inspect_row_local(args, until))
+        {
             Ok(info) => RemotePgReply::EscrowRowInspected(info),
             Err(err) if is_not_leader_pg_error(&err) => RemotePgReply::NotLeader {
                 leader: self.current_leader_hint(group),
@@ -6258,7 +6731,10 @@ impl RemotePgHub {
             Ok(t) => t,
             Err(err) => return RemotePgReply::PgError(WirePgError::from_pg(&err)),
         };
-        match txn.exec.escrow_install_part_autocommit(args, until) {
+        match txn
+            .exec_mut()
+            .and_then(|e| e.escrow_install_part_autocommit(args, until))
+        {
             Ok(()) => RemotePgReply::Ok {
                 leader_work_ns: 0,
                 queue_wait_ns: 0,
@@ -6324,7 +6800,7 @@ impl RemotePgHub {
             Ok(t) => t,
             Err(err) => return RemotePgReply::PgError(WirePgError::from_pg(&err)),
         };
-        match txn.exec.escrow_read_part_local(
+        match txn.escrow_read_part_local(
             args.table_oid,
             &args.pk_key,
             &args.col_name,
@@ -6386,7 +6862,7 @@ impl RemotePgHub {
             Ok(t) => t,
             Err(err) => return RemotePgReply::PgError(WirePgError::from_pg(&err)),
         };
-        match txn.exec.escrow_read_part_local(
+        match txn.escrow_read_part_local(
             args.table_oid,
             &args.pk_key,
             &args.col_name,
@@ -6439,7 +6915,10 @@ impl RemotePgHub {
             Ok(t) => t,
             Err(err) => return RemotePgReply::PgError(WirePgError::from_pg(&err)),
         };
-        match txn.exec.escrow_fold_on_owner_autocommit(args, until) {
+        match txn
+            .exec_mut()
+            .and_then(|e| e.escrow_fold_on_owner_autocommit(args, until))
+        {
             Ok(new_base_value) => RemotePgReply::EscrowFolded { new_base_value },
             Err(err) if is_not_leader_pg_error(&err) => RemotePgReply::NotLeader {
                 leader: self.current_leader_hint(group),
@@ -6470,7 +6949,10 @@ impl RemotePgHub {
             Ok(t) => t,
             Err(err) => return RemotePgReply::PgError(WirePgError::from_pg(&err)),
         };
-        match txn.exec.escrow_delete_part_autocommit(args, until) {
+        match txn
+            .exec_mut()
+            .and_then(|e| e.escrow_delete_part_autocommit(args, until))
+        {
             Ok(()) => RemotePgReply::Ok {
                 leader_work_ns: 0,
                 queue_wait_ns: 0,
@@ -7414,6 +7896,12 @@ impl RemotePgHub {
             let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
             let _ = guard.txn.take();
         }
+        let pooled_drained = self
+            .executor_pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain_all();
+        drop(pooled_drained);
     }
 }
 
@@ -8134,5 +8622,48 @@ mod tests {
         assert!(ObservedLeader::Known { term: 5, leader: 2 }.leader_changed(6, 2));
         assert!(ObservedLeader::Known { term: 5, leader: 0 }.leader_changed(5, 3));
         hub.shutdown();
+    }
+
+    /// W49-8 (`AC-T1.14.8`): verifies `RemotePreparedCache` derives its bound from `PAGE_BYTES`,
+    /// evicts strict LRU victims, distinguishes schema versions, and drains cleanly on bump.
+    #[test]
+    fn w49_8_prepared_cache_lru_and_schema_invalidation() {
+        let mut cache = RemotePreparedCache::new(1);
+        assert!(cache.max_entries >= 1);
+        let cap = cache.max_entries;
+        let mut first_name = String::new();
+        for i in 0..cap {
+            let key = PreparedCacheKey {
+                schema_version: 1,
+                sql: format!("SELECT {i}"),
+                param_oids: vec![23],
+            };
+            let name = cache.allocate_name();
+            if i == 0 {
+                first_name = name.clone();
+            }
+            assert!(cache.insert(key, name).is_none());
+        }
+        // Touch entry 0 so entry 1 becomes LRU.
+        let k0 = PreparedCacheKey {
+            schema_version: 1,
+            sql: "SELECT 0".to_owned(),
+            param_oids: vec![23],
+        };
+        assert_eq!(cache.get(&k0).as_deref(), Some(first_name.as_str()));
+        let k_extra = PreparedCacheKey {
+            schema_version: 2,
+            sql: "SELECT 0".to_owned(),
+            param_oids: vec![23],
+        };
+        let extra_name = cache.allocate_name();
+        let evicted = cache.insert(k_extra.clone(), extra_name.clone());
+        assert!(evicted.is_some());
+        assert_eq!(cache.entries.len(), cap);
+        assert_eq!(cache.get(&k0).as_deref(), Some(first_name.as_str()));
+        assert_eq!(cache.get(&k_extra).as_deref(), Some(extra_name.as_str()));
+        let drained = cache.drain_all();
+        assert_eq!(drained.len(), cap);
+        assert!(cache.entries.is_empty());
     }
 }

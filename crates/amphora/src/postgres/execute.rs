@@ -633,6 +633,38 @@ fn demote_read_escrow_steps(
     }
 }
 
+fn starts_with_amphora_admin_select(sql: &str) -> bool {
+    let trimmed = sql.trim_start();
+    let Some(rest) = strip_ascii_prefix_ci(trimmed, "select") else {
+        return false;
+    };
+    let after = rest.trim_start();
+    after.len() != rest.len() && strip_ascii_prefix_ci(after, "amphora_").is_some()
+}
+
+fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        s.get(prefix.len()..)
+    } else {
+        None
+    }
+}
+
+fn parse_admin_call_args<'a>(call: &'a str, func_name: &str) -> Option<&'a str> {
+    let rest = strip_ascii_prefix_ci(call, func_name)?.trim_start();
+    let inner = rest.strip_prefix('(')?.strip_suffix(')')?;
+    Some(inner)
+}
+
+fn parse_single_quoted_ident(raw: &str) -> Option<String> {
+    let inner = raw.strip_prefix('\'')?.strip_suffix('\'')?;
+    if inner.is_empty() || inner.contains('\'') {
+        return None;
+    }
+    Some(inner.to_owned())
+}
+
 fn is_reserved_amphora_name(name: &str) -> bool {
     const RESERVED: &str = "__amphora_";
     name.get(..RESERVED.len())
@@ -5149,6 +5181,60 @@ impl Executor {
     /// proposed by this session (`AC-T1.14.3`).
     pub(crate) fn set_route_fences(&mut self, fences: Vec<RouteFence>) {
         self.route_fences = fences;
+    }
+
+    /// Returns this executor's live replicated catalog epoch (`0` for standalone connections),
+    /// letting pooled remote executors detect DDL/catalog changes lock-free (`AC-T1.14.8`).
+    #[must_use]
+    pub(crate) fn current_catalog_epoch(&self) -> u64 {
+        self.replica.as_ref().map_or(0, |r| {
+            r.catalog_epoch.load(std::sync::atomic::Ordering::Acquire)
+        })
+    }
+
+    /// Resets ephemeral per-transaction state before returning this [`Executor`] to
+    /// `RemotePgHub`'s bounded idle pool (`AC-T1.14.8`, `fail-safely`, `never-trade-functionality`).
+    /// Returns `false` if any transaction, failed block (`25P02`), portal, GUC mutation, copy, or
+    /// in-flight commit remains active — callers MUST drop the executor when `false` so zero state
+    /// ever leaks between callers.
+    pub(crate) fn reset_for_remote_pool(&mut self) -> bool {
+        self.close_portal("");
+        if !self.default_gucs
+            || self.block != Block::None
+            || !self.group_txn.is_none()
+            || !self.portals.is_empty()
+            || !self.remote_portals.is_empty()
+            || self.fused.is_some()
+            || self.committing.is_some()
+            || self.copying.is_some()
+            || self.split_copying.is_some()
+            || self.stopped.is_some()
+            || self.wait_refused.is_some()
+            || self.replicated_spec.is_some()
+            || self.replicated_rp.is_some()
+            || !self.replicated_deferred_out.is_empty()
+            || self.replicated_lone.is_some()
+        {
+            return false;
+        }
+        let Some(conn) = self.conn.as_ref() else {
+            return false;
+        };
+        if !conn.get_auto_commit() {
+            return false;
+        }
+        self.route_fences.clear();
+        self.escrow_fences.clear();
+        self.expected_schema_version = None;
+        self.pending_intent_prepared = None;
+        self.catalog.schema_source = None;
+        self.pipelining = false;
+        self.queried = false;
+        self.read_only = false;
+        self.deferrable = false;
+        self.level = Level::ReadCommitted;
+        self.release_idle_lease();
+        true
     }
 
     #[cfg(test)]
@@ -13076,6 +13162,15 @@ impl Executor {
                 ),
             )?;
             return Ok(Flow::Fatal);
+        }
+        // Zero-alloc check for built-in operational/inspection SQL functions
+        // (`SELECT amphora_split_range(...)`, `SELECT amphora_table_ranges(...)`,
+        // `SELECT amphora_remote_stats()`).
+        if mode == SimpleQueryMode::Frontend
+            && starts_with_amphora_admin_select(sql)
+            && let Some(flow) = self.try_handle_amphora_admin_select(sql, out)?
+        {
+            return Ok(flow);
         }
         // Zero-overhead unsplit fast path: 2 `AtomicU64::load(Acquire)`, 0 locks, 0 allocs.
         // When any table has split, `local_holders` is non-empty, or F1 `schema_version != 0`,
@@ -25283,6 +25378,316 @@ impl Executor {
             target.database().mark_unique_keys_table_ensured(group);
         }
         Ok(())
+    }
+
+    /// Handles W49-8 built-in operational/inspection SQL functions (`SELECT amphora_split_range`,
+    /// `SELECT amphora_table_ranges`, `SELECT amphora_remote_stats`) using standard PostgreSQL
+    /// `SELECT func(...)` syntax with zero new SQL grammar (`AC-T1.14.8`).
+    fn try_handle_amphora_admin_select(
+        &mut self,
+        sql: &str,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<Flow>, PgError> {
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        let Some(rest) = strip_ascii_prefix_ci(trimmed, "select") else {
+            return Ok(None);
+        };
+        let call = rest.trim_start();
+        if let Some(arg_str) = parse_admin_call_args(call, "amphora_remote_stats") {
+            if !arg_str.trim().is_empty() {
+                return Ok(None);
+            }
+            let (xgroup_commits, escrow_adds, active_grants) = match self.databases.as_ref() {
+                Some(dbs) => {
+                    let grants = self
+                        .database_target
+                        .as_ref()
+                        .map_or(0, DatabaseTarget::escrow_active_count);
+                    (
+                        dbs.xgroup_commits_total(),
+                        dbs.local_escrow_adds_total(),
+                        grants,
+                    )
+                }
+                None => (0, 0, 0),
+            };
+            let tel = self
+                .databases
+                .as_ref()
+                .and_then(|dbs| dbs.remote_hub())
+                .map_or_else(super::remote::RemoteHopTelemetrySnapshot::default, |h| {
+                    h.telemetry()
+                });
+            let cols = [
+                "xgroup_commits_total",
+                "local_escrow_adds_total",
+                "escrow_active_grants",
+                "remote_hops_sent",
+                "remote_leader_work_total_ns",
+                "remote_leader_p50_ns",
+                "remote_leader_p99_ns",
+                "remote_prepared_hits",
+                "remote_prepared_misses",
+            ];
+            let col_descs: Vec<super::remote::WireColumnDesc> = cols
+                .iter()
+                .map(|&name| super::remote::WireColumnDesc {
+                    name: name.to_owned(),
+                    table_oid: 0,
+                    attnum: 0,
+                    type_oid: amphora_pg_catalog::data::type_oid::INT8,
+                    type_len: 8,
+                    type_mod: -1,
+                    format: 0,
+                })
+                .collect();
+            let row = vec![
+                Some(xgroup_commits.to_string()),
+                Some(escrow_adds.to_string()),
+                Some(active_grants.to_string()),
+                Some(tel.hops_sent.to_string()),
+                Some(tel.leader_work_total_ns.to_string()),
+                Some(tel.leader_p50_ns.to_string()),
+                Some(tel.leader_p99_ns.to_string()),
+                Some(tel.prepared_hits.to_string()),
+                Some(tel.prepared_misses.to_string()),
+            ];
+            encode_wire_select_result(&col_descs, &[row], true, out)?;
+            return Ok(Some(Flow::Done));
+        }
+
+        if let Some(arg_str) = parse_admin_call_args(call, "amphora_table_ranges") {
+            let Some(table_name) = parse_single_quoted_ident(arg_str.trim()) else {
+                let err = PgError::error(
+                    SqlState::INVALID_PARAMETER_VALUE,
+                    "amphora_table_ranges expects one single-quoted table name",
+                );
+                self.record_routed_error(&err, out)?;
+                return Ok(Some(Flow::Done));
+            };
+            self.sync_replicated_catalog();
+            let table_oid = self
+                .catalog
+                .namespace("public")
+                .and_then(|ns| self.catalog.relation(ns, &table_name));
+            let Some(table_oid) = table_oid else {
+                let err = PgError::error(
+                    SqlState::new("42P01"),
+                    format!("relation \"{table_name}\" does not exist"),
+                );
+                self.record_routed_error(&err, out)?;
+                return Ok(Some(Flow::Done));
+            };
+            let mut rows: Vec<Vec<Option<String>>> = Vec::new();
+            if let Some(target) = self.database_target.as_ref() {
+                let live = target.live_ranges();
+                let home = target.home_group();
+                let db_row = self
+                    .databases
+                    .as_ref()
+                    .and_then(|dbs| dbs.catalog().databases.get(target.name()).cloned());
+                let home_lead = db_row.as_ref().map_or(1, |r| r.lead.0);
+                if let Some(tr) = live.ranges.tables.get(&table_oid) {
+                    for (span, g) in tr.directory.spans() {
+                        let lead = tr.leader_of(*g).map_or(home_lead, |n| n.0);
+                        rows.push(vec![
+                            Some(g.0.to_string()),
+                            Some(lead.to_string()),
+                            Some(span.lo().to_string()),
+                            Some(span.hi().to_string()),
+                        ]);
+                    }
+                } else {
+                    rows.push(vec![
+                        Some(home.0.to_string()),
+                        Some(home_lead.to_string()),
+                        Some("0".to_owned()),
+                        Some(u64::MAX.to_string()),
+                    ]);
+                }
+            }
+            let col_descs = vec![
+                super::remote::WireColumnDesc {
+                    name: "group_id".to_owned(),
+                    table_oid: 0,
+                    attnum: 0,
+                    type_oid: amphora_pg_catalog::data::type_oid::INT8,
+                    type_len: 8,
+                    type_mod: -1,
+                    format: 0,
+                },
+                super::remote::WireColumnDesc {
+                    name: "lead_node".to_owned(),
+                    table_oid: 0,
+                    attnum: 0,
+                    type_oid: amphora_pg_catalog::data::type_oid::INT8,
+                    type_len: 8,
+                    type_mod: -1,
+                    format: 0,
+                },
+                super::remote::WireColumnDesc {
+                    name: "span_lo".to_owned(),
+                    table_oid: 0,
+                    attnum: 0,
+                    type_oid: amphora_pg_catalog::data::type_oid::TEXT,
+                    type_len: -1,
+                    type_mod: -1,
+                    format: 0,
+                },
+                super::remote::WireColumnDesc {
+                    name: "span_hi".to_owned(),
+                    table_oid: 0,
+                    attnum: 0,
+                    type_oid: amphora_pg_catalog::data::type_oid::TEXT,
+                    type_len: -1,
+                    type_mod: -1,
+                    format: 0,
+                },
+            ];
+            encode_wire_select_result(&col_descs, &rows, true, out)?;
+            return Ok(Some(Flow::Done));
+        }
+
+        if let Some(arg_str) = parse_admin_call_args(call, "amphora_split_range") {
+            if !self.superuser {
+                let err = PgError::error(
+                    SqlState::new("42501"),
+                    "must be superuser to call amphora_split_range",
+                );
+                self.record_routed_error(&err, out)?;
+                return Ok(Some(Flow::Done));
+            }
+            let Some(databases) = self.databases.clone() else {
+                let err = PgError::error(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    "amphora_split_range requires a replicated multi-group database",
+                );
+                self.record_routed_error(&err, out)?;
+                return Ok(Some(Flow::Done));
+            };
+            if self.database_target.is_none() {
+                let err = PgError::error(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    "amphora_split_range requires a replicated multi-group database",
+                );
+                self.record_routed_error(&err, out)?;
+                return Ok(Some(Flow::Done));
+            }
+            let parts: Vec<&str> = arg_str.split(',').map(str::trim).collect();
+            let Some(first) = parts.first() else {
+                let err = PgError::error(
+                    SqlState::INVALID_PARAMETER_VALUE,
+                    "amphora_split_range expects ('table_name' [, split_key_i64])",
+                );
+                self.record_routed_error(&err, out)?;
+                return Ok(Some(Flow::Done));
+            };
+            let Some(table_name) = parse_single_quoted_ident(first) else {
+                let err = PgError::error(
+                    SqlState::INVALID_PARAMETER_VALUE,
+                    "amphora_split_range table name must be single-quoted",
+                );
+                self.record_routed_error(&err, out)?;
+                return Ok(Some(Flow::Done));
+            };
+            let explicit_cut = match parts.get(1) {
+                Some(raw_key) if !raw_key.is_empty() => match raw_key.parse::<i64>() {
+                    Ok(v) => Some(super::ranges::signed_to_pos(v)),
+                    Err(_) => {
+                        let err = PgError::error(
+                            SqlState::INVALID_PARAMETER_VALUE,
+                            format!("amphora_split_range invalid integer split key `{raw_key}`"),
+                        );
+                        self.record_routed_error(&err, out)?;
+                        return Ok(Some(Flow::Done));
+                    }
+                },
+                _ => None,
+            };
+            self.sync_replicated_catalog();
+            let Some(target) = self.database_target.as_ref() else {
+                return Ok(None);
+            };
+            let db_name = target.name().to_owned();
+            let home = target.home_group();
+            let live = target.live_ranges();
+            let table_oid = self
+                .catalog
+                .namespace("public")
+                .and_then(|ns| self.catalog.relation(ns, &table_name));
+            let source_group = match (table_oid, explicit_cut) {
+                (Some(oid), Some(pos)) => live
+                    .ranges
+                    .tables
+                    .get(&oid)
+                    .and_then(|tr| tr.directory.owner(pos))
+                    .unwrap_or(home),
+                _ => home,
+            };
+            let outcome = match databases.trigger_range_split(
+                &db_name,
+                &table_name,
+                source_group,
+                explicit_cut,
+                None,
+            ) {
+                Ok(out_job) => out_job,
+                Err(err) => {
+                    self.record_routed_error(&err, out)?;
+                    return Ok(Some(Flow::Done));
+                }
+            };
+            let range_count = databases
+                .open_database_by_name(&db_name)
+                .and_then(|db| {
+                    table_oid.and_then(|oid| {
+                        db.live_ranges()
+                            .ranges
+                            .tables
+                            .get(&oid)
+                            .map(|tr| tr.directory.spans().len())
+                    })
+                })
+                .unwrap_or(2);
+            let col_descs = vec![
+                super::remote::WireColumnDesc {
+                    name: "from_group".to_owned(),
+                    table_oid: 0,
+                    attnum: 0,
+                    type_oid: amphora_pg_catalog::data::type_oid::INT8,
+                    type_len: 8,
+                    type_mod: -1,
+                    format: 0,
+                },
+                super::remote::WireColumnDesc {
+                    name: "to_group".to_owned(),
+                    table_oid: 0,
+                    attnum: 0,
+                    type_oid: amphora_pg_catalog::data::type_oid::INT8,
+                    type_len: 8,
+                    type_mod: -1,
+                    format: 0,
+                },
+                super::remote::WireColumnDesc {
+                    name: "range_count".to_owned(),
+                    table_oid: 0,
+                    attnum: 0,
+                    type_oid: amphora_pg_catalog::data::type_oid::INT8,
+                    type_len: 8,
+                    type_mod: -1,
+                    format: 0,
+                },
+            ];
+            let row = vec![
+                Some(outcome.from.0.to_string()),
+                Some(outcome.to.0.to_string()),
+                Some(range_count.to_string()),
+            ];
+            encode_wire_select_result(&col_descs, &[row], true, out)?;
+            return Ok(Some(Flow::Done));
+        }
+
+        Ok(None)
     }
 
     /// Handles W49-5b sequence DDL, sequence functions (`nextval`/`currval`/`lastval`/`setval`),

@@ -284,10 +284,10 @@ impl PgRuntime {
 
     /// Opens a Raft-replicated non-control PostgreSQL database group (`GroupId(2+)`) stored under
     /// `<data_dir>/pg/<group_id>/db` on the node's existing [`SharedPgLog`] (`R48 §4.1, §4.4`),
-    /// returning the runtime and its owner thread [`std::thread::JoinHandle`].
+    /// returning the runtime and its deterministic [`crate::database::replicated::ReplicaJoin`].
     pub(crate) fn open_replicated_group(
         open: ReplicatedPgGroupOpen<'_>,
-    ) -> anyhow::Result<(Self, std::thread::JoinHandle<()>)> {
+    ) -> anyhow::Result<(Self, crate::database::replicated::ReplicaJoin)> {
         if open.shared_log.is_group_damaged(open.group) {
             return Err(anyhow!(
                 "database group {} is quarantined due to damaged shared replication log records",
@@ -334,7 +334,7 @@ impl PgRuntime {
             Err(err) => {
                 replica.supersede();
                 drop(replica);
-                let _ = join.join();
+                join.join();
                 return Err(err).with_context(|| {
                     format!(
                         "opening replicated postgres group {} database {}",

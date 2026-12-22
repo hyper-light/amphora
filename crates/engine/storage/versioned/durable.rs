@@ -1085,45 +1085,210 @@ impl Drop for Lz4ScratchGuard<'_> {
     }
 }
 
-/// Event-driven background checkpointer state (`CLAUDE.md §2`, `event-driven`): writers wake the
-/// single worker via [`parking_lot::Condvar`] when `redo.logged() >= checkpointed` and apply
-/// bounded backpressure only when redo reaches the CLRS §17.4 `2 * threshold` ceiling.
+/// Process-wide lazy bounded background checkpointer pool (`AC-T1.14.8`, `no-picked-constants`,
+/// `event-driven`): spawns `0` threads at startup and scales up to `available_parallelism()`
+/// workers shared across all open `Versioned` databases so 256+ groups stay within `O(cores)` OS
+/// threads instead of spawning one `amphora-vckpt` thread per database.
+struct BgCkptPool {
+    state: parking_lot::Mutex<BgCkptPoolState>,
+    cv: parking_lot::Condvar,
+    max_workers: usize,
+}
+
+struct BgCkptPoolState {
+    queue: VecDeque<Arc<BgCkptState>>,
+    spawned: usize,
+    idle: usize,
+}
+
+impl BgCkptPool {
+    fn global() -> &'static Self {
+        static POOL: OnceLock<BgCkptPool> = OnceLock::new();
+        POOL.get_or_init(|| {
+            let max_workers = std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1);
+            BgCkptPool {
+                state: parking_lot::Mutex::new(BgCkptPoolState {
+                    queue: VecDeque::new(),
+                    spawned: 0,
+                    idle: 0,
+                }),
+                cv: parking_lot::Condvar::new(),
+                max_workers,
+            }
+        })
+    }
+
+    fn enqueue(&'static self, target: Arc<BgCkptState>) {
+        let should_spawn = {
+            let mut st = self.state.lock();
+            st.queue.push_back(target);
+            if st.queue.len() > st.idle && st.spawned < self.max_workers {
+                st.spawned = st.spawned.saturating_add(1);
+                true
+            } else {
+                false
+            }
+        };
+        if should_spawn {
+            let spawn_res = std::thread::Builder::new()
+                .name("amphora-vckpt".into())
+                .spawn(move || self.worker_loop());
+            if spawn_res.is_err() {
+                let mut st = self.state.lock();
+                st.spawned = st.spawned.saturating_sub(1);
+            }
+        }
+        self.cv.notify_one();
+    }
+
+    fn worker_loop(&'static self) {
+        let mut bg_descender = Descender::new();
+        loop {
+            let target = {
+                let mut st = self.state.lock();
+                loop {
+                    if let Some(item) = st.queue.pop_front() {
+                        break item;
+                    }
+                    st.idle = st.idle.saturating_add(1);
+                    self.cv.wait(&mut st);
+                    st.idle = st.idle.saturating_sub(1);
+                }
+            };
+            run_bg_ckpt_state(&target, &mut bg_descender);
+        }
+    }
+}
+
+fn run_bg_ckpt_state(worker_state: &Arc<BgCkptState>, bg_descender: &mut Descender) {
+    loop {
+        let run_collect = {
+            let mut inner = worker_state.inner.lock();
+            if inner.stop || (!inner.due && !inner.collect_due) {
+                inner.in_flight = false;
+                worker_state.queued.store(false, Ordering::Release);
+                worker_state.done_cv.notify_all();
+                return;
+            }
+            inner.in_flight = true;
+            inner.due = false;
+            let collect = std::mem::take(&mut inner.collect_due);
+            worker_state.wake_pending.store(false, Ordering::Release);
+            collect
+        };
+        let Some(db) = worker_state.weak.upgrade() else {
+            let mut inner = worker_state.inner.lock();
+            inner.in_flight = false;
+            inner.stop = true;
+            worker_state.queued.store(false, Ordering::Release);
+            worker_state.done_cv.notify_all();
+            return;
+        };
+        let mut ran_checkpoint = false;
+        if db.is_checkpoint_due() {
+            if let Some(mut last) = db.last.try_lock() {
+                if db.is_checkpoint_due() {
+                    if let Err(error) = db
+                        .checkpoint_locked(&mut last)
+                        .and_then(|_| db.v.pool.reclaim())
+                    {
+                        tracing::warn!(
+                            target: "amphora.versioned",
+                            event = "checkpoint_refused",
+                            %error,
+                            "a background checkpoint the redo log made due was refused"
+                        );
+                    } else {
+                        worker_state.runs.fetch_add(1, Ordering::Relaxed);
+                        ran_checkpoint = true;
+                    }
+                }
+            }
+        }
+        if (run_collect || ran_checkpoint)
+            && (db.v.versioned_rows() > 0 || db.v.has_pending_drops())
+        {
+            db.collect_if_idle(bg_descender);
+        }
+        drop(db);
+        {
+            let mut inner = worker_state.inner.lock();
+            inner.generation = inner.generation.wrapping_add(1);
+            worker_state.done_cv.notify_all();
+            if inner.stop || (!inner.due && !inner.collect_due) {
+                inner.in_flight = false;
+                worker_state.queued.store(false, Ordering::Release);
+                worker_state.done_cv.notify_all();
+                return;
+            }
+        }
+    }
+}
+
+/// Event-driven background checkpointer state (`CLAUDE.md §2`, `event-driven`): writers enqueue
+/// work onto [`BgCkptPool`] when `redo.logged() >= checkpointed` and apply bounded backpressure
+/// only when redo reaches the CLRS §17.4 `2 * threshold` ceiling.
 struct BgCkptState {
+    weak: Weak<Database>,
     wake_pending: AtomicBool,
+    queued: AtomicBool,
     runs: AtomicU64,
     inner: parking_lot::Mutex<BgCkptInner>,
-    due_cv: parking_lot::Condvar,
     done_cv: parking_lot::Condvar,
 }
 
 struct BgCkptInner {
     due: bool,
     collect_due: bool,
+    in_flight: bool,
     stop: bool,
     generation: u64,
 }
 
 struct BgCheckpointer {
     state: Arc<BgCkptState>,
-    handle: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl BgCheckpointer {
+    fn schedule(&self) {
+        if !self.state.queued.swap(true, Ordering::AcqRel) {
+            BgCkptPool::global().enqueue(Arc::clone(&self.state));
+        }
+    }
+
     fn wake(&self) {
         if !self.state.wake_pending.load(Ordering::Acquire)
             && !self.state.wake_pending.swap(true, Ordering::AcqRel)
         {
-            let mut inner = self.state.inner.lock();
-            inner.due = true;
-            self.state.due_cv.notify_one();
+            let stopped = {
+                let mut inner = self.state.inner.lock();
+                if inner.stop {
+                    true
+                } else {
+                    inner.due = true;
+                    false
+                }
+            };
+            if !stopped {
+                self.schedule();
+            }
         }
     }
 
     fn wake_collect(&self) {
-        let mut inner = self.state.inner.lock();
-        if !inner.collect_due {
-            inner.collect_due = true;
-            self.state.due_cv.notify_one();
+        let should_schedule = {
+            let mut inner = self.state.inner.lock();
+            if inner.stop || inner.collect_due {
+                false
+            } else {
+                inner.collect_due = true;
+                true
+            }
+        };
+        if should_schedule {
+            self.schedule();
         }
     }
 
@@ -1134,31 +1299,24 @@ impl BgCheckpointer {
         }
         inner.due = true;
         self.state.wake_pending.store(true, Ordering::Release);
-        self.state.due_cv.notify_one();
+        let needs_enqueue = !self.state.queued.swap(true, Ordering::AcqRel);
         let target_gen = inner.generation.wrapping_add(1);
+        drop(inner);
+        if needs_enqueue {
+            BgCkptPool::global().enqueue(Arc::clone(&self.state));
+        }
+        let mut inner = self.state.inner.lock();
         while !inner.stop && inner.generation != target_gen && still_above_ceiling() {
             self.state.done_cv.wait(&mut inner);
         }
     }
 
     fn stop(&self) {
-        {
-            let mut inner = self.state.inner.lock();
-            inner.stop = true;
-            self.state.due_cv.notify_all();
-            self.state.done_cv.notify_all();
-        }
-        if let Some(handle) = self.handle.lock().take() {
-            if handle.thread().id() != std::thread::current().id() {
-                if let Err(payload) = handle.join() {
-                    tracing::error!(
-                        target: "amphora.versioned",
-                        event = "background_checkpoint_panicked",
-                        "background checkpointer thread panicked"
-                    );
-                    let _ = payload;
-                }
-            }
+        let mut inner = self.state.inner.lock();
+        inner.stop = true;
+        self.state.done_cv.notify_all();
+        while inner.in_flight {
+            self.state.done_cv.wait(&mut inner);
         }
     }
 }
@@ -6632,90 +6790,31 @@ impl Database {
             })
     }
 
-    /// Starts the dedicated event-driven background checkpointer for this database so commits
-    /// never stall behind disk checkpoints while recovery redo size stays bounded within the
-    /// CLRS §17.4 doubling envelope (`2 * checkpointed`). Safe to call more than once.
+    /// Registers this database with the shared lazy bounded [`BgCkptPool`] so commits never stall
+    /// behind disk checkpoints while recovery redo size stays bounded within the CLRS §17.4
+    /// doubling envelope (`2 * checkpointed`) and idle databases spawn `0` threads (`AC-T1.14.8`).
+    /// Safe to call more than once.
     pub fn enable_background_checkpoint(self: &Arc<Self>) {
         if self.bg_checkpoint.get().is_some() {
             return;
         }
         let state = Arc::new(BgCkptState {
+            weak: Arc::downgrade(self),
             wake_pending: AtomicBool::new(false),
+            queued: AtomicBool::new(false),
             runs: AtomicU64::new(0),
             inner: parking_lot::Mutex::new(BgCkptInner {
                 due: false,
                 collect_due: false,
+                in_flight: false,
                 stop: false,
                 generation: 0,
             }),
-            due_cv: parking_lot::Condvar::new(),
             done_cv: parking_lot::Condvar::new(),
         });
-        let worker_state = Arc::clone(&state);
-        let weak = Arc::downgrade(self);
-        let spawned = std::thread::Builder::new()
-            .name("amphora-vckpt".into())
-            .spawn(move || {
-                let mut bg_descender = Descender::new();
-                loop {
-                    let run_collect = {
-                        let mut inner = worker_state.inner.lock();
-                        while !inner.due && !inner.collect_due && !inner.stop {
-                            worker_state.due_cv.wait(&mut inner);
-                        }
-                        if inner.stop {
-                            break;
-                        }
-                        inner.due = false;
-                        let collect = std::mem::take(&mut inner.collect_due);
-                        worker_state.wake_pending.store(false, Ordering::Release);
-                        collect
-                    };
-                    let Some(db) = weak.upgrade() else {
-                        break;
-                    };
-                    let mut ran_checkpoint = false;
-                    if db.is_checkpoint_due() {
-                        if let Some(mut last) = db.last.try_lock() {
-                            if db.is_checkpoint_due() {
-                                if let Err(error) = db
-                                    .checkpoint_locked(&mut last)
-                                    .and_then(|_| db.v.pool.reclaim())
-                                {
-                                    tracing::warn!(
-                                        target: "amphora.versioned",
-                                        event = "checkpoint_refused",
-                                        %error,
-                                        "a background checkpoint the redo log made due was refused"
-                                    );
-                                } else {
-                                    worker_state.runs.fetch_add(1, Ordering::Relaxed);
-                                    ran_checkpoint = true;
-                                }
-                            }
-                        }
-                    }
-                    if (run_collect || ran_checkpoint)
-                        && (db.v.versioned_rows() > 0 || db.v.has_pending_drops())
-                    {
-                        db.collect_if_idle(&mut bg_descender);
-                    }
-                    drop(db);
-                    {
-                        let mut inner = worker_state.inner.lock();
-                        inner.generation = inner.generation.wrapping_add(1);
-                        worker_state.done_cv.notify_all();
-                    }
-                }
-            });
-        if let Ok(handle) = spawned {
-            let bg = BgCheckpointer {
-                state,
-                handle: Mutex::new(Some(handle)),
-            };
-            if let Err(unused) = self.bg_checkpoint.set(bg) {
-                unused.stop();
-            }
+        let bg = BgCheckpointer { state };
+        if let Err(unused) = self.bg_checkpoint.set(bg) {
+            unused.stop();
         }
     }
 

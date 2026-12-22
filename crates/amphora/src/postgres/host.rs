@@ -5253,7 +5253,7 @@ struct OpenGroupEntry {
     instance_id: u64,
     database: String,
     runtime: OpenGroupRuntime,
-    join: Option<std::thread::JoinHandle<()>>,
+    join: Option<crate::database::replicated::ReplicaJoin>,
     reported_clear_op: Option<u64>,
     /// Explicit bounded retry & backoff state for leader hand-over (`R48 §4.6`).
     transfer: TransferTracker,
@@ -5668,10 +5668,13 @@ impl HostRunner {
                 if let Some(rep) = &self.replicated {
                     rep.peer_hub.unregister_group(group);
                 }
+                if let Some(hub) = self.databases.remote_hub() {
+                    hub.evict_group_executors(group);
+                }
                 self.databases.unregister_open(group);
                 drop(entry.runtime);
                 if let Some(join) = entry.join {
-                    let _ = join.join();
+                    join.join();
                 }
             }
         }
@@ -5704,12 +5707,15 @@ impl HostRunner {
                 rep.peer_hub.unregister_group(group);
             }
             entry.runtime.evict();
+            if let Some(hub) = self.databases.remote_hub() {
+                hub.evict_group_executors(group);
+            }
             self.databases.unregister_open(group);
             let database = entry.database;
             let reported_clear_op = entry.reported_clear_op;
             drop(entry.runtime);
             if let Some(join) = entry.join {
-                let _ = join.join();
+                join.join();
             }
             let hard_fail = is_terminal_group_end(&reason);
             let reason_text = reason.to_string();
@@ -6069,7 +6075,7 @@ impl HostRunner {
                 continue;
             };
             let Some((table_oid, source_group, cut_at)) =
-                db.next_auto_split_candidate(distinct_groups, voter_count, max_groups)
+                db.next_auto_split_candidate(voter_count, distinct_groups, max_groups)
             else {
                 continue;
             };
@@ -6477,7 +6483,7 @@ impl HostRunner {
                 replica.supersede();
                 drop(runtime);
                 if let Some(join) = join {
-                    let _ = join.join();
+                    join.join();
                 }
                 self.record_open_failure(
                     group,
@@ -6566,10 +6572,13 @@ impl HostRunner {
             if let Some(rep) = &self.replicated {
                 rep.peer_hub.unregister_group(group);
             }
+            if let Some(hub) = self.databases.remote_hub() {
+                hub.evict_group_executors(group);
+            }
             self.databases.unregister_open(group);
             drop(entry.runtime);
             if let Some(join) = entry.join {
-                let _ = join.join();
+                join.join();
             }
             self.local.insert(
                 group,

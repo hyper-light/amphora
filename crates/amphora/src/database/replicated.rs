@@ -769,6 +769,8 @@ pub(crate) struct FullQueue {
 struct Bell {
     rung: Mutex<bool>,
     ringing: std::sync::Condvar,
+    /// Optional multiplexed PG actor shard wake hook (`AC-T1.14.8`, `event-driven`).
+    shard_wake: std::sync::OnceLock<Arc<PgSlotWake>>,
     // A driven test's shell, which steps the owner itself and so waits where the owner would: on
     // this bell's rings (`tests::Driven::tapped`).
     #[cfg(test)]
@@ -779,14 +781,20 @@ impl Bell {
         Arc::new(Self {
             rung: Mutex::new(false),
             ringing: std::sync::Condvar::new(),
+            shard_wake: std::sync::OnceLock::new(),
             #[cfg(test)]
             told: std::sync::OnceLock::new(),
         })
     }
+    fn attach_shard_wake(&self, wake: Arc<PgSlotWake>) {
+        let _ = self.shard_wake.set(wake);
+    }
     /// Wakes the owner, or its next wait if it isn't waiting. A poisoned bell only rings for an
     /// owner whose own wait fails on that poison and fences, so nothing is left to wake.
     fn ring(&self) {
-        if let Ok(mut rung) = self.rung.lock() {
+        if let Some(wake) = self.shard_wake.get() {
+            wake.notify();
+        } else if let Ok(mut rung) = self.rung.lock() {
             *rung = true;
             self.ringing.notify_one();
         }
@@ -2673,18 +2681,30 @@ struct Actor<F: BlockFile + 'static = LogDevice> {
 /// acknowledgement" and "A replica's database log"): one out at a time, off the owner's step. The
 /// owner hands each the point it had applied, and takes the point back once the flush has made it
 /// durable, with what the checkpoint pass after it left in the log.
+struct FlushState {
+    storage: Arc<amphora_engine::storage::versioned::switch::Storage>,
+    #[cfg(test)]
+    gate: Arc<crate::replication::FlushGate>,
+    free: crate::replication::FreeSpace,
+    share: LogShare,
+    members: Arc<AtomicUsize>,
+    meter: Arc<ReplicaMeter>,
+    copied_at: Option<Instant>,
+}
+
 enum Flushing {
-    /// The owner's flushing thread; whether a flush is out; what the last checkpoint pass said.
+    /// Pooled off-thread durability & checkpoint runner; whether a flush is out; what the last
+    /// checkpoint pass said (`AC-T1.14.8`: dispatches onto bounded [`FlushPool`], 0 idle threads).
     Thread {
-        ask: Option<mpsc::SyncSender<Ask>>,
-        done: mpsc::Receiver<Result<Flushed, String>>,
+        state: Option<FlushState>,
+        done: Option<mpsc::Receiver<(FlushState, Result<Flushed, String>)>>,
+        bell: Arc<Bell>,
         out: bool,
         redo_bytes: u64,
         /// The machine's applied bytes ([`crate::replication::Machine::applied_bytes`]) the last
         /// flush covered.
         covered: u64,
         pass: Pass,
-        handle: Option<std::thread::JoinHandle<()>>,
         #[cfg(test)]
         gate: Arc<crate::replication::FlushGate>,
     },
@@ -2693,17 +2713,17 @@ enum Flushing {
     Held,
 }
 
-/// The owner's session worker (replication.md, "Decision (lane P6)"): a thread of its own that
-/// runs each caller's session on a connection of its own, lent the database's one write lock
-/// while the owner holds what is committed from its machine (`Replica::hold_apply`), so a long
-/// session never stops the owner's ticks, heartbeats and votes. Its result comes back on `done`,
-/// and the owner's bell rings: the owner takes it on the step the ring wakes, never by polling.
+/// The owner's session worker (replication.md, "Decision (lane P6)"): runs each caller's session
+/// on its connection on bounded [`SessionPool`] (`AC-T1.14.8`, `0` idle threads per group), lent
+/// the database's one write lock while the owner holds applies (`Replica::hold_apply`). Its result
+/// comes back on `done`, and the owner's bell rings.
 struct Sessions {
-    ask: Option<mpsc::SyncSender<Session>>,
-    done: mpsc::Receiver<Back>,
+    db: Option<Db>,
+    done: Option<mpsc::Receiver<(Back, Db)>>,
+    bell: Arc<Bell>,
     /// Whether a session is out: the write lock is lent and applies are held until it comes back.
     out: bool,
-    handle: Option<std::thread::JoinHandle<()>>,
+    ended: bool,
 }
 /// A caller's session as the worker runs it: prepared at the base the owner handed over.
 type Session = Box<dyn FnOnce(&mut Db) -> Back + Send>;
@@ -2856,60 +2876,154 @@ fn run_batch(db: &mut Db, batch: &Batch, jobs: Vec<Job>) -> Back {
     }
 }
 
-impl Sessions {
-    /// The worker, its connection opened as the owner starts: it waits on its job channel and
-    /// wakes on a job, never on a timer.
-    fn start(machine: &crate::replication::Machine, bell: Arc<Bell>) -> Result<Self, Refusal> {
-        let mut db = machine
-            .session_connection()
-            .map_err(|error| refused(&error))?;
-        let (ask, asked) = mpsc::sync_channel::<Session>(1);
-        let (finished, done) = mpsc::sync_channel(1);
-        let handle = std::thread::Builder::new()
-            .name("amphora.replica.session".into())
-            .spawn(move || {
-                // The owner's bell rings as the worker ends, however it ends: a session that
-                // unwound ends the worker, its connection closed and its transaction with it, and
-                // the owner, woken, finds the worker gone and fences, as its own unwinding does.
-                let _ring = Ring(Arc::clone(&bell));
-                for session in asked {
-                    let Ok(ran) =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session(&mut db)))
-                    else {
+struct SessionJob {
+    db: Db,
+    session: Session,
+    finished: mpsc::SyncSender<(Back, Db)>,
+    bell: Arc<Bell>,
+}
+
+/// Process-wide lazy bounded session-worker pool (`AC-T1.14.8`, `no-picked-constants`): spawns
+/// `0` threads at startup and caps concurrency at `available_parallelism()` across all groups.
+struct SessionPool {
+    state: Mutex<SessionPoolState>,
+    cv: std::sync::Condvar,
+    max_workers: usize,
+}
+
+struct SessionPoolState {
+    queue: VecDeque<SessionJob>,
+    spawned: usize,
+    idle: usize,
+}
+
+impl SessionPool {
+    fn global() -> &'static Self {
+        static POOL: std::sync::OnceLock<SessionPool> = std::sync::OnceLock::new();
+        POOL.get_or_init(|| {
+            let max_workers = std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1);
+            SessionPool {
+                state: Mutex::new(SessionPoolState {
+                    queue: VecDeque::new(),
+                    spawned: 0,
+                    idle: 0,
+                }),
+                cv: std::sync::Condvar::new(),
+                max_workers,
+            }
+        })
+    }
+
+    fn dispatch(&'static self, job: SessionJob) -> Result<(), Refusal> {
+        let should_spawn = {
+            let mut st = self
+                .state
+                .lock()
+                .map_err(|_| fenced("the replica session pool lock was poisoned"))?;
+            st.queue.push_back(job);
+            if st.queue.len() > st.idle && st.spawned < self.max_workers {
+                st.spawned = st.spawned.saturating_add(1);
+                true
+            } else {
+                false
+            }
+        };
+        if should_spawn
+            && std::thread::Builder::new()
+                .name("amphora.replica.session".into())
+                .spawn(move || self.worker_loop())
+                .is_err()
+            && let Ok(mut st) = self.state.lock()
+        {
+            st.spawned = st.spawned.saturating_sub(1);
+            if st.spawned == 0 {
+                st.queue.clear();
+                return Err(unavailable("could not spawn replica session pool worker"));
+            }
+        }
+        self.cv.notify_one();
+        Ok(())
+    }
+
+    fn worker_loop(&'static self) {
+        loop {
+            let job = {
+                let Ok(mut st) = self.state.lock() else {
+                    return;
+                };
+                loop {
+                    if let Some(job) = st.queue.pop_front() {
+                        break job;
+                    }
+                    st.idle = st.idle.saturating_add(1);
+                    let Ok(next) = self.cv.wait(st) else {
                         return;
                     };
-                    if finished.send(ran).is_err() {
-                        return;
-                    }
-                    bell.ring();
+                    st = next;
+                    st.idle = st.idle.saturating_sub(1);
                 }
-            })
-            .map_err(unavailable)?;
+            };
+            let SessionJob {
+                mut db,
+                session,
+                finished,
+                bell,
+            } = job;
+            // Ring the owner's bell however this session ends: an unwinding session drops `db` and
+            // `finished` without sending, waking the owner to observe `Disconnected` and fence.
+            let _ring = Ring(Arc::clone(&bell));
+            if let Ok(ran) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session(&mut db)))
+            {
+                let _ = finished.send((ran, db));
+            }
+        }
+    }
+}
+
+impl Sessions {
+    /// Opens the replica's session connection without spawning a dedicated per-group OS thread;
+    /// work dispatches lazily onto [`SessionPool`] (`AC-T1.14.8`).
+    fn start(machine: &crate::replication::Machine, bell: Arc<Bell>) -> Result<Self, Refusal> {
+        let db = machine
+            .session_connection()
+            .map_err(|error| refused(&error))?;
         Ok(Self {
-            ask: Some(ask),
-            done,
+            db: Some(db),
+            done: None,
+            bell,
             out: false,
-            handle: Some(handle),
+            ended: false,
         })
     }
     fn stop(&mut self) {
-        let _ = self.ask.take();
-        if !self.out
-            && let Some(handle) = self.handle.take()
-        {
-            let _ = handle.join();
-        }
+        self.ended = true;
+        let _ = self.db.take();
+        let _ = self.done.take();
     }
-    /// Hands `session` to the worker. One is out at a time: the owner prepares one write at once.
+    /// Hands `session` to [`SessionPool`]. One is out at a time: the owner prepares one write at
+    /// once.
     fn hand(&mut self, session: Session) -> Result<(), Refusal> {
         if self.out {
             return Err(fenced("a second session handed to the session worker"));
         }
-        self.ask
-            .as_ref()
-            .ok_or_else(|| fenced("the replica's session worker ended"))?
-            .try_send(session)
-            .map_err(|_| fenced("the replica's session worker ended"))?;
+        if self.ended {
+            return Err(fenced("the replica's session worker ended"));
+        }
+        let db = self
+            .db
+            .take()
+            .ok_or_else(|| fenced("the replica's session worker ended"))?;
+        let (finished, done) = mpsc::sync_channel(1);
+        SessionPool::global().dispatch(SessionJob {
+            db,
+            session,
+            finished,
+            bell: Arc::clone(&self.bell),
+        })?;
+        self.done = Some(done);
         self.out = true;
         Ok(())
     }
@@ -2918,13 +3032,21 @@ impl Sessions {
         if !self.out {
             return Ok(None);
         }
-        match self.done.try_recv() {
-            Ok(ran) => {
+        let Some(done) = self.done.as_ref() else {
+            return Err(fenced("the replica's session worker ended"));
+        };
+        match done.try_recv() {
+            Ok((ran, db)) => {
+                self.db = Some(db);
+                self.done = None;
                 self.out = false;
                 Ok(Some(ran))
             }
             Err(mpsc::TryRecvError::Empty) => Ok(None),
             Err(mpsc::TryRecvError::Disconnected) => {
+                self.done = None;
+                self.out = false;
+                self.ended = true;
                 Err(fenced("the replica's session worker ended"))
             }
         }
@@ -3012,9 +3134,283 @@ struct Pass {
 /// checkpoint period, measured on fedora 2026-10-20 (docs/design/store.md, decision 4).
 const CHECKPOINT_EVERY: Duration = Duration::from_millis(25);
 
+enum FlushPoolJob {
+    Pass {
+        state: FlushState,
+        ask: Ask,
+        finished: mpsc::SyncSender<(FlushState, Result<Flushed, String>)>,
+        bell: Arc<Bell>,
+    },
+    FenceOnly {
+        storage: Arc<amphora_engine::storage::versioned::switch::Storage>,
+        fence: amphora_engine::storage::versioned::switch::DurableFence,
+        bell: Arc<Bell>,
+    },
+}
+
+/// Process-wide lazy bounded flush & checkpoint pool (`AC-T1.14.8`, `no-picked-constants`):
+/// spawns `0` threads at startup, runs `Versioned` redo syncs directly via `Storage::sync_through`
+/// (eliminating per-group `amphora-vflush` threads as well as per-group `amphora.replica.flush`
+/// threads), and scales up to `available_parallelism()` workers across all active groups.
+struct FlushPool {
+    state: Mutex<FlushPoolState>,
+    cv: std::sync::Condvar,
+    base_workers: usize,
+    #[cfg(test)]
+    gated_in_flight: AtomicUsize,
+}
+
+struct FlushPoolState {
+    queue: VecDeque<FlushPoolJob>,
+    spawned: usize,
+    idle: usize,
+}
+
+impl FlushPool {
+    fn global() -> &'static Self {
+        static POOL: std::sync::OnceLock<FlushPool> = std::sync::OnceLock::new();
+        POOL.get_or_init(|| {
+            let base_workers = std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1);
+            FlushPool {
+                state: Mutex::new(FlushPoolState {
+                    queue: VecDeque::new(),
+                    spawned: 0,
+                    idle: 0,
+                }),
+                cv: std::sync::Condvar::new(),
+                base_workers,
+                #[cfg(test)]
+                gated_in_flight: AtomicUsize::new(0),
+            }
+        })
+    }
+
+    fn effective_limit(&self) -> usize {
+        #[cfg(test)]
+        {
+            self.base_workers
+                .saturating_add(self.gated_in_flight.load(Ordering::Acquire))
+        }
+        #[cfg(not(test))]
+        {
+            self.base_workers
+        }
+    }
+
+    fn dispatch(&'static self, job: FlushPoolJob) -> Result<(), Refusal> {
+        let should_spawn = {
+            let mut st = self
+                .state
+                .lock()
+                .map_err(|_| fenced("the replica flush pool lock was poisoned"))?;
+            st.queue.push_back(job);
+            let limit = self.effective_limit();
+            if st.queue.len() > st.idle && st.spawned < limit {
+                st.spawned = st.spawned.saturating_add(1);
+                true
+            } else {
+                false
+            }
+        };
+        if should_spawn
+            && std::thread::Builder::new()
+                .name("amphora.replica.flush".into())
+                .spawn(move || self.worker_loop())
+                .is_err()
+            && let Ok(mut st) = self.state.lock()
+        {
+            st.spawned = st.spawned.saturating_sub(1);
+            if st.spawned == 0 {
+                st.queue.clear();
+                return Err(unavailable("could not spawn replica flush pool worker"));
+            }
+        }
+        self.cv.notify_one();
+        Ok(())
+    }
+
+    fn sync_fence_async(
+        &'static self,
+        storage: Arc<amphora_engine::storage::versioned::switch::Storage>,
+        fence: amphora_engine::storage::versioned::switch::DurableFence,
+        bell: Arc<Bell>,
+    ) {
+        let _ = self.dispatch(FlushPoolJob::FenceOnly {
+            storage,
+            fence,
+            bell,
+        });
+    }
+
+    fn worker_loop(&'static self) {
+        loop {
+            let job = {
+                let Ok(mut st) = self.state.lock() else {
+                    return;
+                };
+                loop {
+                    if let Some(job) = st.queue.pop_front() {
+                        break job;
+                    }
+                    st.idle = st.idle.saturating_add(1);
+                    let Ok(next) = self.cv.wait(st) else {
+                        return;
+                    };
+                    st = next;
+                    st.idle = st.idle.saturating_sub(1);
+                }
+            };
+            match job {
+                FlushPoolJob::FenceOnly {
+                    storage,
+                    fence,
+                    bell,
+                } => {
+                    let _ring = Ring(bell);
+                    if storage.storage_gen() <= fence.gen_id {
+                        let _ = storage.sync_through(fence.ts);
+                    }
+                }
+                FlushPoolJob::Pass {
+                    mut state,
+                    ask,
+                    finished,
+                    bell,
+                } => {
+                    let result = run_flush_pass(self, &mut state, ask);
+                    let _ = finished.send((state, result));
+                    bell.ring();
+                }
+            }
+        }
+    }
+}
+
+fn sync_storage_fence_direct(
+    storage: &amphora_engine::storage::versioned::switch::Storage,
+    fence: amphora_engine::storage::versioned::switch::DurableFence,
+) -> Result<(), String> {
+    if fence.ts == 0 || storage.storage_gen() > fence.gen_id {
+        return Ok(());
+    }
+    match storage.sync_through(fence.ts) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            if storage.storage_gen() > fence.gen_id {
+                Ok(())
+            } else {
+                Err(err.to_string())
+            }
+        }
+    }
+}
+
+fn run_flush_pass(
+    _pool: &'static FlushPool,
+    state: &mut FlushState,
+    Ask {
+        at,
+        applied_bytes,
+        fence,
+        copy,
+        held,
+    }: Ask,
+) -> Result<Flushed, String> {
+    let began = Instant::now();
+    #[cfg(test)]
+    let gated = {
+        struct GateActive(&'static FlushPool);
+        impl Drop for GateActive {
+            fn drop(&mut self) {
+                self.0.gated_in_flight.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        _pool.gated_in_flight.fetch_add(1, Ordering::AcqRel);
+        let _active = GateActive(_pool);
+        state.gate.pass().map_err(|e| e.to_string())
+    };
+    #[cfg(not(test))]
+    let gated: Result<(), String> = Ok(());
+    let mut result = gated.and_then(|()| match fence {
+        Some(fence) => sync_storage_fence_direct(&state.storage, fence).and_then(|()| {
+            let redo_bytes = storage_redo_bytes(&state.storage)?;
+            Ok(Flushed {
+                at,
+                applied_bytes,
+                redo_bytes,
+                copied: copy,
+                pass: None,
+                took: Some(began.elapsed()),
+            })
+        }),
+        None => {
+            let redo_bytes = storage_redo_bytes(&state.storage)?;
+            Ok(Flushed {
+                at,
+                applied_bytes,
+                redo_bytes,
+                copied: copy,
+                pass: None,
+                took: None,
+            })
+        }
+    });
+    if let Some(took) = result.as_ref().ok().and_then(|flushed| flushed.took) {
+        state.meter.flushed(took);
+    }
+    let due = copy
+        || state
+            .copied_at
+            .is_none_or(|then| then.elapsed() >= CHECKPOINT_EVERY);
+    if let Ok(flushed) = result.as_mut()
+        && due
+    {
+        let _ = held;
+        let began = Instant::now();
+        state.copied_at = Some(began);
+        let said = if copy {
+            match state
+                .storage
+                .checkpoint(amphora_engine::CheckpointMode::Passive {
+                    upper_bound_inclusive: None,
+                }) {
+                Ok(()) => {
+                    state.meter.checkpointed(began.elapsed());
+                    Ok(())
+                }
+                Err(e) => Err(format!("a checkpoint failed: {e:#}")),
+            }
+        } else {
+            Ok(())
+        };
+        match said.and_then(|()| {
+            let redo_bytes = storage_redo_bytes(&state.storage)?;
+            let (room, image, unread) =
+                room_with_redo(redo_bytes, &mut state.free, &state.share, &state.members)?;
+            Ok((
+                redo_bytes,
+                Pass {
+                    room,
+                    image,
+                    unread,
+                },
+            ))
+        }) {
+            Ok((redo_bytes, pass)) => {
+                flushed.redo_bytes = redo_bytes;
+                flushed.pass = Some(pass);
+            }
+            Err(e) => result = Err(e),
+        }
+    }
+    result
+}
+
 impl Flushing {
-    /// A thread that kicks and awaits `Versioned` redo durability for each watermark handed to it,
-    /// then runs passive `Versioned` checkpointing and measures remaining disk room.
+    /// Initializes per-group flush state without spawning a dedicated OS thread; flush passes
+    /// dispatch lazily onto [`FlushPool`] (`AC-T1.14.8`).
     fn start(
         machine: &crate::replication::Machine,
         meter: Arc<ReplicaMeter>,
@@ -3029,112 +3425,23 @@ impl Flushing {
         let members = machine.members_shared();
         let first = room(&storage, &mut free, &share, &members).map_err(fenced)?;
         let initial_redo_bytes = storage_redo_bytes(&storage).map_err(fenced)?;
-        let (ask, asked) = mpsc::sync_channel::<Ask>(1);
-        let (finished, done) = mpsc::sync_channel(1);
         #[cfg(test)]
         let gate_for_owner = Arc::clone(&gate);
-        let handle = std::thread::Builder::new()
-            .name("amphora.replica.flush".into())
-            .spawn(move || {
-                let mut copied_at: Option<Instant> = None;
-                for Ask {
-                    at,
-                    applied_bytes,
-                    fence,
-                    copy,
-                    held,
-                } in asked
-                {
-                    let began = Instant::now();
-                    #[cfg(test)]
-                    let gated = gate.pass().map_err(|e| e.to_string());
-                    #[cfg(not(test))]
-                    let gated: Result<(), String> = Ok(());
-                    let mut result = gated.and_then(|()| match fence {
-                        Some(fence) => {
-                            storage.kick_durable_flusher_through(fence.ts);
-                            storage
-                                .wait_durable_fence(fence)
-                                .map_err(|e| e.to_string())
-                                .and_then(|()| {
-                                    let redo_bytes = storage_redo_bytes(&storage)?;
-                                    Ok(Flushed {
-                                        at,
-                                        applied_bytes,
-                                        redo_bytes,
-                                        copied: copy,
-                                        pass: None,
-                                        took: Some(began.elapsed()),
-                                    })
-                                })
-                        }
-                        None => {
-                            let redo_bytes = storage_redo_bytes(&storage)?;
-                            Ok(Flushed {
-                                at,
-                                applied_bytes,
-                                redo_bytes,
-                                copied: copy,
-                                pass: None,
-                                took: None,
-                            })
-                        }
-                    });
-                    if let Some(took) = result.as_ref().ok().and_then(|flushed| flushed.took) {
-                        meter.flushed(took);
-                    }
-                    let due =
-                        copy || copied_at.is_none_or(|then| then.elapsed() >= CHECKPOINT_EVERY);
-                    if let Ok(flushed) = result.as_mut()
-                        && due
-                    {
-                        let _ = held;
-                        let began = Instant::now();
-                        copied_at = Some(began);
-                        let said = if copy {
-                            match storage.checkpoint(amphora_engine::CheckpointMode::Passive {
-                                upper_bound_inclusive: None,
-                            }) {
-                                Ok(()) => {
-                                    meter.checkpointed(began.elapsed());
-                                    Ok(())
-                                }
-                                Err(e) => Err(format!("a checkpoint failed: {e:#}")),
-                            }
-                        } else {
-                            Ok(())
-                        };
-                        match said.and_then(|()| {
-                            let redo_bytes = storage_redo_bytes(&storage)?;
-                            let (room, image, unread) =
-                                room_with_redo(redo_bytes, &mut free, &share, &members)?;
-                            Ok((
-                                redo_bytes,
-                                Pass {
-                                    room,
-                                    image,
-                                    unread,
-                                },
-                            ))
-                        }) {
-                            Ok((redo_bytes, pass)) => {
-                                flushed.redo_bytes = redo_bytes;
-                                flushed.pass = Some(pass);
-                            }
-                            Err(e) => result = Err(e),
-                        }
-                    }
-                    if finished.send(result).is_err() {
-                        return;
-                    }
-                    bell.ring();
-                }
-            })
-            .map_err(unavailable)?;
         let (room, image, unread) = first;
+        let state = FlushState {
+            storage,
+            #[cfg(test)]
+            gate,
+            free,
+            share,
+            members,
+            meter,
+            copied_at: None,
+        };
         Ok(Self::Thread {
-            ask: Some(ask),
-            done,
+            state: Some(state),
+            done: None,
+            bell,
             out: false,
             redo_bytes: initial_redo_bytes,
             covered: machine.applied_bytes(),
@@ -3143,7 +3450,6 @@ impl Flushing {
                 image,
                 unread,
             },
-            handle: Some(handle),
             #[cfg(test)]
             gate: gate_for_owner,
         })
@@ -3154,18 +3460,24 @@ impl Flushing {
     fn stop(&mut self) {
         match self {
             Self::Thread {
-                ask,
-                handle,
+                state,
+                done,
+                out,
                 #[cfg(test)]
                 gate,
                 ..
             } => {
                 #[cfg(test)]
                 gate.close();
-                let _ = ask.take();
-                if let Some(handle) = handle.take() {
-                    let _ = handle.join();
+                if *out
+                    && let Some(rx) = done.take()
+                    && let Ok((returned, _)) = rx.recv()
+                {
+                    *state = Some(returned);
                 }
+                *out = false;
+                let _ = done.take();
+                let _ = state.take();
             }
             #[cfg(test)]
             Self::Held => {}
@@ -4914,30 +5226,406 @@ pub(super) fn start_member(open: MemberOpen<'_>, changed: Arc<Changed>) -> Resul
     Ok(client)
 }
 
+/// Event-driven deterministic completion handle returned by [`start_postgres_joined`], waiting
+/// until the group's multiplexed [`Actor`] has finished fencing, released its storage/claim lease,
+/// and dropped (`AC-T1.14.8`, `R48 §4.3`, `event-driven`).
+pub(crate) struct ReplicaJoin {
+    done: Arc<(Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl ReplicaJoin {
+    pub(crate) fn join(self) {
+        let (lock, cv) = &*self.done;
+        let Ok(mut finished) = lock.lock() else {
+            return;
+        };
+        while !*finished {
+            let Ok(next) = cv.wait(finished) else {
+                return;
+            };
+            finished = next;
+        }
+    }
+}
+
+struct PgSlotWake {
+    slot_id: u64,
+    queued: std::sync::atomic::AtomicBool,
+    shard: Arc<PgShardShared>,
+}
+
+impl PgSlotWake {
+    fn notify(&self) {
+        if !self.queued.swap(true, Ordering::AcqRel)
+            && let Ok(mut st) = self.shard.state.lock()
+        {
+            st.ready.push_back(self.slot_id);
+            self.shard.cv.notify_one();
+        }
+    }
+}
+
+struct RegisteredPgActor {
+    slot_id: u64,
+    actor: Actor<LogDevice>,
+    receiver: mpsc::Receiver<Envelope>,
+    wake: Arc<PgSlotWake>,
+    done: Arc<(Mutex<bool>, std::sync::Condvar)>,
+}
+
+struct HostedPgActor {
+    actor: Actor<LogDevice>,
+    receiver: mpsc::Receiver<Envelope>,
+    wake: Arc<PgSlotWake>,
+    done: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    next_deadline: Instant,
+    deadline_wait_began: Option<Instant>,
+}
+
+struct PgShardState {
+    incoming: VecDeque<RegisteredPgActor>,
+    ready: VecDeque<u64>,
+    running: bool,
+}
+
+struct PgShardShared {
+    state: Mutex<PgShardState>,
+    cv: std::sync::Condvar,
+}
+
+/// Process-wide lazy multiplexed PG replica actor pool (`AC-T1.14.8`, `data-structures-first`,
+/// `event-driven`, `no-picked-constants`): shards PostgreSQL group [`Actor`]s across at most
+/// `available_parallelism()` OS threads (spawned lazily on demand, exiting cleanly when empty).
+/// A single-group shard runs identically to a dedicated thread with zero polling overhead.
+struct PgActorPool {
+    shards: Box<[Arc<PgShardShared>]>,
+    next_shard: AtomicUsize,
+    next_slot: AtomicU64,
+}
+
+impl PgActorPool {
+    fn global() -> &'static Self {
+        static POOL: std::sync::OnceLock<PgActorPool> = std::sync::OnceLock::new();
+        POOL.get_or_init(|| {
+            let count = std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1);
+            let shards: Vec<Arc<PgShardShared>> = (0..count)
+                .map(|_| {
+                    Arc::new(PgShardShared {
+                        state: Mutex::new(PgShardState {
+                            incoming: VecDeque::new(),
+                            ready: VecDeque::new(),
+                            running: false,
+                        }),
+                        cv: std::sync::Condvar::new(),
+                    })
+                })
+                .collect();
+            PgActorPool {
+                shards: shards.into_boxed_slice(),
+                next_shard: AtomicUsize::new(0),
+                next_slot: AtomicU64::new(1),
+            }
+        })
+    }
+
+    fn spawn_actor(
+        &'static self,
+        actor: Actor<LogDevice>,
+        receiver: mpsc::Receiver<Envelope>,
+    ) -> Result<ReplicaJoin, Refusal> {
+        let len = self.shards.len().max(1);
+        let idx = self
+            .next_shard
+            .fetch_add(1, Ordering::Relaxed)
+            .checked_rem(len)
+            .unwrap_or(0);
+        let shard = self
+            .shards
+            .get(idx)
+            .ok_or_else(|| unavailable("missing PG actor shard"))?;
+        let slot_id = self.next_slot.fetch_add(1, Ordering::Relaxed);
+        let wake = Arc::new(PgSlotWake {
+            slot_id,
+            queued: std::sync::atomic::AtomicBool::new(false),
+            shard: Arc::clone(shard),
+        });
+        actor.control.bell.attach_shard_wake(Arc::clone(&wake));
+        let done = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let reg = RegisteredPgActor {
+            slot_id,
+            actor,
+            receiver,
+            wake,
+            done: Arc::clone(&done),
+        };
+        let need_thread = {
+            let mut st = shard
+                .state
+                .lock()
+                .map_err(|_| fenced("PG actor shard lock poisoned"))?;
+            st.incoming.push_back(reg);
+            let start = !st.running;
+            if start {
+                st.running = true;
+            }
+            shard.cv.notify_one();
+            start
+        };
+        if need_thread {
+            let shard_ref = Arc::clone(shard);
+            if let Err(err) = std::thread::Builder::new()
+                .name("amphora.pg-replica".into())
+                .spawn(move || run_pg_actor_shard(shard_ref))
+            {
+                if let Ok(mut st) = shard.state.lock() {
+                    st.running = false;
+                    // Drop any queued actors we failed to start and notify their joins.
+                    while let Some(mut orphan) = st.incoming.pop_front() {
+                        orphan
+                            .actor
+                            .finish_run(Err(unavailable(err.to_string())), orphan.receiver);
+                        drop(orphan.actor);
+                        signal_replica_join(&orphan.done);
+                    }
+                }
+                return Err(unavailable(err));
+            }
+        }
+        Ok(ReplicaJoin { done })
+    }
+}
+
+fn signal_replica_join(done: &(Mutex<bool>, std::sync::Condvar)) {
+    let (lock, cv) = done;
+    if let Ok(mut finished) = lock.lock() {
+        *finished = true;
+        cv.notify_all();
+    }
+}
+
+enum PgActorStepOutcome {
+    Continue,
+    Finished(Result<(), Refusal>),
+}
+
+fn step_hosted_pg_actor(hosted: &mut HostedPgActor, single_actor: bool) -> PgActorStepOutcome {
+    let mut stepped = false;
+    loop {
+        if hosted.actor.control.superseded.load(Ordering::Acquire) {
+            return PgActorStepOutcome::Finished(Err(superseded()));
+        }
+        let input = if !single_actor && stepped && hosted.actor.driving {
+            None
+        } else {
+            match hosted.actor.next_input(&hosted.receiver) {
+                Ok(envelope) => Some(envelope),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    return PgActorStepOutcome::Finished(Ok(()));
+                }
+                Err(mpsc::TryRecvError::Empty) if hosted.actor.driving => None,
+                Err(mpsc::TryRecvError::Empty) => {
+                    if !stepped {
+                        None
+                    } else {
+                        let now = (hosted.actor.clock)();
+                        if let Err(err) = hosted.actor.ran_dry(now) {
+                            return PgActorStepOutcome::Finished(Err(err));
+                        }
+                        hosted.next_deadline = hosted.actor.deadline();
+                        hosted.deadline_wait_began = Some(now);
+                        return PgActorStepOutcome::Continue;
+                    }
+                }
+            }
+        };
+        let step_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            hosted.actor.run_step(input, Some(&hosted.receiver))
+        }))
+        .unwrap_or_else(|_| Err(fenced("replica owner unwound; reopen from durable state")));
+        if let Err(err) = step_res {
+            return PgActorStepOutcome::Finished(Err(err));
+        }
+        stepped = true;
+        if !single_actor && !hosted.actor.driving {
+            let now = (hosted.actor.clock)();
+            hosted.next_deadline = hosted.actor.deadline();
+            hosted.deadline_wait_began = Some(now);
+            if hosted.actor.control.room.commands.load(Ordering::Acquire) > 0
+                || hosted.actor.control.mux_len.load(Ordering::Acquire) > 0
+            {
+                hosted.wake.notify();
+            }
+            return PgActorStepOutcome::Continue;
+        }
+    }
+}
+
+fn run_pg_actor_shard(shard: Arc<PgShardShared>) {
+    let mut actors: std::collections::BTreeMap<u64, HostedPgActor> =
+        std::collections::BTreeMap::new();
+    let mut work_ids: Vec<u64> = Vec::new();
+    let mut due_ids: Vec<u64> = Vec::new();
+    loop {
+        work_ids.clear();
+        // 1. Adopt incoming actors and drain ready wakes; exit cleanly if shard becomes empty.
+        {
+            let Ok(mut st) = shard.state.lock() else {
+                break;
+            };
+            while let Some(reg) = st.incoming.pop_front() {
+                let now = (reg.actor.clock)();
+                let next_deadline = reg.actor.deadline();
+                let slot_id = reg.slot_id;
+                actors.insert(
+                    slot_id,
+                    HostedPgActor {
+                        actor: reg.actor,
+                        receiver: reg.receiver,
+                        wake: reg.wake,
+                        done: reg.done,
+                        next_deadline,
+                        deadline_wait_began: Some(now),
+                    },
+                );
+                work_ids.push(slot_id);
+            }
+            while let Some(id) = st.ready.pop_front() {
+                work_ids.push(id);
+            }
+            if actors.is_empty() && st.incoming.is_empty() {
+                st.running = false;
+                return;
+            }
+            if work_ids.is_empty() {
+                let now = Instant::now();
+                let mut soonest: Option<Instant> = None;
+                for hosted in actors.values() {
+                    soonest = Some(match soonest {
+                        Some(cur) => cur.min(hosted.next_deadline),
+                        None => hosted.next_deadline,
+                    });
+                }
+                let wait = soonest
+                    .map(|d| d.saturating_duration_since(now))
+                    .unwrap_or(Duration::ZERO);
+                if !wait.is_zero() {
+                    let Ok((next_st, _)) = shard.cv.wait_timeout_while(st, wait, |s| {
+                        s.incoming.is_empty() && s.ready.is_empty()
+                    }) else {
+                        break;
+                    };
+                    st = next_st;
+                    while let Some(reg) = st.incoming.pop_front() {
+                        let now_a = (reg.actor.clock)();
+                        let next_deadline = reg.actor.deadline();
+                        let slot_id = reg.slot_id;
+                        actors.insert(
+                            slot_id,
+                            HostedPgActor {
+                                actor: reg.actor,
+                                receiver: reg.receiver,
+                                wake: reg.wake,
+                                done: reg.done,
+                                next_deadline,
+                                deadline_wait_began: Some(now_a),
+                            },
+                        );
+                        work_ids.push(slot_id);
+                    }
+                    while let Some(id) = st.ready.pop_front() {
+                        work_ids.push(id);
+                    }
+                }
+            }
+        }
+
+        // 2. Collect any actors whose next deadline elapsed, recording timer lateness accurately.
+        due_ids.clear();
+        let now_check = Instant::now();
+        for (&id, hosted) in &mut actors {
+            if now_check >= hosted.next_deadline {
+                if let Some(began) = hosted.deadline_wait_began.take()
+                    && hosted.next_deadline > began
+                {
+                    let woke = (hosted.actor.clock)();
+                    if woke >= hosted.next_deadline {
+                        let d_ns = u64::try_from(
+                            hosted
+                                .next_deadline
+                                .saturating_duration_since(hosted.actor.started)
+                                .as_nanos(),
+                        )
+                        .unwrap_or(u64::MAX);
+                        let w_ns = u64::try_from(
+                            woke.saturating_duration_since(hosted.actor.started)
+                                .as_nanos(),
+                        )
+                        .unwrap_or(u64::MAX);
+                        hosted.actor.pace.waited(d_ns, w_ns);
+                    }
+                }
+                due_ids.push(id);
+            }
+        }
+        work_ids.extend_from_slice(&due_ids);
+        work_ids.sort_unstable();
+        work_ids.dedup();
+
+        // 3. Step every ready/due actor fairly, tearing down finished/fenced actors deterministically.
+        let single_actor = actors.len() == 1;
+        for &id in &work_ids {
+            let outcome = {
+                let Some(hosted) = actors.get_mut(&id) else {
+                    continue;
+                };
+                // Clear `queued` BEFORE stepping (Dekker pairing with `PgSlotWake::notify`).
+                hosted.wake.queued.store(false, Ordering::Release);
+                step_hosted_pg_actor(hosted, single_actor)
+            };
+            if let PgActorStepOutcome::Finished(result) = outcome
+                && let Some(mut hosted) = actors.remove(&id)
+            {
+                hosted.actor.finish_run(result, hosted.receiver);
+                let done = hosted.done;
+                drop(hosted.actor);
+                signal_replica_join(&done);
+            }
+        }
+    }
+    // Fail-safe cleanup if shard mutex was poisoned.
+    for (_, mut hosted) in actors {
+        hosted
+            .actor
+            .finish_run(Err(fenced("PG actor shard stopped")), hosted.receiver);
+        let done = hosted.done;
+        drop(hosted.actor);
+        signal_replica_join(&done);
+    }
+}
+
 /// Starts a Raft-replicated PostgreSQL 19 `Versioned` replica group on `open.path` and `open.log`
 /// (`MemberOpen`, `R48 §4.4`): either its own log or a group on the node's shared multi-group
-/// `postgres-raft.log`.
+/// `postgres-raft.log`, scheduled on bounded [`PgActorPool`] (`AC-T1.14.8`).
 pub(crate) fn start_postgres(open: MemberOpen<'_>) -> Result<ReplicaHandle, Refusal> {
     let (handle, _join) = start_postgres_joined(open)?;
     Ok(handle)
 }
 
-/// Like [`start_postgres`], returning the owner thread's [`std::thread::JoinHandle`] so
-/// `GroupHost` can wait deterministically for claim & lease release on group close (`R48 §4.3`).
+/// Like [`start_postgres`], returning a deterministic [`ReplicaJoin`] handle so `GroupHost` can
+/// wait for claim & lease release on group close (`R48 §4.3`, `AC-T1.14.8`).
 pub(crate) fn start_postgres_joined(
     open: MemberOpen<'_>,
-) -> Result<(ReplicaHandle, std::thread::JoinHandle<()>), Refusal> {
-    let (client, mut actor, receiver) = open_with_dialect(
+) -> Result<(ReplicaHandle, ReplicaJoin), Refusal> {
+    let (client, actor, receiver) = open_with_dialect(
         open,
         Arc::new(Changed::default()),
         Arc::new(Instant::now),
         Arc::new(hyper_rt::machine::clock::shard_clock_ns),
         crate::db::MachineDialect::Postgres,
     )?;
-    let join = std::thread::Builder::new()
-        .name("amphora.pg-replica".into())
-        .spawn(move || actor.run(receiver))
-        .map_err(unavailable)?;
+    let join = PgActorPool::global().spawn_actor(actor, receiver)?;
     Ok((client.handle(), join))
 }
 
@@ -5638,6 +6326,52 @@ pub(crate) fn single_block_group_capacity(block_bytes: usize) -> Result<usize, R
     Ok(capacity)
 }
 
+/// Derived default logical group capacity for [`SharedPgLog::open`] (`AC-T1.14.8`,
+/// `no-picked-constants`):
+/// - Bounded by `hyper-log`'s fixed-half persist area (`(segment_bytes / block / 2) * block`,
+///   minus header and `MAC_LEN`, divided by `PERSIST_GROUP_LEN`),
+/// - Bounded by shared WAL RAM cache giving every admitted group at least one full
+///   `SNAPSHOT_CHUNK_TARGET_BYTES` (`64 KiB`) of entry cache plus matching index headroom
+///   (`log_memory() / (2 * SNAPSHOT_CHUNK_TARGET_BYTES)` = `512` at `64 MiB` `log_memory`),
+/// - Bounded by half of the process descriptor budget (`RLIMIT_NOFILE`) divided by the open FDs
+///   of one replicated `Versioned` group (1 lock + 4 storage files + 1 checkpoint/switch spare = 6),
+/// - Floored at `single_block_group_capacity(block_bytes)` (`41` on 4 KiB) so low-`RLIMIT_NOFILE`
+///   environments still reopen pre-existing single-block WALs cleanly.
+pub(crate) fn default_shared_pg_group_capacity(block_bytes: usize) -> Result<usize, Refusal> {
+    let single_block = single_block_group_capacity(block_bytes)?;
+    let segment_bytes: usize = 64 << 20;
+    let blocks = segment_bytes.checked_div(block_bytes.max(1)).unwrap_or(0);
+    let persist_half = blocks
+        .checked_div(2)
+        .unwrap_or(0)
+        .saturating_mul(block_bytes);
+    let base = hyper_log::format::persist_len(0)
+        .and_then(|len| len.checked_add(hyper_log::format::MAC_LEN))
+        .ok_or_else(|| fenced("hyper-log persist header length overflow"))?;
+    let persist_cap = persist_half
+        .saturating_sub(base)
+        .checked_div(hyper_log::format::PERSIST_GROUP_LEN)
+        .unwrap_or(single_block);
+    let per_group_cache_floor = u64::try_from(crate::replication::SNAPSHOT_CHUNK_TARGET_BYTES)
+        .unwrap_or(65_536)
+        .saturating_mul(2);
+    let cache_cap = usize::try_from(log_memory().checked_div(per_group_cache_floor).unwrap_or(1))
+        .unwrap_or(usize::MAX);
+    // 1 lock file + 4 Versioned files (header, table, redo, journal) + 1 checkpoint/switch spare.
+    const FDS_PER_REPLICATED_PG_GROUP: usize = 6;
+    let fd_cap = crate::descriptors::process()
+        .map(|d| {
+            d.bound()
+                .checked_div(2)
+                .unwrap_or(0)
+                .checked_div(FDS_PER_REPLICATED_PG_GROUP)
+                .unwrap_or(0)
+        })
+        .unwrap_or(single_block)
+        .max(single_block);
+    Ok(persist_cap.min(cache_cap).min(fd_cap).max(single_block))
+}
+
 /// Replication log configuration shared by `open_own_log` (`max_groups = 1`),
 /// [`SharedPgLog::open`] (`max_groups = single_block_group_capacity(block)`), and
 /// [`SharedPgLog::open_with_max_groups`] (any `max_groups >= 1` up to fixed-half persist
@@ -5784,7 +6518,7 @@ impl SharedPgLog {
         let block = BlockFile::layout_block(&file).get();
         let max_groups = match max_groups {
             Some(cap) => cap,
-            None => single_block_group_capacity(block)?,
+            None => default_shared_pg_group_capacity(block)?,
         };
         let log_config = pg_raft_log_config(block, max_groups)?;
         let len = file.len().map_err(unavailable)?;
@@ -6786,6 +7520,9 @@ impl<F: BlockFile + 'static> Actor<F> {
                 .unwrap_or_else(|_| {
                     Err(fenced("replica owner unwound; reopen from durable state"))
                 });
+        self.finish_run(result, receiver);
+    }
+    fn finish_run(&mut self, result: Result<(), Refusal>, receiver: mpsc::Receiver<Envelope>) {
         let reason = match result {
             Ok(()) => fenced("replica owner stopped"),
             Err(_) if self.control.superseded.load(Ordering::Acquire) => superseded(),
@@ -7583,7 +8320,11 @@ impl<F: BlockFile + 'static> Actor<F> {
         let Some((fence, at)) = machine.unflushed_fence() else {
             return false;
         };
-        machine.storage().kick_durable_flusher_through(fence.ts);
+        FlushPool::global().sync_fence_async(
+            Arc::clone(machine.storage()),
+            fence,
+            Arc::clone(&self.control.bell),
+        );
         compacting.flush = Some((fence, at));
         true
     }
@@ -7603,8 +8344,9 @@ impl<F: BlockFile + 'static> Actor<F> {
         }
         match &mut self.flushing {
             Flushing::Thread {
-                ask,
+                state,
                 done,
+                bell,
                 out,
                 redo_bytes: cached_redo_bytes,
                 covered,
@@ -7621,39 +8363,51 @@ impl<F: BlockFile + 'static> Actor<F> {
                 while let Ok(Some(_)) = self.durable_sub.poll_next(&self.waker) {
                     self.replica.machine_mut().sync_durable_from_storage();
                 }
-                match done.try_recv() {
-                    Ok(Ok(flushed)) => {
-                        self.replica.machine_mut().flushed_through(flushed.at);
-                        if let Some(took) = flushed.took {
-                            self.log_room
-                                .filling
-                                .flushed(u64::try_from(took.as_nanos()).unwrap_or(u64::MAX));
-                        }
-                        *cached_redo_bytes = flushed.redo_bytes;
-                        *covered = flushed.applied_bytes;
-                        *out = false;
-                        let log = self.replica.core().raft.log();
-                        let held = log
-                            .last_index()
-                            .map_err(unavailable)?
-                            .saturating_sub(flushed.at.index);
-                        self.still.flushed(held);
-                        if flushed.copied {
-                            self.spacing.passed(held)?;
-                        }
-                        if let Some(said) = flushed.pass {
-                            self.replica.machine_mut().set_image_disk(said.image);
-                            *pass = said;
-                        }
-                    }
-                    Ok(Err(error)) => {
-                        return Err(fenced(format!(
-                            "the database's log failed a flush: {error}"
-                        )));
-                    }
-                    Err(mpsc::TryRecvError::Empty) => {}
-                    Err(mpsc::TryRecvError::Disconnected) => {
+                if *out {
+                    let Some(rx) = done.as_ref() else {
                         return Err(fenced("the replica's flushing thread ended"));
+                    };
+                    match rx.try_recv() {
+                        Ok((returned_state, Ok(flushed))) => {
+                            *state = Some(returned_state);
+                            *done = None;
+                            self.replica.machine_mut().flushed_through(flushed.at);
+                            if let Some(took) = flushed.took {
+                                self.log_room
+                                    .filling
+                                    .flushed(u64::try_from(took.as_nanos()).unwrap_or(u64::MAX));
+                            }
+                            *cached_redo_bytes = flushed.redo_bytes;
+                            *covered = flushed.applied_bytes;
+                            *out = false;
+                            let log = self.replica.core().raft.log();
+                            let held = log
+                                .last_index()
+                                .map_err(unavailable)?
+                                .saturating_sub(flushed.at.index);
+                            self.still.flushed(held);
+                            if flushed.copied {
+                                self.spacing.passed(held)?;
+                            }
+                            if let Some(said) = flushed.pass {
+                                self.replica.machine_mut().set_image_disk(said.image);
+                                *pass = said;
+                            }
+                        }
+                        Ok((returned_state, Err(error))) => {
+                            *state = Some(returned_state);
+                            *done = None;
+                            *out = false;
+                            return Err(fenced(format!(
+                                "the database's log failed a flush: {error}"
+                            )));
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {}
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            *done = None;
+                            *out = false;
+                            return Err(fenced("the replica's flushing thread ended"));
+                        }
                     }
                 }
                 let unflushed = self.replica.machine().unflushed_bytes();
@@ -7708,10 +8462,17 @@ impl<F: BlockFile + 'static> Actor<F> {
                             self.spacing.restarted(self.step_queued)?;
                             self.control.meter.restarted();
                         }
-                        ask.as_ref()
-                            .ok_or_else(|| fenced("the replica's flushing thread ended"))?
-                            .try_send(item)
-                            .map_err(|_| fenced("the replica's flushing thread took no flush"))?;
+                        let taken_state = state
+                            .take()
+                            .ok_or_else(|| fenced("the replica's flushing thread ended"))?;
+                        let (tx, rx) = mpsc::sync_channel(1);
+                        FlushPool::global().dispatch(FlushPoolJob::Pass {
+                            state: taken_state,
+                            ask: item,
+                            finished: tx,
+                            bell: Arc::clone(bell),
+                        })?;
+                        *done = Some(rx);
                         *out = true;
                     }
                 }
@@ -37415,5 +38176,29 @@ mod tests {
             assert_eq!(fetched[0].bytes.len(), MESSAGE_BYTES);
             assert_eq!(fetched[0].bytes, big_payload);
         }
+    }
+
+    /// W49-8 (`AC-T1.14.8`): verifies `default_shared_pg_group_capacity` derives `>= 256` on 4 KiB
+    /// blocks under a normal descriptor budget while keeping `max_segments = 22` (`1.375 GiB`) and
+    /// cache RAM strictly bounded by `log_memory()`.
+    #[test]
+    fn w49_8_default_shared_pg_group_capacity_admits_at_least_256_on_4kib() {
+        let cap4k = default_shared_pg_group_capacity(4096).unwrap();
+        let single4k = single_block_group_capacity(4096).unwrap();
+        assert!(cap4k >= single4k);
+        if crate::descriptors::process()
+            .map(|d| d.bound())
+            .unwrap_or(0)
+            >= 4096
+        {
+            assert!(
+                cap4k >= 256,
+                "expected >= 256 derived default PG groups on 4 KiB blocks, got {cap4k}"
+            );
+        }
+        let cfg = pg_raft_log_config(4096, cap4k).unwrap();
+        assert_eq!(cfg.max_segments, 22);
+        assert!(cfg.group_bytes >= u64::try_from(MESSAGE_BYTES).unwrap());
+        assert!(cfg.group_cache * u64::try_from(cap4k).unwrap() <= log_memory());
     }
 }
