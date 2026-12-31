@@ -1363,24 +1363,34 @@ calling thread's own shard cache line (zero `history.lock()`, zero cross-core ca
 bouncing); cross-shard quota borrowing and envelope adjustments rebalance lazily while conserving
 the exact global invariants `env_min + central_neg_pool + sum(neg_quota) == floor` and
 `env_max - central_pos_pool - sum(pos_quota) == ceil` so no temporary bound or domain violation
-can ever occur. Hot registry lookups (`try_escrow_add`, `escrow_registered_at`,
-`escrow_column_for`, `refuse_escrowed_write`, `{tree,row}_has_active_escrow`) read an immutable
-`ArcSwap<ActiveEscrowLookup>` snapshot sharing `Arc<[u8]>` keys and `Arc<ActiveEscrowEntry>`
-payloads with `EscrowState::keys` (zero deep key duplication, fallible `try_reserve`, atomic
-in-place lifecycle state `Active` / `Quiescing` / CAS-enforced terminal `Retired` so lock-free lookups immediately ignore
-retired entries even if a shrink snapshot allocation fails) paired with a per-core `EscrowState::quiesce_gate` (`ShardedGate`) and a `SeqCst` `EscrowState::registering` counter (linearizing `{tree,row}_has_active_escrow` against in-flight `register_escrow_column_at_if` calls after `pin_general_write_tree`),
-eliminating shared `RwLock::read()` cache-line writes across cores while `quiesce_one_escrow_key`
-and `retire_escrow_tree` drain in-flight callers via `quiesce_gate.write()`. Inside `try_escrow_add`,
-`txn.start < col.reg_at` is verified atomically under `quiesce_gate.read()` before calling
-`slot.reserve_held(...)`, returning `EscrowAddOutcome::StaleSnapshot` (`WriteWriteConflict` on
-`escrow_add`) so quiesce + overwrite + re-promotion ABA races can never attach a stale snapshot to a
-newer slot. `enable_escrow`
+can ever occur. Hot registry and read lookups (`try_escrow_add`, `escrow_registered_at`,
+`escrow_column_for`, `refuse_escrowed_write`, `tree_has_escrow`, `escrow_overrides_for_snapshot`,
+`escrow_column_override_at`, `tree_escrow_read_snapshot`) read a unified immutable
+`ArcSwap<EscrowReadSnapshot>` (`trees: FxHashMap<u64, Arc<EscrowReadTree>>`, with structural subtree
+sharing across untouched trees, atomic in-place `dropped_at: AtomicU64`, shared `Arc<[u8]>` keys,
+`Arc<ActiveEscrowEntry>` active slots, and `Arc<QuiescedColumns>` history) paired with a per-core
+`EscrowState::quiesce_gate` (`ShardedGate`), cold `EscrowState::quiesce_mu` serialization across
+Phase 2..4 of `quiesce_one_escrow_key`, and a `SeqCst` `EscrowState::registering` counter
+(linearizing `{tree,row}_has_active_escrow` against in-flight `register_escrow_column_at_if` calls
+after `pin_general_write_tree`), eliminating shared `RwLock::read()` cache-line writes across cores
+while `quiesce_one_escrow_key` and `retire_escrow_tree` drain in-flight callers via
+`quiesce_gate.write()`. Each `EscrowSlot` also publishes its latest committed value and commit
+timestamp on a single cache-line-isolated `CachePadded<CommittedReadLine>` atomic seqlock so
+`EscrowSlot::value_at` serves current reads lock-free without contending on `EscrowSlot::history`.
+Inside `try_escrow_add`, `txn.start < col.reg_at` is verified atomically under `quiesce_gate.read()`
+before calling `slot.reserve_held(...)`, returning `EscrowAddOutcome::StaleSnapshot`
+(`WriteWriteConflict` on `escrow_add`) so quiesce + overwrite + re-promotion ABA races can never
+attach a stale snapshot to a newer slot. `enable_escrow`
 charges the `EscrowTable` slot array, `quiesce_gate` shard slice, and `EscrowState` heap to
-`Clock::budget`; every claimed slot's shard array (`escrow_shards_bytes()`) and active lookup map
-bucket tables (`lookup_charged_bytes`) are charged on registration and refunded immediately via
-`EscrowSlot::release_shards()` (returning exact freed bytes) and `publish_active_lookup_shrinking`
-on quiesce, tree drop, or `EscrowState::drop` (without affecting pre-quiesce / pre-drop `value_at`
-reads). `contention_shard_count()` is cached once per process in a `OnceLock<usize>` using
+`Clock::budget`; every claimed slot's shard array (`escrow_shards_bytes()`) and read snapshot
+bucket tables (`lookup_charged_bytes`) are charged on registration / Phase-2 quiesce pre-allocation
+and refunded immediately via `EscrowSlot::release_shards()`, `publish_read_snapshot_after_quiesce`,
+and `publish_read_snapshot_shrinking` on quiesce, tree drop, `forget_escrow_history`, or
+`EscrowState::drop` (without affecting pre-quiesce / pre-drop `value_at` reads). Both
+`read_point_under_escrow` (zero-allocation non-escrowed row decode) and AMAC batch paths
+(`read_rowid_point_batch_in_burst`, `read_rowid_point_batch_fast`) pin one `Arc<EscrowReadTree>` per
+batch and apply escrow column overlays post-seqlock validation without falling back to row-at-a-time
+execution. `contention_shard_count()` is cached once per process in a `OnceLock<usize>` using
 `checked_next_power_of_two` so budget charges and refunds remain invariant under dynamic CPU
 affinity or cgroup quota changes. The transaction holds each reservation as
 `(slot: EscrowSlotId(u32), shard: u32, delta: i64)` in `Txn::escrow`
