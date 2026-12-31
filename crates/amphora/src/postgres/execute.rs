@@ -4561,6 +4561,12 @@ pub struct Executor {
     pub(super) amac_select_ops: Cell<u64>,
     /// Complete buffered explicit `BEGIN..COMMIT` transactions executed via fused `TxnPlan`.
     pub(super) txn_plan_commits: Cell<u64>,
+    /// Unsynced `READ COMMITTED` point-`SELECT` frames executed via `try_bind_paired_select_single_fast`.
+    pub(super) single_fast_unsynced_ops: Cell<u64>,
+    /// Buffered consecutive same-statement DML runs executed via `try_bind_paired_dml_batch`.
+    pub(super) dml_batches: Cell<u64>,
+    /// Total DML operations served inside `try_bind_paired_dml_batch`.
+    pub(super) dml_batch_ops: Cell<u64>,
     /// `WHERE pk = ANY($1)` executions served via `try_stream_point_batch_fast*`.
     pub(super) amac_any_batches: Cell<u64>,
     /// Total deduplicated integer keys looked up via `WHERE pk = ANY($1)` AMAC batches.
@@ -4760,6 +4766,15 @@ pub(super) enum Ran {
     Waits(u64),
 }
 
+/// Compact register-returned outcome of stepping a DML statement (`step_dml`), boxing the rare
+/// error payload so hot DML paths never copy `LimboError` / `PgError` by value.
+pub(super) enum StepOutcome {
+    Done(i64),
+    Waits(u64),
+    RowTaken(Option<u64>),
+    Refused(Box<PgError>),
+}
+
 impl From<PgError> for Stop {
     fn from(error: PgError) -> Self {
         Self::Refused(error)
@@ -4849,6 +4864,9 @@ impl Executor {
             amac_select_batches: Cell::new(0),
             amac_select_ops: Cell::new(0),
             txn_plan_commits: Cell::new(0),
+            single_fast_unsynced_ops: Cell::new(0),
+            dml_batches: Cell::new(0),
+            dml_batch_ops: Cell::new(0),
             amac_any_batches: Cell::new(0),
             amac_any_keys: Cell::new(0),
             replica: None,
@@ -5518,6 +5536,25 @@ impl Executor {
         self.txn_plan_commits.get()
     }
 
+    /// Number of unsynced `READ COMMITTED` point-`SELECT` frames served by
+    /// `try_bind_paired_select_single_fast`.
+    #[must_use]
+    pub fn single_fast_unsynced_ops(&self) -> u64 {
+        self.single_fast_unsynced_ops.get()
+    }
+
+    /// Number of consecutive same-statement DML bursts served by `try_bind_paired_dml_batch`.
+    #[must_use]
+    pub fn dml_batches(&self) -> u64 {
+        self.dml_batches.get()
+    }
+
+    /// Total DML operations served inside `try_bind_paired_dml_batch`.
+    #[must_use]
+    pub fn dml_batch_ops(&self) -> u64 {
+        self.dml_batch_ops.get()
+    }
+
     /// Number of `WHERE pk = ANY($1)` executions served via `try_stream_point_batch_fast*`.
     #[must_use]
     pub fn amac_any_batches(&self) -> u64 {
@@ -6035,12 +6072,36 @@ impl Executor {
     }
 
     #[inline]
+    pub(super) fn is_standalone(&self) -> bool {
+        self.replica.is_none()
+    }
+
+    #[inline]
+    pub(super) fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    #[inline]
+    pub(super) fn has_committer(&self) -> bool {
+        self.committer.is_some()
+    }
+
+    #[inline]
+    pub(super) fn install_stopped_execute(&mut self, holder: u64, running: Option<Box<Running>>) {
+        self.stopped = Some(Stopped {
+            work: Work::Execute(String::new()),
+            holder,
+            running,
+        });
+    }
+
+    #[inline]
     fn has_async_commit(&self) -> bool {
         self.committer.is_some() || self.replica.is_some()
     }
 
     #[inline]
-    fn in_active_txn(&self) -> bool {
+    pub(super) fn in_active_txn(&self) -> bool {
         if self.replica.is_some() {
             self.replicated_spec.is_some()
         } else {
@@ -6515,7 +6576,7 @@ impl Executor {
             if let Some(conn) = &self.conn
                 && !conn.get_auto_commit()
             {
-                self.run_txn_control(TxnOp::Commit).map_err(engine)?;
+                self.run_txn_control(TxnOp::Commit)?;
             }
             let commit_ts = match &op {
                 PgIntentOp::Stage { commit_ts, .. } => *commit_ts,
@@ -10222,19 +10283,14 @@ impl Executor {
 
     /// Runs `BEGIN`, `COMMIT`, or `ROLLBACK` directly on the session's engine connection with
     /// zero SQL parses and zero per-connection cached statement memory.
-    pub(super) fn run_txn_control(&self, op: TxnOp) -> Result<(), LimboError> {
+    pub(super) fn run_txn_control(&self, op: TxnOp) -> Result<(), PgError> {
         if self.replica.is_some() {
-            return Err(LimboError::InternalError(
-                "local engine transaction control is forbidden in replicated PostgreSQL mode"
-                    .to_owned(),
+            return Err(internal(
+                "local engine transaction control is forbidden in replicated PostgreSQL mode",
             ));
         }
-        let conn = self.conn.as_ref().ok_or_else(|| {
-            LimboError::InternalError(
-                "connection was retired after commit worker failure".to_owned(),
-            )
-        })?;
-        run_txn_control_once(conn, op)
+        let conn = self.conn()?;
+        run_txn_control_once(conn, op).map_err(engine)
     }
 
     /// What analysis asks of the session; `now` is its transaction's start.
@@ -10283,7 +10339,7 @@ impl Executor {
         }
         let conn = self.conn()?;
         if matches!(self.block, Block::Started | Block::Implicit) && conn.get_auto_commit() {
-            self.run_txn_control(TxnOp::Begin).map_err(engine)?;
+            self.run_txn_control(TxnOp::Begin)?;
         }
         Ok(())
     }
@@ -10628,7 +10684,7 @@ impl Executor {
             if self.replica.is_some() {
                 self.ensure_replicated_speculative()?;
             } else {
-                self.run_txn_control(TxnOp::Begin).map_err(engine)?;
+                self.run_txn_control(TxnOp::Begin)?;
             }
         }
         // Every key referencing a table of the list is then the list's own, so the rows go as 19's
@@ -10666,7 +10722,7 @@ impl Executor {
                 });
             }
             if self.replica.is_none() {
-                ran = self.run_txn_control(TxnOp::Commit).map_err(engine);
+                ran = self.run_txn_control(TxnOp::Commit);
             }
         }
         if let Err(error) = ran {
@@ -10677,7 +10733,7 @@ impl Executor {
             {
                 // A refused ROLLBACK has nothing more to undo: the engine's own refusal is logged.
                 if let Err(error) = self.run_txn_control(TxnOp::Rollback) {
-                    tracing::warn!(target: "amphora.postgres.execute", event = "rollback_failed", %error);
+                    tracing::warn!(target: "amphora.postgres.execute", event = "rollback_failed", code = error.code.code(), message = %error.message);
                 }
             }
             return Err(map_utility_error(error, keyed_index.as_deref()).into());
@@ -10714,7 +10770,7 @@ impl Executor {
 
     /// Commits the transaction a COPY began for itself.
     pub(super) fn conn_commit(&mut self) -> Result<(), PgError> {
-        let result = self.run_txn_control(TxnOp::Commit).map_err(engine);
+        let result = self.run_txn_control(TxnOp::Commit);
         if result.is_err() {
             self.abandon();
         }
@@ -10744,7 +10800,7 @@ impl Executor {
             Command::Select if lowered.lock.is_some() => self.lock_rows(&lowered, out)?,
             Command::Select => {
                 let lowered = &lowered;
-                let mut statement = self.prepared(lowered).map_err(engine)?;
+                let mut statement = self.prepared(lowered)?;
                 let text = FormatSpec::default();
                 self.write_row_description(out, &lowered.fields, &text)?;
                 let (rows, refused) = self.collect_select(&mut statement);
@@ -10774,7 +10830,7 @@ impl Executor {
                         && self.committer.is_some()
                         && conn.get_auto_commit()
                     {
-                        self.run_txn_control(TxnOp::Begin).map_err(engine)?;
+                        self.run_txn_control(TxnOp::Begin)?;
                     }
                 }
                 let running = self.begin_change(command, lowered, None, None)?;
@@ -10803,7 +10859,7 @@ impl Executor {
         } else {
             let conn = self.conn()?;
             if conn.get_auto_commit() {
-                self.run_txn_control(TxnOp::Begin).map_err(engine)?;
+                self.run_txn_control(TxnOp::Begin)?;
             }
         }
         let LockedRows { rows, held } = self.locked(lowered, lock)?;
@@ -10815,7 +10871,7 @@ impl Executor {
                 if self.replica.is_some() {
                     let _ = self.abort_replicated_speculative();
                 } else {
-                    self.run_txn_control(TxnOp::Rollback).map_err(engine)?;
+                    self.run_txn_control(TxnOp::Rollback)?;
                 }
             }
             let text = FormatSpec::default();
@@ -10846,7 +10902,7 @@ impl Executor {
             });
         }
         loop {
-            let mut statement = self.prepared(lowered).map_err(engine)?;
+            let mut statement = self.prepared(lowered)?;
             // Declared before `rows` so an early return frees the rows before refunding their
             // charge (`CLAUDE.md §2`).
             let mut held = ScopedLease::empty();
@@ -10858,7 +10914,7 @@ impl Executor {
                 if limit.is_some_and(|limit| rows.len() >= limit) {
                     break;
                 }
-                let Some(rowid) = next_locked_rowid(&mut statement).map_err(engine)? else {
+                let Some(rowid) = next_locked_rowid(&mut statement)? else {
                     break;
                 };
                 match self.lock_row(lock, rowid)? {
@@ -10915,7 +10971,7 @@ impl Executor {
             Ok(statement) => statement,
             Err(error) => {
                 conn.close_statement(true).map_err(engine)?;
-                return Err(engine(error));
+                return Err(error);
             }
         };
         let (row, error) = self.take_row(&mut statement);
@@ -10936,26 +10992,24 @@ impl Executor {
         }
     }
 
-    fn lock_statement(&self, lock: &RowLockStmt, rowid: i64) -> Result<Statement, LimboError> {
-        let conn = self.conn.as_ref().ok_or_else(|| {
-            LimboError::InternalError(
-                "connection was retired after commit worker failure".to_owned(),
-            )
-        })?;
-        let mut statement = lock.source.prepare(conn)?;
+    fn lock_statement(&self, lock: &RowLockStmt, rowid: i64) -> Result<Statement, PgError> {
+        let conn = self.conn()?;
+        let mut statement = lock.source.prepare(conn).map_err(engine)?;
         let at = |n: usize| {
-            n.checked_add(1).and_then(NonZero::new).ok_or_else(|| {
-                LimboError::InternalError("a statement has too many parameters".to_owned())
-            })
+            n.checked_add(1)
+                .and_then(NonZero::new)
+                .ok_or_else(|| internal("a statement has too many parameters"))
         };
         for (n, (type_oid, value)) in lock.binds.iter().enumerate() {
             let value = match value {
                 None => Value::Null,
-                Some(value) => to_engine(*type_oid, value)?,
+                Some(value) => to_engine(*type_oid, value).map_err(engine)?,
             };
-            statement.bind_at(at(n)?, value)?;
+            statement.bind_at(at(n)?, value).map_err(engine)?;
         }
-        statement.bind_at(at(lock.binds.len())?, Value::from_i64(rowid))?;
+        statement
+            .bind_at(at(lock.binds.len())?, Value::from_i64(rowid))
+            .map_err(engine)?;
         Ok(statement)
     }
 
@@ -11071,19 +11125,16 @@ impl Executor {
                 .map(|(statement, keep)| (statement, Some(keep))),
             (ChangeSource::Lowered(lowered), None) => self
                 .prepared(lowered)
-                .map(|statement| (Box::new(statement), None))
-                .map_err(engine),
+                .map(|statement| (Box::new(statement), None)),
             (ChangeSource::Template { source, values }, Some(home)) => self
                 .compiled_template_values(home, source, values, catalog_epoch)
                 .map(|(statement, keep)| (statement, Some(keep))),
             (ChangeSource::Template { source, values }, None) => self
                 .prepared_values(source, values)
-                .map(|statement| (Box::new(statement), None))
-                .map_err(engine),
+                .map(|statement| (Box::new(statement), None)),
             (ChangeSource::Fused { plan, values }, _) => self
                 .prepared_values(&plan.insert_source, values)
-                .map(|statement| (Box::new(statement), None))
-                .map_err(engine),
+                .map(|statement| (Box::new(statement), None)),
         };
         match prepared {
             Ok((statement, keep)) => Ok(Box::new(Running {
@@ -11102,22 +11153,15 @@ impl Executor {
         }
     }
 
-    fn prepared_values(
-        &self,
-        source: &StmtSource,
-        values: &[Value],
-    ) -> Result<Statement, LimboError> {
-        let conn = self.conn.as_ref().ok_or_else(|| {
-            LimboError::InternalError(
-                "connection was retired after commit worker failure".to_owned(),
-            )
-        })?;
-        let mut statement = source.prepare(conn)?;
+    fn prepared_values(&self, source: &StmtSource, values: &[Value]) -> Result<Statement, PgError> {
+        let conn = self.conn()?;
+        let mut statement = source.prepare(conn).map_err(engine)?;
         for (at, value) in values.iter().enumerate() {
-            let index = at.checked_add(1).and_then(NonZero::new).ok_or_else(|| {
-                LimboError::InternalError("a statement has too many parameters".to_owned())
-            })?;
-            statement.bind_at(index, value.clone())?;
+            let index = at
+                .checked_add(1)
+                .and_then(NonZero::new)
+                .ok_or_else(|| internal("a statement has too many parameters"))?;
+            statement.bind_at(index, value.clone()).map_err(engine)?;
         }
         Ok(statement)
     }
@@ -11132,13 +11176,17 @@ impl Executor {
     pub(super) fn change(&self, mut running: Box<Running>, out: &mut Vec<u8>) -> Result<(), Stop> {
         let conn = self.conn()?;
         loop {
-            let error = match self.try_stage_replicated_escrow_change(&running) {
-                Ok(Some(changed)) => Ok(Ran::Done(changed)),
-                Ok(None) => self.step(&mut running.statement),
-                Err(err) => Err(err),
+            let outcome = if self.replicated_spec.is_some() {
+                match self.try_stage_replicated_escrow_change(&running) {
+                    Ok(Some(changed)) => StepOutcome::Done(changed),
+                    Ok(None) => self.step_dml(&mut running.statement),
+                    Err(err) => StepOutcome::Refused(err),
+                }
+            } else {
+                self.step_dml(&mut running.statement)
             };
-            let error = match error {
-                Ok(Ran::Done(changed)) => {
+            match outcome {
+                StepOutcome::Done(changed) => {
                     if running.in_block {
                         conn.close_statement(false).map_err(engine)?;
                     }
@@ -11179,25 +11227,23 @@ impl Executor {
                     };
                     return Ok(wire::complete_count(out, prefix, changed)?);
                 }
-                Ok(Ran::Waits(holder)) => {
+                StepOutcome::Waits(holder) => {
                     return Err(Stop::Wait {
                         holder,
                         running: Some(running),
                         undone: None,
                     });
                 }
-                Err(error) => error,
-            };
-            let undone = self.undo(*running)?;
-            match error {
-                LimboError::RowTaken(Some(holder)) => {
+                StepOutcome::RowTaken(Some(holder)) => {
+                    let undone = self.undo(*running)?;
                     return Err(Stop::Wait {
                         holder,
                         running: None,
                         undone: Some(Box::new(undone)),
                     });
                 }
-                LimboError::RowTaken(None) if policy(self.level).needs_epq() => {
+                StepOutcome::RowTaken(None) if policy(self.level).needs_epq() => {
+                    let undone = self.undo(*running)?;
                     let Undone {
                         command,
                         source,
@@ -11207,7 +11253,14 @@ impl Executor {
                     conn.renew_snapshot().map_err(engine)?;
                     running = self.begin_change_source(command, source, home, catalog_epoch)?;
                 }
-                error => return Err(engine(error).into()),
+                StepOutcome::RowTaken(None) => {
+                    let _ = self.undo(*running)?;
+                    return Err(engine(LimboError::RowTaken(None)).into());
+                }
+                StepOutcome::Refused(error) => {
+                    let _ = self.undo(*running)?;
+                    return Err((*error).into());
+                }
             }
         }
     }
@@ -11241,6 +11294,33 @@ impl Executor {
         })
     }
 
+    /// Steps a DML statement returning a 16-byte register-passed [`StepOutcome`] so hot DML loops
+    /// never copy `LimboError` by value across the call boundary.
+    pub(super) fn step_dml(&self, statement: &mut Statement) -> StepOutcome {
+        loop {
+            match statement.step() {
+                Ok(StepResult::Done) => return StepOutcome::Done(statement.n_change()),
+                Ok(StepResult::Row) => {}
+                Ok(StepResult::Yield | StepResult::IO | StepResult::Sleep { .. }) => {
+                    if let Some(holder) = self.conn.as_ref().and_then(|conn| conn.take_row_wait()) {
+                        return StepOutcome::Waits(holder);
+                    }
+                    if let Err(err) = statement.get_pager().io.step() {
+                        return StepOutcome::Refused(Box::new(engine(err)));
+                    }
+                }
+                Ok(StepResult::Interrupt) => {
+                    return StepOutcome::Refused(Box::new(engine(LimboError::Interrupt)));
+                }
+                Ok(StepResult::Busy) => {
+                    return StepOutcome::Refused(Box::new(engine(LimboError::Busy)));
+                }
+                Err(LimboError::RowTaken(holder)) => return StepOutcome::RowTaken(holder),
+                Err(err) => return StepOutcome::Refused(Box::new(engine(err))),
+            }
+        }
+    }
+
     pub(super) fn step(&self, statement: &mut Statement) -> Result<Ran, LimboError> {
         loop {
             match statement.step()? {
@@ -11248,7 +11328,15 @@ impl Executor {
                 StepResult::Row => {}
                 StepResult::Yield | StepResult::IO | StepResult::Sleep { .. } => {
                     if let Some(holder) = self.conn.as_ref().and_then(|conn| conn.take_row_wait()) {
-                        return Ok(Ran::Waits(holder));
+                        let ran = Ran::Waits(holder);
+                        if let Ran::Waits(waiting_on) = &ran {
+                            tracing::trace!(
+                                target: "amphora.postgres.execute",
+                                event = "step_waits",
+                                holder = *waiting_on
+                            );
+                        }
+                        return Ok(ran);
                     }
                     statement.get_pager().io.step()?;
                 }
@@ -11264,6 +11352,14 @@ impl Executor {
     /// NULL/non-int value, `WHERE`/`CHECK`/overflow violation, or overflow row returns `Ok(None)`
     /// so normal VDBE execution preserves exact PostgreSQL 19 behavior and SQLSTATEs.
     fn try_stage_replicated_escrow_change(
+        &self,
+        running: &Running,
+    ) -> Result<Option<i64>, Box<PgError>> {
+        self.try_stage_replicated_escrow_change_inner(running)
+            .map_err(|err| Box::new(engine(err)))
+    }
+
+    fn try_stage_replicated_escrow_change_inner(
         &self,
         running: &Running,
     ) -> Result<Option<i64>, LimboError> {
@@ -11587,13 +11683,9 @@ impl Executor {
     }
 
     /// `lowered`'s engine statement, compiled for this run alone, its parameters bound.
-    pub(super) fn prepared(&self, lowered: &LoweredStmt) -> Result<Statement, LimboError> {
-        let conn = self.conn.as_ref().ok_or_else(|| {
-            LimboError::InternalError(
-                "connection was retired after commit worker failure".to_owned(),
-            )
-        })?;
-        let mut statement = lowered.source.prepare(conn)?;
+    pub(super) fn prepared(&self, lowered: &LoweredStmt) -> Result<Statement, PgError> {
+        let conn = self.conn()?;
+        let mut statement = lowered.source.prepare(conn).map_err(engine)?;
         bind_lowered(&mut statement, lowered)?;
         Ok(statement)
     }
@@ -11966,11 +12058,11 @@ impl Executor {
         }
     }
 
-    fn commit_block(&mut self) -> Result<(), PgError> {
+    pub(super) fn commit_block(&mut self) -> Result<(), PgError> {
         let result = if !self.in_active_txn() {
             Ok(())
         } else {
-            self.run_txn_control(TxnOp::Commit).map_err(engine)
+            self.run_txn_control(TxnOp::Commit)
         };
         if result.is_ok() {
             self.flush_committed_escrow_adds();
@@ -12052,7 +12144,7 @@ impl Executor {
                 conn.maybe_reparse_schema().map_err(engine)?;
             }
         }
-        self.run_txn_control(TxnOp::Begin).map_err(engine)
+        self.run_txn_control(TxnOp::Begin)
     }
 
     /// Leaves the block, without the writes of the engine's transaction if one is open: its portals go
@@ -12121,7 +12213,7 @@ impl Executor {
         {
             // A refused ROLLBACK has nothing more to undo: the engine's own refusal is logged.
             if let Err(error) = self.run_txn_control(TxnOp::Rollback) {
-                tracing::warn!(target: "amphora.postgres.execute", event = "rollback_failed", %error);
+                tracing::warn!(target: "amphora.postgres.execute", event = "rollback_failed", code = error.code.code(), message = %error.message);
             }
         }
         None
@@ -12542,7 +12634,7 @@ impl Executor {
         let Some(committer) = self.committer.clone() else {
             let result = match self.conn() {
                 Ok(conn) if conn.get_auto_commit() => Ok(()),
-                Ok(_) => self.run_txn_control(TxnOp::Commit).map_err(engine),
+                Ok(_) => self.run_txn_control(TxnOp::Commit),
                 Err(error) => Err(error),
             };
             return self.fail_or_sync_complete(committing.then, result, out);
@@ -15335,7 +15427,7 @@ impl Executor {
             CommitState::Queued => {
                 let result = match self.conn() {
                     Ok(conn) if conn.get_auto_commit() => Ok(()),
-                    Ok(_) => self.run_txn_control(TxnOp::Commit),
+                    Ok(conn) => run_txn_control_once(conn, TxnOp::Commit),
                     Err(error) => return self.fail_commit(committing.then, error, out),
                 };
                 Ok(CommitOutcome::Completed(result))
@@ -15802,25 +15894,42 @@ impl Statements for Executor {
         }
         match kind {
             PairedKind::Select(id) => {
-                if self.block == Block::None {
-                    if let Some(pipeline) = unit.pipeline.as_ref()
-                        && pipeline.rest.len() > unit.sync_len
-                        && let Some(flow) =
-                            self.try_bind_paired_select_amac_batch(prepared_id, id, &unit, out)?
-                    {
-                        return Ok(Some(flow));
-                    }
-                    if unit.sync_len > 0
-                        && let Some(flow) =
-                            self.try_bind_paired_select_single_fast(prepared_id, &unit, out)?
-                    {
-                        return Ok(Some(flow));
-                    }
+                if self.block == Block::None
+                    && let Some(pipeline) = unit.pipeline.as_ref()
+                    && pipeline.rest.len() > unit.sync_len
+                    && let Some(flow) =
+                        self.try_bind_paired_select_amac_batch(prepared_id, id, &unit, out)?
+                {
+                    return Ok(Some(flow));
+                }
+                if matches!(self.block, Block::None | Block::Started)
+                    && (unit.sync_len > 0 || self.level == Level::ReadCommitted)
+                    && let Some(flow) =
+                        self.try_bind_paired_select_single_fast(prepared_id, &unit, out)?
+                {
+                    return Ok(Some(flow));
                 }
                 let done = self.bind_paired_select(prepared_id, id, unit, out);
                 self.finish_extended_unit(done, out).map(Some)
             }
             PairedKind::Dml(command, id) => {
+                if self.replica.is_none()
+                    && !self.read_only
+                    && unit
+                        .pipeline
+                        .as_ref()
+                        .is_some_and(|p| p.rest.len() > unit.sync_len)
+                    && let Some(flow) = self.try_bind_paired_dml_batch(
+                        prepared_id,
+                        command,
+                        id,
+                        has_fused,
+                        &unit,
+                        out,
+                    )?
+                {
+                    return Ok(Some(flow));
+                }
                 let ran = self.bind_paired_dml(prepared_id, command, id, unit, out);
                 let flow = self.executed("", ran, out)?;
                 self.launch_commit(flow, out).map(Some)
@@ -23920,29 +24029,27 @@ fn not_locked(relation: &str) -> PgError {
 
 /// Steps a locking SELECT's candidate statement to the next row and returns its trailing `rowid`
 /// without buffering candidate rows.
-fn next_locked_rowid(statement: &mut Statement) -> Result<Option<i64>, LimboError> {
+fn next_locked_rowid(statement: &mut Statement) -> Result<Option<i64>, PgError> {
     loop {
         match statement.step() {
             Ok(StepResult::Done) => return Ok(None),
             Ok(StepResult::Row) => {
                 let row = statement
                     .row()
-                    .ok_or_else(|| LimboError::InternalError("a row is missing".to_owned()))?;
+                    .ok_or_else(|| internal("a row is missing"))?;
                 let rowid = row
                     .get_values()
                     .last()
                     .and_then(Value::as_int)
-                    .ok_or_else(|| {
-                        LimboError::InternalError("a row to lock has no rowid".to_owned())
-                    })?;
+                    .ok_or_else(|| internal("a row to lock has no rowid"))?;
                 return Ok(Some(rowid));
             }
             Ok(StepResult::IO | StepResult::Yield | StepResult::Sleep { .. }) => {
-                statement.get_pager().io.step()?;
+                statement.get_pager().io.step().map_err(engine)?;
             }
-            Ok(StepResult::Interrupt) => return Err(LimboError::Interrupt),
-            Ok(StepResult::Busy) => return Err(LimboError::Busy),
-            Err(error) => return Err(error),
+            Ok(StepResult::Interrupt) => return Err(engine(LimboError::Interrupt)),
+            Ok(StepResult::Busy) => return Err(engine(LimboError::Busy)),
+            Err(error) => return Err(engine(error)),
         }
     }
 }

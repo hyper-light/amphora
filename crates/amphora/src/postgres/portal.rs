@@ -37,8 +37,8 @@ use amphora_pg_parser::gram;
 use amphora_pg_parser::tree::{LockWait, Node, NodeId, TransactionStmtKind, Tree};
 
 use super::execute::{
-    Block, ChangeSource, Executor, HeldBytes, Ran, Running, ScopedLease, ScopedScratch,
-    ScratchCharge, Stop, Undone, aborted, complete, engine, refusal, refuse_reserved_amphora_names,
+    Block, ChangeSource, Executor, HeldBytes, Running, ScopedLease, ScopedScratch, ScratchCharge,
+    StepOutcome, Stop, Undone, aborted, complete, engine, refusal, refuse_reserved_amphora_names,
     unparsed,
 };
 use super::extended::{FormatSpec, Object, Paired, Values, text};
@@ -169,17 +169,18 @@ impl FusedInsertPlan {
             .saturating_add(sort_orders)
     }
 
-    pub(super) fn build_row(&self, params: &[Option<Value>]) -> Result<Vec<Stored>, LimboError> {
+    pub(super) fn build_row(&self, params: &[Option<Value>]) -> Result<Vec<Stored>, PgError> {
         let mut row = Vec::with_capacity(self.cells.len());
         for (type_oid, cell) in &self.cells {
             let stored = match cell {
                 FusedCell::Const(val) => val.clone(),
                 FusedCell::Param(idx) => match params.get(*idx) {
-                    Some(Some(val)) => to_engine(*type_oid, val)?,
+                    Some(Some(val)) => to_engine(*type_oid, val).map_err(engine)?,
                     Some(None) => Stored::Null,
                     None => {
-                        return Err(LimboError::InternalError(
-                            "fused insert parameter index out of bounds".to_owned(),
+                        return Err(PgError::error(
+                            SqlState::INTERNAL_ERROR,
+                            "fused insert parameter index out of bounds",
                         ));
                     }
                 },
@@ -1966,6 +1967,20 @@ impl Portal {
         !matches!(self.run, Run::Done | Run::Ran(_))
     }
 
+    /// Whether the portal has already finished with no unconsumed rows or prepared-statement pins.
+    pub(super) fn is_completed(&self) -> bool {
+        matches!(self.run, Run::Done)
+            || matches!(
+                &self.run,
+                Run::Rows {
+                    rows,
+                    refused: None,
+                    prepared: None,
+                    ..
+                } if rows.len() == 0
+            )
+    }
+
     /// Whether it runs a statement when it is executed, not when it was bound: no transaction's end.
     pub(super) fn runs_at_execute(&self, prepared: &PreparedStore) -> bool {
         match &self.run {
@@ -2058,6 +2073,10 @@ impl Portals {
 
     pub(super) fn is_empty(&self) -> bool {
         self.unnamed.is_none() && self.named.is_empty()
+    }
+
+    pub(super) fn is_empty_or_unnamed_completed(&self) -> bool {
+        self.named.is_empty() && self.unnamed.as_ref().is_none_or(Portal::is_completed)
     }
 
     pub(super) fn values(&self) -> impl Iterator<Item = &Portal> {
@@ -2973,12 +2992,15 @@ fn be_i32(bytes: &[u8]) -> Option<(i32, &[u8])> {
 }
 
 /// Binds a pre-materialized slice of engine [`Stored`] values to `statement`, `?1` first.
-fn bind_stored_slice(statement: &mut Statement, values: &[Stored]) -> Result<(), LimboError> {
+fn bind_stored_slice(statement: &mut Statement, values: &[Stored]) -> Result<(), PgError> {
     for (at, value) in values.iter().enumerate() {
         let index = at.checked_add(1).and_then(NonZero::new).ok_or_else(|| {
-            LimboError::InternalError("a statement has too many parameters".to_owned())
+            PgError::error(
+                SqlState::INTERNAL_ERROR,
+                "a statement has too many parameters",
+            )
         })?;
-        statement.bind_at(index, value.clone())?;
+        statement.bind_at(index, value.clone()).map_err(engine)?;
     }
     Ok(())
 }
@@ -3005,16 +3027,19 @@ fn same_row_type(given: Option<&[Field]>, now: Option<&[Field]>) -> bool {
 pub(super) fn bind_lowered(
     statement: &mut Statement,
     lowered: &LoweredStmt,
-) -> Result<(), LimboError> {
+) -> Result<(), PgError> {
     for (at, (type_oid, value)) in lowered.binds.iter().enumerate() {
         let value = match value {
             None => Stored::Null,
-            Some(value) => to_engine(*type_oid, value)?,
+            Some(value) => to_engine(*type_oid, value).map_err(engine)?,
         };
         let index = at.checked_add(1).and_then(NonZero::new).ok_or_else(|| {
-            LimboError::InternalError("a statement has too many parameters".to_owned())
+            PgError::error(
+                SqlState::INTERNAL_ERROR,
+                "a statement has too many parameters",
+            )
         })?;
-        statement.bind_at(index, value)?;
+        statement.bind_at(index, value).map_err(engine)?;
     }
     Ok(())
 }
@@ -3637,7 +3662,7 @@ impl Executor {
         }
         let _result_formats = values.formats()?;
         values.end()?;
-        plan.build_row(&params).map_err(engine)
+        plan.build_row(&params)
     }
 
     /// `exec_bind_message`.
@@ -3784,26 +3809,50 @@ impl Executor {
         Ok((params, result_formats))
     }
 
-    /// Single-shot zero-alloc autocommit path for `Bind + [Describe] + Execute + Sync` of a
+    /// Single-shot zero-alloc fast path for `Bind + [Describe] + Execute [+ Sync]` of a
     /// pre-analyzed, pre-compiled single-integer-parameter point `SELECT` (`docs/design/postgres.md`
-    /// §13–§14): borrows the cached `Compiled` statement in-place, skips `clock_gettime`,
-    /// `stored_scratch`, `Statement::reset`, and the trailing `Sync` round-trip while preserving
-    /// exact MVCC, schema-generation, escrow, NULL, overflow, interrupt, and error semantics. On a
-    /// replica its one caller, `bind_execute`, lets in only a SELECT the lease answers now
-    /// (`Executor::reads_under_lease`, C4 in replication.md "Decision (W16A-3)").
+    /// §13–§14): borrows the cached `Compiled` statement in-place, skips `stored_scratch` and
+    /// `Statement::reset`, and supports both standalone synced autocommit (any isolation level,
+    /// including leased replica reads) and unsynced `READ COMMITTED` pipeline frames (`Block::None`
+    /// or `Block::Started`, `!in_active_txn`, empty or unnamed completed portal) while strictly
+    /// bailing out for unsynced `REPEATABLE READ` / `SERIALIZABLE` pipelines.
     pub(super) fn try_bind_paired_select_single_fast(
         &mut self,
         prepared_id: PreparedId,
         unit: &Paired<'_>,
         out: &mut Vec<u8>,
     ) -> Result<Option<Flow>, PgError> {
-        if self.block != Block::None
-            || self.has_fused()
-            || !self.portals.is_empty()
-            || unit.sync_len == 0
-        {
+        #[derive(Clone, Copy)]
+        enum SingleFastMode {
+            /// Standalone autocommit `Bind + [Describe] + Execute + Sync` from `Block::None`
+            /// (valid at any isolation level and on leased replica reads).
+            SyncedFromIdle,
+            /// Standalone `READ COMMITTED` pipeline frame (`Block::None | Block::Started`,
+            /// `!in_active_txn`, empty or unnamed completed portal) with or without trailing `Sync`.
+            ReadCommittedPipeline { with_sync: bool },
+        }
+
+        if self.has_fused() || self.in_active_txn() {
             return Ok(None);
         }
+        let mode = if self.block == Block::None && unit.sync_len > 0 && self.portals.is_empty() {
+            SingleFastMode::SyncedFromIdle
+        } else if self.is_standalone()
+            && self.level == Level::ReadCommitted
+            && matches!(self.block, Block::None | Block::Started)
+            && self.portals.is_empty_or_unnamed_completed()
+        {
+            SingleFastMode::ReadCommittedPipeline {
+                with_sync: unit.sync_len > 0,
+            }
+        } else {
+            return Ok(None);
+        };
+        let with_sync = match mode {
+            SingleFastMode::SyncedFromIdle => true,
+            SingleFastMode::ReadCommittedPipeline { with_sync } => with_sync,
+        };
+        let need_kept_portal = !with_sync && !unit.portal_ends;
         let Some(pipeline) = unit.pipeline.as_ref() else {
             return Ok(None);
         };
@@ -3817,7 +3866,7 @@ impl Executor {
         let unit_start = out.len();
 
         enum FastOutcome {
-            Done,
+            Done(Option<(Arc<WireResultMeta>, FormatSpec, HeldBytes)>),
             Fallback,
             Failed(PgError),
         }
@@ -3837,7 +3886,7 @@ impl Executor {
             let Some(spec) = analyzed.single_int_select else {
                 return Ok(None);
             };
-            let Some(meta) = analyzed.meta.as_deref() else {
+            let Some(meta) = analyzed.meta.as_ref() else {
                 return Ok(None);
             };
             let columns = meta.fields();
@@ -3845,6 +3894,17 @@ impl Executor {
                 decode_single_int_bind(spec.key_oid, columns.len(), unit.values)
             else {
                 return Ok(None);
+            };
+            let kept_portal_lease = if need_kept_portal {
+                let bytes = std::mem::size_of::<Portal>()
+                    .saturating_add(meta.held_bytes())
+                    .saturating_add(formats.heap_bytes());
+                match self.lease_scoped(bytes) {
+                    Ok(lease) => Some(lease),
+                    Err(_) => return Ok(None),
+                }
+            } else {
+                None
             };
             let Ok(mut compiled_slot) = prepared.compiled.try_borrow_mut() else {
                 return Ok(None);
@@ -3860,6 +3920,21 @@ impl Executor {
             } else {
                 out.extend_from_slice(&wire::BIND_COMPLETE);
                 Ok(())
+            };
+            let complete_1: &[u8] = if with_sync {
+                &wire::COMPLETE_SELECT_1_AND_RFQ
+            } else {
+                &wire::COMPLETE_SELECT_1
+            };
+            let complete_0: &[u8] = if with_sync {
+                &wire::COMPLETE_SELECT_0_AND_RFQ
+            } else {
+                &wire::COMPLETE_SELECT_0
+            };
+            let finish_done = |lease: Option<ScopedLease<'_>>| {
+                FastOutcome::Done(
+                    lease.map(|held| (Arc::clone(meta), formats.clone(), held.into_held())),
+                )
             };
             if let Err(err) = header_res {
                 out.truncate(unit_start);
@@ -3879,12 +3954,12 @@ impl Executor {
                             ValueRef::Numeric(Numeric::Integer(v))
                                 if col_oid == type_oid::INT8 || i32::try_from(v).is_ok() =>
                             {
-                                wire::write_single_i64_text_row(out, v, true);
+                                wire::write_single_i64_text_row(out, v, with_sync);
                                 Ok(())
                             }
                             ValueRef::Null => {
                                 out.extend_from_slice(&wire::DATA_ROW_SINGLE_NULL);
-                                out.extend_from_slice(&wire::COMPLETE_SELECT_1_AND_RFQ);
+                                out.extend_from_slice(complete_1);
                                 Ok(())
                             }
                             _ => {
@@ -3894,10 +3969,10 @@ impl Executor {
                         }
                     });
                 match streamed {
-                    Ok(Some(true)) if !need_fallback => FastOutcome::Done,
+                    Ok(Some(true)) if !need_fallback => finish_done(kept_portal_lease),
                     Ok(Some(false)) => {
-                        out.extend_from_slice(&wire::COMPLETE_SELECT_0_AND_RFQ);
-                        FastOutcome::Done
+                        out.extend_from_slice(complete_0);
+                        finish_done(kept_portal_lease)
                     }
                     Ok(Some(_) | None) => {
                         out.truncate(unit_start);
@@ -3946,8 +4021,8 @@ impl Executor {
                     }
                     (Ok(Some(true)), None) => match frame_row(out, row_start, written) {
                         Ok(()) => {
-                            out.extend_from_slice(&wire::COMPLETE_SELECT_1_AND_RFQ);
-                            FastOutcome::Done
+                            out.extend_from_slice(complete_1);
+                            finish_done(kept_portal_lease)
                         }
                         Err(err) => {
                             out.truncate(unit_start);
@@ -3956,8 +4031,8 @@ impl Executor {
                     },
                     (Ok(Some(false)), None) => {
                         out.truncate(row_start);
-                        out.extend_from_slice(&wire::COMPLETE_SELECT_0_AND_RFQ);
-                        FastOutcome::Done
+                        out.extend_from_slice(complete_0);
+                        finish_done(kept_portal_lease)
                     }
                     (Ok(None), None) => {
                         out.truncate(unit_start);
@@ -3968,8 +4043,50 @@ impl Executor {
         };
 
         match outcome {
-            FastOutcome::Done => {
+            FastOutcome::Done(kept_portal) => {
                 pipeline.extra_consumed.set(unit.sync_len);
+                match mode {
+                    SingleFastMode::SyncedFromIdle => {}
+                    SingleFastMode::ReadCommittedPipeline { with_sync: true } => {
+                        if self.block == Block::Started {
+                            let _ = self.commit_block();
+                            self.pipelining = false;
+                        } else if !self.portals.is_empty() {
+                            self.close_portal("");
+                        }
+                    }
+                    SingleFastMode::ReadCommittedPipeline { with_sync: false } => {
+                        self.single_fast_unsynced_ops
+                            .set(self.single_fast_unsynced_ops.get().saturating_add(1));
+                        if self.block == Block::None {
+                            self.block = Block::Started;
+                            self.began = (self.clock)();
+                        }
+                        self.pipelining = true;
+                        self.queried = true;
+                        if let Some((meta, formats, held)) = kept_portal {
+                            self.insert_portal(
+                                "",
+                                Portal {
+                                    meta: Some(meta),
+                                    formats,
+                                    run: Run::Rows {
+                                        rows: Vec::new().into_iter(),
+                                        refused: None,
+                                        tag: Tag::Select,
+                                        prepared: None,
+                                    },
+                                    range_epoch: 0,
+                                    range_plan: None,
+                                    route_params: None,
+                                    held,
+                                },
+                            );
+                        } else {
+                            self.close_portal("");
+                        }
+                    }
+                }
                 Ok(Some(Flow::Done))
             }
             FastOutcome::Fallback => Ok(None),
@@ -4344,8 +4461,8 @@ impl Executor {
                     exec.refund(portal_charge);
                     return Err(engine(err).into());
                 }
-                match exec.step(&mut statement) {
-                    Ok(Ran::Done(changed)) => {
+                match exec.step_dml(&mut statement) {
+                    StepOutcome::Done(changed) => {
                         if in_block && let Err(err) = conn.close_statement(false) {
                             drop(statement);
                             drop(keep);
@@ -4368,7 +4485,7 @@ impl Executor {
                         exec.pipelining = true;
                         return Ok(());
                     }
-                    Ok(Ran::Waits(holder)) => {
+                    StepOutcome::Waits(holder) => {
                         let materialized = {
                             let prepared = exec.prepared_entry(prepared_id)?;
                             let analyzed = exec.borrow_analyzed(prepared, &transient)?;
@@ -4405,15 +4522,15 @@ impl Executor {
                             undone: None,
                         });
                     }
-                    Err(error) => {
+                    StepOutcome::RowTaken(row_holder) => {
                         drop(statement);
                         drop(keep);
                         if in_block && let Err(err) = conn.close_statement(true) {
                             exec.refund(portal_charge);
                             return Err(engine(err).into());
                         }
-                        let retry_info = match error {
-                            LimboError::RowTaken(Some(holder)) => {
+                        let retry_info = match row_holder {
+                            Some(holder) => {
                                 exec.refund(portal_charge.take());
                                 let materialized = {
                                     let prepared = exec.prepared_entry(prepared_id)?;
@@ -4442,7 +4559,7 @@ impl Executor {
                                     undone: None,
                                 });
                             }
-                            LimboError::RowTaken(None) if exec.needs_epq() => {
+                            None if exec.needs_epq() => {
                                 let materialized = {
                                     let prepared = exec.prepared_entry(prepared_id)?;
                                     let analyzed = exec.borrow_analyzed(prepared, &transient)?;
@@ -4464,9 +4581,9 @@ impl Executor {
                                     }
                                 }
                             }
-                            other => {
+                            None => {
                                 exec.refund(portal_charge);
-                                return Err(engine(other).into());
+                                return Err(engine(LimboError::RowTaken(None)).into());
                             }
                         };
                         if let Some((source, values, catalog_epoch)) = retry_info {
@@ -4532,6 +4649,16 @@ impl Executor {
                             }
                             return ran;
                         }
+                    }
+                    StepOutcome::Refused(err) => {
+                        drop(statement);
+                        drop(keep);
+                        if in_block && let Err(close_err) = conn.close_statement(true) {
+                            exec.refund(portal_charge);
+                            return Err(engine(close_err).into());
+                        }
+                        exec.refund(portal_charge);
+                        return Err((*err).into());
                     }
                 }
             }
@@ -5522,7 +5649,7 @@ impl Executor {
             // The program goes before the charge it is counted in.
             drop(statement);
             drop(held);
-            return Err(engine(error));
+            return Err(error);
         }
         let keep = Keep {
             home: home_id,
@@ -5686,7 +5813,7 @@ impl Executor {
         if let Err(error) = bind_stored_slice(&mut statement, values) {
             drop(statement);
             drop(held);
-            return Err(engine(error));
+            return Err(error);
         }
         Ok((
             statement,
@@ -7434,61 +7561,137 @@ impl Executor {
             }
         };
 
+        enum AmacStreamOutcome {
+            Found,
+            Fallback,
+            Interrupt,
+        }
+
         let batch_start = out.len();
         let session = exec.analysis(None);
         let mut batch_len = 0usize;
         let mut last_formats_kept = FormatSpec::default();
-        let stream_outcome: Result<Option<usize>, (Option<PgError>, Option<LimboError>)> =
-            match exec.select_batch_scratch.try_borrow() {
-                Err(_) => Err((
-                    Some(PgError::error(
-                        SqlState::INTERNAL_ERROR,
-                        "select batch scratch already borrowed",
-                    )),
-                    None,
-                )),
-                Ok(scratch) => {
-                    batch_len = scratch.items.len();
-                    if need_kept_portal && let Some(last) = scratch.items.last() {
-                        last_formats_kept = last.formats.clone();
-                    }
-                    let mut emitted = 0usize;
-                    let mut open_row: Option<(usize, usize, usize)> = None;
-                    let mut refused: Option<PgError> = None;
+        let stream_outcome = match exec.select_batch_scratch.try_borrow() {
+            Err(_) => AmacStreamOutcome::Fallback,
+            Ok(scratch) => {
+                batch_len = scratch.items.len();
+                if need_kept_portal && let Some(last) = scratch.items.last() {
+                    last_formats_kept = last.formats.clone();
+                }
+                let mut emitted = 0usize;
+                let mut open_row: Option<(usize, usize, usize)> = None;
+                let mut refused = false;
 
-                    let res = statement.try_stream_point_batch_fast_in_burst(
-                        &burst,
-                        &scratch.keys,
-                        |key_idx, col_idx, val| {
-                            if let Some((prev_idx, row_start, written)) = open_row
-                                && prev_idx != key_idx
+                let res = statement.try_stream_point_batch_fast_in_burst(
+                    &burst,
+                    &scratch.keys,
+                    |key_idx, col_idx, val| {
+                        if let Some((prev_idx, row_start, written)) = open_row
+                            && prev_idx != key_idx
+                        {
+                            if frame_row(out, row_start, written).is_err() {
+                                refused = true;
+                                return Err(LimboError::InternalError(
+                                    "batch row framing refused".to_owned(),
+                                ));
+                            }
+                            out.extend_from_slice(&wire::COMPLETE_SELECT_1);
+                            if scratch.items.get(prev_idx).is_some_and(|it| it.has_sync) {
+                                out.extend_from_slice(&wire::READY_FOR_QUERY_IDLE);
+                            }
+                            open_row = None;
+                            emitted = prev_idx.saturating_add(1);
+                        }
+                        while emitted < key_idx {
+                            let Some(miss) = scratch.items.get(emitted) else {
+                                break;
+                            };
+                            out.extend_from_slice(&wire::BIND_COMPLETE);
+                            if miss.describe
+                                && meta
+                                    .write_row_description(&exec, out, &miss.formats)
+                                    .is_err()
                             {
-                                if let Err(err) = frame_row(out, row_start, written) {
-                                    refused = Some(err);
-                                    return Err(LimboError::InternalError(
-                                        "batch row framing refused".to_owned(),
-                                    ));
-                                }
+                                refused = true;
+                                return Err(LimboError::InternalError(
+                                    "row description refused".to_owned(),
+                                ));
+                            }
+                            out.extend_from_slice(&wire::COMPLETE_SELECT_0);
+                            if miss.has_sync {
+                                out.extend_from_slice(&wire::READY_FOR_QUERY_IDLE);
+                            }
+                            emitted = emitted.saturating_add(1);
+                        }
+                        let Some(item) = scratch.items.get(key_idx) else {
+                            return Ok(());
+                        };
+                        if open_row.is_none() {
+                            out.extend_from_slice(&wire::BIND_COMPLETE);
+                            if item.describe
+                                && meta
+                                    .write_row_description(&exec, out, &item.formats)
+                                    .is_err()
+                            {
+                                refused = true;
+                                return Err(LimboError::InternalError(
+                                    "row description refused".to_owned(),
+                                ));
+                            }
+                            let row_start = out.len();
+                            out.push(b'D');
+                            out.extend_from_slice(&[0; 6]);
+                            open_row = Some((key_idx, row_start, 0));
+                        }
+                        let Some(field) = columns.get(col_idx) else {
+                            return Ok(());
+                        };
+                        if exec
+                            .write_column(field, item.formats.of(col_idx), val, &session, out)
+                            .is_err()
+                        {
+                            refused = true;
+                            return Err(LimboError::InternalError(
+                                "a column was refused".to_owned(),
+                            ));
+                        }
+                        if let Some((_, _, written)) = open_row.as_mut() {
+                            *written = written.saturating_add(1);
+                        }
+                        Ok(())
+                    },
+                );
+
+                match (res, refused) {
+                    (_, true) => AmacStreamOutcome::Fallback,
+                    (Err(LimboError::Interrupt), false) => AmacStreamOutcome::Interrupt,
+                    (Err(_) | Ok(None), false) => AmacStreamOutcome::Fallback,
+                    (Ok(Some(_)), false) => {
+                        let mut flush_failed = false;
+                        if let Some((prev_idx, row_start, written)) = open_row {
+                            if frame_row(out, row_start, written).is_err() {
+                                flush_failed = true;
+                            } else {
                                 out.extend_from_slice(&wire::COMPLETE_SELECT_1);
                                 if scratch.items.get(prev_idx).is_some_and(|it| it.has_sync) {
                                     out.extend_from_slice(&wire::READY_FOR_QUERY_IDLE);
                                 }
-                                open_row = None;
                                 emitted = prev_idx.saturating_add(1);
                             }
-                            while emitted < key_idx {
+                        }
+                        if !flush_failed {
+                            while emitted < scratch.items.len() {
                                 let Some(miss) = scratch.items.get(emitted) else {
                                     break;
                                 };
                                 out.extend_from_slice(&wire::BIND_COMPLETE);
                                 if miss.describe
-                                    && let Err(err) =
-                                        meta.write_row_description(&exec, out, &miss.formats)
+                                    && meta
+                                        .write_row_description(&exec, out, &miss.formats)
+                                        .is_err()
                                 {
-                                    refused = Some(err);
-                                    return Err(LimboError::InternalError(
-                                        "row description refused".to_owned(),
-                                    ));
+                                    flush_failed = true;
+                                    break;
                                 }
                                 out.extend_from_slice(&wire::COMPLETE_SELECT_0);
                                 if miss.has_sync {
@@ -7496,95 +7699,19 @@ impl Executor {
                                 }
                                 emitted = emitted.saturating_add(1);
                             }
-                            let Some(item) = scratch.items.get(key_idx) else {
-                                return Ok(());
-                            };
-                            if open_row.is_none() {
-                                out.extend_from_slice(&wire::BIND_COMPLETE);
-                                if item.describe
-                                    && let Err(err) =
-                                        meta.write_row_description(&exec, out, &item.formats)
-                                {
-                                    refused = Some(err);
-                                    return Err(LimboError::InternalError(
-                                        "row description refused".to_owned(),
-                                    ));
-                                }
-                                let row_start = out.len();
-                                out.push(b'D');
-                                out.extend_from_slice(&[0; 6]);
-                                open_row = Some((key_idx, row_start, 0));
-                            }
-                            let Some(field) = columns.get(col_idx) else {
-                                return Ok(());
-                            };
-                            if let Err(err) = exec.write_column(
-                                field,
-                                item.formats.of(col_idx),
-                                val,
-                                &session,
-                                out,
-                            ) {
-                                refused = Some(err);
-                                return Err(LimboError::InternalError(
-                                    "a column was refused".to_owned(),
-                                ));
-                            }
-                            if let Some((_, _, written)) = open_row.as_mut() {
-                                *written = written.saturating_add(1);
-                            }
-                            Ok(())
-                        },
-                    );
-
-                    match (res, refused) {
-                        (_, Some(pg_err)) => Err((Some(pg_err), None)),
-                        (Err(err), None) => Err((None, Some(err))),
-                        (Ok(None), None) => Ok(None),
-                        (Ok(Some(found)), None) => {
-                            let mut flush_err: Option<PgError> = None;
-                            if let Some((prev_idx, row_start, written)) = open_row {
-                                if let Err(err) = frame_row(out, row_start, written) {
-                                    flush_err = Some(err);
-                                } else {
-                                    out.extend_from_slice(&wire::COMPLETE_SELECT_1);
-                                    if scratch.items.get(prev_idx).is_some_and(|it| it.has_sync) {
-                                        out.extend_from_slice(&wire::READY_FOR_QUERY_IDLE);
-                                    }
-                                    emitted = prev_idx.saturating_add(1);
-                                }
-                            }
-                            if flush_err.is_none() {
-                                while emitted < scratch.items.len() {
-                                    let Some(miss) = scratch.items.get(emitted) else {
-                                        break;
-                                    };
-                                    out.extend_from_slice(&wire::BIND_COMPLETE);
-                                    if miss.describe
-                                        && let Err(err) =
-                                            meta.write_row_description(&exec, out, &miss.formats)
-                                    {
-                                        flush_err = Some(err);
-                                        break;
-                                    }
-                                    out.extend_from_slice(&wire::COMPLETE_SELECT_0);
-                                    if miss.has_sync {
-                                        out.extend_from_slice(&wire::READY_FOR_QUERY_IDLE);
-                                    }
-                                    emitted = emitted.saturating_add(1);
-                                }
-                            }
-                            match flush_err {
-                                Some(err) => Err((Some(err), None)),
-                                None => Ok(Some(found)),
-                            }
+                        }
+                        if flush_failed {
+                            AmacStreamOutcome::Fallback
+                        } else {
+                            AmacStreamOutcome::Found
                         }
                     }
                 }
-            };
+            }
+        };
 
         match stream_outcome {
-            Ok(Some(_found)) => {
+            AmacStreamOutcome::Found => {
                 if let Err(err) = burst.finish() {
                     out.truncate(batch_start);
                     keep.give_back_template_after_fast(&exec.prepared, statement, false);
@@ -7644,16 +7771,7 @@ impl Executor {
                 }
                 Ok(Some(Flow::Done))
             }
-            Ok(None) => {
-                out.truncate(batch_start);
-                let _ = burst.finish();
-                keep.give_back_template_after_fast(&exec.prepared, statement, false);
-                if let Some(charge) = last_portal_charge.take() {
-                    exec.refund(charge);
-                }
-                Ok(None)
-            }
-            Err((_pg_err, Some(LimboError::Interrupt))) => {
+            AmacStreamOutcome::Interrupt => {
                 out.truncate(batch_start);
                 let _ = burst.finish();
                 drop(statement);
@@ -7664,7 +7782,7 @@ impl Executor {
                 exec.finish_extended_unit(Err(engine(LimboError::Interrupt)), out)
                     .map(Some)
             }
-            Err(_) => {
+            AmacStreamOutcome::Fallback => {
                 out.truncate(batch_start);
                 let _ = burst.finish();
                 drop(statement);
@@ -7675,6 +7793,1126 @@ impl Executor {
                 Ok(None)
             }
         }
+    }
+
+    /// Decodes a `Bind` message's parameters directly from raw wire bytes and binds them onto
+    /// `statement` according to `tpl`, avoiding `stored_scratch` borrow/clear/clone churn and
+    /// UTF-8 scanning on ASCII `INT4`/`INT8` parameters.
+    ///
+    /// Returns `Ok(true)` when `statement` is ready to execute, or `Ok(false)` when a `NULL`
+    /// parameter appeared on a `!null_safe` template (requiring general lowering).
+    fn bind_wire_direct_to_statement(
+        &self,
+        statement: &mut Statement,
+        ctx: DirectBindCtx<'_>,
+        mut values: Values<'_>,
+    ) -> Result<bool, PgError> {
+        let DirectBindCtx {
+            stmt_bytes,
+            prepared_id,
+            transient,
+            direct_order,
+            bind_consts,
+            bind_timestamps,
+            null_safe,
+            began,
+        } = ctx;
+        let prepared = self.prepared_entry(prepared_id)?;
+        let expected = prepared.params.len();
+        let violation = |text: String| PgError::error(SqlState::PROTOCOL_VIOLATION, text);
+        let param_formats = values.formats()?;
+        let count = values.count()?;
+        if param_formats.given() > 1 && param_formats.given() != count {
+            return Err(violation(format!(
+                "bind message has {} parameter formats but {count} parameters",
+                param_formats.given()
+            )));
+        }
+        if count != expected {
+            let stmt_name = std::str::from_utf8(stmt_bytes).unwrap_or("");
+            return Err(violation(format!(
+                "bind message supplies {count} parameters, but prepared statement \"{stmt_name}\" requires {expected}"
+            )));
+        }
+
+        let mut saw_null = false;
+        if direct_order {
+            for (at, &type_oid) in prepared.params.iter().enumerate() {
+                let number = at.saturating_add(1);
+                let mut shown = None;
+                let stored = self
+                    .decode_wire_stored(
+                        type_oid,
+                        param_formats.of(at),
+                        number,
+                        &mut values,
+                        &mut shown,
+                    )
+                    .map_err(|error| error.with_context(parameter_context("", number, shown)))?;
+                if matches!(stored, Stored::Null) {
+                    saw_null = true;
+                }
+                let index = at.checked_add(1).and_then(NonZero::new).ok_or_else(|| {
+                    PgError::error(
+                        SqlState::INTERNAL_ERROR,
+                        "a statement has too many parameters",
+                    )
+                })?;
+                statement.bind_at(index, stored).map_err(engine)?;
+            }
+        } else {
+            let analyzed = self.borrow_analyzed(prepared, transient)?;
+            let Some(tpl) = analyzed.template.as_ref() else {
+                return Err(PgError::error(
+                    SqlState::INTERNAL_ERROR,
+                    "prepared statement template missing after revalidation",
+                ));
+            };
+            if bind_consts || bind_timestamps {
+                for (slot_idx, binding) in tpl.bindings.iter().enumerate() {
+                    let value = match binding {
+                        ParamBinding::Const(val) if bind_consts => val.clone(),
+                        ParamBinding::CurrentTimestamp if bind_timestamps => {
+                            Stored::from_i64(began)
+                        }
+                        ParamBinding::CurrentTimestampLocal if bind_timestamps => {
+                            let local = datetime::to_timestamp(began, &self.time_zone)
+                                .map_err(|e| refusal(e, ""))?;
+                            Stored::from_i64(local)
+                        }
+                        ParamBinding::DirectWire { .. }
+                        | ParamBinding::Const(_)
+                        | ParamBinding::CurrentTimestamp
+                        | ParamBinding::CurrentTimestampLocal => continue,
+                    };
+                    let index =
+                        slot_idx
+                            .checked_add(1)
+                            .and_then(NonZero::new)
+                            .ok_or_else(|| {
+                                PgError::error(
+                                    SqlState::INTERNAL_ERROR,
+                                    "a statement has too many parameters",
+                                )
+                            })?;
+                    statement.bind_at(index, value).map_err(engine)?;
+                }
+            }
+            for (at, &type_oid) in prepared.params.iter().enumerate() {
+                let number = at.saturating_add(1);
+                let mut shown = None;
+                let stored = self
+                    .decode_wire_stored(
+                        type_oid,
+                        param_formats.of(at),
+                        number,
+                        &mut values,
+                        &mut shown,
+                    )
+                    .map_err(|error| error.with_context(parameter_context("", number, shown)))?;
+                if matches!(stored, Stored::Null) {
+                    saw_null = true;
+                }
+                let mut first_slot: Option<NonZero<usize>> = None;
+                for (slot_idx, binding) in tpl.bindings.iter().enumerate() {
+                    if matches!(
+                        binding,
+                        ParamBinding::DirectWire { wire_idx, .. } if *wire_idx == at
+                    ) {
+                        let index =
+                            slot_idx
+                                .checked_add(1)
+                                .and_then(NonZero::new)
+                                .ok_or_else(|| {
+                                    PgError::error(
+                                        SqlState::INTERNAL_ERROR,
+                                        "a statement has too many parameters",
+                                    )
+                                })?;
+                        if first_slot.is_none() {
+                            first_slot = Some(index);
+                        } else {
+                            statement.bind_at(index, stored.clone()).map_err(engine)?;
+                        }
+                    }
+                }
+                if let Some(index) = first_slot {
+                    statement.bind_at(index, stored).map_err(engine)?;
+                }
+            }
+        }
+        let _result_formats = values.formats()?;
+        values.end()?;
+        Ok(!saw_null || null_safe)
+    }
+
+    /// Re-decodes `values` into owned engine [`Stored`] bind values strictly on rare lock-wait or
+    /// EPQ retry paths, keeping the uncontended batch loop free of `stored_scratch` churn.
+    fn materialize_wire_template_values(
+        &self,
+        prepared_id: PreparedId,
+        transient: &Option<Analyzed>,
+        mut values: Values<'_>,
+    ) -> Result<Vec<Stored>, PgError> {
+        let _clear_scratch = StoredScratchRefGuard(&self.stored_scratch);
+        let prepared = self.prepared_entry(prepared_id)?;
+        let analyzed = self.borrow_analyzed(prepared, transient)?;
+        let Some(tpl) = analyzed.template.as_ref() else {
+            return Err(PgError::error(
+                SqlState::INTERNAL_ERROR,
+                "prepared statement template missing after revalidation",
+            ));
+        };
+        let param_formats = values.formats()?;
+        let _count = values.count()?;
+        let _ = self.decode_wire_into_scratch("", prepared, &param_formats, &mut values)?;
+        self.materialize_template_from_scratch(tpl)
+    }
+
+    /// Executes a run of `>= 2` consecutive already-buffered same-statement `PairedKind::Dml`
+    /// frames by checking out the compiled `Statement` template ONCE (`Keep`) and streaming
+    /// directly over `PipelineTail::rest` in one of two explicit, non-overlapping modes:
+    ///
+    /// - `UnsyncedPipeline` (`sync_len == 0`, `Block::None | Started | Implicit | Explicit`):
+    ///   keeps one engine transaction open across the burst, runs per-op `start_command()`,
+    ///   `schema_generation_now()`, `take_snapshot()` (mandatory for `READ COMMITTED`), and
+    ///   `open_statement()`/`close_statement()`, stops before any trailing `Sync`, handles EPQ,
+    ///   `RowTaken`/row-lock `Flow::Waiting` suspension, and mid-batch rollback / `Block::Failed`
+    ///   returning `Flow::Refused`.
+    /// - `PerOpSyncAutocommit` (`sync_len > 0`, `Block::None`, `!has_committer`): executes each op
+    ///   as an independent autocommit transaction and emits `ReadyForQuery('I')`; on error emits
+    ///   `ErrorResponse + ReadyForQuery('I')`, consumes op `k`'s trailing `Sync`, and returns
+    ///   `Flow::Done` (never `Flow::Refused`, so `skip_to_sync` never swallows op `k+1`); on
+    ///   lock wait suspends cleanly before op `k`'s `Sync` and returns `Flow::Waiting`.
+    pub(super) fn try_bind_paired_dml_batch(
+        &mut self,
+        prepared_id: PreparedId,
+        command: Command,
+        id: NodeId,
+        has_fused: bool,
+        unit: &Paired<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<Flow>, PgError> {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum DmlBatchMode {
+            UnsyncedPipeline,
+            PerOpSyncAutocommit,
+        }
+
+        struct DmlBatchOp<'a> {
+            values: Values<'a>,
+            describe: bool,
+            portal_ends: bool,
+            exec_end: usize,
+            step_end: usize,
+            trailing_sync: bool,
+        }
+
+        if !self.is_standalone()
+            || self.is_read_only()
+            || self.has_fused()
+            || self.block == Block::Failed
+            || (has_fused && !unit.describe)
+        {
+            return Ok(None);
+        }
+        let Some(pipeline) = unit.pipeline.as_ref() else {
+            return Ok(None);
+        };
+        let rest = pipeline.rest;
+        if rest.len() <= unit.sync_len {
+            return Ok(None);
+        }
+        let mode = if unit.sync_len == 0 {
+            if !matches!(
+                self.block,
+                Block::None | Block::Started | Block::Implicit | Block::Explicit
+            ) {
+                return Ok(None);
+            }
+            DmlBatchMode::UnsyncedPipeline
+        } else if self.block == Block::None && !self.has_committer() && !self.in_active_txn() {
+            DmlBatchMode::PerOpSyncAutocommit
+        } else {
+            return Ok(None);
+        };
+
+        // Confirm >= 2 consecutive matching eligible frames before touching schema/analysis.
+        let peek_cursor = unit.sync_len;
+        let Some((b'B', second_body, second_len)) =
+            whole(rest.get(peek_cursor..).unwrap_or_default())
+        else {
+            return Ok(None);
+        };
+        let Some(second_after_bind) = peek_cursor.checked_add(second_len) else {
+            return Ok(None);
+        };
+        let Some(second_unit) = Paired::read_matching_statement(
+            second_body,
+            rest.get(second_after_bind..).unwrap_or_default(),
+            unit.statement,
+            whole,
+        ) else {
+            return Ok(None);
+        };
+        if has_fused && !second_unit.describe {
+            return Ok(None);
+        }
+        if mode == DmlBatchMode::PerOpSyncAutocommit && second_unit.sync_len == 0 {
+            return Ok(None);
+        }
+
+        let batch_gen = self.schema_generation_now()?;
+        if self.prepared_entry(prepared_id)?.catalog_dependent {
+            return Ok(None);
+        }
+        let transient = {
+            let session = self.analysis(Some(self.began));
+            match self.ensure_analyzed_at_gen(prepared_id, id, &session, batch_gen) {
+                Ok(transient) => transient,
+                Err(_) => return Ok(None),
+            }
+        };
+        let (tpl_source, catalog_epoch, direct_order, has_timestamps, null_safe) = {
+            let prepared = self.prepared_entry(prepared_id)?;
+            let analyzed = self.borrow_analyzed(prepared, &transient)?;
+            let Some(tpl) = analyzed.template.as_ref() else {
+                return Ok(None);
+            };
+            if !tpl.direct_wire_decode {
+                return Ok(None);
+            }
+            let direct_order = tpl.bindings.len() == prepared.params.len()
+                && tpl.bindings.iter().enumerate().all(|(at, binding)| {
+                    matches!(binding, ParamBinding::DirectWire { wire_idx, .. } if *wire_idx == at)
+                });
+            let has_timestamps = tpl.bindings.iter().any(|b| {
+                matches!(
+                    b,
+                    ParamBinding::CurrentTimestamp | ParamBinding::CurrentTimestampLocal
+                )
+            });
+            (
+                tpl.source.clone(),
+                analyzed.catalog_epoch,
+                direct_order,
+                has_timestamps,
+                tpl.null_safe,
+            )
+        };
+
+        let PreparedTemplate {
+            statement,
+            held,
+            generation: compiled_gen,
+            catalog_epoch: compiled_catalog_epoch,
+        } = {
+            let prepared = self.prepared_entry(prepared_id)?;
+            match self.take_or_prepare_template_at_gen(
+                prepared,
+                &tpl_source,
+                batch_gen,
+                catalog_epoch,
+            ) {
+                Ok(tpl) => tpl,
+                Err(_) => return Ok(None),
+            }
+        };
+        let mut active_stmt: Option<(Box<Statement>, Keep)> = Some((
+            statement,
+            Keep {
+                home: prepared_id,
+                generation: compiled_gen,
+                catalog_epoch: compiled_catalog_epoch,
+                held,
+            },
+        ));
+        let mut held_portal_charge = HeldBytes::ZERO;
+        let mut completed_ops = 0u64;
+        let mut last_consumed = 0usize;
+        let mut last_portal_ends = unit.portal_ends;
+        let mut cursor = unit.sync_len;
+        let mut op_idx = 0usize;
+
+        loop {
+            let op = if op_idx == 0 {
+                DmlBatchOp {
+                    values: unit.values,
+                    describe: unit.describe,
+                    portal_ends: unit.portal_ends,
+                    exec_end: 0,
+                    step_end: unit.sync_len,
+                    trailing_sync: unit.sync_len > 0,
+                }
+            } else {
+                let Some((b'B', body, bind_len)) = whole(rest.get(cursor..).unwrap_or_default())
+                else {
+                    break;
+                };
+                let Some(after_bind) = cursor.checked_add(bind_len) else {
+                    break;
+                };
+                let Some(next_unit) = Paired::read_matching_statement(
+                    body,
+                    rest.get(after_bind..).unwrap_or_default(),
+                    unit.statement,
+                    whole,
+                ) else {
+                    break;
+                };
+                if has_fused && !next_unit.describe {
+                    break;
+                }
+                if mode == DmlBatchMode::PerOpSyncAutocommit && next_unit.sync_len == 0 {
+                    break;
+                }
+                let Some(exec_end) = after_bind.checked_add(next_unit.then) else {
+                    break;
+                };
+                let step_end = if mode == DmlBatchMode::PerOpSyncAutocommit {
+                    let Some(end) = exec_end.checked_add(next_unit.sync_len) else {
+                        break;
+                    };
+                    end
+                } else {
+                    exec_end
+                };
+                DmlBatchOp {
+                    values: next_unit.values,
+                    describe: next_unit.describe,
+                    portal_ends: next_unit.portal_ends,
+                    exec_end,
+                    step_end,
+                    trailing_sync: next_unit.sync_len > 0,
+                }
+            };
+
+            if op_idx > 0 {
+                match self.schema_generation_now() {
+                    Ok(op_gen) if op_gen == batch_gen => {}
+                    _ => break,
+                }
+            }
+
+            let bind_began = match mode {
+                DmlBatchMode::UnsyncedPipeline => {
+                    if op_idx == 0 && self.block == Block::None {
+                        (self.clock)()
+                    } else {
+                        self.began
+                    }
+                }
+                DmlBatchMode::PerOpSyncAutocommit => {
+                    if has_timestamps {
+                        let now = (self.clock)();
+                        self.began = now;
+                        now
+                    } else {
+                        self.began
+                    }
+                }
+            };
+
+            let bind_res = if let Some((stmt, _)) = active_stmt.as_mut() {
+                self.bind_wire_direct_to_statement(
+                    stmt,
+                    DirectBindCtx {
+                        stmt_bytes: unit.statement.as_bytes(),
+                        prepared_id,
+                        transient: &transient,
+                        direct_order,
+                        bind_consts: op_idx == 0,
+                        bind_timestamps: op_idx == 0
+                            || (mode == DmlBatchMode::PerOpSyncAutocommit && has_timestamps),
+                        null_safe,
+                        began: bind_began,
+                    },
+                    op.values,
+                )
+            } else {
+                break;
+            };
+            match bind_res {
+                Ok(true) => {}
+                Ok(false) => {
+                    if op_idx == 0 {
+                        if let Some((stmt, keep)) = active_stmt.take() {
+                            keep.give_back_template(&self.prepared, stmt);
+                        }
+                        self.refund(held_portal_charge);
+                        return Ok(None);
+                    }
+                    break;
+                }
+                Err(bind_err) => {
+                    if op_idx == 0 {
+                        if let Some((stmt, keep)) = active_stmt.take() {
+                            keep.give_back_template(&self.prepared, stmt);
+                        }
+                        self.refund(held_portal_charge);
+                        return Ok(None);
+                    }
+                    if let Some((stmt, keep)) = active_stmt.take() {
+                        keep.give_back_template(&self.prepared, stmt);
+                    }
+                    self.refund(held_portal_charge);
+                    self.dml_batches
+                        .set(self.dml_batches.get().saturating_add(1));
+                    self.dml_batch_ops
+                        .set(self.dml_batch_ops.get().saturating_add(completed_ops));
+                    match mode {
+                        DmlBatchMode::UnsyncedPipeline => {
+                            pipeline.extra_consumed.set(op.exec_end);
+                            return self
+                                .refuse_or_replicate_oid(&bind_err, Flow::Refused, out)
+                                .map(Some);
+                        }
+                        DmlBatchMode::PerOpSyncAutocommit => {
+                            wire::error_response(out, &bind_err)?;
+                            out.extend_from_slice(&wire::READY_FOR_QUERY_IDLE);
+                            pipeline.extra_consumed.set(op.step_end);
+                            self.release_idle_lease();
+                            return Ok(Some(Flow::Done));
+                        }
+                    }
+                }
+            }
+
+            // Ensure portal budget charge before emitting BindComplete when the unnamed portal
+            // could remain observable after this Mode A op.
+            if mode == DmlBatchMode::UnsyncedPipeline
+                && (!op.portal_ends || self.block == Block::Explicit)
+                && held_portal_charge.is_empty()
+            {
+                if op_idx == 0 {
+                    self.close_portal("");
+                }
+                match self.lease_charge(std::mem::size_of::<Portal>()) {
+                    Ok(charge) => held_portal_charge = charge,
+                    Err(oom) => {
+                        if let Some((stmt, keep)) = active_stmt.take() {
+                            keep.give_back_template(&self.prepared, stmt);
+                        }
+                        if op_idx == 0 {
+                            return Ok(None);
+                        }
+                        self.dml_batches
+                            .set(self.dml_batches.get().saturating_add(1));
+                        self.dml_batch_ops
+                            .set(self.dml_batch_ops.get().saturating_add(completed_ops));
+                        pipeline.extra_consumed.set(op.exec_end);
+                        return self
+                            .refuse_or_replicate_oid(&oom, Flow::Refused, out)
+                            .map(Some);
+                    }
+                }
+            }
+
+            let conn = match self.conn() {
+                Ok(c) => Arc::clone(c),
+                Err(err) => {
+                    drop(active_stmt.take());
+                    self.refund(held_portal_charge);
+                    if op_idx == 0 {
+                        return Ok(None);
+                    }
+                    self.dml_batches
+                        .set(self.dml_batches.get().saturating_add(1));
+                    self.dml_batch_ops
+                        .set(self.dml_batch_ops.get().saturating_add(completed_ops));
+                    match mode {
+                        DmlBatchMode::UnsyncedPipeline => {
+                            pipeline.extra_consumed.set(op.exec_end);
+                            return self
+                                .refuse_or_replicate_oid(&err, Flow::Refused, out)
+                                .map(Some);
+                        }
+                        DmlBatchMode::PerOpSyncAutocommit => {
+                            wire::error_response(out, &err)?;
+                            out.extend_from_slice(&wire::READY_FOR_QUERY_IDLE);
+                            pipeline.extra_consumed.set(op.step_end);
+                            self.release_idle_lease();
+                            return Ok(Some(Flow::Done));
+                        }
+                    }
+                }
+            };
+
+            let in_block = match mode {
+                DmlBatchMode::UnsyncedPipeline => {
+                    if op_idx == 0 {
+                        self.close_portal("");
+                    }
+                    if op_idx == 0 && self.block == Block::None {
+                        self.block = Block::Started;
+                        self.pipelining = false;
+                        self.queried = false;
+                        self.began = bind_began;
+                    } else if let Err(err) = self.start_command() {
+                        drop(active_stmt.take());
+                        self.refund(held_portal_charge);
+                        self.dml_batches
+                            .set(self.dml_batches.get().saturating_add(1));
+                        self.dml_batch_ops
+                            .set(self.dml_batch_ops.get().saturating_add(completed_ops));
+                        pipeline.extra_consumed.set(op.exec_end);
+                        return self
+                            .refuse_or_replicate_oid(&err, Flow::Refused, out)
+                            .map(Some);
+                    }
+                    out.extend_from_slice(&wire::BIND_COMPLETE);
+                    if op.describe {
+                        out.extend_from_slice(&wire::NO_DATA);
+                    }
+                    if let Err(err) = self
+                        .ensure_transaction()
+                        .and_then(|()| self.take_snapshot())
+                    {
+                        drop(active_stmt.take());
+                        self.refund(held_portal_charge);
+                        self.dml_batches
+                            .set(self.dml_batches.get().saturating_add(1));
+                        self.dml_batch_ops
+                            .set(self.dml_batch_ops.get().saturating_add(completed_ops));
+                        pipeline.extra_consumed.set(op.exec_end);
+                        return self
+                            .refuse_or_replicate_oid(&err, Flow::Refused, out)
+                            .map(Some);
+                    }
+                    let in_txn = !conn.get_auto_commit();
+                    if in_txn && let Err(err) = conn.open_statement() {
+                        drop(active_stmt.take());
+                        self.refund(held_portal_charge);
+                        self.dml_batches
+                            .set(self.dml_batches.get().saturating_add(1));
+                        self.dml_batch_ops
+                            .set(self.dml_batch_ops.get().saturating_add(completed_ops));
+                        pipeline.extra_consumed.set(op.exec_end);
+                        return self
+                            .refuse_or_replicate_oid(&engine(err), Flow::Refused, out)
+                            .map(Some);
+                    }
+                    in_txn
+                }
+                DmlBatchMode::PerOpSyncAutocommit => {
+                    out.extend_from_slice(&wire::BIND_COMPLETE);
+                    if op.describe {
+                        out.extend_from_slice(&wire::NO_DATA);
+                    }
+                    false
+                }
+            };
+
+            let outcome = if let Some((stmt, _)) = active_stmt.as_mut() {
+                self.step_dml(stmt)
+            } else {
+                break;
+            };
+            match outcome {
+                StepOutcome::Done(changed) => {
+                    if in_block && let Err(err) = conn.close_statement(false) {
+                        drop(active_stmt.take());
+                        self.refund(held_portal_charge);
+                        self.dml_batches
+                            .set(self.dml_batches.get().saturating_add(1));
+                        self.dml_batch_ops
+                            .set(self.dml_batch_ops.get().saturating_add(completed_ops));
+                        pipeline.extra_consumed.set(op.exec_end);
+                        return self
+                            .refuse_or_replicate_oid(&engine(err), Flow::Refused, out)
+                            .map(Some);
+                    }
+                    if let Err(err) = wire::complete_count(out, command_prefix(command), changed) {
+                        drop(active_stmt.take());
+                        self.refund(held_portal_charge);
+                        return Err(err);
+                    }
+                    match mode {
+                        DmlBatchMode::UnsyncedPipeline => {
+                            self.pipelining = true;
+                        }
+                        DmlBatchMode::PerOpSyncAutocommit => {
+                            out.extend_from_slice(&wire::READY_FOR_QUERY_IDLE);
+                        }
+                    }
+                    completed_ops = completed_ops.saturating_add(1);
+                    last_consumed = op.step_end;
+                    last_portal_ends = op.portal_ends;
+                    cursor = op.step_end;
+                    pipeline.extra_consumed.set(last_consumed);
+                    op_idx = op_idx.saturating_add(1);
+
+                    if mode == DmlBatchMode::UnsyncedPipeline && op.trailing_sync {
+                        break;
+                    }
+                    if let Some((stmt, _)) = active_stmt.as_mut()
+                        && stmt.reset().is_err()
+                    {
+                        drop(active_stmt.take());
+                        break;
+                    }
+                }
+                StepOutcome::Waits(holder) => {
+                    let Some((stmt, keep)) = active_stmt.take() else {
+                        break;
+                    };
+                    let values = match self.materialize_wire_template_values(
+                        prepared_id,
+                        &transient,
+                        op.values,
+                    ) {
+                        Ok(values) => values,
+                        Err(err) => {
+                            drop(stmt);
+                            drop(keep);
+                            if in_block {
+                                let _ = conn.close_statement(true);
+                            }
+                            self.refund(held_portal_charge);
+                            self.dml_batches
+                                .set(self.dml_batches.get().saturating_add(1));
+                            self.dml_batch_ops
+                                .set(self.dml_batch_ops.get().saturating_add(completed_ops));
+                            match mode {
+                                DmlBatchMode::UnsyncedPipeline => {
+                                    pipeline.extra_consumed.set(op.exec_end);
+                                    return self
+                                        .refuse_or_replicate_oid(&err, Flow::Refused, out)
+                                        .map(Some);
+                                }
+                                DmlBatchMode::PerOpSyncAutocommit => {
+                                    wire::error_response(out, &err)?;
+                                    out.extend_from_slice(&wire::READY_FOR_QUERY_IDLE);
+                                    pipeline.extra_consumed.set(op.step_end);
+                                    self.release_idle_lease();
+                                    return Ok(Some(Flow::Done));
+                                }
+                            }
+                        }
+                    };
+                    self.prepared.pin(keep.home);
+                    let running = Self::suspended_template_change(
+                        stmt, command, tpl_source, values, in_block, keep,
+                    );
+                    self.dml_batches
+                        .set(self.dml_batches.get().saturating_add(1));
+                    self.dml_batch_ops
+                        .set(self.dml_batch_ops.get().saturating_add(completed_ops));
+                    match mode {
+                        DmlBatchMode::UnsyncedPipeline => {
+                            if !op.portal_ends || self.block == Block::Explicit {
+                                self.insert_portal(
+                                    "",
+                                    Portal::done_with_charge(held_portal_charge),
+                                );
+                            } else {
+                                self.refund(held_portal_charge);
+                            }
+                        }
+                        DmlBatchMode::PerOpSyncAutocommit => {
+                            self.refund(held_portal_charge);
+                            self.block = Block::Started;
+                            self.began = (self.clock)();
+                            self.queried = true;
+                            self.pipelining = false;
+                        }
+                    }
+                    pipeline.extra_consumed.set(op.exec_end);
+                    self.install_stopped_execute(holder, Some(running));
+                    return Ok(Some(Flow::Waiting));
+                }
+                StepOutcome::RowTaken(Some(holder)) => {
+                    drop(active_stmt.take());
+                    self.refund(held_portal_charge);
+                    if in_block && let Err(err) = conn.close_statement(true) {
+                        self.dml_batches
+                            .set(self.dml_batches.get().saturating_add(1));
+                        self.dml_batch_ops
+                            .set(self.dml_batch_ops.get().saturating_add(completed_ops));
+                        pipeline.extra_consumed.set(op.exec_end);
+                        return self
+                            .refuse_or_replicate_oid(&engine(err), Flow::Refused, out)
+                            .map(Some);
+                    }
+                    let values = match self.materialize_wire_template_values(
+                        prepared_id,
+                        &transient,
+                        op.values,
+                    ) {
+                        Ok(values) => values,
+                        Err(err) => {
+                            self.dml_batches
+                                .set(self.dml_batches.get().saturating_add(1));
+                            self.dml_batch_ops
+                                .set(self.dml_batch_ops.get().saturating_add(completed_ops));
+                            match mode {
+                                DmlBatchMode::UnsyncedPipeline => {
+                                    pipeline.extra_consumed.set(op.exec_end);
+                                    return self
+                                        .refuse_or_replicate_oid(&err, Flow::Refused, out)
+                                        .map(Some);
+                                }
+                                DmlBatchMode::PerOpSyncAutocommit => {
+                                    wire::error_response(out, &err)?;
+                                    out.extend_from_slice(&wire::READY_FOR_QUERY_IDLE);
+                                    pipeline.extra_consumed.set(op.step_end);
+                                    self.release_idle_lease();
+                                    return Ok(Some(Flow::Done));
+                                }
+                            }
+                        }
+                    };
+                    self.dml_batches
+                        .set(self.dml_batches.get().saturating_add(1));
+                    self.dml_batch_ops
+                        .set(self.dml_batch_ops.get().saturating_add(completed_ops));
+                    if mode == DmlBatchMode::PerOpSyncAutocommit {
+                        self.block = Block::Started;
+                        self.began = (self.clock)();
+                        self.queried = true;
+                        self.pipelining = false;
+                    }
+                    if let Err(err) = self.insert_retry_template_portal(
+                        "",
+                        command,
+                        tpl_source,
+                        values,
+                        prepared_id,
+                        catalog_epoch,
+                    ) {
+                        match mode {
+                            DmlBatchMode::UnsyncedPipeline => {
+                                pipeline.extra_consumed.set(op.exec_end);
+                                return self
+                                    .refuse_or_replicate_oid(&err, Flow::Refused, out)
+                                    .map(Some);
+                            }
+                            DmlBatchMode::PerOpSyncAutocommit => {
+                                self.end();
+                                self.pipelining = false;
+                                wire::error_response(out, &err)?;
+                                out.extend_from_slice(&wire::READY_FOR_QUERY_IDLE);
+                                pipeline.extra_consumed.set(op.step_end);
+                                return Ok(Some(Flow::Done));
+                            }
+                        }
+                    }
+                    pipeline.extra_consumed.set(op.exec_end);
+                    self.install_stopped_execute(holder, None);
+                    return Ok(Some(Flow::Waiting));
+                }
+                StepOutcome::RowTaken(None) if self.needs_epq() => {
+                    drop(active_stmt.take());
+                    if in_block {
+                        if let Err(err) = conn.close_statement(true) {
+                            self.refund(held_portal_charge);
+                            self.dml_batches
+                                .set(self.dml_batches.get().saturating_add(1));
+                            self.dml_batch_ops
+                                .set(self.dml_batch_ops.get().saturating_add(completed_ops));
+                            pipeline.extra_consumed.set(op.exec_end);
+                            return self
+                                .refuse_or_replicate_oid(&engine(err), Flow::Refused, out)
+                                .map(Some);
+                        }
+                        if let Err(err) = conn.renew_snapshot() {
+                            self.refund(held_portal_charge);
+                            self.dml_batches
+                                .set(self.dml_batches.get().saturating_add(1));
+                            self.dml_batch_ops
+                                .set(self.dml_batch_ops.get().saturating_add(completed_ops));
+                            pipeline.extra_consumed.set(op.exec_end);
+                            return self
+                                .refuse_or_replicate_oid(&engine(err), Flow::Refused, out)
+                                .map(Some);
+                        }
+                    }
+                    let values = match self.materialize_wire_template_values(
+                        prepared_id,
+                        &transient,
+                        op.values,
+                    ) {
+                        Ok(values) => values,
+                        Err(err) => {
+                            self.refund(held_portal_charge);
+                            self.dml_batches
+                                .set(self.dml_batches.get().saturating_add(1));
+                            self.dml_batch_ops
+                                .set(self.dml_batch_ops.get().saturating_add(completed_ops));
+                            match mode {
+                                DmlBatchMode::UnsyncedPipeline => {
+                                    pipeline.extra_consumed.set(op.exec_end);
+                                    return self
+                                        .refuse_or_replicate_oid(&err, Flow::Refused, out)
+                                        .map(Some);
+                                }
+                                DmlBatchMode::PerOpSyncAutocommit => {
+                                    wire::error_response(out, &err)?;
+                                    out.extend_from_slice(&wire::READY_FOR_QUERY_IDLE);
+                                    pipeline.extra_consumed.set(op.step_end);
+                                    self.release_idle_lease();
+                                    return Ok(Some(Flow::Done));
+                                }
+                            }
+                        }
+                    };
+                    let running = match self.begin_template_change(
+                        command,
+                        tpl_source.clone(),
+                        values.clone(),
+                        prepared_id,
+                        catalog_epoch,
+                    ) {
+                        Ok(running) => running,
+                        Err(err) => {
+                            self.refund(held_portal_charge);
+                            self.dml_batches
+                                .set(self.dml_batches.get().saturating_add(1));
+                            self.dml_batch_ops
+                                .set(self.dml_batch_ops.get().saturating_add(completed_ops));
+                            match mode {
+                                DmlBatchMode::UnsyncedPipeline => {
+                                    pipeline.extra_consumed.set(op.exec_end);
+                                    return self
+                                        .refuse_or_replicate_oid(&err, Flow::Refused, out)
+                                        .map(Some);
+                                }
+                                DmlBatchMode::PerOpSyncAutocommit => {
+                                    wire::error_response(out, &err)?;
+                                    out.extend_from_slice(&wire::READY_FOR_QUERY_IDLE);
+                                    pipeline.extra_consumed.set(op.step_end);
+                                    self.release_idle_lease();
+                                    return Ok(Some(Flow::Done));
+                                }
+                            }
+                        }
+                    };
+                    let ran = self.change(running, out);
+                    match ran {
+                        Ok(()) => {
+                            completed_ops = completed_ops.saturating_add(1);
+                            self.dml_batches
+                                .set(self.dml_batches.get().saturating_add(1));
+                            self.dml_batch_ops
+                                .set(self.dml_batch_ops.get().saturating_add(completed_ops));
+                            match mode {
+                                DmlBatchMode::UnsyncedPipeline => {
+                                    self.pipelining = true;
+                                    if !op.portal_ends || self.block == Block::Explicit {
+                                        self.insert_portal(
+                                            "",
+                                            Portal::done_with_charge(held_portal_charge),
+                                        );
+                                    } else {
+                                        self.refund(held_portal_charge);
+                                        self.close_portal("");
+                                    }
+                                    pipeline.extra_consumed.set(op.exec_end);
+                                }
+                                DmlBatchMode::PerOpSyncAutocommit => {
+                                    self.refund(held_portal_charge);
+                                    out.extend_from_slice(&wire::READY_FOR_QUERY_IDLE);
+                                    pipeline.extra_consumed.set(op.step_end);
+                                    self.release_idle_lease();
+                                }
+                            }
+                            return Ok(Some(Flow::Done));
+                        }
+                        Err(Stop::Wait {
+                            holder,
+                            running: None,
+                            ..
+                        }) => {
+                            self.refund(held_portal_charge);
+                            self.dml_batches
+                                .set(self.dml_batches.get().saturating_add(1));
+                            self.dml_batch_ops
+                                .set(self.dml_batch_ops.get().saturating_add(completed_ops));
+                            if mode == DmlBatchMode::PerOpSyncAutocommit {
+                                self.block = Block::Started;
+                                self.began = (self.clock)();
+                                self.queried = true;
+                                self.pipelining = false;
+                            }
+                            if let Err(err) = self.insert_retry_template_portal(
+                                "",
+                                command,
+                                tpl_source,
+                                values,
+                                prepared_id,
+                                catalog_epoch,
+                            ) {
+                                match mode {
+                                    DmlBatchMode::UnsyncedPipeline => {
+                                        pipeline.extra_consumed.set(op.exec_end);
+                                        return self
+                                            .refuse_or_replicate_oid(&err, Flow::Refused, out)
+                                            .map(Some);
+                                    }
+                                    DmlBatchMode::PerOpSyncAutocommit => {
+                                        self.end();
+                                        self.pipelining = false;
+                                        wire::error_response(out, &err)?;
+                                        out.extend_from_slice(&wire::READY_FOR_QUERY_IDLE);
+                                        pipeline.extra_consumed.set(op.step_end);
+                                        return Ok(Some(Flow::Done));
+                                    }
+                                }
+                            }
+                            pipeline.extra_consumed.set(op.exec_end);
+                            self.install_stopped_execute(holder, None);
+                            return Ok(Some(Flow::Waiting));
+                        }
+                        Err(Stop::Wait {
+                            holder,
+                            running: Some(running),
+                            ..
+                        }) => {
+                            if let Some(k) = &running.keep {
+                                self.prepared.pin(k.home);
+                            }
+                            self.dml_batches
+                                .set(self.dml_batches.get().saturating_add(1));
+                            self.dml_batch_ops
+                                .set(self.dml_batch_ops.get().saturating_add(completed_ops));
+                            match mode {
+                                DmlBatchMode::UnsyncedPipeline => {
+                                    if !op.portal_ends || self.block == Block::Explicit {
+                                        self.insert_portal(
+                                            "",
+                                            Portal::done_with_charge(held_portal_charge),
+                                        );
+                                    } else {
+                                        self.refund(held_portal_charge);
+                                    }
+                                }
+                                DmlBatchMode::PerOpSyncAutocommit => {
+                                    self.refund(held_portal_charge);
+                                    self.block = Block::Started;
+                                    self.began = (self.clock)();
+                                    self.queried = true;
+                                    self.pipelining = false;
+                                }
+                            }
+                            pipeline.extra_consumed.set(op.exec_end);
+                            self.install_stopped_execute(holder, Some(running));
+                            return Ok(Some(Flow::Waiting));
+                        }
+                        Err(Stop::Refused(err)) => {
+                            self.refund(held_portal_charge);
+                            self.dml_batches
+                                .set(self.dml_batches.get().saturating_add(1));
+                            self.dml_batch_ops
+                                .set(self.dml_batch_ops.get().saturating_add(completed_ops));
+                            match mode {
+                                DmlBatchMode::UnsyncedPipeline => {
+                                    pipeline.extra_consumed.set(op.exec_end);
+                                    return self
+                                        .refuse_or_replicate_oid(&err, Flow::Refused, out)
+                                        .map(Some);
+                                }
+                                DmlBatchMode::PerOpSyncAutocommit => {
+                                    wire::error_response(out, &err)?;
+                                    out.extend_from_slice(&wire::READY_FOR_QUERY_IDLE);
+                                    pipeline.extra_consumed.set(op.step_end);
+                                    self.release_idle_lease();
+                                    return Ok(Some(Flow::Done));
+                                }
+                            }
+                        }
+                        Err(other_stop) => {
+                            self.refund(held_portal_charge);
+                            self.dml_batches
+                                .set(self.dml_batches.get().saturating_add(1));
+                            self.dml_batch_ops
+                                .set(self.dml_batch_ops.get().saturating_add(completed_ops));
+                            pipeline.extra_consumed.set(op.exec_end);
+                            let flow = self.executed("", Err(other_stop), out)?;
+                            return self.launch_commit(flow, out).map(Some);
+                        }
+                    }
+                }
+                StepOutcome::RowTaken(None) => {
+                    drop(active_stmt.take());
+                    self.refund(held_portal_charge);
+                    if in_block {
+                        let _ = conn.close_statement(true);
+                    }
+                    let err = engine(LimboError::RowTaken(None));
+                    self.dml_batches
+                        .set(self.dml_batches.get().saturating_add(1));
+                    self.dml_batch_ops
+                        .set(self.dml_batch_ops.get().saturating_add(completed_ops));
+                    match mode {
+                        DmlBatchMode::UnsyncedPipeline => {
+                            pipeline.extra_consumed.set(op.exec_end);
+                            return self
+                                .refuse_or_replicate_oid(&err, Flow::Refused, out)
+                                .map(Some);
+                        }
+                        DmlBatchMode::PerOpSyncAutocommit => {
+                            wire::error_response(out, &err)?;
+                            out.extend_from_slice(&wire::READY_FOR_QUERY_IDLE);
+                            pipeline.extra_consumed.set(op.step_end);
+                            self.release_idle_lease();
+                            return Ok(Some(Flow::Done));
+                        }
+                    }
+                }
+                StepOutcome::Refused(err) => {
+                    drop(active_stmt.take());
+                    self.refund(held_portal_charge);
+                    if in_block {
+                        let _ = conn.close_statement(true);
+                    }
+                    self.dml_batches
+                        .set(self.dml_batches.get().saturating_add(1));
+                    self.dml_batch_ops
+                        .set(self.dml_batch_ops.get().saturating_add(completed_ops));
+                    match mode {
+                        DmlBatchMode::UnsyncedPipeline => {
+                            pipeline.extra_consumed.set(op.exec_end);
+                            return self
+                                .refuse_or_replicate_oid(&err, Flow::Refused, out)
+                                .map(Some);
+                        }
+                        DmlBatchMode::PerOpSyncAutocommit => {
+                            wire::error_response(out, &err)?;
+                            out.extend_from_slice(&wire::READY_FOR_QUERY_IDLE);
+                            pipeline.extra_consumed.set(op.step_end);
+                            self.release_idle_lease();
+                            return Ok(Some(Flow::Done));
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((stmt, keep)) = active_stmt.take() {
+            keep.give_back_template(&self.prepared, stmt);
+        }
+        self.dml_batches
+            .set(self.dml_batches.get().saturating_add(1));
+        self.dml_batch_ops
+            .set(self.dml_batch_ops.get().saturating_add(completed_ops));
+        match mode {
+            DmlBatchMode::UnsyncedPipeline => {
+                if !last_portal_ends || self.block == Block::Explicit {
+                    self.insert_portal("", Portal::done_with_charge(held_portal_charge));
+                } else {
+                    self.refund(held_portal_charge);
+                    self.close_portal("");
+                }
+                self.pipelining = true;
+            }
+            DmlBatchMode::PerOpSyncAutocommit => {
+                self.refund(held_portal_charge);
+                self.pipelining = false;
+                self.release_idle_lease();
+            }
+        }
+        pipeline.extra_consumed.set(last_consumed);
+        Ok(Some(Flow::Done))
     }
 
     /// Executes a complete already-buffered explicit transaction (`BEGIN; <DML/SELECT...>; COMMIT;`)
@@ -8240,8 +9478,8 @@ impl Executor {
                         drop(keep);
                         return Err(engine(err).into());
                     }
-                    match self.step(&mut statement) {
-                        Ok(Ran::Done(changed)) => {
+                    match self.step_dml(&mut statement) {
+                        StepOutcome::Done(changed) => {
                             if in_block {
                                 conn.close_statement(false).map_err(engine)?;
                             }
@@ -8249,7 +9487,7 @@ impl Executor {
                             wire::complete_count(out, command_prefix(command), changed)?;
                             FastDmlOutcome::Done
                         }
-                        Ok(Ran::Waits(holder)) => {
+                        StepOutcome::Waits(holder) => {
                             let values = match self.materialize_template_from_scratch(tpl) {
                                 Ok(values) => values,
                                 Err(err) => {
@@ -8271,14 +9509,14 @@ impl Executor {
                             );
                             FastDmlOutcome::Waits(holder, running)
                         }
-                        Err(error) => {
+                        StepOutcome::RowTaken(row_holder) => {
                             drop(statement);
                             drop(keep);
                             if in_block {
                                 conn.close_statement(true).map_err(engine)?;
                             }
-                            match error {
-                                LimboError::RowTaken(Some(holder)) => {
+                            match row_holder {
+                                Some(holder) => {
                                     let values = self.materialize_template_from_scratch(tpl)?;
                                     FastDmlOutcome::RowTakenWait {
                                         holder,
@@ -8287,7 +9525,7 @@ impl Executor {
                                         catalog_epoch: analyzed.catalog_epoch,
                                     }
                                 }
-                                LimboError::RowTaken(None) if self.needs_epq() => {
+                                None if self.needs_epq() => {
                                     let values = self.materialize_template_from_scratch(tpl)?;
                                     FastDmlOutcome::EpqRetry {
                                         source: tpl.source.clone(),
@@ -8295,8 +9533,16 @@ impl Executor {
                                         catalog_epoch: analyzed.catalog_epoch,
                                     }
                                 }
-                                other => return Err(engine(other).into()),
+                                None => return Err(engine(LimboError::RowTaken(None)).into()),
                             }
+                        }
+                        StepOutcome::Refused(err) => {
+                            drop(statement);
+                            drop(keep);
+                            if in_block {
+                                conn.close_statement(true).map_err(engine)?;
+                            }
+                            return Err((*err).into());
                         }
                     }
                 } else {
@@ -8501,6 +9747,18 @@ impl Executor {
     }
 }
 
+/// Parameters for [`Executor::bind_wire_direct_to_statement`].
+struct DirectBindCtx<'a> {
+    stmt_bytes: &'a [u8],
+    prepared_id: PreparedId,
+    transient: &'a Option<Analyzed>,
+    direct_order: bool,
+    bind_consts: bool,
+    bind_timestamps: bool,
+    null_safe: bool,
+    began: i64,
+}
+
 /// Parameters for [`Executor::try_bind_paired_any_select`].
 struct AnySelectCtx<'a> {
     prepared_id: PreparedId,
@@ -8658,5 +9916,1339 @@ mod tests {
         assert!(boxed.matches(&wide, &wide));
         assert!(!boxed.matches(&wide, &wide[..64]));
         assert_eq!(boxed.spec_hash(sql, &wide), spec_hash(sql, &wide));
+    }
+
+    mod w50_2b {
+        use std::sync::{Arc, Mutex};
+        use std::task::{Context, Poll, Waker};
+
+        use amphora_engine::storage::versioned::switch::DurableFence;
+        use hmac::{Hmac, Mac};
+        use sha2::{Digest, Sha256};
+
+        use super::super::super::execute::{Database, Executor, SessionRole};
+        use super::super::super::extended::{Message, Paired};
+        use super::super::super::listener::StoredRoles;
+        use super::super::super::scram;
+        use super::super::super::session::{
+            Config, Copy, Flow, Next, Seed, Session, Statements, TxStatus, WaitLimits, whole,
+        };
+        use super::super::super::wire::PgError;
+
+        #[derive(Clone)]
+        struct SharedExec(Arc<Mutex<Executor>>);
+
+        impl Statements for SharedExec {
+            fn status(&self) -> TxStatus {
+                self.0.lock().unwrap().status()
+            }
+            fn simple_query(&mut self, sql: &str, out: &mut Vec<u8>) -> Result<Flow, PgError> {
+                self.0.lock().unwrap().simple_query(sql, out)
+            }
+            fn poll_wait(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+                self.0.lock().unwrap().poll_wait(cx)
+            }
+            fn wait_limits(&self) -> WaitLimits {
+                self.0.lock().unwrap().wait_limits()
+            }
+            fn check_deadlock(&mut self) -> bool {
+                self.0.lock().unwrap().check_deadlock()
+            }
+            fn lock_timed_out(&mut self) {
+                self.0.lock().unwrap().lock_timed_out();
+            }
+            fn resume(&mut self, out: &mut Vec<u8>) -> Result<Flow, PgError> {
+                self.0.lock().unwrap().resume(out)
+            }
+            fn poll_commit(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+                self.0.lock().unwrap().poll_commit(cx)
+            }
+            fn finish_commit(&mut self, out: &mut Vec<u8>) -> Result<Flow, PgError> {
+                self.0.lock().unwrap().finish_commit(out)
+            }
+            fn extended(
+                &mut self,
+                message: Message<'_>,
+                out: &mut Vec<u8>,
+            ) -> Result<Flow, PgError> {
+                self.0.lock().unwrap().extended(message, out)
+            }
+            fn bind_execute(
+                &mut self,
+                unit: Paired<'_>,
+                out: &mut Vec<u8>,
+            ) -> Result<Option<Flow>, PgError> {
+                self.0.lock().unwrap().bind_execute(unit, out)
+            }
+            fn copy(&mut self, message: Copy<'_>, out: &mut Vec<u8>) -> Result<Flow, PgError> {
+                self.0.lock().unwrap().copy(message, out)
+            }
+            fn flush(&mut self, out: &mut Vec<u8>) -> Result<Flow, PgError> {
+                self.0.lock().unwrap().flush(out)
+            }
+            fn sync(&mut self, out: &mut Vec<u8>) -> Result<Flow, PgError> {
+                self.0.lock().unwrap().sync(out)
+            }
+            fn refuse(&mut self, error: &PgError, out: &mut Vec<u8>) -> Result<(), PgError> {
+                self.0.lock().unwrap().refuse(error, out)
+            }
+            fn mark(&self) -> DurableFence {
+                self.0.lock().unwrap().mark()
+            }
+            fn fence(&self, mark: DurableFence) -> Option<DurableFence> {
+                self.0.lock().unwrap().fence(mark)
+            }
+            fn durable(&self) -> DurableFence {
+                self.0.lock().unwrap().durable()
+            }
+            fn poll_durable(
+                &mut self,
+                fence: DurableFence,
+                cx: &mut Context<'_>,
+            ) -> Poll<Result<(), PgError>> {
+                self.0.lock().unwrap().poll_durable(fence, cx)
+            }
+            fn park(&mut self) {
+                self.0.lock().unwrap().park();
+            }
+        }
+
+        const TEST_PW: &str = "pencil";
+        const TEST_SALT: &[u8] = b"0123456789abcdef";
+
+        fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+            let mut mac = Hmac::<Sha256>::new_from_slice(key).unwrap();
+            mac.update(data);
+            mac.finalize().into_bytes().into()
+        }
+
+        fn salted_pw(salt: &[u8], iterations: u32) -> [u8; 32] {
+            let mut block = salt.to_vec();
+            block.extend_from_slice(&1u32.to_be_bytes());
+            let mut u = hmac_sha256(TEST_PW.as_bytes(), &block);
+            let mut out = u;
+            for _ in 1..iterations {
+                u = hmac_sha256(TEST_PW.as_bytes(), &u);
+                for (o, x) in out.iter_mut().zip(u) {
+                    *o ^= x;
+                }
+            }
+            out
+        }
+
+        fn test_roles() -> StoredRoles {
+            let salted = salted_pw(TEST_SALT, scram::DEFAULT_ITERATIONS);
+            let stored_key: [u8; 32] = Sha256::digest(hmac_sha256(&salted, b"Client Key")).into();
+            let server_key = hmac_sha256(&salted, b"Server Key");
+            let line = format!(
+                "ada SCRAM-SHA-256${}:{}${}:{} superuser\n",
+                scram::DEFAULT_ITERATIONS,
+                scram::base64_encode(TEST_SALT),
+                scram::base64_encode(&stored_key),
+                scram::base64_encode(&server_key),
+            );
+            StoredRoles::parse(&line).unwrap()
+        }
+
+        fn msg(tag: u8, body: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(5 + body.len());
+            out.push(tag);
+            out.extend_from_slice(&i32::try_from(body.len() + 4).unwrap().to_be_bytes());
+            out.extend_from_slice(body);
+            out
+        }
+
+        fn cstr(out: &mut Vec<u8>, s: &str) {
+            out.extend_from_slice(s.as_bytes());
+            out.push(0);
+        }
+
+        fn parse_msg(name: &str, sql: &str, types: &[u32]) -> Vec<u8> {
+            let mut body = Vec::new();
+            cstr(&mut body, name);
+            cstr(&mut body, sql);
+            body.extend_from_slice(&i16::try_from(types.len()).unwrap().to_be_bytes());
+            for &t in types {
+                body.extend_from_slice(&t.to_be_bytes());
+            }
+            msg(b'P', &body)
+        }
+
+        fn bind_msg(
+            portal: &str,
+            stmt: &str,
+            param_fmts: &[i16],
+            params: &[Option<&[u8]>],
+            res_fmts: &[i16],
+        ) -> Vec<u8> {
+            let mut body = Vec::new();
+            cstr(&mut body, portal);
+            cstr(&mut body, stmt);
+            body.extend_from_slice(&i16::try_from(param_fmts.len()).unwrap().to_be_bytes());
+            for &f in param_fmts {
+                body.extend_from_slice(&f.to_be_bytes());
+            }
+            body.extend_from_slice(&i16::try_from(params.len()).unwrap().to_be_bytes());
+            for p in params {
+                match p {
+                    None => body.extend_from_slice(&(-1i32).to_be_bytes()),
+                    Some(bytes) => {
+                        body.extend_from_slice(&i32::try_from(bytes.len()).unwrap().to_be_bytes());
+                        body.extend_from_slice(bytes);
+                    }
+                }
+            }
+            body.extend_from_slice(&i16::try_from(res_fmts.len()).unwrap().to_be_bytes());
+            for &f in res_fmts {
+                body.extend_from_slice(&f.to_be_bytes());
+            }
+            msg(b'B', &body)
+        }
+
+        fn describe_portal_msg(portal: &str) -> Vec<u8> {
+            let mut body = vec![b'P'];
+            cstr(&mut body, portal);
+            msg(b'D', &body)
+        }
+
+        fn exec_msg(portal: &str, max_rows: i32) -> Vec<u8> {
+            let mut body = Vec::new();
+            cstr(&mut body, portal);
+            body.extend_from_slice(&max_rows.to_be_bytes());
+            msg(b'E', &body)
+        }
+
+        fn flush_msg() -> Vec<u8> {
+            msg(b'H', b"")
+        }
+
+        fn sync_msg() -> Vec<u8> {
+            msg(b'S', b"")
+        }
+
+        fn query_msg(sql: &str) -> Vec<u8> {
+            let mut body = Vec::new();
+            cstr(&mut body, sql);
+            msg(b'Q', &body)
+        }
+
+        fn open_session(db: &Database, pid: i32) -> (Session, SharedExec, StoredRoles) {
+            let roles = test_roles();
+            let exec = db
+                .session(
+                    SessionRole {
+                        name: "ada",
+                        superuser: true,
+                    },
+                    "UTC",
+                    pid,
+                )
+                .unwrap();
+            let shared = SharedExec(Arc::new(Mutex::new(exec)));
+            let for_open = shared.clone();
+            let mut session = Session::new(
+                Config {
+                    tls: None,
+                    time_zone: "UTC".to_owned(),
+                    mock_nonce: [7u8; 32],
+                },
+                Seed {
+                    process_id: pid,
+                    cancel_key: [9u8; 32],
+                    scram_nonce: [11u8; scram::RAW_NONCE_LEN],
+                },
+            )
+            .with_database(Box::new(move |_| Ok(Box::new(for_open))));
+
+            let mut startup_body = 0x0003_0000u32.to_be_bytes().to_vec();
+            startup_body.extend_from_slice(b"user\0ada\0database\0ada\0\0");
+            let mut startup = u32::try_from(startup_body.len() + 4)
+                .unwrap()
+                .to_be_bytes()
+                .to_vec();
+            startup.extend_from_slice(&startup_body);
+            let mut out = Vec::new();
+            let step = session.step(&startup, &roles, &mut out).unwrap();
+            assert_eq!(step.consumed, startup.len());
+
+            let client_first_bare = "n=,r=rOprNGfwEbeRWgbNEkqO";
+            let data = format!("n,,{client_first_bare}");
+            let mut initial = scram::MECHANISM.as_bytes().to_vec();
+            initial.push(0);
+            initial.extend_from_slice(&i32::try_from(data.len()).unwrap().to_be_bytes());
+            initial.extend_from_slice(data.as_bytes());
+            let sasl_init = msg(b'p', &initial);
+            out.clear();
+            let step = session.step(&sasl_init, &roles, &mut out).unwrap();
+            assert_eq!(step.consumed, sasl_init.len());
+            let (tag, body, _) = backend_frame(&out).unwrap();
+            assert_eq!(tag, b'R');
+            let server_first = String::from_utf8(body[4..].to_vec()).unwrap();
+            let attr = |name: &str| {
+                server_first
+                    .split(',')
+                    .find_map(|a| a.strip_prefix(name))
+                    .unwrap()
+                    .to_owned()
+            };
+            let salted = salted_pw(
+                &scram::base64_decode(attr("s=").as_bytes()).unwrap(),
+                attr("i=").parse().unwrap(),
+            );
+            let client_key = hmac_sha256(&salted, b"Client Key");
+            let stored_key: [u8; 32] = Sha256::digest(client_key).into();
+            let without_proof = format!("c=biws,r={}", attr("r="));
+            let auth_message = format!("{client_first_bare},{server_first},{without_proof}");
+            let signature = hmac_sha256(&stored_key, auth_message.as_bytes());
+            let proof: Vec<u8> = client_key
+                .iter()
+                .zip(signature)
+                .map(|(k, s)| k ^ s)
+                .collect();
+            let sasl_final = msg(
+                b'p',
+                format!("{without_proof},p={}", scram::base64_encode(&proof)).as_bytes(),
+            );
+            out.clear();
+            let step = session.step(&sasl_final, &roles, &mut out).unwrap();
+            assert_eq!(step.consumed, sasl_final.len());
+            assert!(wire_frames(&out).iter().any(|(t, _)| *t == b'Z'));
+            (session, shared, roles)
+        }
+
+        fn open_test_db(name: &str) -> (tempfile::TempDir, Database) {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(name);
+            let db = Database::open(
+                path.to_str().unwrap(),
+                amphora_engine::storage::versioned::memory::machine(),
+            )
+            .unwrap();
+            (dir, db)
+        }
+
+        fn step_buffered(session: &mut Session, roles: &StoredRoles, input: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut at = 0;
+            while at < input.len() {
+                let step = session.step(&input[at..], roles, &mut out).unwrap();
+                assert!(step.consumed > 0, "stalled at {at}: {:?}", step.next);
+                at += step.consumed;
+                assert!(
+                    matches!(step.next, Next::Continue | Next::Flush),
+                    "unexpected {:?}",
+                    step.next
+                );
+            }
+            out
+        }
+
+        fn step_serial(session: &mut Session, roles: &StoredRoles, input: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut at = 0;
+            while at < input.len() {
+                let (_, _, len) = whole(&input[at..]).expect("complete frame");
+                let step = session.step(&input[at..at + len], roles, &mut out).unwrap();
+                assert_eq!(step.consumed, len);
+                at += len;
+                assert!(
+                    matches!(step.next, Next::Continue | Next::Flush),
+                    "unexpected serial {:?}",
+                    step.next
+                );
+            }
+            out
+        }
+
+        fn backend_frame(bytes: &[u8]) -> Option<(u8, &[u8], usize)> {
+            let tag = *bytes.first()?;
+            let len_word = i32::from_be_bytes(bytes.get(1..5)?.try_into().ok()?);
+            let total = usize::try_from(len_word).ok()?.checked_add(1)?;
+            let body = bytes.get(5..total)?;
+            Some((tag, body, total))
+        }
+
+        fn wire_frames(mut bytes: &[u8]) -> Vec<(u8, Vec<u8>)> {
+            let mut out = Vec::new();
+            while !bytes.is_empty() {
+                let (tag, body, len) = backend_frame(bytes).expect("valid backend wire frame");
+                out.push((tag, body.to_vec()));
+                bytes = &bytes[len..];
+            }
+            out
+        }
+
+        fn error_sqlstates(bytes: &[u8]) -> Vec<String> {
+            wire_frames(bytes)
+                .into_iter()
+                .filter(|(t, _)| *t == b'E')
+                .filter_map(|(_, body)| {
+                    let mut rest = body.as_slice();
+                    while let Some((&code, after)) = rest.split_first() {
+                        if code == 0 {
+                            break;
+                        }
+                        let end = after.iter().position(|&b| b == 0)?;
+                        if code == b'C' {
+                            return Some(String::from_utf8_lossy(&after[..end]).into_owned());
+                        }
+                        rest = &after[end + 1..];
+                    }
+                    None
+                })
+                .collect()
+        }
+
+        fn select_i32(session: &mut Session, roles: &StoredRoles, sql: &str) -> i32 {
+            let out = step_buffered(session, roles, &query_msg(sql));
+            for (tag, body) in wire_frames(&out) {
+                if tag == b'D' {
+                    let len = usize::try_from(i32::from_be_bytes(body[2..6].try_into().unwrap()))
+                        .unwrap();
+                    return std::str::from_utf8(&body[6..6 + len])
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                }
+            }
+            panic!("no DataRow for {sql}: {:?}", wire_frames(&out));
+        }
+
+        fn exec_setup(db: &Database, stmts: &[&str]) {
+            let conn = db.connect().unwrap();
+            for sql in stmts {
+                conn.execute(*sql).unwrap();
+            }
+        }
+
+        /// W50-2b Test 1: Unsynced `try_bind_paired_select_single_fast` runs under `READ COMMITTED`
+        /// (including unnamed portal retention/reuse when `!portal_ends` and `Block::Started`
+        /// rollback on subsequent error), and strictly bails out under `REPEATABLE READ` /
+        /// `SERIALIZABLE`.
+        #[test]
+        fn w50_2b_unsynced_single_fast_rc_vs_rr_ser_portal_reuse_and_rollback() {
+            let (_dir_p, db_p) = open_test_db("sf_pipe.db");
+            let (_dir_o, db_o) = open_test_db("sf_oracle.db");
+            let setup = [
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, v INT CHECK (v >= 0))",
+                "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)",
+            ];
+            exec_setup(&db_p, &setup);
+            exec_setup(&db_o, &setup);
+            let (mut pipe, pipe_ex, roles) = open_session(&db_p, 1);
+            let (mut oracle, oracle_ex, _) = open_session(&db_o, 2);
+
+            // Prepare two distinct point-SELECTs so AMAC batch cannot combine them, forcing
+            // single-op dispatch on unsynced frames, plus an UPDATE to test Block::Started rollback.
+            let prep = [
+                parse_msg("s1", "SELECT v FROM t WHERE id = $1", &[23]),
+                parse_msg("s2", "SELECT v FROM t WHERE id = $1", &[23]),
+                parse_msg("u", "UPDATE t SET v = $1 WHERE id = $2", &[23, 23]),
+                bind_msg("", "s1", &[0], &[Some(b"1")], &[0]),
+                exec_msg("", 0),
+                sync_msg(),
+                bind_msg("", "s2", &[0], &[Some(b"2")], &[0]),
+                exec_msg("", 0),
+                sync_msg(),
+            ]
+            .concat();
+            let prep_p = step_buffered(&mut pipe, &roles, &prep);
+            let prep_o = step_serial(&mut oracle, &roles, &prep);
+            assert_eq!(error_sqlstates(&prep_p), Vec::<String>::new());
+            assert_eq!(prep_p, prep_o);
+
+            // 1. READ COMMITTED unsynced alternating single_fast + Flush (so !portal_ends on s2),
+            //    leaving a retained completed unnamed portal in Block::Started.
+            let before = pipe_ex.0.lock().unwrap().single_fast_unsynced_ops();
+            let rc_burst = [
+                bind_msg("", "s1", &[0], &[Some(b"1")], &[0]),
+                exec_msg("", 0),
+                bind_msg("", "s2", &[0], &[Some(b"2")], &[0]),
+                exec_msg("", 0),
+                flush_msg(),
+            ]
+            .concat();
+            let out_p1 = step_buffered(&mut pipe, &roles, &rc_burst);
+            let out_o1 = step_serial(&mut oracle, &roles, &rc_burst);
+            assert_eq!(out_p1, out_o1, "unsynced RC single_fast must match oracle");
+            assert!(
+                !wire_frames(&out_p1).iter().any(|(t, _)| *t == b'Z'),
+                "unsynced single_fast must not emit ReadyForQuery"
+            );
+            let after1 = pipe_ex.0.lock().unwrap().single_fast_unsynced_ops();
+            assert!(
+                after1 >= before + 2,
+                "expected >= 2 unsynced single_fast ops under READ COMMITTED, got {}",
+                after1 - before
+            );
+
+            // Reuse the unnamed completed portal in Block::Started via another unsynced
+            // single_fast + Flush, then verify retained portal observability (Describe + Execute
+            // at EOF) + Sync matches the serial oracle byte-for-byte.
+            let portal_reuse_unsynced = [
+                bind_msg("", "s1", &[0], &[Some(b"3")], &[0]),
+                exec_msg("", 0),
+                flush_msg(),
+            ]
+            .concat();
+            let out_p2a = step_buffered(&mut pipe, &roles, &portal_reuse_unsynced);
+            let out_o2a = step_serial(&mut oracle, &roles, &portal_reuse_unsynced);
+            assert_eq!(
+                out_p2a, out_o2a,
+                "unsynced single_fast reusing completed unnamed portal must match oracle"
+            );
+            let after2 = pipe_ex.0.lock().unwrap().single_fast_unsynced_ops();
+            assert!(
+                after2 > after1,
+                "unsynced single_fast should reuse unnamed completed portal in Block::Started"
+            );
+
+            let portal_describe_and_sync =
+                [describe_portal_msg(""), exec_msg("", 0), sync_msg()].concat();
+            let out_p2b = step_buffered(&mut pipe, &roles, &portal_describe_and_sync);
+            let out_o2b = step_serial(&mut oracle, &roles, &portal_describe_and_sync);
+            assert_eq!(
+                out_p2b, out_o2b,
+                "retained unnamed portal Describe/Execute/Sync must match oracle"
+            );
+
+            // 2. Unsynced single_fast transitions Block::None -> Block::Started (pipelining=true,
+            //    queried=true): subsequent UPDATE + failing UPDATE rolls back the UPDATE on Sync.
+            let rollback_burst = [
+                bind_msg("", "s1", &[0], &[Some(b"1")], &[0]),
+                exec_msg("", 0),
+                bind_msg("", "u", &[0], &[Some(b"99"), Some(b"1")], &[]),
+                exec_msg("", 0),
+                bind_msg("", "u", &[0], &[Some(b"-5"), Some(b"2")], &[]),
+                exec_msg("", 0),
+                sync_msg(),
+            ]
+            .concat();
+            let out_p3 = step_buffered(&mut pipe, &roles, &rollback_burst);
+            let out_o3 = step_serial(&mut oracle, &roles, &rollback_burst);
+            assert_eq!(
+                out_p3, out_o3,
+                "Block::Started rollback wire must match oracle"
+            );
+            assert_eq!(error_sqlstates(&out_p3), vec!["23514"]);
+            assert_eq!(
+                select_i32(&mut pipe, &roles, "SELECT v FROM t WHERE id = 1"),
+                10,
+                "preceding UPDATE in Block::Started pipeline must roll back on subsequent error"
+            );
+
+            // 3. REPEATABLE READ and SERIALIZABLE MUST strictly bail out of unsynced single_fast.
+            for iso in ["repeatable read", "serializable"] {
+                let set_iso = query_msg(&format!("SET default_transaction_isolation = '{iso}'"));
+                assert_eq!(
+                    step_buffered(&mut pipe, &roles, &set_iso),
+                    step_serial(&mut oracle, &roles, &set_iso)
+                );
+                let before_iso = pipe_ex.0.lock().unwrap().single_fast_unsynced_ops();
+                let burst = [
+                    bind_msg("", "s1", &[0], &[Some(b"1")], &[0]),
+                    exec_msg("", 0),
+                    bind_msg("", "s2", &[0], &[Some(b"2")], &[0]),
+                    exec_msg("", 0),
+                    sync_msg(),
+                ]
+                .concat();
+                let out_p = step_buffered(&mut pipe, &roles, &burst);
+                let out_o = step_serial(&mut oracle, &roles, &burst);
+                assert_eq!(out_p, out_o, "wire parity under {iso}");
+                assert_eq!(
+                    pipe_ex.0.lock().unwrap().single_fast_unsynced_ops(),
+                    before_iso,
+                    "unsynced single_fast MUST bail out under {iso}"
+                );
+            }
+            assert_eq!(oracle_ex.0.lock().unwrap().single_fast_unsynced_ops(), 0);
+        }
+
+        /// W50-2b Test 2: Mode A (64-op `\startpipeline` `UPDATE`/`DELETE`) + Mode B (per-op `Sync`)
+        /// byte-identical wire parity, plus concurrent commit visibility between op 1 and op 2
+        /// under `READ COMMITTED` vs snapshot stability under `REPEATABLE READ`.
+        #[test]
+        fn w50_2b_dml_batch_mode_a_and_mode_b_parity_and_rc_visibility() {
+            let (_dir_p, db_p) = open_test_db("dml_ab_pipe.db");
+            let (_dir_o, db_o) = open_test_db("dml_ab_oracle.db");
+            for db in [&db_p, &db_o] {
+                let conn = db.connect().unwrap();
+                conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INT)")
+                    .unwrap();
+                for i in 1..=128i32 {
+                    conn.execute(format!("INSERT INTO t VALUES ({i}, {})", i * 10))
+                        .unwrap();
+                }
+            }
+            let (mut pipe, pipe_ex, roles) = open_session(&db_p, 1);
+            let (mut oracle, oracle_ex, _) = open_session(&db_o, 2);
+
+            let prep = [
+                parse_msg("upd", "UPDATE t SET v = v + $1 WHERE id = $2", &[23, 23]),
+                parse_msg("del", "DELETE FROM t WHERE id = $1", &[23]),
+                sync_msg(),
+            ]
+            .concat();
+            let prep_p = step_buffered(&mut pipe, &roles, &prep);
+            let prep_o = step_serial(&mut oracle, &roles, &prep);
+            assert_eq!(error_sqlstates(&prep_p), Vec::<String>::new());
+            assert_eq!(prep_p, prep_o);
+
+            // Mode A: 64-op unsynced UPDATE pipeline + trailing Sync (mixed text/binary params & Describe).
+            let mut mode_a_upd = Vec::new();
+            for i in 1..=64i32 {
+                if i % 2 == 0 {
+                    let delta = i.to_be_bytes();
+                    let id = i.to_be_bytes();
+                    mode_a_upd.extend_from_slice(&bind_msg(
+                        "",
+                        "upd",
+                        &[1, 1],
+                        &[Some(&delta), Some(&id)],
+                        &[],
+                    ));
+                    mode_a_upd.extend_from_slice(&describe_portal_msg(""));
+                } else {
+                    let delta = i.to_string();
+                    let id = i.to_string();
+                    mode_a_upd.extend_from_slice(&bind_msg(
+                        "",
+                        "upd",
+                        &[0],
+                        &[Some(delta.as_bytes()), Some(id.as_bytes())],
+                        &[],
+                    ));
+                }
+                mode_a_upd.extend_from_slice(&exec_msg("", 0));
+            }
+            mode_a_upd.extend_from_slice(&sync_msg());
+            let b0 = pipe_ex.0.lock().unwrap().dml_batches();
+            let o0 = pipe_ex.0.lock().unwrap().dml_batch_ops();
+            let out_p = step_buffered(&mut pipe, &roles, &mode_a_upd);
+            let out_o = step_serial(&mut oracle, &roles, &mode_a_upd);
+            assert_eq!(out_p, out_o, "Mode A 64-op UPDATE wire must match oracle");
+            assert!(pipe_ex.0.lock().unwrap().dml_batches() > b0);
+            assert_eq!(pipe_ex.0.lock().unwrap().dml_batch_ops() - o0, 64);
+
+            // Mode A: 64-op unsynced DELETE pipeline + trailing Sync.
+            let mut mode_a_del = Vec::new();
+            for i in 65..=128i32 {
+                let id = i.to_string();
+                mode_a_del.extend_from_slice(&bind_msg(
+                    "",
+                    "del",
+                    &[0],
+                    &[Some(id.as_bytes())],
+                    &[],
+                ));
+                mode_a_del.extend_from_slice(&exec_msg("", 0));
+            }
+            mode_a_del.extend_from_slice(&sync_msg());
+            let b1 = pipe_ex.0.lock().unwrap().dml_batches();
+            let o1 = pipe_ex.0.lock().unwrap().dml_batch_ops();
+            assert_eq!(
+                step_buffered(&mut pipe, &roles, &mode_a_del),
+                step_serial(&mut oracle, &roles, &mode_a_del),
+                "Mode A 64-op DELETE wire must match oracle"
+            );
+            assert!(pipe_ex.0.lock().unwrap().dml_batches() > b1);
+            assert_eq!(pipe_ex.0.lock().unwrap().dml_batch_ops() - o1, 64);
+
+            // Mode B: 64-op per-op Sync autocommit UPDATE batch.
+            let mut mode_b_upd = Vec::new();
+            for i in 1..=64i32 {
+                let delta = 5i32.to_string();
+                let id = i.to_string();
+                mode_b_upd.extend_from_slice(&bind_msg(
+                    "",
+                    "upd",
+                    &[0],
+                    &[Some(delta.as_bytes()), Some(id.as_bytes())],
+                    &[],
+                ));
+                mode_b_upd.extend_from_slice(&exec_msg("", 0));
+                mode_b_upd.extend_from_slice(&sync_msg());
+            }
+            let b2 = pipe_ex.0.lock().unwrap().dml_batches();
+            let o2 = pipe_ex.0.lock().unwrap().dml_batch_ops();
+            let out_mb_p = step_buffered(&mut pipe, &roles, &mode_b_upd);
+            let out_mb_o = step_serial(&mut oracle, &roles, &mode_b_upd);
+            assert_eq!(
+                out_mb_p, out_mb_o,
+                "Mode B 64-op per-op Sync UPDATE wire must match oracle"
+            );
+            assert!(pipe_ex.0.lock().unwrap().dml_batches() > b2);
+            assert_eq!(pipe_ex.0.lock().unwrap().dml_batch_ops() - o2, 64);
+            assert_eq!(oracle_ex.0.lock().unwrap().dml_batches(), 0);
+            assert_eq!(
+                select_i32(&mut pipe, &roles, "SELECT v FROM t WHERE id = 64"),
+                64 * 10 + 64 + 5
+            );
+            assert_eq!(select_i32(&mut pipe, &roles, "SELECT count(*) FROM t"), 64);
+
+            // Concurrent commit visibility under READ COMMITTED inside an already-open explicit
+            // transaction (Mode A MUST renew snapshot per op, NOT reuse a stale snapshot!):
+            let (mut other, _, _) = open_session(&db_p, 3);
+            step_buffered(
+                &mut pipe,
+                &roles,
+                &[
+                    parse_msg(
+                        "upd_if",
+                        "UPDATE t SET v = v + 1 WHERE id = $1 AND v = $2",
+                        &[23, 23],
+                    ),
+                    sync_msg(),
+                ]
+                .concat(),
+            );
+            // Open explicit RC transaction on `pipe` and pin snapshot via SELECT before `other` writes.
+            step_buffered(&mut pipe, &roles, &query_msg("BEGIN"));
+            assert_eq!(
+                select_i32(&mut pipe, &roles, "SELECT v FROM t WHERE id = 2"),
+                2 * 10 + 2 + 5
+            );
+            // Concurrent writer commits `v = 777` on id=2 and `v = 888` on id=3.
+            step_buffered(
+                &mut other,
+                &roles,
+                &query_msg("UPDATE t SET v = 777 WHERE id = 2; UPDATE t SET v = 888 WHERE id = 3;"),
+            );
+            let b3 = pipe_ex.0.lock().unwrap().dml_batches();
+            let vis_burst = [
+                bind_msg("", "upd_if", &[0], &[Some(b"2"), Some(b"777")], &[]),
+                exec_msg("", 0),
+                bind_msg("", "upd_if", &[0], &[Some(b"3"), Some(b"888")], &[]),
+                exec_msg("", 0),
+                sync_msg(),
+            ]
+            .concat();
+            let vis_out = step_buffered(&mut pipe, &roles, &vis_burst);
+            assert!(pipe_ex.0.lock().unwrap().dml_batches() > b3);
+            let complete_tags: Vec<String> = wire_frames(&vis_out)
+                .into_iter()
+                .filter(|(t, _)| *t == b'C')
+                .map(|(_, b)| String::from_utf8_lossy(&b[..b.len().saturating_sub(1)]).into_owned())
+                .collect();
+            assert_eq!(
+                complete_tags,
+                vec!["UPDATE 1", "UPDATE 1"],
+                "Mode A under READ COMMITTED must renew snapshot and see concurrent commits"
+            );
+            step_buffered(&mut pipe, &roles, &query_msg("COMMIT"));
+            assert_eq!(
+                select_i32(&mut other, &roles, "SELECT v FROM t WHERE id = 2"),
+                778
+            );
+            assert_eq!(
+                select_i32(&mut other, &roles, "SELECT v FROM t WHERE id = 3"),
+                889
+            );
+        }
+
+        /// W50-2b Test 3: Mode B mid-batch constraint/overflow error returns
+        /// `ErrorResponse + ReadyForQuery('I')` and executes op `k+1` cleanly (proving
+        /// `skip_to_sync` is NOT poisoned).
+        #[test]
+        fn w50_2b_dml_batch_mode_b_mid_batch_error_does_not_poison_skip_to_sync() {
+            let (_dir_p, db_p) = open_test_db("mb_err_pipe.db");
+            let (_dir_o, db_o) = open_test_db("mb_err_oracle.db");
+            let setup = [
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, v INT CHECK (v >= 0))",
+                "INSERT INTO t VALUES (1, 10), (2, 10), (3, 10), (4, 10)",
+            ];
+            exec_setup(&db_p, &setup);
+            exec_setup(&db_o, &setup);
+            let (mut pipe, pipe_ex, roles) = open_session(&db_p, 1);
+            let (mut oracle, _, _) = open_session(&db_o, 2);
+
+            let prep = [
+                parse_msg("u", "UPDATE t SET v = v + $1 WHERE id = $2", &[23, 23]),
+                sync_msg(),
+            ]
+            .concat();
+            let prep_p = step_buffered(&mut pipe, &roles, &prep);
+            let prep_o = step_serial(&mut oracle, &roles, &prep);
+            assert_eq!(error_sqlstates(&prep_p), Vec::<String>::new());
+            assert_eq!(prep_p, prep_o);
+
+            // 1. Mid-batch CHECK constraint violation (23514) at op 1, followed by valid ops 2 & 3.
+            let b0 = pipe_ex.0.lock().unwrap().dml_batches();
+            let check_burst = [
+                bind_msg("", "u", &[0], &[Some(b"5"), Some(b"1")], &[]),
+                exec_msg("", 0),
+                sync_msg(),
+                bind_msg("", "u", &[0], &[Some(b"-50"), Some(b"2")], &[]),
+                exec_msg("", 0),
+                sync_msg(),
+                bind_msg("", "u", &[0], &[Some(b"7"), Some(b"3")], &[]),
+                exec_msg("", 0),
+                sync_msg(),
+                bind_msg("", "u", &[0], &[Some(b"9"), Some(b"4")], &[]),
+                exec_msg("", 0),
+                sync_msg(),
+            ]
+            .concat();
+            let out_p = step_buffered(&mut pipe, &roles, &check_burst);
+            let out_o = step_serial(&mut oracle, &roles, &check_burst);
+            assert_eq!(
+                out_p, out_o,
+                "Mode B mid-batch CHECK error wire must match serial oracle"
+            );
+            assert!(pipe_ex.0.lock().unwrap().dml_batches() > b0);
+            assert_eq!(error_sqlstates(&out_p), vec!["23514"]);
+            assert_eq!(
+                wire_frames(&out_p)
+                    .iter()
+                    .filter(|(t, b)| *t == b'Z' && b.as_slice() == b"I")
+                    .count(),
+                4,
+                "every per-op Sync must emit ReadyForQuery('I')"
+            );
+            assert_eq!(
+                select_i32(&mut pipe, &roles, "SELECT v FROM t WHERE id = 1"),
+                15
+            );
+            assert_eq!(
+                select_i32(&mut pipe, &roles, "SELECT v FROM t WHERE id = 2"),
+                10
+            );
+            assert_eq!(
+                select_i32(&mut pipe, &roles, "SELECT v FROM t WHERE id = 3"),
+                17
+            );
+            assert_eq!(
+                select_i32(&mut pipe, &roles, "SELECT v FROM t WHERE id = 4"),
+                19
+            );
+
+            // 2. Mid-batch wire INT4 overflow error (22003) at Bind time on op 1, followed by valid op 2.
+            let b1 = pipe_ex.0.lock().unwrap().dml_batches();
+            let ovf_burst = [
+                bind_msg("", "u", &[0], &[Some(b"1"), Some(b"1")], &[]),
+                exec_msg("", 0),
+                sync_msg(),
+                bind_msg("", "u", &[0], &[Some(b"9999999999999"), Some(b"2")], &[]),
+                exec_msg("", 0),
+                sync_msg(),
+                bind_msg("", "u", &[0], &[Some(b"2"), Some(b"3")], &[]),
+                exec_msg("", 0),
+                sync_msg(),
+            ]
+            .concat();
+            let out_p2 = step_buffered(&mut pipe, &roles, &ovf_burst);
+            let out_o2 = step_serial(&mut oracle, &roles, &ovf_burst);
+            assert_eq!(
+                out_p2, out_o2,
+                "Mode B mid-batch INT4 bind overflow wire must match serial oracle"
+            );
+            assert!(pipe_ex.0.lock().unwrap().dml_batches() > b1);
+            assert_eq!(error_sqlstates(&out_p2), vec!["22003"]);
+            assert_eq!(
+                select_i32(&mut pipe, &roles, "SELECT v FROM t WHERE id = 1"),
+                16
+            );
+            assert_eq!(
+                select_i32(&mut pipe, &roles, "SELECT v FROM t WHERE id = 3"),
+                19
+            );
+        }
+
+        /// W50-2b Test 4: Mode A mid-batch constraint error rolls back ops `1..k-1` and skips
+        /// strictly to `Sync`; `Block::Explicit` transitions to `Block::Failed` (`25P02`).
+        #[test]
+        fn w50_2b_dml_batch_mode_a_mid_batch_error_rollback_and_explicit_25p02() {
+            let (_dir_p, db_p) = open_test_db("ma_err_pipe.db");
+            let (_dir_o, db_o) = open_test_db("ma_err_oracle.db");
+            let setup = [
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, v INT CHECK (v >= 0))",
+                "INSERT INTO t VALUES (1, 10), (2, 10), (3, 10), (4, 10)",
+            ];
+            exec_setup(&db_p, &setup);
+            exec_setup(&db_o, &setup);
+            let (mut pipe, pipe_ex, roles) = open_session(&db_p, 1);
+            let (mut oracle, _, _) = open_session(&db_o, 2);
+
+            let prep = [
+                parse_msg("u", "UPDATE t SET v = v + $1 WHERE id = $2", &[23, 23]),
+                sync_msg(),
+            ]
+            .concat();
+            let prep_p = step_buffered(&mut pipe, &roles, &prep);
+            let prep_o = step_serial(&mut oracle, &roles, &prep);
+            assert_eq!(error_sqlstates(&prep_p), Vec::<String>::new());
+            assert_eq!(prep_p, prep_o);
+
+            // 1. Implicit pipeline (Block::None): op 0 & op 1 succeed, op 2 fails CHECK (23514),
+            //    op 3 is skipped to Sync, ops 0..1 are rolled back, op 4 AFTER Sync commits!
+            let b0 = pipe_ex.0.lock().unwrap().dml_batches();
+            let imp_burst = [
+                bind_msg("", "u", &[0], &[Some(b"5"), Some(b"1")], &[]),
+                exec_msg("", 0),
+                bind_msg("", "u", &[0], &[Some(b"6"), Some(b"2")], &[]),
+                exec_msg("", 0),
+                bind_msg("", "u", &[0], &[Some(b"-99"), Some(b"3")], &[]),
+                exec_msg("", 0),
+                bind_msg("", "u", &[0], &[Some(b"7"), Some(b"4")], &[]),
+                exec_msg("", 0),
+                sync_msg(),
+                bind_msg("", "u", &[0], &[Some(b"3"), Some(b"4")], &[]),
+                exec_msg("", 0),
+                sync_msg(),
+            ]
+            .concat();
+            let out_p = step_buffered(&mut pipe, &roles, &imp_burst);
+            let out_o = step_serial(&mut oracle, &roles, &imp_burst);
+            assert_eq!(
+                out_p, out_o,
+                "Mode A implicit mid-batch error must match oracle"
+            );
+            assert!(pipe_ex.0.lock().unwrap().dml_batches() > b0);
+            assert_eq!(error_sqlstates(&out_p), vec!["23514"]);
+            assert_eq!(
+                select_i32(&mut pipe, &roles, "SELECT v FROM t WHERE id = 1"),
+                10
+            );
+            assert_eq!(
+                select_i32(&mut pipe, &roles, "SELECT v FROM t WHERE id = 2"),
+                10
+            );
+            assert_eq!(
+                select_i32(&mut pipe, &roles, "SELECT v FROM t WHERE id = 3"),
+                10
+            );
+            assert_eq!(
+                select_i32(&mut pipe, &roles, "SELECT v FROM t WHERE id = 4"),
+                13
+            );
+
+            // 2. Explicit transaction (Block::Explicit): op 1 fails CHECK -> transitions to
+            //    Block::Failed, skips op 2 to Sync (ReadyForQuery('E')), then subsequent op gets
+            //    25P02 until ROLLBACK.
+            assert_eq!(
+                step_buffered(&mut pipe, &roles, &query_msg("BEGIN")),
+                step_serial(&mut oracle, &roles, &query_msg("BEGIN"))
+            );
+            let b1 = pipe_ex.0.lock().unwrap().dml_batches();
+            let exp_burst = [
+                bind_msg("", "u", &[0], &[Some(b"4"), Some(b"1")], &[]),
+                exec_msg("", 0),
+                bind_msg("", "u", &[0], &[Some(b"-99"), Some(b"2")], &[]),
+                exec_msg("", 0),
+                bind_msg("", "u", &[0], &[Some(b"8"), Some(b"3")], &[]),
+                exec_msg("", 0),
+                sync_msg(),
+                bind_msg("", "u", &[0], &[Some(b"1"), Some(b"1")], &[]),
+                exec_msg("", 0),
+                sync_msg(),
+            ]
+            .concat();
+            let out_e_p = step_buffered(&mut pipe, &roles, &exp_burst);
+            let out_e_o = step_serial(&mut oracle, &roles, &exp_burst);
+            assert_eq!(
+                out_e_p, out_e_o,
+                "Mode A explicit mid-batch error + 25P02 must match oracle"
+            );
+            assert!(pipe_ex.0.lock().unwrap().dml_batches() > b1);
+            assert_eq!(error_sqlstates(&out_e_p), vec!["23514", "25P02"]);
+            assert!(
+                wire_frames(&out_e_p)
+                    .iter()
+                    .any(|(t, b)| *t == b'Z' && b.as_slice() == b"E"),
+                "failed explicit transaction must report ReadyForQuery('E')"
+            );
+            assert_eq!(
+                step_buffered(&mut pipe, &roles, &query_msg("ROLLBACK")),
+                step_serial(&mut oracle, &roles, &query_msg("ROLLBACK"))
+            );
+            assert_eq!(
+                select_i32(&mut pipe, &roles, "SELECT v FROM t WHERE id = 1"),
+                10
+            );
+        }
+
+        /// W50-2b Test 5: Mid-batch `RowTaken` lock wait, EPQ, and `40P01` deadlock resume with
+        /// zero double-applied ops and zero duplicate `BindComplete`.
+        #[test]
+        fn w50_2b_dml_batch_mid_batch_row_taken_epq_and_deadlock_40p01() {
+            let (_dir, db) = open_test_db("dml_lock_epq_40p01.db");
+            exec_setup(
+                &db,
+                &[
+                    "CREATE TABLE t (id INTEGER PRIMARY KEY, v INT)",
+                    "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30), (4, 40)",
+                ],
+            );
+            let (mut sess_a, exec_a, roles) = open_session(&db, 101);
+            let (mut sess_b, _, _) = open_session(&db, 102);
+
+            let prep = [
+                parse_msg("u", "UPDATE t SET v = v + $1 WHERE id = $2", &[23, 23]),
+                parse_msg("set_v", "UPDATE t SET v = $1 WHERE id = $2", &[23, 23]),
+                parse_msg("ins_d", "INSERT INTO t (id, v) VALUES ($1, $2)", &[23, 23]),
+                sync_msg(),
+            ]
+            .concat();
+            let prep_out = step_buffered(&mut sess_a, &roles, &prep);
+            assert_eq!(error_sqlstates(&prep_out), Vec::<String>::new());
+
+            let mut cx = Context::from_waker(Waker::noop());
+
+            // Part A: Mode A mid-batch lock wait + EPQ resume (zero double-apply, zero dup BindComplete).
+            step_buffered(
+                &mut sess_b,
+                &roles,
+                &query_msg("BEGIN; UPDATE t SET v = v + 50 WHERE id = 2;"),
+            );
+            let batch_a = [
+                bind_msg("", "u", &[0], &[Some(b"1"), Some(b"1")], &[]),
+                exec_msg("", 0),
+                bind_msg("", "u", &[0], &[Some(b"1"), Some(b"2")], &[]),
+                exec_msg("", 0),
+                bind_msg("", "u", &[0], &[Some(b"1"), Some(b"3")], &[]),
+                exec_msg("", 0),
+                sync_msg(),
+            ]
+            .concat();
+            let ba0 = exec_a.0.lock().unwrap().dml_batches();
+            let mut out_a = Vec::new();
+            let step1 = sess_a.step(&batch_a, &roles, &mut out_a).unwrap();
+            assert_eq!(
+                step1.next,
+                Next::Wait,
+                "op 1 must suspend waiting on sess_b"
+            );
+            assert!(exec_a.0.lock().unwrap().dml_batches() > ba0);
+            assert!(matches!(sess_a.poll_wait(&mut cx), Poll::Pending));
+
+            // Session B commits (+50 on id=2 -> 70), waking Session A.
+            step_buffered(&mut sess_b, &roles, &query_msg("COMMIT"));
+            assert!(matches!(sess_a.poll_wait(&mut cx), Poll::Ready(())));
+            let res = sess_a.resume(&mut out_a).unwrap();
+            assert_eq!(res.next, Next::Continue);
+            let rem = step_buffered(&mut sess_a, &roles, &batch_a[step1.consumed..]);
+            out_a.extend_from_slice(&rem);
+
+            let frames_a = wire_frames(&out_a);
+            assert_eq!(
+                frames_a.iter().filter(|(t, _)| *t == b'2').count(),
+                3,
+                "must emit exactly 3 BindComplete (zero duplicates): {frames_a:?}"
+            );
+            assert_eq!(
+                frames_a.iter().filter(|(t, _)| *t == b'C').count(),
+                3,
+                "must emit exactly 3 CommandComplete"
+            );
+            assert_eq!(
+                frames_a.iter().filter(|(t, _)| *t == b'Z').count(),
+                1,
+                "must emit exactly 1 ReadyForQuery"
+            );
+            assert_eq!(
+                select_i32(&mut sess_a, &roles, "SELECT v FROM t WHERE id = 1"),
+                11
+            );
+            assert_eq!(
+                select_i32(&mut sess_a, &roles, "SELECT v FROM t WHERE id = 2"),
+                71
+            );
+            assert_eq!(
+                select_i32(&mut sess_a, &roles, "SELECT v FROM t WHERE id = 3"),
+                31
+            );
+
+            // Part B: Mode B (per-op Sync) mid-batch lock wait + resume before op k's Sync.
+            // Use non-commutative assignment (`set_v`) so Doppel escrow does not bypass the row lock.
+            step_buffered(
+                &mut sess_b,
+                &roles,
+                &query_msg("BEGIN; UPDATE t SET v = 200 WHERE id = 2;"),
+            );
+            let batch_b = [
+                bind_msg("", "set_v", &[0], &[Some(b"111"), Some(b"1")], &[]),
+                exec_msg("", 0),
+                sync_msg(),
+                bind_msg("", "set_v", &[0], &[Some(b"222"), Some(b"2")], &[]),
+                exec_msg("", 0),
+                sync_msg(),
+                bind_msg("", "set_v", &[0], &[Some(b"333"), Some(b"3")], &[]),
+                exec_msg("", 0),
+                sync_msg(),
+            ]
+            .concat();
+            let bb0 = exec_a.0.lock().unwrap().dml_batches();
+            let mut out_b = Vec::new();
+            let step_b1 = sess_a.step(&batch_b, &roles, &mut out_b).unwrap();
+            assert_eq!(step_b1.next, Next::Wait);
+            assert!(exec_a.0.lock().unwrap().dml_batches() > bb0);
+            // Op 0 already committed before op 1 suspended!
+            assert_eq!(
+                select_i32(&mut sess_b, &roles, "SELECT v FROM t WHERE id = 1"),
+                111
+            );
+
+            step_buffered(&mut sess_b, &roles, &query_msg("COMMIT"));
+            assert!(matches!(sess_a.poll_wait(&mut cx), Poll::Ready(())));
+            let res_b = sess_a.resume(&mut out_b).unwrap();
+            assert_eq!(res_b.next, Next::Continue);
+            let rem_b = step_buffered(&mut sess_a, &roles, &batch_b[step_b1.consumed..]);
+            out_b.extend_from_slice(&rem_b);
+
+            let frames_b = wire_frames(&out_b);
+            assert_eq!(frames_b.iter().filter(|(t, _)| *t == b'2').count(), 3);
+            assert_eq!(frames_b.iter().filter(|(t, _)| *t == b'C').count(), 3);
+            assert_eq!(
+                frames_b
+                    .iter()
+                    .filter(|(t, b)| *t == b'Z' && b.as_slice() == b"I")
+                    .count(),
+                3
+            );
+            assert_eq!(
+                select_i32(&mut sess_a, &roles, "SELECT v FROM t WHERE id = 1"),
+                111
+            );
+            assert_eq!(
+                select_i32(&mut sess_a, &roles, "SELECT v FROM t WHERE id = 2"),
+                222
+            );
+            assert_eq!(
+                select_i32(&mut sess_a, &roles, "SELECT v FROM t WHERE id = 3"),
+                333
+            );
+
+            // Part C: Mid-batch 40P01 deadlock inside Mode A explicit transaction rolls back op 0,
+            //         emits 40P01 + ReadyForQuery('E'), and unblocks Session B cleanly.
+            step_buffered(
+                &mut sess_a,
+                &roles,
+                &query_msg("BEGIN; UPDATE t SET v = 500 WHERE id = 1;"),
+            );
+            step_buffered(
+                &mut sess_b,
+                &roles,
+                &query_msg("BEGIN; UPDATE t SET v = 600 WHERE id = 2;"),
+            );
+            let dl_batch = [
+                bind_msg("", "set_v", &[0], &[Some(b"444"), Some(b"4")], &[]),
+                exec_msg("", 0),
+                bind_msg("", "set_v", &[0], &[Some(b"777"), Some(b"2")], &[]),
+                exec_msg("", 0),
+                sync_msg(),
+            ]
+            .concat();
+            let mut out_dl = Vec::new();
+            let step_dl = sess_a.step(&dl_batch, &roles, &mut out_dl).unwrap();
+            assert_eq!(step_dl.next, Next::Wait);
+            assert!(matches!(sess_a.poll_wait(&mut cx), Poll::Pending));
+
+            // Session B now tries to lock row 1 (held by Session A) -> deadlock ring!
+            let mut out_b_dl = Vec::new();
+            let b_wait = sess_b
+                .step(
+                    &query_msg("UPDATE t SET v = 888 WHERE id = 1"),
+                    &roles,
+                    &mut out_b_dl,
+                )
+                .unwrap();
+            assert_eq!(b_wait.next, Next::Wait);
+            assert!(matches!(sess_b.poll_wait(&mut cx), Poll::Pending));
+
+            assert!(sess_a.check_deadlock(), "deadlock detector must fire 40P01");
+            let res_dl = sess_a.resume(&mut out_dl).unwrap();
+            assert_eq!(res_dl.next, Next::Continue);
+            let rem_dl = step_buffered(&mut sess_a, &roles, &dl_batch[step_dl.consumed..]);
+            out_dl.extend_from_slice(&rem_dl);
+
+            assert_eq!(error_sqlstates(&out_dl), vec!["40P01"]);
+            assert_eq!(
+                wire_frames(&out_dl)
+                    .iter()
+                    .filter(|(t, _)| *t == b'2')
+                    .count(),
+                2,
+                "zero duplicate BindComplete on deadlock"
+            );
+            assert!(
+                wire_frames(&out_dl)
+                    .iter()
+                    .any(|(t, b)| *t == b'Z' && b.as_slice() == b"E")
+            );
+            step_buffered(&mut sess_a, &roles, &query_msg("ROLLBACK"));
+
+            // Session B is now unblocked and commits cleanly; Session A's op 0 (id=4) was rolled back!
+            assert!(matches!(sess_b.poll_wait(&mut cx), Poll::Ready(())));
+            let res_b2 = sess_b.resume(&mut out_b_dl).unwrap();
+            assert_eq!(res_b2.next, Next::Continue);
+            step_buffered(&mut sess_b, &roles, &query_msg("COMMIT"));
+            assert_eq!(
+                select_i32(&mut sess_b, &roles, "SELECT v FROM t WHERE id = 4"),
+                40
+            );
+            assert_eq!(
+                select_i32(&mut sess_b, &roles, "SELECT v FROM t WHERE id = 1"),
+                888
+            );
+
+            // Part D: Unique-key `RowTaken(Some(holder))` retry portal in Mode A INSERT+Describe
+            //         batch suspends on op 1, resumes cleanly after holder rollback with zero
+            //         duplicate BindComplete and zero double-applied op 0.
+            step_buffered(
+                &mut sess_b,
+                &roles,
+                &query_msg("BEGIN; INSERT INTO t (id, v) VALUES (10, 999);"),
+            );
+            let ins_batch = [
+                bind_msg("", "ins_d", &[0], &[Some(b"9"), Some(b"90")], &[]),
+                describe_portal_msg(""),
+                exec_msg("", 0),
+                bind_msg("", "ins_d", &[0], &[Some(b"10"), Some(b"100")], &[]),
+                describe_portal_msg(""),
+                exec_msg("", 0),
+                bind_msg("", "ins_d", &[0], &[Some(b"11"), Some(b"110")], &[]),
+                describe_portal_msg(""),
+                exec_msg("", 0),
+                sync_msg(),
+            ]
+            .concat();
+            let mut out_ins = Vec::new();
+            let step_ins = sess_a.step(&ins_batch, &roles, &mut out_ins).unwrap();
+            assert_eq!(step_ins.next, Next::Wait);
+            assert!(matches!(sess_a.poll_wait(&mut cx), Poll::Pending));
+            step_buffered(&mut sess_b, &roles, &query_msg("ROLLBACK"));
+            assert!(matches!(sess_a.poll_wait(&mut cx), Poll::Ready(())));
+            let res_ins = sess_a.resume(&mut out_ins).unwrap();
+            assert_eq!(res_ins.next, Next::Continue);
+            let rem_ins = step_buffered(&mut sess_a, &roles, &ins_batch[step_ins.consumed..]);
+            out_ins.extend_from_slice(&rem_ins);
+            let frames_ins = wire_frames(&out_ins);
+            assert_eq!(frames_ins.iter().filter(|(t, _)| *t == b'2').count(), 3);
+            assert_eq!(frames_ins.iter().filter(|(t, _)| *t == b'C').count(), 3);
+            assert_eq!(error_sqlstates(&out_ins), Vec::<String>::new());
+            assert_eq!(
+                select_i32(&mut sess_a, &roles, "SELECT v FROM t WHERE id = 9"),
+                90
+            );
+            assert_eq!(
+                select_i32(&mut sess_a, &roles, "SELECT v FROM t WHERE id = 10"),
+                100
+            );
+            assert_eq!(
+                select_i32(&mut sess_a, &roles, "SELECT v FROM t WHERE id = 11"),
+                110
+            );
+        }
+
+        /// W50-2b Test 6: `INSERT` pipeline with `has_fused && !unit.describe` still routes to
+        /// `FusedBatch`/`Coalescer` and is NEVER hijacked by `try_bind_paired_dml_batch`.
+        #[test]
+        fn w50_2b_insert_pipeline_with_fused_without_describe_not_hijacked_by_dml_batch() {
+            let (_dir, db) = open_test_db("fused_insert_guard.db");
+            exec_setup(&db, &["CREATE TABLE ins (id INTEGER PRIMARY KEY, v INT)"]);
+            let (mut sess, exec, roles) = open_session(&db, 1);
+
+            let prep_out = step_buffered(
+                &mut sess,
+                &roles,
+                &[
+                    parse_msg(
+                        "ins_p",
+                        "INSERT INTO ins (id, v) VALUES ($1, $2)",
+                        &[23, 23],
+                    ),
+                    sync_msg(),
+                ]
+                .concat(),
+            );
+            assert_eq!(
+                error_sqlstates(&prep_out),
+                Vec::<String>::new(),
+                "Parse ins_p failed: {:?}",
+                wire_frames(&prep_out)
+            );
+
+            // 1. Pure Bind+Execute (no Describe) INSERT pipeline -> must bypass dml_batch.
+            let mut pure_ins = Vec::new();
+            for i in 1..=8i32 {
+                let id = i.to_string();
+                let v = (i * 10).to_string();
+                pure_ins.extend_from_slice(&bind_msg(
+                    "",
+                    "ins_p",
+                    &[0],
+                    &[Some(id.as_bytes()), Some(v.as_bytes())],
+                    &[],
+                ));
+                pure_ins.extend_from_slice(&exec_msg("", 0));
+            }
+            pure_ins.extend_from_slice(&sync_msg());
+            let out1 = step_buffered(&mut sess, &roles, &pure_ins);
+            assert_eq!(error_sqlstates(&out1), Vec::<String>::new());
+            assert_eq!(
+                exec.0.lock().unwrap().dml_batches(),
+                0,
+                "INSERT pipeline with has_fused && !describe must route to FusedBatch, not dml_batch"
+            );
+            assert_eq!(select_i32(&mut sess, &roles, "SELECT count(*) FROM ins"), 8);
+
+            // 2. Op 0 has Describe, ops 1..4 have NO Describe -> ops 1..4 must STILL not be hijacked.
+            let mut mixed_ins = Vec::new();
+            for i in 9..=12i32 {
+                let id = i.to_string();
+                let v = (i * 10).to_string();
+                mixed_ins.extend_from_slice(&bind_msg(
+                    "",
+                    "ins_p",
+                    &[0],
+                    &[Some(id.as_bytes()), Some(v.as_bytes())],
+                    &[],
+                ));
+                if i == 9 {
+                    mixed_ins.extend_from_slice(&describe_portal_msg(""));
+                }
+                mixed_ins.extend_from_slice(&exec_msg("", 0));
+            }
+            mixed_ins.extend_from_slice(&sync_msg());
+            let out2 = step_buffered(&mut sess, &roles, &mixed_ins);
+            assert_eq!(error_sqlstates(&out2), Vec::<String>::new());
+            assert_eq!(
+                exec.0.lock().unwrap().dml_batches(),
+                0,
+                "following !describe fused INSERTs must not be pulled into dml_batch"
+            );
+            assert_eq!(
+                select_i32(&mut sess, &roles, "SELECT count(*) FROM ins"),
+                12
+            );
+
+            // 3. Control: all ops WITH Describe (Bind+Describe+Execute) DO hit dml_batch cleanly!
+            let mut desc_ins = Vec::new();
+            for i in 13..=16i32 {
+                let id = i.to_string();
+                let v = (i * 10).to_string();
+                desc_ins.extend_from_slice(&bind_msg(
+                    "",
+                    "ins_p",
+                    &[0],
+                    &[Some(id.as_bytes()), Some(v.as_bytes())],
+                    &[],
+                ));
+                desc_ins.extend_from_slice(&describe_portal_msg(""));
+                desc_ins.extend_from_slice(&exec_msg("", 0));
+            }
+            desc_ins.extend_from_slice(&sync_msg());
+            let out3 = step_buffered(&mut sess, &roles, &desc_ins);
+            assert_eq!(error_sqlstates(&out3), Vec::<String>::new());
+            assert!(
+                exec.0.lock().unwrap().dml_batches() >= 1,
+                "Bind+Describe+Execute INSERT pipeline (not eligible for FusedBatch) should batch cleanly"
+            );
+            assert_eq!(
+                select_i32(&mut sess, &roles, "SELECT count(*) FROM ins"),
+                16
+            );
+        }
     }
 }
