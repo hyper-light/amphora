@@ -26,9 +26,58 @@ use amphora_engine::types::{ImmutableRecord, Value};
 use amphora_engine::LimboError;
 use amphora_engine_parser::ast::{Cmd, Expr, Stmt};
 use amphora_engine_parser::parser::Parser;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+
+struct Counting;
+
+thread_local! {
+    static COUNTING: Cell<bool> = const { Cell::new(false) };
+    static COUNT: Cell<u64> = const { Cell::new(0) };
+}
+
+// SAFETY: Every call delegates directly to `System`; the thread-local counters are const-initialized
+// with no destructor, so touching them never allocates.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let _ = COUNTING.try_with(|on| {
+            if on.get() {
+                let _ = COUNT.try_with(|n| n.set(n.get() + 1));
+            }
+        });
+        // SAFETY: Same contract as `GlobalAlloc::alloc`.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: `ptr` was allocated by `System.alloc` with `layout`.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let _ = COUNTING.try_with(|on| {
+            if on.get() {
+                let _ = COUNT.try_with(|n| n.set(n.get() + 1));
+            }
+        });
+        // SAFETY: Same contract as `GlobalAlloc::realloc`.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+fn allocations_in(work: impl FnOnce()) -> u64 {
+    COUNT.with(|n| n.set(0));
+    COUNTING.with(|on| on.set(true));
+    work();
+    COUNTING.with(|on| on.set(false));
+    COUNT.with(Cell::get)
+}
 
 fn cmp() -> Comparator {
     Box::new(|a: &[u8], b: &[u8]| a.cmp(b))
@@ -4162,4 +4211,858 @@ fn w4_b1b_r3_try_escrow_add_rejects_stale_snapshot_across_quiesce_overwrite_repr
     let mut r2 = db.begin().unwrap();
     assert_eq!(db.v.escrow_value(&mut r2, 1, &row_key, 1).unwrap(), 501);
     db.abort(r2, &mut d).unwrap();
+}
+
+/// Helper: promotes row `id` of `table` (`col = col + ?1 WHERE id = ?2`) to transactional escrow
+/// through the real SQL contention path (w1 open write + w2 collision + w1 commit + w2 apply).
+fn promote_sql_row_to_escrow(
+    w1: &Arc<amphora_engine::Connection>,
+    w2: &Arc<amphora_engine::Connection>,
+    table: &str,
+    col: &str,
+    id: i64,
+    first_delta: i64,
+    escrow_delta: i64,
+) {
+    let p = |i: usize| std::num::NonZeroUsize::new(i).unwrap();
+    let sql = format!("UPDATE {table} SET {col} = {col} + ?1 WHERE id = ?2");
+    let run = |stmt: &mut amphora_engine::Statement| -> amphora_engine::Result<()> {
+        loop {
+            match stmt.step()? {
+                amphora_engine::StepResult::Done => return Ok(()),
+                amphora_engine::StepResult::Row => {}
+                amphora_engine::StepResult::IO
+                | amphora_engine::StepResult::Yield
+                | amphora_engine::StepResult::Sleep { .. } => {
+                    stmt._io().step()?;
+                }
+                amphora_engine::StepResult::Interrupt => return Err(LimboError::Interrupt),
+                amphora_engine::StepResult::Busy => return Err(LimboError::Busy),
+            }
+        }
+    };
+    w1.execute("BEGIN").unwrap();
+    {
+        let mut s1 = w1.prepare(&sql).unwrap();
+        s1.bind_at(p(1), Value::from_i64(first_delta)).unwrap();
+        s1.bind_at(p(2), Value::from_i64(id)).unwrap();
+        run(&mut s1).unwrap();
+    }
+    let mut s2 = w2.prepare(&sql).unwrap();
+    s2.bind_at(p(1), Value::from_i64(1)).unwrap();
+    s2.bind_at(p(2), Value::from_i64(id)).unwrap();
+    assert!(
+        run(&mut s2).is_err(),
+        "collision against open w1 must arm pending escrow promotion on ({table}, {col}, id={id})"
+    );
+    w1.execute("COMMIT").unwrap();
+    s2.reset().unwrap();
+    s2.bind_at(p(1), Value::from_i64(escrow_delta)).unwrap();
+    s2.bind_at(p(2), Value::from_i64(id)).unwrap();
+    run(&mut s2).unwrap();
+}
+
+/// W50-1 red-first (`AC-NS.2.1`, `T-T1.3.1`): AMAC batch reads (`try_stream_point_batch_fast_in_burst`,
+/// `try_stream_point_fast_in_burst`, and `try_stream_point_batch_fast` in autocommit AND explicit
+/// `BEGIN`) over mixed active-escrowed + quiesced-escrowed + non-escrowed + pre-reg-snapshot +
+/// `INT4`/`INT8` overflow (`22003` vs `IntegerOverflow`) + `dropped_at` rows must be served
+/// directly (never falling back to `None`) and match VDBE `step()` row-for-row.
+#[test]
+fn w50_1_amac_batch_escrow_overlay_matches_vdbe_across_states() {
+    use amphora_engine::{
+        ConnectOpts, Database as SqlDatabase, DatabaseOpts, MemoryIO, OpenOptions, PostgresDialect,
+        SqliteDialect, SyncMode,
+    };
+
+    let p = |i: usize| std::num::NonZeroUsize::new(i).unwrap();
+
+    for is_postgres in [false, true] {
+        let io: Arc<dyn amphora_engine::IO> = Arc::new(MemoryIO::new());
+        let opts = if is_postgres {
+            OpenOptions::new(Arc::new(PostgresDialect::new()))
+                .db_opts(DatabaseOpts::new().with_without_rowid(true))
+        } else {
+            OpenOptions::new(Arc::new(SqliteDialect))
+                .db_opts(DatabaseOpts::new().with_without_rowid(true))
+        };
+        let db = SqlDatabase::open(io, ":memory:", opts).unwrap();
+        let connect = || {
+            let c = db
+                .connect(ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            c.set_sync_mode(SyncMode::Full);
+            c
+        };
+
+        let setup = connect();
+        if is_postgres {
+            setup
+                .execute(
+                    "CREATE TABLE acct (\
+                     id BIGINT PRIMARY KEY, \
+                     bal BIGINT NOT NULL, \
+                     small_bal INTEGER NOT NULL, \
+                     tag TEXT NOT NULL)",
+                )
+                .unwrap();
+        } else {
+            setup
+                .execute(
+                    "CREATE TABLE acct (\
+                     id INTEGER PRIMARY KEY, \
+                     bal INTEGER NOT NULL, \
+                     small_bal INTEGER NOT NULL, \
+                     tag TEXT NOT NULL)",
+                )
+                .unwrap();
+        }
+        setup
+            .execute(
+                "INSERT INTO acct VALUES \
+                 (1, 100, 10, 'active'), \
+                 (2, 200, 20, 'to_quiesce'), \
+                 (3, 300, 30, 'plain'), \
+                 (4, 400, 40, 'pre_reg'), \
+                 (5, 6000000000000000000, 2000000000, 'ovf8'), \
+                 (6, 600, 2000000000, 'ovf4')",
+            )
+            .unwrap();
+        let storage = setup.versioned_storage().unwrap();
+        let w1 = connect();
+        let w2 = connect();
+
+        // Warm schema on w1/w2.
+        for c in [&w1, &w2] {
+            let _ = c
+                .prepare("SELECT bal FROM acct WHERE id = 1")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap();
+        }
+
+        // Open an explicit repeatable-read reader BEFORE row 4 is updated & promoted (pre-reg snapshot).
+        let pre_reg_reader = connect();
+        pre_reg_reader
+            .execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .unwrap_or_else(|_| {
+                pre_reg_reader.execute("BEGIN").unwrap();
+            });
+        // Pin pre_reg_reader's snapshot at initial state (bal=400 for id=4).
+        let pre_reg_init = pre_reg_reader
+            .prepare("SELECT bal FROM acct WHERE id = 4")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(pre_reg_init[0][0].as_int(), Some(400));
+
+        // Promote rows 1 (active), 2 (will quiesce), and 4 (post pre_reg_reader) to escrow.
+        promote_sql_row_to_escrow(&w1, &w2, "acct", "bal", 1, 5, 10);
+        promote_sql_row_to_escrow(&w1, &w2, "acct", "bal", 2, 1, 50);
+        promote_sql_row_to_escrow(&w1, &w2, "acct", "bal", 4, 2, 8);
+        assert!(
+            storage.escrow_direct_hits() >= 3,
+            "is_postgres={is_postgres}: expected >= 3 escrow direct hits"
+        );
+
+        // Open a mid-snapshot reader BEFORE quiescing row 2 so `keep_quiesced == true`.
+        let pre_quiesce_reader = connect();
+        pre_quiesce_reader
+            .execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .unwrap_or_else(|_| {
+                pre_quiesce_reader.execute("BEGIN").unwrap();
+            });
+        let mid_pin = pre_quiesce_reader
+            .prepare("SELECT bal FROM acct WHERE id = 2")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(mid_pin[0][0].as_int(), Some(251));
+
+        // Commit one more escrow delta on row 2 AFTER `pre_quiesce_reader` pinned (`251 -> 261`),
+        // then quiesce row 2 via a general write (`tag = 'quiesced'`) while `pre_quiesce_reader`
+        // keeps `lwm < effective_ts`, forcing `keep_quiesced == true`!
+        w1.execute("UPDATE acct SET bal = bal + 10 WHERE id = 2")
+            .unwrap();
+        w1.execute("UPDATE acct SET tag = 'quiesced' WHERE id = 2")
+            .unwrap();
+
+        // 1. Autocommit AMAC batch (`in_burst` AND `batch_fast`) + single-key `in_burst` over
+        //    mixed active (1 -> 115), quiesced (2 -> 261), non-escrowed (3 -> 300),
+        //    active (4 -> 410), absent (999).
+        let reader = connect();
+        let keys = [1i64, 2, 3, 4, 999];
+        let expected: [Option<i64>; 5] = [Some(115), Some(261), Some(300), Some(410), None];
+        let mut stmt = reader
+            .prepare("SELECT bal FROM acct WHERE id = ?1")
+            .unwrap();
+
+        // 1a. `try_stream_point_batch_fast` (autocommit)
+        let mut got = [None; 5];
+        let served = stmt
+            .try_stream_point_batch_fast(&keys, |k_idx, _c_idx, val| {
+                got[k_idx] = val.as_int();
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            served,
+            Some(4),
+            "is_postgres={is_postgres}: batch_fast must serve escrowed table directly, not fall back"
+        );
+        assert_eq!(
+            got, expected,
+            "is_postgres={is_postgres}: batch_fast parity"
+        );
+
+        // 1b. `try_stream_point_batch_fast_in_burst` + `try_stream_point_fast_in_burst`
+        let burst = reader.begin_read_burst().unwrap().expect("burst");
+        let mut got_burst = [None; 5];
+        let served_burst = stmt
+            .try_stream_point_batch_fast_in_burst(&burst, &keys, |k_idx, _c_idx, val| {
+                got_burst[k_idx] = val.as_int();
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            served_burst,
+            Some(4),
+            "is_postgres={is_postgres}: batch_in_burst must serve escrowed table directly"
+        );
+        assert_eq!(
+            got_burst, expected,
+            "is_postgres={is_postgres}: batch_in_burst parity"
+        );
+        for (idx, &k) in keys.iter().enumerate() {
+            stmt.reset().unwrap();
+            stmt.bind_at(p(1), Value::from_i64(k)).unwrap();
+            let mut single_val = None;
+            let hit = stmt
+                .try_stream_point_fast_in_burst(&burst, |_c, v| {
+                    single_val = v.as_int();
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(
+                hit,
+                Some(expected[idx].is_some()),
+                "is_postgres={is_postgres}: point_in_burst must serve key={k}"
+            );
+            assert_eq!(single_val, expected[idx]);
+        }
+        burst.finish().unwrap();
+
+        // 1c. Compare against VDBE `step()` (forced via non-direct query with `+ 0`).
+        let mut vdbe_stmt = reader
+            .prepare("SELECT bal + 0 FROM acct WHERE id = ?1")
+            .unwrap();
+        for (idx, &k) in keys.iter().enumerate() {
+            vdbe_stmt.reset().unwrap();
+            vdbe_stmt.bind_at(p(1), Value::from_i64(k)).unwrap();
+            let rows = vdbe_stmt.run_collect_rows().unwrap();
+            let vdbe_val = rows.first().and_then(|r| r[0].as_int());
+            assert_eq!(
+                got[idx], vdbe_val,
+                "is_postgres={is_postgres}: VDBE match k={k}"
+            );
+        }
+
+        // 2. `in_txn` AMAC batch on `pre_reg_reader` (pre-reg snapshot: sees 100, 200, 300, 400).
+        {
+            let mut s = pre_reg_reader
+                .prepare("SELECT bal FROM acct WHERE id = ?1")
+                .unwrap();
+            let mut got_pre = [None; 5];
+            let served_pre = s
+                .try_stream_point_batch_fast(&keys, |k_idx, _c_idx, val| {
+                    got_pre[k_idx] = val.as_int();
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(
+                served_pre,
+                Some(4),
+                "is_postgres={is_postgres}: pre_reg in_txn batch_fast must serve directly"
+            );
+            assert_eq!(
+                got_pre,
+                [Some(100), Some(200), Some(300), Some(400), None],
+                "is_postgres={is_postgres}: pre_reg snapshot must ignore post-snap escrow regs"
+            );
+        }
+        pre_reg_reader.execute("COMMIT").unwrap();
+
+        // 3. `in_txn` AMAC batch on `pre_quiesce_reader` (sees quiesced row 2 at pre-quiesce 251!).
+        {
+            let mut s = pre_quiesce_reader
+                .prepare("SELECT bal FROM acct WHERE id = ?1")
+                .unwrap();
+            let mut got_mid = [None; 5];
+            let served_mid = s
+                .try_stream_point_batch_fast(&keys, |k_idx, _c_idx, val| {
+                    got_mid[k_idx] = val.as_int();
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(
+                served_mid,
+                Some(4),
+                "is_postgres={is_postgres}: pre_quiesce in_txn batch_fast must serve directly"
+            );
+            assert_eq!(
+                got_mid,
+                [Some(115), Some(251), Some(300), Some(410), None],
+                "is_postgres={is_postgres}: pre_quiesce snapshot must read quiesced history 251"
+            );
+        }
+        pre_quiesce_reader.execute("COMMIT").unwrap();
+
+        // 4. `in_txn` own uncommitted escrow deltas + INT4/INT8 overflow (`22003` vs `IntegerOverflow`).
+        //    Promote row 5 `bal` (INT8) and (on PG) row 6 `small_bal` (INT4).
+        promote_sql_row_to_escrow(&w1, &w2, "acct", "bal", 5, 0, 0);
+        if is_postgres {
+            promote_sql_row_to_escrow(&w1, &w2, "acct", "small_bal", 6, 0, 0);
+        }
+        // 4a. Own uncommitted delta visible in `in_txn` batch_fast.
+        let own_txn = connect();
+        own_txn.execute("BEGIN").unwrap();
+        own_txn
+            .execute("UPDATE acct SET bal = bal + 7 WHERE id = 1")
+            .unwrap();
+        {
+            let mut s = own_txn
+                .prepare("SELECT bal FROM acct WHERE id = ?1")
+                .unwrap();
+            let mut got_own = [None; 2];
+            let served_own = s
+                .try_stream_point_batch_fast(&[1, 3], |k_idx, _c_idx, val| {
+                    got_own[k_idx] = val.as_int();
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(served_own, Some(2));
+            assert_eq!(
+                got_own,
+                [Some(122), Some(300)],
+                "is_postgres={is_postgres}: in_txn batch must include own uncommitted escrow delta"
+            );
+        }
+        own_txn.execute("ROLLBACK").unwrap();
+
+        // 4b. INT8 read overflow (and INT4 read overflow on Postgres):
+        //     `ovf_reader` pins snap while row 5 has bal=6e18 (and small_bal=2e9);
+        //     `w1` commits -6e18 (and -2e9) freeing headroom;
+        //     `ovf_reader` reserves +4e18 (and +1e9) and reads via AMAC batch_fast!
+        let ovf_reader = connect();
+        ovf_reader
+            .execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .unwrap_or_else(|_| {
+                ovf_reader.execute("BEGIN").unwrap();
+            });
+        let pin5 = ovf_reader
+            .prepare("SELECT bal FROM acct WHERE id = 5")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(pin5[0][0].as_int(), Some(6_000_000_000_000_000_000));
+        w1.execute("UPDATE acct SET bal = bal + -6000000000000000000 WHERE id = 5")
+            .unwrap();
+        ovf_reader
+            .execute("UPDATE acct SET bal = bal + 4000000000000000000 WHERE id = 5")
+            .unwrap();
+        {
+            let mut s = ovf_reader
+                .prepare("SELECT bal FROM acct WHERE id = ?1")
+                .unwrap();
+            let err = s.try_stream_point_batch_fast(&[3, 5], |_, _, _| Ok(()));
+            if is_postgres {
+                assert!(
+                    matches!(
+                        err,
+                        Err(LimboError::Postgres {
+                            sqlstate: "22003",
+                            ..
+                        })
+                    ),
+                    "Postgres INT8 batch escrow overflow must return SQLSTATE 22003; got {err:?}"
+                );
+            } else {
+                assert!(
+                    matches!(err, Err(LimboError::IntegerOverflow)),
+                    "SQLite INT8 batch escrow overflow must return IntegerOverflow; got {err:?}"
+                );
+            }
+        }
+        ovf_reader.execute("ROLLBACK").unwrap();
+
+        if is_postgres {
+            let ovf4 = connect();
+            ovf4.execute("BEGIN").unwrap();
+            let pin4 = ovf4
+                .prepare("SELECT small_bal FROM acct WHERE id = 6")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap();
+            assert_eq!(pin4[0][0].as_int(), Some(2_000_000_000));
+            w1.execute("UPDATE acct SET small_bal = small_bal + -2000000000 WHERE id = 6")
+                .unwrap();
+            ovf4.execute("UPDATE acct SET small_bal = small_bal + 1000000000 WHERE id = 6")
+                .unwrap();
+            let mut s4 = ovf4
+                .prepare("SELECT small_bal FROM acct WHERE id = ?1")
+                .unwrap();
+            let err4 = s4.try_stream_point_batch_fast(&[3, 6], |_, _, _| Ok(()));
+            assert!(
+                matches!(
+                    err4,
+                    Err(LimboError::Postgres {
+                        sqlstate: "22003",
+                        ..
+                    })
+                ),
+                "Postgres INT4 batch escrow overflow must return SQLSTATE 22003; got {err4:?}"
+            );
+            ovf4.execute("ROLLBACK").unwrap();
+        }
+
+        // 5. `dropped_at`: open pre-drop `ReadBurstGuard` (pinned before DDL changed schema_cookie)
+        //    and a pre-drop `in_txn` snapshot, DROP TABLE on `w1`, verify pre-drop burst AMAC batch
+        //    directly reads the retired `EscrowReadTree` (`snap.start < dropped_at`) while post-DDL
+        //    `in_txn` falls back cleanly on schema_cookie mismatch.
+        let drop_burst_reader = connect();
+        let mut drop_burst_stmt = drop_burst_reader
+            .prepare("SELECT bal FROM acct WHERE id = ?1")
+            .unwrap();
+        let drop_burst = drop_burst_reader
+            .begin_read_burst()
+            .unwrap()
+            .expect("pre-drop burst");
+
+        w1.execute("DROP TABLE acct").unwrap();
+
+        let mut got_drop_burst = [None; 3];
+        assert_eq!(
+            drop_burst_stmt
+                .try_stream_point_batch_fast_in_burst(&drop_burst, &[1, 2, 3], |k_idx, _, v| {
+                    got_drop_burst[k_idx] = v.as_int();
+                    Ok(())
+                })
+                .unwrap(),
+            Some(3),
+            "is_postgres={is_postgres}: pre-drop burst batch must read retired escrow rows"
+        );
+        assert_eq!(got_drop_burst, [Some(115), Some(261), Some(300)]);
+        // Single-key `in_burst` on the dropped table must also see exact pre-drop escrowed rows.
+        drop_burst_stmt.reset().unwrap();
+        drop_burst_stmt.bind_at(p(1), Value::from_i64(1)).unwrap();
+        let mut single_drop_val = None;
+        assert_eq!(
+            drop_burst_stmt
+                .try_stream_point_fast_in_burst(&drop_burst, |_, v| {
+                    single_drop_val = v.as_int();
+                    Ok(())
+                })
+                .unwrap(),
+            Some(true)
+        );
+        assert_eq!(single_drop_val, Some(115));
+        drop_burst.finish().unwrap();
+
+        // After drop, a new autocommit batch on the stale statement must decline cleanly (`None`).
+        assert_eq!(
+            drop_burst_stmt
+                .try_stream_point_batch_fast(&[1, 2, 3], |_, _, _| Ok(()))
+                .unwrap(),
+            None
+        );
+    }
+}
+
+/// W50-1 red-first (`CLAUDE.md §2`, `data-structures-first`): point reads of non-escrowed rows in
+/// an escrowed table must perform exact `0` heap allocations (and steady-state reads of escrowed
+/// rows must reuse `FastRowidCache` scratch with `0` heap allocations after warmup).
+#[test]
+fn w50_1_zero_heap_allocations_on_non_escrowed_row_in_escrowed_table() {
+    use amphora_engine::{
+        ConnectOpts, Database as SqlDatabase, DatabaseOpts, MemoryIO, OpenOptions, SqliteDialect,
+        SyncMode,
+    };
+
+    let io: Arc<dyn amphora_engine::IO> = Arc::new(MemoryIO::new());
+    let opts = OpenOptions::new(Arc::new(SqliteDialect))
+        .db_opts(DatabaseOpts::new().with_without_rowid(true));
+    let db = SqlDatabase::open(io, ":memory:", opts).unwrap();
+    let connect = || {
+        let c = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        c.set_sync_mode(SyncMode::Full);
+        c
+    };
+    let setup = connect();
+    setup
+        .execute("CREATE TABLE t (id INTEGER PRIMARY KEY, bal INTEGER NOT NULL, pad TEXT NOT NULL)")
+        .unwrap();
+    setup.execute("BEGIN").unwrap();
+    for id in 1..=64i64 {
+        setup
+            .execute(format!(
+                "INSERT INTO t VALUES ({id}, {}, 'payload-{id:04}')",
+                id * 10
+            ))
+            .unwrap();
+    }
+    setup.execute("COMMIT").unwrap();
+    let w1 = connect();
+    let w2 = connect();
+    promote_sql_row_to_escrow(&w1, &w2, "t", "bal", 1, 5, 15);
+    assert!(setup.versioned_storage().unwrap().escrow_direct_hits() >= 1);
+
+    let reader = connect();
+    let mut stmt = reader.prepare("SELECT bal FROM t WHERE id = ?1").unwrap();
+    let p1 = std::num::NonZeroUsize::new(1).unwrap();
+
+    // Warm up FastRowidCache, descender, and leased snapshot slot on a non-escrowed row.
+    stmt.bind_at(p1, Value::from_i64(50)).unwrap();
+    let mut warm_val = None;
+    assert_eq!(
+        stmt.try_stream_point_fast(|_, v| {
+            warm_val = v.as_int();
+            Ok(())
+        })
+        .unwrap(),
+        Some(true)
+    );
+    assert_eq!(warm_val, Some(500));
+
+    // Measure non-escrowed rows 50..60 on an escrowed table: MUST be exact 0 heap allocations!
+    let mut observed_sum = 0i64;
+    let allocs_non_escrowed = allocations_in(|| {
+        for id in 50..60i64 {
+            stmt.reset().unwrap();
+            stmt.bind_at(p1, Value::from_i64(id)).unwrap();
+            let hit = stmt
+                .try_stream_point_fast(|_, v| {
+                    observed_sum += v.as_int().unwrap();
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(hit, Some(true));
+        }
+    });
+    assert_eq!(observed_sum, (50..60i64).map(|id| id * 10).sum::<i64>());
+    assert_eq!(
+        allocs_non_escrowed, 0,
+        "point reads of non-escrowed rows in an escrowed table must make 0 heap allocations; got {allocs_non_escrowed}"
+    );
+
+    // Warm up once on escrowed row 1 (grows FastRowidCache::escrow_row_buf once), then assert 0
+    // steady-state heap allocations on subsequent escrowed point reads AND burst reads!
+    stmt.reset().unwrap();
+    stmt.bind_at(p1, Value::from_i64(1)).unwrap();
+    let mut esc_val = None;
+    assert_eq!(
+        stmt.try_stream_point_fast(|_, v| {
+            esc_val = v.as_int();
+            Ok(())
+        })
+        .unwrap(),
+        Some(true)
+    );
+    assert_eq!(esc_val, Some(30));
+
+    let allocs_escrowed_warm = allocations_in(|| {
+        for _ in 0..16 {
+            stmt.reset().unwrap();
+            stmt.bind_at(p1, Value::from_i64(1)).unwrap();
+            let mut v_got = None;
+            let hit = stmt
+                .try_stream_point_fast(|_, v| {
+                    v_got = v.as_int();
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(hit, Some(true));
+            assert_eq!(v_got, Some(30));
+        }
+    });
+    assert_eq!(
+        allocs_escrowed_warm, 0,
+        "warm point reads of escrowed row must reuse FastRowidCache scratch with 0 heap allocations; got {allocs_escrowed_warm}"
+    );
+
+    // Burst AMAC batch over mixed non-escrowed + escrowed rows: warm once, then 0 allocations!
+    let mix_keys = [1i64, 10, 20, 30, 40, 50, 60];
+    let burst = reader.begin_read_burst().unwrap().expect("burst");
+    assert_eq!(
+        stmt.try_stream_point_batch_fast_in_burst(&burst, &mix_keys, |_, _, _| Ok(()))
+            .unwrap(),
+        Some(7)
+    );
+    let allocs_burst_batch = allocations_in(|| {
+        let mut sum = 0i64;
+        let served = stmt
+            .try_stream_point_batch_fast_in_burst(&burst, &mix_keys, |_, _, v| {
+                sum += v.as_int().unwrap();
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(served, Some(7));
+        assert_eq!(sum, 30 + 100 + 200 + 300 + 400 + 500 + 600);
+    });
+    burst.finish().unwrap();
+    assert_eq!(
+        allocs_burst_batch, 0,
+        "warm AMAC burst batch over escrowed table must make 0 heap allocations; got {allocs_burst_batch}"
+    );
+}
+
+/// W50-1 red-first (`no-shared-writes`, `CLAUDE.md §2`): concurrency stress test racing
+/// `quiesce_escrow_row` (with `keep_quiesced == true`), `register_escrow_column`,
+/// `forget_escrow_history` (`collect`), `retire_escrow_tree` / `forget_dropped_escrow`, and
+/// multi-thread AMAC readers — verifying zero stale reads across active->quiesced transitions and
+/// exact `0` leaked budget bytes on drop and tight-budget refusal.
+#[test]
+fn w50_1_concurrency_stress_escrow_transitions_zero_stale_and_zero_leak() {
+    use amphora_engine::storage::versioned::memory::reclaim_idle_credits;
+    use amphora_engine::{
+        ConnectOpts, Database as SqlDatabase, DatabaseOpts, MemoryIO, OpenOptions, SqliteDialect,
+        SyncMode,
+    };
+
+    // Part A: Multi-thread SQL AMAC readers racing register -> escrow_add -> quiesce (keep_quiesced
+    // == true) -> re-register -> collect + concurrent DROP TABLE on ephemeral escrowed tables.
+    let io: Arc<dyn amphora_engine::IO> = Arc::new(MemoryIO::new());
+    let opts = OpenOptions::new(Arc::new(SqliteDialect))
+        .db_opts(DatabaseOpts::new().with_without_rowid(true));
+    let db = SqlDatabase::open(io, ":memory:", opts).unwrap();
+    let connect = |db: &Arc<SqlDatabase>| {
+        let c = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        c.set_sync_mode(SyncMode::Off);
+        c
+    };
+
+    let setup = connect(&db);
+    setup
+        .execute(
+            "CREATE TABLE hot (id INTEGER PRIMARY KEY, bal INTEGER NOT NULL, seq INTEGER NOT NULL)",
+        )
+        .unwrap();
+    setup
+        .execute("INSERT INTO hot VALUES (1, 1000, 0), (2, 1000, 0), (3, 1000, 0), (4, 1000, 0)")
+        .unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader_iters = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let done_cycles = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    std::thread::scope(|scope| {
+        // 4 AMAC reader threads checking monotonicity & exact non-stale balance across transitions.
+        for _ in 0..4 {
+            let db = Arc::clone(&db);
+            let stop = Arc::clone(&stop);
+            let reader_iters = Arc::clone(&reader_iters);
+            scope.spawn(move || {
+                let conn = connect(&db);
+                let mut stmt = conn.prepare("SELECT bal FROM hot WHERE id = ?1").unwrap();
+                let mut prev = [1000i64; 4];
+                while !stop.load(Ordering::Acquire) {
+                    // Alternate between `batch_fast` and `batch_fast_in_burst`.
+                    let iter = reader_iters.fetch_add(1, Ordering::Relaxed);
+                    let mut vals = [0i64; 4];
+                    let served = if iter.is_multiple_of(2) {
+                        stmt.try_stream_point_batch_fast(&[1, 2, 3, 4], |k_idx, _, v| {
+                            vals[k_idx] = v.as_int().unwrap();
+                            Ok(())
+                        })
+                        .unwrap()
+                    } else if let Some(burst) = conn.begin_read_burst().unwrap() {
+                        let res = stmt
+                            .try_stream_point_batch_fast_in_burst(
+                                &burst,
+                                &[1, 2, 3, 4],
+                                |k_idx, _, v| {
+                                    vals[k_idx] = v.as_int().unwrap();
+                                    Ok(())
+                                },
+                            )
+                            .unwrap();
+                        burst.finish().unwrap();
+                        res
+                    } else {
+                        continue;
+                    };
+                    assert_eq!(
+                        served,
+                        Some(4),
+                        "AMAC batch must serve escrowed table directly under concurrent transitions"
+                    );
+                    for i in 0..4 {
+                        assert!(
+                            vals[i] >= prev[i],
+                            "stale read detected on id={}: saw {} after already seeing {}",
+                            i + 1,
+                            vals[i],
+                            prev[i]
+                        );
+                        prev[i] = vals[i];
+                    }
+                }
+            });
+        }
+
+        // 1 pinned-snapshot reader that keeps `lwm < effective_ts` across quiesces (forcing
+        // `keep_quiesced == true`), verifying its frozen snapshot value NEVER changes mid-quiesce!
+        {
+            let db = Arc::clone(&db);
+            let stop = Arc::clone(&stop);
+            scope.spawn(move || {
+                let conn = connect(&db);
+                while !stop.load(Ordering::Acquire) {
+                    conn.execute("BEGIN").unwrap();
+                    let mut stmt = conn.prepare("SELECT bal FROM hot WHERE id = ?1").unwrap();
+                    let mut snap_vals = [0i64; 4];
+                    let served = stmt
+                        .try_stream_point_batch_fast(&[1, 2, 3, 4], |k_idx, _, v| {
+                            snap_vals[k_idx] = v.as_int().unwrap();
+                            Ok(())
+                        })
+                        .unwrap();
+                    assert_eq!(served, Some(4));
+                    for _ in 0..8 {
+                        let mut recheck = [0i64; 4];
+                        let s2 = stmt
+                            .try_stream_point_batch_fast(&[1, 2, 3, 4], |k_idx, _, v| {
+                                recheck[k_idx] = v.as_int().unwrap();
+                                Ok(())
+                            })
+                            .unwrap();
+                        assert_eq!(s2, Some(4));
+                        assert_eq!(
+                            recheck, snap_vals,
+                            "frozen snapshot observed stale/drifting value across active->quiesced transition"
+                        );
+                        std::thread::yield_now();
+                    }
+                    conn.execute("COMMIT").unwrap();
+                }
+            });
+        }
+
+        // 1 writer/lifecycle thread cycling promote -> escrow_add -> quiesce -> re-promote ->
+        // ephemeral table create/promote/drop.
+        {
+            let db = Arc::clone(&db);
+            let stop = Arc::clone(&stop);
+            let done_cycles = Arc::clone(&done_cycles);
+            scope.spawn(move || {
+                let w1 = connect(&db);
+                let w2 = connect(&db);
+                for cycle in 0..16i64 {
+                    let target_id = (cycle % 4) + 1;
+                    promote_sql_row_to_escrow(&w1, &w2, "hot", "bal", target_id, 1, 1);
+                    for _ in 0..4 {
+                        let _ = w1.execute(format!(
+                            "UPDATE hot SET bal = bal + 1 WHERE id = {target_id}"
+                        ));
+                    }
+                    // General write forces `quiesce_escrow_row` (often with `keep_quiesced == true`).
+                    loop {
+                        match w1.execute(format!(
+                            "UPDATE hot SET seq = {} WHERE id = {target_id}",
+                            cycle + 1
+                        )) {
+                            Ok(_) => break,
+                            Err(LimboError::WriteWriteConflict) => std::thread::yield_now(),
+                            Err(e) => panic!("unexpected quiesce error: {e:?}"),
+                        }
+                    }
+                    done_cycles.fetch_add(1, Ordering::Release);
+                }
+                stop.store(true, Ordering::Release);
+            });
+        }
+    });
+
+    // Also exercise ephemeral `CREATE TABLE` -> escrow promote -> `DROP TABLE` (`retire_escrow_tree`
+    // + `forget_dropped_escrow`) alongside active readers that re-prepare on DDL schema cookie bump.
+    let w1 = connect(&db);
+    let w2 = connect(&db);
+    for cycle in 0..4i64 {
+        let eph = format!("eph_{cycle}");
+        w1.execute(format!(
+            "CREATE TABLE {eph} (id INTEGER PRIMARY KEY, c INTEGER NOT NULL)"
+        ))
+        .unwrap();
+        w1.execute(format!("INSERT INTO {eph} VALUES (1, 10)"))
+            .unwrap();
+        promote_sql_row_to_escrow(&w1, &w2, &eph, "c", 1, 1, 1);
+        w1.execute(format!("DROP TABLE {eph}")).unwrap();
+    }
+
+    assert_eq!(done_cycles.load(Ordering::Acquire), 16);
+    assert!(
+        reader_iters.load(Ordering::Acquire) > 0,
+        "AMAC stress readers must execute non-vacuously"
+    );
+
+    // Part B: Direct `Database` budget-accounting stress: verify exact 0 leaked bytes across
+    // register -> escrow_add -> quiesce (keep_quiesced == true) -> forget_escrow_history ->
+    // drop_tree (retire_escrow_tree) -> forget_dropped_escrow -> drop!
+    let disk: Arc<dyn Disk> = Arc::new(Simulated::new(951, 1).unwrap());
+    let vdb = Database::open(Arc::clone(&disk), 64, 3, cmp).unwrap();
+    let mut d = Descender::new();
+    let make_row = |k: i64, bal: i64| -> Vec<u8> {
+        ImmutableRecord::from_values(&[Value::from_i64(k), Value::from_i64(bal)], 2)
+            .unwrap()
+            .get_payload()
+            .to_vec()
+    };
+    let k1 = 1i64.to_be_bytes();
+    let k2 = 2i64.to_be_bytes();
+    let mut init = vdb.begin().unwrap();
+    vdb.put(&mut d, &mut init, 1, &k1, &make_row(1, 100))
+        .unwrap();
+    vdb.put(&mut d, &mut init, 2, &k2, &make_row(2, 200))
+        .unwrap();
+    vdb.commit(init, &mut d, vdb.lane(), true).unwrap();
+    vdb.v.enable_escrow(16).unwrap();
+    vdb.v.collect(&mut d).unwrap();
+    let baseline_held = vdb.v.budget_held();
+
+    vdb.register_escrow_column(&mut d, 1, &k1, 1, IntDomain::Int8)
+        .unwrap()
+        .unwrap();
+    vdb.register_escrow_column(&mut d, 2, &k2, 1, IntDomain::Int8)
+        .unwrap()
+        .unwrap();
+    let mut t_add = vdb.begin().unwrap();
+    vdb.v.escrow_add(&mut t_add, 1, &k1, 1, plain(10)).unwrap();
+    vdb.v.escrow_add(&mut t_add, 2, &k2, 1, plain(20)).unwrap();
+    vdb.commit(t_add, &mut d, vdb.lane(), true).unwrap();
+
+    let mut hold_txn = vdb.begin().unwrap();
+    let mut t_add2 = vdb.begin().unwrap();
+    vdb.v.escrow_add(&mut t_add2, 1, &k1, 1, plain(5)).unwrap();
+    vdb.commit(t_add2, &mut d, vdb.lane(), true).unwrap();
+
+    // Quiesce tree 1 while `hold_txn` is open (`keep_quiesced == true`), verify exact pre-quiesce
+    // read (110), then close `hold_txn` and collect (`forget_escrow_history`).
+    assert!(vdb.quiesce_escrow_row(&mut d, 1, &k1).unwrap());
+    assert_eq!(vdb.v.escrow_value(&mut hold_txn, 1, &k1, 1).unwrap(), 110);
+    vdb.abort(hold_txn, &mut d).unwrap();
+    vdb.v.collect(&mut d).unwrap();
+
+    // Drop tree 2 and collect so `forget_dropped_escrow` removes it and refunds 100% of lookup bytes.
+    vdb.drop_tree(&mut d, 2).unwrap();
+    vdb.v.collect(&mut d).unwrap();
+    assert!(!vdb.v.has_escrow());
+    assert_eq!(
+        vdb.v.budget_held(),
+        baseline_held,
+        "quiesce + forget_escrow_history + drop_tree + forget_dropped_escrow must return budget_held to exact baseline"
+    );
+    drop(vdb);
+    reclaim_idle_credits();
 }

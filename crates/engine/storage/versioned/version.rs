@@ -14889,49 +14889,170 @@ fn fx_hashmap_heap_bytes<K, V>(cap: usize) -> Result<u64> {
         .ok_or(LimboError::IntegerOverflow)
 }
 
-type ActiveLookupTreeMap = FxHashMap<Arc<[u8]>, Arc<ActiveEscrowEntry>>;
-type ActiveLookupMap = FxHashMap<u64, ActiveLookupTreeMap>;
+type EscrowReadRowsMap = FxHashMap<Arc<[u8]>, Arc<ActiveEscrowEntry>>;
+type EscrowReadQuiescedMap = FxHashMap<Arc<[u8]>, Arc<QuiescedColumns>>;
+type EscrowReadTreesMap = FxHashMap<u64, Arc<EscrowReadTree>>;
 
-/// Exact heap footprint of an [`ActiveEscrowLookup`]'s outer and inner `FxHashMap` bucket tables.
-/// Shared `Arc<[u8]>` keys and `Arc<ActiveEscrowEntry>` payloads are charged once in
-/// [`escrow_row_bytes`].
-fn active_lookup_map_bytes(trees: &ActiveLookupMap) -> Result<u64> {
-    let mut bytes = fx_hashmap_heap_bytes::<u64, ActiveLookupTreeMap>(trees.capacity())?;
-    for rows in trees.values() {
-        let inner = fx_hashmap_heap_bytes::<Arc<[u8]>, Arc<ActiveEscrowEntry>>(rows.capacity())?;
+/// Per-tree immutable view of active and quiesced escrow registrations published inside
+/// [`EscrowReadSnapshot`], with an atomic in-place `dropped_at` timestamp updated infallibly by
+/// [`Versioned::retire_escrow_tree`].
+///
+/// Shares `Arc<[u8]>` keys, `Arc<ActiveEscrowEntry>` entries, and `Arc<QuiescedColumns>` entries
+/// with [`EscrowTree`] (zero deep payload duplication).
+pub(crate) struct EscrowReadTree {
+    /// Drop commit timestamp, or [`TREE_NOT_DROPPED`] while the tree is live.
+    dropped_at: AtomicU64,
+    rows: EscrowReadRowsMap,
+    quiesced: EscrowReadQuiescedMap,
+}
+
+impl EscrowReadTree {
+    fn new(
+        dropped_at: Option<Ts>,
+        rows: EscrowReadRowsMap,
+        quiesced: EscrowReadQuiescedMap,
+    ) -> Self {
+        Self {
+            dropped_at: AtomicU64::new(dropped_at.unwrap_or(TREE_NOT_DROPPED)),
+            rows,
+            quiesced,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_dropped(&self) -> bool {
+        self.dropped_at.load(Ordering::Acquire) != TREE_NOT_DROPPED
+    }
+
+    #[inline]
+    pub(crate) fn is_dropped_at(&self, snap_start: Ts) -> bool {
+        let at = self.dropped_at.load(Ordering::Acquire);
+        at != TREE_NOT_DROPPED && snap_start >= at
+    }
+
+    #[inline]
+    fn mark_dropped(&self, at: Ts) {
+        let _ = self.dropped_at.compare_exchange(
+            TREE_NOT_DROPPED,
+            at,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    #[inline]
+    pub(crate) fn has_any_entries(&self) -> bool {
+        !self.rows.is_empty() || !self.quiesced.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn row_has_escrow_at(&self, key: &[u8], snap_start: Ts) -> bool {
+        if self.is_dropped_at(snap_start) {
+            return false;
+        }
+        (!self.rows.is_empty() && self.rows.contains_key(key))
+            || (!self.quiesced.is_empty() && self.quiesced.contains_key(key))
+    }
+}
+
+/// Exact heap footprint of one [`Arc<EscrowReadTree>`] and its `rows` / `quiesced` bucket tables.
+/// Shared `Arc<[u8]>`, `Arc<ActiveEscrowEntry>`, and `Arc<QuiescedColumns>` payloads are charged
+/// once in [`escrow_row_bytes`] and [`quiesced_row_bytes`].
+fn escrow_read_tree_parts_bytes(rows_cap: usize, quiesced_cap: usize) -> Result<u64> {
+    let arc_header = size_of::<usize>()
+        .checked_mul(2)
+        .ok_or(LimboError::IntegerOverflow)?;
+    let struct_bytes = arc_header
+        .checked_add(size_of::<EscrowReadTree>())
+        .and_then(|b| u64::try_from(b).ok())
+        .ok_or(LimboError::IntegerOverflow)?;
+    let rows_bytes = fx_hashmap_heap_bytes::<Arc<[u8]>, Arc<ActiveEscrowEntry>>(rows_cap)?;
+    let quiesced_bytes = fx_hashmap_heap_bytes::<Arc<[u8]>, Arc<QuiescedColumns>>(quiesced_cap)?;
+    struct_bytes
+        .checked_add(rows_bytes)
+        .and_then(|b| b.checked_add(quiesced_bytes))
+        .ok_or(LimboError::IntegerOverflow)
+}
+
+fn escrow_read_tree_bytes(tree: &EscrowReadTree) -> Result<u64> {
+    escrow_read_tree_parts_bytes(tree.rows.capacity(), tree.quiesced.capacity())
+}
+
+/// Exact heap footprint of an [`EscrowReadSnapshot`]'s outer map and all per-tree
+/// [`EscrowReadTree`] bucket tables (`0` when `trees` is empty).
+fn escrow_read_snapshot_bytes(trees: &EscrowReadTreesMap) -> Result<u64> {
+    if trees.is_empty() {
+        return Ok(0);
+    }
+    let mut bytes = fx_hashmap_heap_bytes::<u64, Arc<EscrowReadTree>>(trees.capacity())?;
+    for tree in trees.values() {
         bytes = bytes
-            .checked_add(inner)
+            .checked_add(escrow_read_tree_bytes(tree)?)
             .ok_or(LimboError::IntegerOverflow)?;
     }
     Ok(bytes)
 }
 
-/// Immutable snapshot of active (non-dropped) escrow registrations for lock-free hot-path
-/// lookups (`try_escrow_add`, `escrow_registered_at`, `escrow_column_for`, `refuse_escrowed_write`,
+/// Immutable snapshot of all active, quiesced, and pre-drop escrow registrations for lock-free
+/// hot-path reads and active lookups (`tree_has_escrow`, `tree_escrow_read_snapshot`,
+/// `escrow_overrides_for_snapshot`, `escrow_column_override_at`, `try_escrow_add`,
+/// `escrow_registered_at`, `escrow_column_for`, `refuse_escrowed_write`,
 /// `tree_has_active_escrow`, `row_has_active_escrow`).
 ///
-/// Shares `Arc<[u8]>` keys and `Arc<ActiveEscrowEntry>` payloads with `EscrowState::keys` (zero
-/// deep key duplication), allocates via fallible `try_reserve`, and charges its exact bucket-table
-/// footprint to `Clock::budget` (`AC-MB.1.2`, `CLAUDE.md §2`).
+/// Allocates via fallible `try_reserve`, structurally shares untouched `Arc<EscrowReadTree>`
+/// subtrees across mutations, and charges its exact footprint to `Clock::budget`
+/// (`AC-MB.1.2`, `CLAUDE.md §2`).
 #[derive(Default)]
-struct ActiveEscrowLookup {
-    trees: ActiveLookupMap,
+struct EscrowReadSnapshot {
+    trees: EscrowReadTreesMap,
+}
+
+/// Authoritative write-side escrow registry guarded by `EscrowState::keys`.
+#[derive(Default)]
+struct EscrowRegistry {
+    by_tree: FxHashMap<u64, EscrowTree>,
+    /// Monotonic mutation epoch incremented on every structural change to `by_tree`, letting
+    /// `quiesce_one_escrow_key` Phase 4 validate its Phase-2 pre-allocated [`EscrowReadSnapshot`].
+    epoch: u64,
+}
+
+/// Pre-allocated replacement [`EscrowReadSnapshot`] built during `register_escrow_column_at_if`
+/// before claiming an [`EscrowSlot`].
+struct PreppedRegisterSnapshot {
+    outer: EscrowReadTreesMap,
+    target_rows: EscrowReadRowsMap,
+    target_quiesced: EscrowReadQuiescedMap,
+    bytes: u64,
+}
+
+/// Pre-allocated replacement [`EscrowReadSnapshot`] built in Phase 2 of `quiesce_one_escrow_key`
+/// before Phase 3 mutates the B-link tree, making Phase 4 publication 100% infallible.
+struct PreppedQuiesceSnapshot {
+    outer: EscrowReadTreesMap,
+    target_tree: Option<EscrowReadTree>,
+    bytes: u64,
+    credit: u64,
 }
 
 /// Bounded escrow table + `(tree, key) -> EscrowSlotId` registry lazily enabled on [`Versioned`],
-/// with all table, `quiesce_gate`, shard, lookup-map, and key-map bytes strictly charged to
+/// with all table, `quiesce_gate`, shard, read-snapshot, and key-map bytes strictly charged to
 /// `Clock::budget` and refunded on quiesce/retire/drop.
 struct EscrowState {
     table: EscrowTable,
-    keys: RwLock<FxHashMap<u64, EscrowTree>>,
-    /// Lock-free active-registration lookup snapshot published under `keys.write()`.
-    active_lookup: ArcSwap<ActiveEscrowLookup>,
+    keys: RwLock<EscrowRegistry>,
+    /// Serializes `quiesce_one_escrow_key` against concurrent quiesces and `forget_escrow_history`
+    /// quiesced-map pruning so `target_tree.quiesced` stays invariant across Phase 2..Phase 4.
+    quiesce_mu: Mutex<()>,
+    /// Lock-free read/lookup snapshot covering active, quiesced, and pre-drop escrow entries.
+    read_snapshot: ArcSwap<EscrowReadSnapshot>,
+    /// Pre-allocated empty snapshot so shrinking to empty allocates zero heap bytes.
+    empty_snapshot: Arc<EscrowReadSnapshot>,
     /// Per-core sharded gate synchronizing `try_escrow_add` (`read()`) with `quiesce_one_escrow_key`
     /// / `retire_escrow_tree` (`write()`) without bouncing any shared lock cache line.
     quiesce_gate: ShardedGate,
     charged_bytes: AtomicU64,
-    /// Exact bucket-table bytes currently charged for `active_lookup`, updated on every swap and
-    /// refunded on quiesce/retire/drop.
+    /// Exact bucket-table and `EscrowReadTree` bytes currently charged for `read_snapshot`,
+    /// updated on every swap and refunded to `0` when empty or on drop.
     lookup_charged_bytes: AtomicU64,
     /// Exact backing-capacity bytes charged across every slot's `History::deltas` buffer, updated
     /// on grow and contraction and refunded on drop.
@@ -14947,8 +15068,8 @@ struct EscrowState {
     /// Number of active escrowed rows across all trees (lock-free fast check).
     active_rows: AtomicUsize,
     /// Number of in-flight [`Versioned::register_escrow_column_at_if`] calls between checking
-    /// `allow()` and publishing `active_lookup` / `active_rows` (`SeqCst` Dekker pair with
-    /// `pin_general_write_tree` + `tree_has_active_escrow` / `row_has_active_escrow`).
+    /// `allow()` and publishing `read_snapshot` / `active_rows` (`SeqCst` Dekker pair with
+    /// lock-free readers and general writers).
     registering: AtomicUsize,
     /// Number of quiesced rows retained for pre-quiesce open snapshots until `lwm >= quiesced_at`.
     quiesced_rows: AtomicUsize,
@@ -14957,40 +15078,60 @@ struct EscrowState {
 }
 
 impl EscrowState {
-    /// Fallibly builds a replacement [`ActiveLookupMap`] sharing existing `Arc<[u8]>` keys and
-    /// `Arc<ActiveEscrowEntry>` payloads, reserving exact capacity for inserting or updating one
-    /// entry in `target_tree` so the final insert after slot claim is infallible.
-    fn prepare_active_lookup_for_insert(
+    fn build_read_tree_from_escrow(escrowed: &EscrowTree) -> Result<EscrowReadTree> {
+        let mut rows: EscrowReadRowsMap = FxHashMap::default();
+        if !escrowed.rows.is_empty() && rows.try_reserve(escrowed.rows.len()).is_err() {
+            return Err(LimboError::OutOfMemory);
+        }
+        for (k, v) in &escrowed.rows {
+            rows.insert(Arc::clone(k), Arc::clone(v));
+        }
+        let mut quiesced: EscrowReadQuiescedMap = FxHashMap::default();
+        if !escrowed.quiesced.is_empty() && quiesced.try_reserve(escrowed.quiesced.len()).is_err() {
+            return Err(LimboError::OutOfMemory);
+        }
+        for (k, v) in &escrowed.quiesced {
+            quiesced.insert(Arc::clone(k), Arc::clone(v));
+        }
+        Ok(EscrowReadTree::new(escrowed.dropped_at, rows, quiesced))
+    }
+
+    /// Fallibly builds a replacement [`EscrowReadSnapshot`] sharing untouched `Arc<EscrowReadTree>`
+    /// entries from `cur_snap` and reserving exact capacity in `target_tree.rows` for inserting or
+    /// updating one active row so publication after slot claim is infallible.
+    fn prepare_read_snapshot_for_register(
         by_tree: &FxHashMap<u64, EscrowTree>,
+        cur_snap: &EscrowReadSnapshot,
         target_tree: u64,
         adding_new_row: bool,
-    ) -> Result<(ActiveLookupMap, u64)> {
-        let mut active_tree_count = 0usize;
-        let mut target_present = false;
-        for (&tree, escrowed) in by_tree {
-            if escrowed.dropped_at.is_none() && !escrowed.rows.is_empty() {
-                active_tree_count = active_tree_count
-                    .checked_add(1)
-                    .ok_or(LimboError::IntegerOverflow)?;
-                if tree == target_tree {
-                    target_present = true;
-                }
-            }
-        }
-        if !target_present {
-            active_tree_count = active_tree_count
+    ) -> Result<PreppedRegisterSnapshot> {
+        let target_present = by_tree.contains_key(&target_tree);
+        let tree_count = if target_present {
+            by_tree.len()
+        } else {
+            by_tree
+                .len()
                 .checked_add(1)
-                .ok_or(LimboError::IntegerOverflow)?;
-        }
-        let mut trees: ActiveLookupMap = FxHashMap::default();
-        if trees.try_reserve(active_tree_count).is_err() {
+                .ok_or(LimboError::IntegerOverflow)?
+        };
+        let mut outer: EscrowReadTreesMap = FxHashMap::default();
+        if outer.try_reserve(tree_count).is_err() {
             return Err(LimboError::OutOfMemory);
         }
         for (&tree, escrowed) in by_tree {
-            if escrowed.dropped_at.is_some() || escrowed.rows.is_empty() {
+            if tree == target_tree {
                 continue;
             }
-            let row_cap = if tree == target_tree && adding_new_row {
+            if let Some(existing) = cur_snap.trees.get(&tree) {
+                outer.insert(tree, Arc::clone(existing));
+            } else {
+                outer.insert(tree, Arc::new(Self::build_read_tree_from_escrow(escrowed)?));
+            }
+        }
+        let mut target_rows: EscrowReadRowsMap = FxHashMap::default();
+        let mut target_quiesced: EscrowReadQuiescedMap = FxHashMap::default();
+        if let Some(escrowed) = by_tree.get(&target_tree) {
+            let row_cap = if adding_new_row {
                 escrowed
                     .rows
                     .len()
@@ -14999,73 +15140,286 @@ impl EscrowState {
             } else {
                 escrowed.rows.len()
             };
-            let mut rows: ActiveLookupTreeMap = FxHashMap::default();
-            if rows.try_reserve(row_cap).is_err() {
+            if row_cap > 0 && target_rows.try_reserve(row_cap).is_err() {
                 return Err(LimboError::OutOfMemory);
             }
-            for (key, active) in &escrowed.rows {
-                rows.insert(Arc::clone(key), Arc::clone(active));
+            for (k, v) in &escrowed.rows {
+                target_rows.insert(Arc::clone(k), Arc::clone(v));
             }
-            trees.insert(tree, rows);
-        }
-        if !target_present {
-            let mut rows: ActiveLookupTreeMap = FxHashMap::default();
-            if rows.try_reserve(1).is_err() {
-                return Err(LimboError::OutOfMemory);
+            if !escrowed.quiesced.is_empty() {
+                if target_quiesced
+                    .try_reserve(escrowed.quiesced.len())
+                    .is_err()
+                {
+                    return Err(LimboError::OutOfMemory);
+                }
+                for (k, v) in &escrowed.quiesced {
+                    target_quiesced.insert(Arc::clone(k), Arc::clone(v));
+                }
             }
-            trees.insert(target_tree, rows);
+        } else if target_rows.try_reserve(1).is_err() {
+            return Err(LimboError::OutOfMemory);
         }
-        let bytes = active_lookup_map_bytes(&trees)?;
-        Ok((trees, bytes))
+        let mut bytes = fx_hashmap_heap_bytes::<u64, Arc<EscrowReadTree>>(outer.capacity())?;
+        for tree in outer.values() {
+            bytes = bytes
+                .checked_add(escrow_read_tree_bytes(tree)?)
+                .ok_or(LimboError::IntegerOverflow)?;
+        }
+        let target_bytes =
+            escrow_read_tree_parts_bytes(target_rows.capacity(), target_quiesced.capacity())?;
+        bytes = bytes
+            .checked_add(target_bytes)
+            .ok_or(LimboError::IntegerOverflow)?;
+        Ok(PreppedRegisterSnapshot {
+            outer,
+            target_rows,
+            target_quiesced,
+            bytes,
+        })
     }
 
-    /// Rebuilds and publishes a smaller (or empty) active-row lookup snapshot after a row quiesce
-    /// or tree drop (caller holds `keys.write()`), reconciling `lookup_charged_bytes` with
-    /// `budget` and refunding freed bucket-table bytes immediately.
-    fn publish_active_lookup_shrinking(
+    /// Fallibly pre-allocates the replacement [`EscrowReadSnapshot`] in Phase 2 of
+    /// `quiesce_one_escrow_key` (BEFORE Phase 3 mutates the B-link tree).
+    fn prepare_read_snapshot_for_quiesce(
+        by_tree: &FxHashMap<u64, EscrowTree>,
+        cur_snap: &EscrowReadSnapshot,
+        target_tree: u64,
+        key: &[u8],
+        new_quiesced: Option<(&Arc<[u8]>, &Arc<QuiescedColumns>)>,
+        cur_lookup_bytes: u64,
+    ) -> Result<PreppedQuiesceSnapshot> {
+        let Some(escrowed) = by_tree.get(&target_tree) else {
+            return Ok(PreppedQuiesceSnapshot {
+                outer: FxHashMap::default(),
+                target_tree: None,
+                bytes: cur_lookup_bytes,
+                credit: 0,
+            });
+        };
+        let next_rows_len = escrowed
+            .rows
+            .len()
+            .saturating_sub(usize::from(escrowed.rows.contains_key(key)));
+        let had_quiesced = escrowed.quiesced.contains_key(key);
+        let next_quiesced_len = if new_quiesced.is_some() && !had_quiesced {
+            escrowed
+                .quiesced
+                .len()
+                .checked_add(1)
+                .ok_or(LimboError::IntegerOverflow)?
+        } else {
+            escrowed.quiesced.len()
+        };
+        let keep_target =
+            escrowed.dropped_at.is_some() || next_rows_len > 0 || next_quiesced_len > 0;
+        let next_tree_count = by_tree.len().saturating_sub(usize::from(!keep_target));
+        if next_tree_count == 0 {
+            return Ok(PreppedQuiesceSnapshot {
+                outer: FxHashMap::default(),
+                target_tree: None,
+                bytes: 0,
+                credit: 0,
+            });
+        }
+        let mut outer: EscrowReadTreesMap = FxHashMap::default();
+        if outer.try_reserve(next_tree_count).is_err() {
+            return Err(LimboError::OutOfMemory);
+        }
+        for (&tree, other) in by_tree {
+            if tree == target_tree {
+                continue;
+            }
+            if let Some(existing) = cur_snap.trees.get(&tree) {
+                outer.insert(tree, Arc::clone(existing));
+            } else {
+                outer.insert(tree, Arc::new(Self::build_read_tree_from_escrow(other)?));
+            }
+        }
+        let target_read_tree = if keep_target {
+            let mut rows: EscrowReadRowsMap = FxHashMap::default();
+            if next_rows_len > 0 && rows.try_reserve(next_rows_len).is_err() {
+                return Err(LimboError::OutOfMemory);
+            }
+            for (k, v) in &escrowed.rows {
+                if k.as_ref() != key {
+                    rows.insert(Arc::clone(k), Arc::clone(v));
+                }
+            }
+            let mut quiesced: EscrowReadQuiescedMap = FxHashMap::default();
+            if next_quiesced_len > 0 && quiesced.try_reserve(next_quiesced_len).is_err() {
+                return Err(LimboError::OutOfMemory);
+            }
+            for (k, v) in &escrowed.quiesced {
+                if new_quiesced.is_none() || k.as_ref() != key {
+                    quiesced.insert(Arc::clone(k), Arc::clone(v));
+                }
+            }
+            if let Some((q_key, q_cols)) = new_quiesced {
+                quiesced.insert(Arc::clone(q_key), Arc::clone(q_cols));
+            }
+            Some(EscrowReadTree::new(escrowed.dropped_at, rows, quiesced))
+        } else {
+            None
+        };
+        let mut bytes = fx_hashmap_heap_bytes::<u64, Arc<EscrowReadTree>>(outer.capacity())?;
+        for tree in outer.values() {
+            bytes = bytes
+                .checked_add(escrow_read_tree_bytes(tree)?)
+                .ok_or(LimboError::IntegerOverflow)?;
+        }
+        if let Some(ref rt) = target_read_tree {
+            bytes = bytes
+                .checked_add(escrow_read_tree_bytes(rt)?)
+                .ok_or(LimboError::IntegerOverflow)?;
+        }
+        let credit = bytes.saturating_sub(cur_lookup_bytes);
+        Ok(PreppedQuiesceSnapshot {
+            outer,
+            target_tree: target_read_tree,
+            bytes,
+            credit,
+        })
+    }
+
+    /// Publishes the replacement [`EscrowReadSnapshot`] in Phase 4 of `quiesce_one_escrow_key`
+    /// (caller holds `quiesce_mu` and `keys.write()`), returning exact surplus lookup bytes to
+    /// refund to `budget` after releasing `keys.write()`.
+    fn publish_read_snapshot_after_quiesce(
         &self,
         by_tree: &FxHashMap<u64, EscrowTree>,
+        target_tree: u64,
+        prepped: PreppedQuiesceSnapshot,
+        can_use_prepped: bool,
+    ) -> u64 {
+        let old_bytes = self.lookup_charged_bytes.load(Ordering::Acquire);
+        let available = old_bytes.saturating_add(prepped.credit);
+        if by_tree.is_empty() {
+            self.read_snapshot.store(Arc::clone(&self.empty_snapshot));
+            self.lookup_charged_bytes.store(0, Ordering::Release);
+            return available;
+        }
+        if can_use_prepped {
+            let PreppedQuiesceSnapshot {
+                mut outer,
+                target_tree: rt,
+                bytes,
+                ..
+            } = prepped;
+            if let Some(rt) = rt {
+                outer.insert(target_tree, Arc::new(rt));
+            }
+            self.read_snapshot
+                .store(Arc::new(EscrowReadSnapshot { trees: outer }));
+            self.lookup_charged_bytes.store(bytes, Ordering::Release);
+            return available.saturating_sub(bytes);
+        }
+        // Concurrent `register` / `retire` / `forget_dropped` ran during Phase 3 (`reg.epoch`
+        // changed); rebuild from current `by_tree` sharing untouched subtrees from `cur_snap` and
+        // reusing the pre-allocated `quiesced` map (guaranteed immutable under `quiesce_mu`).
+        let cur_snap = self.read_snapshot.load();
+        let mut outer: EscrowReadTreesMap = FxHashMap::default();
+        if outer.try_reserve(by_tree.len()).is_err() {
+            return prepped.credit;
+        }
+        let mut prepped_quiesced = prepped.target_tree.map(|rt| rt.quiesced);
+        for (&tree, escrowed) in by_tree {
+            if tree == target_tree {
+                let mut rows: EscrowReadRowsMap = FxHashMap::default();
+                if !escrowed.rows.is_empty() && rows.try_reserve(escrowed.rows.len()).is_err() {
+                    return prepped.credit;
+                }
+                for (k, v) in &escrowed.rows {
+                    rows.insert(Arc::clone(k), Arc::clone(v));
+                }
+                let quiesced = match prepped_quiesced
+                    .take()
+                    .filter(|q| q.len() == escrowed.quiesced.len())
+                {
+                    Some(q) => q,
+                    None => {
+                        let mut q: EscrowReadQuiescedMap = FxHashMap::default();
+                        if !escrowed.quiesced.is_empty()
+                            && q.try_reserve(escrowed.quiesced.len()).is_err()
+                        {
+                            return prepped.credit;
+                        }
+                        for (k, v) in &escrowed.quiesced {
+                            q.insert(Arc::clone(k), Arc::clone(v));
+                        }
+                        q
+                    }
+                };
+                outer.insert(
+                    tree,
+                    Arc::new(EscrowReadTree::new(escrowed.dropped_at, rows, quiesced)),
+                );
+            } else if let Some(existing) = cur_snap.trees.get(&tree) {
+                outer.insert(tree, Arc::clone(existing));
+            } else if let Ok(built) = Self::build_read_tree_from_escrow(escrowed) {
+                outer.insert(tree, Arc::new(built));
+            } else {
+                return prepped.credit;
+            }
+        }
+        let Ok(new_bytes) = escrow_read_snapshot_bytes(&outer) else {
+            return prepped.credit;
+        };
+        if new_bytes <= available {
+            self.lookup_charged_bytes
+                .store(new_bytes, Ordering::Release);
+            self.read_snapshot
+                .store(Arc::new(EscrowReadSnapshot { trees: outer }));
+            available.saturating_sub(new_bytes)
+        } else {
+            prepped.credit
+        }
+    }
+
+    /// Rebuilds and publishes a smaller (or empty) [`EscrowReadSnapshot`] after
+    /// `forget_escrow_history` or `forget_dropped_escrow` (caller holds `keys.write()`),
+    /// reconciling `lookup_charged_bytes` (returning to `0` when empty) and refunding freed bytes.
+    fn publish_read_snapshot_shrinking(
+        &self,
+        by_tree: &FxHashMap<u64, EscrowTree>,
+        rebuilt_trees: &[u64],
         budget: &HierarchicalBudget,
     ) {
-        let active_tree_count = by_tree
-            .values()
-            .filter(|escrowed| escrowed.dropped_at.is_none() && !escrowed.rows.is_empty())
-            .count();
-        if active_tree_count == 0 {
-            self.active_lookup
-                .store(std::sync::Arc::new(ActiveEscrowLookup::default()));
+        if by_tree.is_empty() {
+            self.read_snapshot.store(Arc::clone(&self.empty_snapshot));
             let freed = self.lookup_charged_bytes.swap(0, Ordering::AcqRel);
             if freed > 0 {
                 budget.give(freed);
             }
             return;
         }
-        let mut trees: ActiveLookupMap = FxHashMap::default();
-        if trees.try_reserve(active_tree_count).is_err() {
+        let cur_snap = self.read_snapshot.load();
+        let mut outer: EscrowReadTreesMap = FxHashMap::default();
+        if outer.try_reserve(by_tree.len()).is_err() {
             return;
         }
         for (&tree, escrowed) in by_tree {
-            if escrowed.dropped_at.is_some() || escrowed.rows.is_empty() {
-                continue;
+            let needs_rebuild = rebuilt_trees.contains(&tree);
+            if !needs_rebuild {
+                if let Some(existing) = cur_snap.trees.get(&tree) {
+                    outer.insert(tree, Arc::clone(existing));
+                    continue;
+                }
             }
-            let mut rows: ActiveLookupTreeMap = FxHashMap::default();
-            if rows.try_reserve(escrowed.rows.len()).is_err() {
+            let Ok(built) = Self::build_read_tree_from_escrow(escrowed) else {
                 return;
-            }
-            for (key, active) in &escrowed.rows {
-                rows.insert(Arc::clone(key), Arc::clone(active));
-            }
-            trees.insert(tree, rows);
+            };
+            outer.insert(tree, Arc::new(built));
         }
-        let Ok(new_bytes) = active_lookup_map_bytes(&trees) else {
+        let Ok(new_bytes) = escrow_read_snapshot_bytes(&outer) else {
             return;
         };
         let old_bytes = self.lookup_charged_bytes.load(Ordering::Acquire);
         if new_bytes <= old_bytes {
             self.lookup_charged_bytes
                 .store(new_bytes, Ordering::Release);
-            self.active_lookup
-                .store(std::sync::Arc::new(ActiveEscrowLookup { trees }));
+            self.read_snapshot
+                .store(Arc::new(EscrowReadSnapshot { trees: outer }));
             let refund = old_bytes.saturating_sub(new_bytes);
             if refund > 0 {
                 budget.give(refund);
@@ -15075,8 +15429,8 @@ impl EscrowState {
             if budget.take("escrow lookup", extra).is_ok() {
                 self.lookup_charged_bytes
                     .store(new_bytes, Ordering::Release);
-                self.active_lookup
-                    .store(std::sync::Arc::new(ActiveEscrowLookup { trees }));
+                self.read_snapshot
+                    .store(Arc::new(EscrowReadSnapshot { trees: outer }));
             }
         }
     }
@@ -15085,9 +15439,8 @@ impl EscrowState {
 impl Drop for EscrowState {
     fn drop(&mut self) {
         self.table.clear_histories();
-        self.keys.get_mut().clear();
-        self.active_lookup
-            .store(std::sync::Arc::new(ActiveEscrowLookup::default()));
+        self.keys.get_mut().by_tree.clear();
+        self.read_snapshot.store(Arc::clone(&self.empty_snapshot));
         let charged = self
             .charged_bytes
             .swap(0, Ordering::AcqRel)
@@ -15223,7 +15576,7 @@ impl ActiveEscrowEntry {
 #[derive(Default)]
 struct EscrowTree {
     rows: FxHashMap<Arc<[u8]>, Arc<ActiveEscrowEntry>>,
-    quiesced: FxHashMap<Vec<u8>, QuiescedColumns>,
+    quiesced: FxHashMap<Arc<[u8]>, Arc<QuiescedColumns>>,
     dropped_at: Option<Ts>,
     /// Marked when an escrow-holding transaction self-conflicts trying to quiesce this tree;
     /// drained in `Switch::end` right after the reservation releases. Bounded by
@@ -15254,16 +15607,24 @@ fn escrow_row_bytes(key_len: usize, columns_cap: usize) -> Result<u64> {
         .ok_or(LimboError::IntegerOverflow)
 }
 
-/// The bytes a quiesced registry row charges.
+/// The bytes a quiesced registry row charges: its map entry in `EscrowTree::quiesced`, its shared
+/// `Arc<[u8]>` key allocation, its shared `Arc<QuiescedColumns>` allocation, and its columns' heap
+/// buffer once spilled past the inline one.
 fn quiesced_row_bytes(key_len: usize, columns_cap: usize) -> Result<u64> {
+    let arc_header = size_of::<usize>()
+        .checked_mul(2)
+        .ok_or(LimboError::IntegerOverflow)?;
     let spilled = if columns_cap > QuiescedColumns::new().inline_size() {
         columns_cap.checked_mul(size_of::<QuiescedEscrowCol>())
     } else {
         Some(0)
     };
     spilled
-        .and_then(|heap| heap.checked_add(size_of::<(Vec<u8>, QuiescedColumns)>()))
+        .and_then(|heap| heap.checked_add(size_of::<(Arc<[u8]>, Arc<QuiescedColumns>)>()))
+        .and_then(|bytes| bytes.checked_add(arc_header))
         .and_then(|bytes| bytes.checked_add(key_len))
+        .and_then(|bytes| bytes.checked_add(arc_header))
+        .and_then(|bytes| bytes.checked_add(size_of::<QuiescedColumns>()))
         .and_then(|bytes| u64::try_from(bytes).ok())
         .ok_or(LimboError::IntegerOverflow)
 }
@@ -17248,8 +17609,8 @@ impl Versioned {
         let Some(state) = self.escrow.get() else {
             return Ok(false);
         };
-        let by_tree = state.keys.read();
-        let Some(escrowed) = by_tree.get(&tree) else {
+        let reg = state.keys.read();
+        let Some(escrowed) = reg.by_tree.get(&tree) else {
             return Ok(false);
         };
         for active in escrowed.rows.values() {
@@ -17269,13 +17630,16 @@ impl Versioned {
     /// until the low watermark reaches `at`, which takes them out of the registry
     /// ([`Versioned::forget_dropped_escrow`]).
     fn retire_escrow_tree(&self, tree: u64, at: Ts) -> Result<()> {
+        if at == TREE_NOT_DROPPED {
+            return Err(LimboError::IntegerOverflow);
+        }
         let Some(state) = self.escrow.get() else {
             return Ok(());
         };
         let mut retired_slots: Vec<EscrowSlotId> = Vec::new();
         {
-            let mut by_tree = state.keys.write();
-            let Some(escrowed) = by_tree.get_mut(&tree) else {
+            let mut reg = state.keys.write();
+            let Some(escrowed) = reg.by_tree.get_mut(&tree) else {
                 return Ok(());
             };
             for active in escrowed.rows.values() {
@@ -17293,7 +17657,14 @@ impl Versioned {
                 escrowed.dropped_at = Some(at);
                 state.dropped_trees.fetch_add(1, Ordering::AcqRel);
             }
-            state.publish_active_lookup_shrinking(&by_tree, self.clock.budget.credit_budget());
+            reg.epoch = reg.epoch.wrapping_add(1);
+            // Update `dropped_at` atomically in place on the published `EscrowReadTree`: zero
+            // allocation, 100% infallible, keeps pre-drop snapshots reading lock-free while
+            // post-drop snapshots and writers immediately see retirement.
+            let snap = state.read_snapshot.load();
+            if let Some(read_tree) = snap.trees.get(&tree) {
+                read_tree.mark_dropped(at);
+            }
         }
         // Drain any in-flight `try_escrow_add` readers before releasing retired shard arrays.
         drop(state.quiesce_gate.write());
@@ -17317,8 +17688,7 @@ impl Versioned {
 
     /// Takes out of the escrow registry every dropped tree's rows whose drop is at or before
     /// `low`, the low watermark collection retired dropped slots at: no open snapshot reads
-    /// them. Gives their charge back to the budget. Visits the registry's trees, at most the
-    /// escrow table's capacity, and only while one is dropped.
+    /// them. Gives their charge back to the budget and republishes [`EscrowReadSnapshot`].
     fn forget_dropped_escrow(&self, low: Ts) -> Result<()> {
         let Some(state) = self
             .escrow
@@ -17328,13 +17698,14 @@ impl Versioned {
             return Ok(());
         };
         let forgotten = |escrowed: &EscrowTree| escrowed.dropped_at.is_some_and(|at| at <= low);
-        let mut by_tree = state.keys.write();
+        let budget = self.clock.budget.credit_budget();
+        let mut reg = state.keys.write();
         let mut freed = 0u64;
         let mut trees = 0usize;
         let mut dropped_active = 0usize;
         let mut dropped_quiesced = 0usize;
         let mut dropped_pending = 0usize;
-        for escrowed in by_tree.values().filter(|escrowed| forgotten(escrowed)) {
+        for escrowed in reg.by_tree.values().filter(|escrowed| forgotten(escrowed)) {
             for active in escrowed.rows.values() {
                 for col in &active.columns {
                     if let Ok(slot) = state.table.slot(col.slot_id) {
@@ -17363,27 +17734,31 @@ impl Versioned {
                     .ok_or(LimboError::IntegerOverflow)?;
             }
         }
-        by_tree.retain(|_, escrowed| !forgotten(escrowed));
-        state.dropped_trees.fetch_sub(trees, Ordering::AcqRel);
-        if dropped_active > 0 {
-            state
-                .active_rows
-                .fetch_sub(dropped_active, Ordering::AcqRel);
+        if trees > 0 {
+            reg.by_tree.retain(|_, escrowed| !forgotten(escrowed));
+            reg.epoch = reg.epoch.wrapping_add(1);
+            state.publish_read_snapshot_shrinking(&reg.by_tree, &[], budget);
+            state.dropped_trees.fetch_sub(trees, Ordering::AcqRel);
+            if dropped_active > 0 {
+                state
+                    .active_rows
+                    .fetch_sub(dropped_active, Ordering::AcqRel);
+            }
+            if dropped_quiesced > 0 {
+                state
+                    .quiesced_rows
+                    .fetch_sub(dropped_quiesced, Ordering::AcqRel);
+            }
+            if dropped_pending > 0 {
+                state
+                    .pending_quiesce_trees
+                    .fetch_sub(dropped_pending, Ordering::AcqRel);
+            }
         }
-        if dropped_quiesced > 0 {
-            state
-                .quiesced_rows
-                .fetch_sub(dropped_quiesced, Ordering::AcqRel);
-        }
-        if dropped_pending > 0 {
-            state
-                .pending_quiesce_trees
-                .fetch_sub(dropped_pending, Ordering::AcqRel);
-        }
-        drop(by_tree);
+        drop(reg);
         if freed > 0 {
             state.charged_bytes.fetch_sub(freed, Ordering::AcqRel);
-            self.clock.budget.credit_budget().give(freed);
+            budget.give(freed);
         }
         Ok(())
     }
@@ -17481,7 +17856,8 @@ impl Versioned {
         let Some(state) = self.escrow.get() else {
             return Ok(());
         };
-        let by_tree = state.keys.read();
+        let reg = state.keys.read();
+        let by_tree = &reg.by_tree;
         if by_tree.is_empty() {
             return Ok(());
         }
@@ -19797,8 +20173,20 @@ impl Versioned {
         let Some(state) = self.escrow.get() else {
             return Ok(false);
         };
-        let by_tree = state.keys.read();
-        let Some(active) = by_tree.get(&tree).and_then(|t| t.rows.get(key)) else {
+        if state.registering.load(Ordering::SeqCst) != 0 {
+            let reg = state.keys.read();
+            let Some(active) = reg.by_tree.get(&tree).and_then(|t| t.rows.get(key)) else {
+                return Ok(false);
+            };
+            for col in &active.columns {
+                if state.table.slot(col.slot_id)?.newest_commit() > start {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        let snap = state.read_snapshot.load();
+        let Some(active) = snap.trees.get(&tree).and_then(|t| t.rows.get(key)) else {
             return Ok(false);
         };
         for col in &active.columns {
@@ -19824,8 +20212,27 @@ impl Versioned {
         let Some(state) = self.escrow.get() else {
             return Ok(false);
         };
-        let by_tree = state.keys.read();
-        let Some(escrowed) = by_tree.get(&tree) else {
+        if state.registering.load(Ordering::SeqCst) != 0 {
+            let reg = state.keys.read();
+            let Some(escrowed) = reg.by_tree.get(&tree) else {
+                return Ok(false);
+            };
+            for (key, active) in &escrowed.rows {
+                let in_span = from.is_none_or(|f| cmp(f, key) != Order::Greater)
+                    && to.is_none_or(|t| cmp(key, t) != Order::Greater);
+                if !in_span {
+                    continue;
+                }
+                for col in &active.columns {
+                    if state.table.slot(col.slot_id)?.newest_commit() > start {
+                        return Ok(true);
+                    }
+                }
+            }
+            return Ok(false);
+        }
+        let snap = state.read_snapshot.load();
+        let Some(escrowed) = snap.trees.get(&tree) else {
             return Ok(false);
         };
         for (key, active) in &escrowed.rows {
@@ -21487,7 +21894,7 @@ impl Versioned {
             .checked_mul(4)
             .ok_or(LimboError::IntegerOverflow)?;
         let state_bytes = size_of::<EscrowState>()
-            .checked_add(size_of::<ActiveEscrowLookup>())
+            .checked_add(size_of::<EscrowReadSnapshot>())
             .and_then(|b| b.checked_add(arc_headers))
             .and_then(|b| u64::try_from(b).ok())
             .ok_or(LimboError::IntegerOverflow)?;
@@ -21499,10 +21906,13 @@ impl Versioned {
             .budget
             .credit_budget()
             .take("escrow table", enable_bytes)?;
+        let empty_snapshot = Arc::new(EscrowReadSnapshot::default());
         let state = Arc::new(EscrowState {
             table: EscrowTable::new(capacity),
-            keys: RwLock::new(FxHashMap::default()),
-            active_lookup: ArcSwap::new(std::sync::Arc::new(ActiveEscrowLookup::default())),
+            keys: RwLock::new(EscrowRegistry::default()),
+            quiesce_mu: Mutex::new(()),
+            read_snapshot: ArcSwap::new(Arc::clone(&empty_snapshot)),
+            empty_snapshot,
             quiesce_gate: ShardedGate::new(),
             charged_bytes: AtomicU64::new(enable_bytes),
             lookup_charged_bytes: AtomicU64::new(0),
@@ -21528,32 +21938,71 @@ impl Versioned {
         self.escrow.get().map(|s| &s.table)
     }
 
-    /// Lock-free check of whether any tree currently holds active or quiesced escrow entries.
+    /// Lock-free check of whether any tree currently holds active, quiesced, or pre-drop escrow
+    /// entries (checking `read_snapshot` and `registering` rather than racing separate counters).
     #[inline]
     #[must_use]
     pub fn has_escrow(&self) -> bool {
-        self.escrow.get().is_some_and(|s| {
-            s.active_rows.load(Ordering::Acquire) > 0 || s.quiesced_rows.load(Ordering::Acquire) > 0
-        })
+        let Some(state) = self.escrow.get() else {
+            return false;
+        };
+        if state.registering.load(Ordering::SeqCst) != 0 {
+            return true;
+        }
+        !state.read_snapshot.load().trees.is_empty()
     }
 
-    /// Whether `tree` currently has any active or quiesced escrow entries requiring read overlays.
+    /// Lock-free check of whether `tree` currently has any active, quiesced, or pre-drop escrow
+    /// entries requiring read overlays (zero `keys.read()` on hot reads; Dekker fallback to
+    /// `keys.read()` only while `state.registering != 0`).
     #[inline]
     #[must_use]
     pub fn tree_has_escrow(&self, tree: u64) -> bool {
         let Some(state) = self.escrow.get() else {
             return false;
         };
-        if state.active_rows.load(Ordering::Acquire) == 0
-            && state.quiesced_rows.load(Ordering::Acquire) == 0
-        {
+        if state.registering.load(Ordering::SeqCst) != 0 {
+            return Self::tree_has_escrow_sync(state, tree);
+        }
+        let snap = state.read_snapshot.load();
+        if snap.trees.is_empty() {
             return false;
         }
-        state
-            .keys
-            .read()
+        snap.trees.get(&tree).is_some_and(|t| t.has_any_entries())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn tree_has_escrow_sync(state: &EscrowState, tree: u64) -> bool {
+        let reg = state.keys.read();
+        reg.by_tree
             .get(&tree)
             .is_some_and(|t| !t.rows.is_empty() || !t.quiesced.is_empty())
+    }
+
+    /// Pins a lock-free [`Arc<EscrowReadTree>`] for `tree` once per point read or AMAC batch so
+    /// per-key presence probes and overlay evaluations touch neither `ArcSwap` nor `RwLock`.
+    #[inline]
+    pub(crate) fn tree_escrow_read_snapshot(&self, tree: u64) -> Option<Arc<EscrowReadTree>> {
+        let state = self.escrow.get()?;
+        if state.registering.load(Ordering::SeqCst) != 0 {
+            return Self::tree_escrow_read_snapshot_sync(state, tree);
+        }
+        let snap = state.read_snapshot.load();
+        if snap.trees.is_empty() {
+            return None;
+        }
+        snap.trees.get(&tree).cloned()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn tree_escrow_read_snapshot_sync(
+        state: &EscrowState,
+        tree: u64,
+    ) -> Option<Arc<EscrowReadTree>> {
+        let _sync = state.keys.read();
+        state.read_snapshot.load().trees.get(&tree).cloned()
     }
 
     /// Whether `tree` currently has any active (unquiesced) escrow rows.
@@ -21567,6 +22016,7 @@ impl Versioned {
             return state
                 .keys
                 .read()
+                .by_tree
                 .get(&tree)
                 .is_some_and(|t| t.dropped_at.is_none() && !t.rows.is_empty());
         }
@@ -21574,11 +22024,11 @@ impl Versioned {
             return false;
         }
         state
-            .active_lookup
+            .read_snapshot
             .load()
             .trees
             .get(&tree)
-            .is_some_and(|rows| rows.values().any(|entry| !entry.is_retired()))
+            .is_some_and(|t| !t.is_dropped() && t.rows.values().any(|entry| !entry.is_retired()))
     }
 
     /// Whether row `(tree, key)` currently has any active (unquiesced) escrow columns.
@@ -21592,6 +22042,7 @@ impl Versioned {
             return state
                 .keys
                 .read()
+                .by_tree
                 .get(&tree)
                 .is_some_and(|t| t.dropped_at.is_none() && t.rows.contains_key(key));
         }
@@ -21599,11 +22050,12 @@ impl Versioned {
             return false;
         }
         state
-            .active_lookup
+            .read_snapshot
             .load()
             .trees
             .get(&tree)
-            .and_then(|rows| rows.get(key))
+            .filter(|t| !t.is_dropped())
+            .and_then(|t| t.rows.get(key))
             .is_some_and(|entry| !entry.is_retired())
     }
 
@@ -21617,8 +22069,8 @@ impl Versioned {
         if state.active_rows.load(Ordering::Acquire) == 0 {
             return;
         }
-        let mut by_tree = state.keys.write();
-        let Some(escrowed) = by_tree.get_mut(&tree) else {
+        let mut reg = state.keys.write();
+        let Some(escrowed) = reg.by_tree.get_mut(&tree) else {
             return;
         };
         if escrowed.dropped_at.is_some() || escrowed.rows.is_empty() {
@@ -21648,9 +22100,9 @@ impl Versioned {
         if state.pending_quiesce_trees.load(Ordering::Acquire) == 0 {
             return Vec::new();
         }
-        let mut by_tree = state.keys.write();
+        let mut reg = state.keys.write();
         let mut out = Vec::new();
-        for (&tree, escrowed) in by_tree.iter_mut() {
+        for (&tree, escrowed) in reg.by_tree.iter_mut() {
             if escrowed.quiesce_pending {
                 escrowed.quiesce_pending = false;
                 if escrowed.dropped_at.is_none() && !escrowed.rows.is_empty() {
@@ -21670,11 +22122,12 @@ impl Versioned {
             return None;
         }
         state
-            .active_lookup
+            .read_snapshot
             .load()
             .trees
             .get(&tree)
-            .and_then(|rows| rows.get(key))
+            .filter(|t| !t.is_dropped())
+            .and_then(|t| t.rows.get(key))
             .filter(|entry| !entry.is_retired())
             .and_then(|entry| column_entry(&entry.columns, col_idx))
             .map(|c| c.reg_at)
@@ -21692,8 +22145,8 @@ impl Versioned {
         domain: IntDomain,
     ) -> Result<ExistingEscrow> {
         let state = self.escrow.get().ok_or_else(escrow_not_enabled)?;
-        let by_tree = state.keys.read();
-        let escrowed = by_tree.get(&tree);
+        let reg = state.keys.read();
+        let escrowed = reg.by_tree.get(&tree);
         if escrowed.is_some_and(|escrowed| escrowed.dropped_at.is_some()) {
             return Err(no_tree(tree));
         }
@@ -21791,14 +22244,16 @@ impl Versioned {
                 self.registering.fetch_sub(1, Ordering::SeqCst);
             }
         }
-        let mut by_tree = state.keys.write();
-        if by_tree
+        let mut reg = state.keys.write();
+        if reg
+            .by_tree
             .get(&tree)
             .is_some_and(|escrowed| escrowed.dropped_at.is_some())
         {
             return Err(no_tree(tree));
         }
-        let existing_entry = by_tree
+        let existing_entry = reg
+            .by_tree
             .get(&tree)
             .and_then(|escrowed| escrowed.rows.get_key_value(key))
             .map(|(k, v)| (Arc::clone(k), Arc::clone(v)));
@@ -21830,7 +22285,7 @@ impl Versioned {
         if !allow() {
             return Ok(None);
         }
-        // Pre-allocate the replacement `EscrowColumns` and `ActiveEscrowLookup` via fallible
+        // Pre-allocate the replacement `EscrowColumns` and `EscrowReadSnapshot` via fallible
         // `try_reserve` and charge their exact footprint (+ shard array) to `Clock::budget` BEFORE
         // claiming a slot from `state.table`, so any budget or OOM refusal leaks zero bytes and
         // wastes zero slots.
@@ -21856,11 +22311,16 @@ impl Versioned {
                 after.saturating_sub(before)
             }
         };
-        let (mut new_lookup_trees, new_lookup_bytes) =
-            EscrowState::prepare_active_lookup_for_insert(&by_tree, tree, adding_new_row)?;
+        let cur_snap = state.read_snapshot.load();
+        let mut prepped = EscrowState::prepare_read_snapshot_for_register(
+            &reg.by_tree,
+            &cur_snap,
+            tree,
+            adding_new_row,
+        )?;
         let old_lookup_bytes = state.lookup_charged_bytes.load(Ordering::Acquire);
-        let lookup_charge = new_lookup_bytes.saturating_sub(old_lookup_bytes);
-        let lookup_refund = old_lookup_bytes.saturating_sub(new_lookup_bytes);
+        let lookup_charge = prepped.bytes.saturating_sub(old_lookup_bytes);
+        let lookup_refund = old_lookup_bytes.saturating_sub(prepped.bytes);
         let shards_bytes = escrow_shards_bytes()?;
         let row_and_shards_charge = entry_bytes
             .checked_add(shards_bytes)
@@ -21882,11 +22342,11 @@ impl Versioned {
                 Arc::from(key_buf)
             }
         };
-        if !by_tree.contains_key(&tree) && by_tree.try_reserve(1).is_err() {
+        if !reg.by_tree.contains_key(&tree) && reg.by_tree.try_reserve(1).is_err() {
             budget.give(total_charge);
             return Err(LimboError::OutOfMemory);
         }
-        let rows = &mut by_tree.entry(tree).or_default().rows;
+        let rows = &mut reg.by_tree.entry(tree).or_default().rows;
         if adding_new_row && rows.try_reserve(1).is_err() {
             budget.give(total_charge);
             return Err(LimboError::OutOfMemory);
@@ -21905,20 +22365,25 @@ impl Versioned {
         });
         let new_entry = Arc::new(ActiveEscrowEntry::new(next_cols));
         rows.insert(Arc::clone(&key_arc), Arc::clone(&new_entry));
-        if let Some(lookup_rows) = new_lookup_trees.get_mut(&tree) {
-            lookup_rows.insert(key_arc, new_entry);
-        }
-        state
-            .active_lookup
-            .store(std::sync::Arc::new(ActiveEscrowLookup {
-                trees: new_lookup_trees,
-            }));
+        reg.epoch = reg.epoch.wrapping_add(1);
+        prepped.target_rows.insert(key_arc, new_entry);
+        prepped.outer.insert(
+            tree,
+            Arc::new(EscrowReadTree::new(
+                None,
+                prepped.target_rows,
+                prepped.target_quiesced,
+            )),
+        );
+        state.read_snapshot.store(Arc::new(EscrowReadSnapshot {
+            trees: prepped.outer,
+        }));
         if adding_new_row {
             state.active_rows.fetch_add(1, Ordering::Release);
         }
         state
             .lookup_charged_bytes
-            .store(new_lookup_bytes, Ordering::Release);
+            .store(prepped.bytes, Ordering::Release);
         state
             .charged_bytes
             .fetch_add(row_and_shards_charge, Ordering::AcqRel);
@@ -21947,8 +22412,8 @@ impl Versioned {
             return Ok(false);
         }
         let keys = {
-            let by_tree = state.keys.read();
-            let Some(escrowed) = by_tree.get(&tree) else {
+            let reg = state.keys.read();
+            let Some(escrowed) = reg.by_tree.get(&tree) else {
                 return Ok(false);
             };
             if escrowed.dropped_at.is_some() || !escrowed.rows.contains_key(key) {
@@ -21971,8 +22436,8 @@ impl Versioned {
             return Ok(0);
         }
         let keys: Vec<Vec<u8>> = {
-            let by_tree = state.keys.read();
-            let Some(escrowed) = by_tree.get(&tree) else {
+            let reg = state.keys.read();
+            let Some(escrowed) = reg.by_tree.get(&tree) else {
                 return Ok(0);
             };
             if escrowed.dropped_at.is_some() || escrowed.rows.is_empty() {
@@ -21993,8 +22458,8 @@ impl Versioned {
         // Fail fast if any target row currently has an uncommitted escrow holder before touching
         // any row in the batch, so callers see clean retryable `WriteWriteConflict`.
         {
-            let by_tree = state.keys.read();
-            let Some(escrowed) = by_tree.get(&tree) else {
+            let reg = state.keys.read();
+            let Some(escrowed) = reg.by_tree.get(&tree) else {
                 return Ok(0);
             };
             if escrowed.dropped_at.is_some() {
@@ -22029,6 +22494,8 @@ impl Versioned {
         tree: u64,
         key: &[u8],
     ) -> Result<bool> {
+        let _quiesce_serial = state.quiesce_mu.lock();
+
         struct QuiesceReset<'a> {
             state: &'a EscrowState,
             tree: u64,
@@ -22038,8 +22505,9 @@ impl Versioned {
         impl Drop for QuiesceReset<'_> {
             fn drop(&mut self) {
                 if self.armed {
-                    let by_tree = self.state.keys.read();
-                    if let Some(active) = by_tree
+                    let reg = self.state.keys.read();
+                    if let Some(active) = reg
+                        .by_tree
                         .get(&self.tree)
                         .filter(|t| t.dropped_at.is_none())
                         .and_then(|t| t.rows.get(self.key))
@@ -22051,13 +22519,11 @@ impl Versioned {
         }
 
         // Phase 1: under `keys.write()`, transition `active` to `Quiescing` atomically in place
-        // (shared with `active_lookup`, zero allocation), then drain every in-flight
-        // `try_escrow_add` caller via `quiesce_gate.write()` before checking `holds_reservations()`
-        // — zero reservation/quiesce race and zero shared `RwLock::read()` bouncing on hot
-        // `try_escrow_add`.
+        // (shared with `read_snapshot`, zero allocation), then drain every in-flight
+        // `try_escrow_add` caller via `quiesce_gate.write()` before checking `holds_reservations()`.
         {
-            let by_tree = state.keys.write();
-            let Some(escrowed) = by_tree.get(&tree) else {
+            let reg = state.keys.write();
+            let Some(escrowed) = reg.by_tree.get(&tree) else {
                 return Ok(false);
             };
             if escrowed.dropped_at.is_some() {
@@ -22078,15 +22544,23 @@ impl Versioned {
         };
         drop(state.quiesce_gate.write());
 
-        let snapshot_cols: SmallVec<[(EscrowCol, i64, Ts); 2]> = {
-            let by_tree = state.keys.read();
-            let Some(escrowed) = by_tree.get(&tree) else {
+        type QuiesceSnapshotCols = SmallVec<[(EscrowCol, i64, Ts); 2]>;
+        struct PreppedQuiescedEntry {
+            key: Arc<[u8]>,
+            cols: Arc<QuiescedColumns>,
+            charge_delta: u64,
+            shrink_refund: u64,
+        }
+
+        let (key_arc, snapshot_cols): (Arc<[u8]>, QuiesceSnapshotCols) = {
+            let reg = state.keys.read();
+            let Some(escrowed) = reg.by_tree.get(&tree) else {
                 return Ok(false);
             };
             if escrowed.dropped_at.is_some() {
                 return Ok(false);
             }
-            let Some(active) = escrowed.rows.get(key) else {
+            let Some((k_arc, active)) = escrowed.rows.get_key_value(key) else {
                 return Ok(false);
             };
             for col in &active.columns {
@@ -22099,7 +22573,7 @@ impl Versioned {
                 let slot = state.table.slot(col.slot_id)?;
                 cols.push((col, slot.committed(), slot.newest_commit()));
             }
-            cols
+            (Arc::clone(k_arc), cols)
         };
 
         let mut effective_ts: Ts = 0;
@@ -22113,66 +22587,88 @@ impl Versioned {
             }
         }
 
-        // Phase 2: pre-allocate and budget-charge the quiesced history entry (if any open snapshot
-        // can still observe timestamps below `effective_ts`) BEFORE mutating the B-link cell, so
-        // Phase 4 (finalizing the unregister) is infallible.
+        // Phase 2: pre-allocate and budget-charge BOTH the quiesced history entry (if any open
+        // snapshot can still observe timestamps below `effective_ts`) AND the replacement
+        // `EscrowReadSnapshot` BEFORE Phase 3 mutates the B-link cell, so Phase 4 publication is
+        // 100% infallible with zero OOM/budget loss.
         let lwm = self.clock.low_watermark();
         let keep_quiesced = has_deltas && lwm < effective_ts;
         let budget = self.clock.budget.credit_budget();
-        let mut prepped_quiesced: Option<(Option<Vec<u8>>, QuiescedColumns, u64, u64)> = None;
-        if keep_quiesced {
-            let (existing_len, existing_cap, had_key) = {
-                let by_tree = state.keys.read();
-                match by_tree.get(&tree).and_then(|t| t.quiesced.get(key)) {
-                    Some(q) => (q.len(), q.capacity(), true),
-                    None => (0, 0, false),
-                }
-            };
-            let new_len = existing_len
-                .checked_add(snapshot_cols.len())
-                .ok_or(LimboError::IntegerOverflow)?;
-            let mut merged = QuiescedColumns::new();
-            let extra = new_len.saturating_sub(merged.inline_size());
-            if extra > 0 && merged.try_reserve_exact(new_len).is_err() {
-                return Err(LimboError::OutOfMemory);
-            }
-            let before_bytes = if had_key {
-                quiesced_row_bytes(key.len(), existing_cap)?
-            } else {
-                0
-            };
-            let after_bytes = quiesced_row_bytes(key.len(), merged.capacity())?;
-            let charge_delta = after_bytes.saturating_sub(before_bytes);
-            let shrink_refund = before_bytes.saturating_sub(after_bytes);
-            if charge_delta > 0 {
-                budget.take("escrow quiesced history", charge_delta)?;
-            }
-            let key_buf = if had_key {
-                None
-            } else {
-                let mut kb = Vec::new();
-                if kb.try_reserve_exact(key.len()).is_err() {
-                    if charge_delta > 0 {
-                        budget.give(charge_delta);
-                    }
+        let (prep_epoch, mut prepped_quiesced, prepped_snapshot, phase2_total) = {
+            let reg = state.keys.read();
+            let prep_epoch = reg.epoch;
+            let prepped_q: Option<PreppedQuiescedEntry> = if keep_quiesced {
+                let existing = reg.by_tree.get(&tree).and_then(|t| t.quiesced.get(key));
+                let existing_len = existing.map_or(0, |q| q.len());
+                let existing_cap = existing.map_or(0, |q| q.capacity());
+                let had_key = existing.is_some();
+                let new_len = existing_len
+                    .checked_add(snapshot_cols.len())
+                    .ok_or(LimboError::IntegerOverflow)?;
+                let mut merged = QuiescedColumns::new();
+                let extra = new_len.saturating_sub(merged.inline_size());
+                if extra > 0 && merged.try_reserve_exact(new_len).is_err() {
                     return Err(LimboError::OutOfMemory);
                 }
-                kb.extend_from_slice(key);
-                Some(kb)
+                if let Some(prev) = existing {
+                    for &item in prev.iter() {
+                        merged.push(item);
+                    }
+                }
+                for &(col, _, _) in &snapshot_cols {
+                    merged.push(QuiescedEscrowCol {
+                        col_idx: col.col_idx,
+                        slot_id: col.slot_id,
+                        reg_at: col.reg_at,
+                        quiesced_at: effective_ts,
+                    });
+                }
+                let before_bytes = if had_key {
+                    quiesced_row_bytes(key.len(), existing_cap)?
+                } else {
+                    0
+                };
+                let after_bytes = quiesced_row_bytes(key.len(), merged.capacity())?;
+                let charge_delta = after_bytes.saturating_sub(before_bytes);
+                let shrink_refund = before_bytes.saturating_sub(after_bytes);
+                Some(PreppedQuiescedEntry {
+                    key: Arc::clone(&key_arc),
+                    cols: Arc::new(merged),
+                    charge_delta,
+                    shrink_refund,
+                })
+            } else {
+                None
             };
-            prepped_quiesced = Some((key_buf, merged, charge_delta, shrink_refund));
+            let cur_snap = state.read_snapshot.load();
+            let cur_lookup_bytes = state.lookup_charged_bytes.load(Ordering::Acquire);
+            let prepped_snap = EscrowState::prepare_read_snapshot_for_quiesce(
+                &reg.by_tree,
+                &cur_snap,
+                tree,
+                key,
+                prepped_q.as_ref().map(|q| (&q.key, &q.cols)),
+                cur_lookup_bytes,
+            )?;
+            let q_charge = prepped_q.as_ref().map_or(0, |q| q.charge_delta);
+            let total_charge = q_charge
+                .checked_add(prepped_snap.credit)
+                .ok_or(LimboError::IntegerOverflow)?;
+            (prep_epoch, prepped_q, prepped_snap, total_charge)
+        };
+        if phase2_total > 0 {
+            budget.take("escrow quiesced history", phase2_total)?;
         }
 
         // Phase 3: read committed row, fold all escrowed columns into it, and materialize into the
         // B-link tree at `effective_ts` when at least one delta committed since registration.
+        let mut quiesced_dropped_in_phase3 = false;
         if has_deltas {
             let snap = match self.clock.snapshot() {
                 Ok(s) => s,
                 Err(e) => {
-                    if let Some((_, _, charged, _)) = prepped_quiesced.take() {
-                        if charged > 0 {
-                            budget.give(charged);
-                        }
+                    if phase2_total > 0 {
+                        budget.give(phase2_total);
                     }
                     return Err(e);
                 }
@@ -22184,10 +22680,8 @@ impl Versioned {
             let row_opt = match read_res {
                 Ok(r) => r,
                 Err(e) => {
-                    if let Some((_, _, charged, _)) = prepped_quiesced.take() {
-                        if charged > 0 {
-                            budget.give(charged);
-                        }
+                    if phase2_total > 0 {
+                        budget.give(phase2_total);
                     }
                     return Err(e);
                 }
@@ -22199,10 +22693,8 @@ impl Versioned {
                     }) {
                         Ok(patched) => row = patched,
                         Err(e) => {
-                            if let Some((_, _, charged, _)) = prepped_quiesced.take() {
-                                if charged > 0 {
-                                    budget.give(charged);
-                                }
+                            if phase2_total > 0 {
+                                budget.give(phase2_total);
                             }
                             return Err(e);
                         }
@@ -22211,258 +22703,115 @@ impl Versioned {
                 if let Err(e) = self.with_tree(tree, |t| {
                     t.materialize_escrow_row(&self.pool, d, &self.clock, key, &row, effective_ts)
                 }) {
-                    if let Some((_, _, charged, _)) = prepped_quiesced.take() {
-                        if charged > 0 {
-                            budget.give(charged);
-                        }
+                    if phase2_total > 0 {
+                        budget.give(phase2_total);
                     }
                     return Err(e);
                 }
-            } else if let Some((_, _, charged, _)) = prepped_quiesced.take() {
-                if charged > 0 {
-                    budget.give(charged);
+            } else if let Some(q) = prepped_quiesced.take() {
+                quiesced_dropped_in_phase3 = true;
+                if q.charge_delta > 0 {
+                    budget.give(q.charge_delta);
                 }
             }
         }
 
-        // Phase 4: retire slots, release per-core shards, unregister active row, install
-        // pre-allocated quiesced history (if needed), and reconcile exact memory budget accounting.
-        let mut freed_bytes = 0u64;
+        // Phase 4: retire slots, release per-core shards, install pre-allocated quiesced history,
+        // publish the pre-allocated `EscrowReadSnapshot` and increment `quiesced_rows` BEFORE
+        // `active_rows.fetch_sub(1, SeqCst)` (closing the `(0, 0)` zero-window race), and
+        // reconcile exact memory budget accounting.
+        let mut freed_charged = 0u64;
+        let mut unused_quiesced_charge = 0u64;
+        let lookup_refund;
         {
-            let mut by_tree = state.keys.write();
+            let mut reg = state.keys.write();
             guard.armed = false;
-            if let Some(escrowed) = by_tree.get_mut(&tree) {
+            let mut removed_active = false;
+            let mut added_new_quiesced = false;
+            if let Some(escrowed) = reg.by_tree.get_mut(&tree) {
                 if let Some(removed) = escrowed.rows.remove(key) {
+                    removed_active = true;
                     removed.mark_retired();
                     for col in &removed.columns {
                         if let Ok(slot) = state.table.slot(col.slot_id) {
                             slot.retire();
-                            freed_bytes = freed_bytes.saturating_add(slot.release_shards());
+                            freed_charged = freed_charged.saturating_add(slot.release_shards());
                         }
                     }
-                    state.active_rows.fetch_sub(1, Ordering::SeqCst);
                     if let Ok(rb) = escrow_row_bytes(key.len(), removed.columns.capacity()) {
-                        freed_bytes = freed_bytes.saturating_add(rb);
+                        freed_charged = freed_charged.saturating_add(rb);
                     }
                     if escrowed.rows.is_empty() && escrowed.quiesce_pending {
                         escrowed.quiesce_pending = false;
                         state.pending_quiesce_trees.fetch_sub(1, Ordering::AcqRel);
                     }
                 }
-                if let Some((key_buf, mut merged, charged, shrink_refund)) = prepped_quiesced.take()
-                {
-                    if let Some(existing) = escrowed.quiesced.remove(key) {
-                        for item in existing {
-                            merged.push(item);
-                        }
-                        for &(col, _, _) in &snapshot_cols {
-                            merged.push(QuiescedEscrowCol {
-                                col_idx: col.col_idx,
-                                slot_id: col.slot_id,
-                                reg_at: col.reg_at,
-                                quiesced_at: effective_ts,
-                            });
-                        }
-                        let insert_key = key_buf.unwrap_or_else(|| key.to_vec());
-                        escrowed.quiesced.insert(insert_key, merged);
-                    } else {
-                        for &(col, _, _) in &snapshot_cols {
-                            merged.push(QuiescedEscrowCol {
-                                col_idx: col.col_idx,
-                                slot_id: col.slot_id,
-                                reg_at: col.reg_at,
-                                quiesced_at: effective_ts,
-                            });
-                        }
-                        let insert_key = key_buf.unwrap_or_else(|| key.to_vec());
-                        escrowed.quiesced.insert(insert_key, merged);
-                        state.quiesced_rows.fetch_add(1, Ordering::AcqRel);
+                if let Some(q) = prepped_quiesced.take() {
+                    let prev = escrowed.quiesced.insert(q.key, q.cols);
+                    added_new_quiesced = prev.is_none();
+                    if q.charge_delta > 0 {
+                        state
+                            .charged_bytes
+                            .fetch_add(q.charge_delta, Ordering::AcqRel);
                     }
-                    if charged > 0 {
-                        state.charged_bytes.fetch_add(charged, Ordering::AcqRel);
-                    }
-                    if shrink_refund > 0 {
-                        freed_bytes = freed_bytes.saturating_add(shrink_refund);
+                    if q.shrink_refund > 0 {
+                        freed_charged = freed_charged.saturating_add(q.shrink_refund);
                     }
                 }
                 if escrowed.dropped_at.is_none()
                     && escrowed.rows.is_empty()
                     && escrowed.quiesced.is_empty()
                 {
-                    by_tree.remove(&tree);
+                    reg.by_tree.remove(&tree);
                 }
-            } else if let Some((_, _, charged, _)) = prepped_quiesced.take() {
-                if charged > 0 {
-                    budget.give(charged);
-                }
+            } else if let Some(q) = prepped_quiesced.take() {
+                unused_quiesced_charge = q.charge_delta;
             }
-            state.publish_active_lookup_shrinking(&by_tree, budget);
+            let can_use_prepped =
+                !quiesced_dropped_in_phase3 && reg.epoch == prep_epoch && removed_active;
+            reg.epoch = reg.epoch.wrapping_add(1);
+            lookup_refund = state.publish_read_snapshot_after_quiesce(
+                &reg.by_tree,
+                tree,
+                prepped_snapshot,
+                can_use_prepped,
+            );
+            if added_new_quiesced {
+                state.quiesced_rows.fetch_add(1, Ordering::SeqCst);
+            }
+            if removed_active {
+                state.active_rows.fetch_sub(1, Ordering::SeqCst);
+            }
         }
-        if freed_bytes > 0 {
-            state.charged_bytes.fetch_sub(freed_bytes, Ordering::AcqRel);
-            budget.give(freed_bytes);
+        if freed_charged > 0 {
+            state
+                .charged_bytes
+                .fetch_sub(freed_charged, Ordering::AcqRel);
+        }
+        let total_refund = freed_charged
+            .saturating_add(lookup_refund)
+            .saturating_add(unused_quiesced_charge);
+        if total_refund > 0 {
+            budget.give(total_refund);
         }
         Ok(true)
     }
 
-    /// Reads all active and pre-quiesce escrow column overrides for row `(tree, key)` at
-    /// `snap_start` (plus own uncommitted reservations when `txn` is `Some`), calling
-    /// `on_overflow` when an own-write sum exceeds a column's [`IntDomain`].
-    pub(crate) fn escrow_overrides_for_snapshot(
-        &self,
-        tree: u64,
-        key: &[u8],
+    fn resolve_escrow_override_value(
+        state: &Arc<EscrowState>,
+        slot_id: EscrowSlotId,
+        is_active: bool,
         snap_start: Ts,
-        mut txn: Option<&mut Txn>,
-        on_overflow: impl Fn(IntDomain) -> LimboError,
-    ) -> Result<SmallVec<[(u16, i64); 2]>> {
-        let Some(state) = self.escrow.get() else {
-            return Ok(SmallVec::new());
-        };
-        if state.active_rows.load(Ordering::Acquire) == 0
-            && state.quiesced_rows.load(Ordering::Acquire) == 0
-        {
-            return Ok(SmallVec::new());
-        }
-        let mut matched: SmallVec<[(u16, EscrowSlotId, bool); 2]> = SmallVec::new();
-        let mut needs_keep_point = false;
-        {
-            let by_tree = state.keys.read();
-            let Some(escrowed) = by_tree.get(&tree) else {
-                return Ok(SmallVec::new());
-            };
-            if escrowed.dropped_at.is_some_and(|at| snap_start >= at) {
-                return Ok(SmallVec::new());
-            }
-            if let Some(active) = escrowed.rows.get(key) {
-                for &col in &active.columns {
-                    if snap_start >= col.reg_at {
-                        matched.push((col.col_idx, col.slot_id, true));
-                    } else {
-                        needs_keep_point = true;
-                    }
-                }
-            }
-            if let Some(quiesced) = escrowed.quiesced.get(key) {
-                for &q in quiesced {
-                    if snap_start >= q.reg_at && snap_start < q.quiesced_at {
-                        matched.push((q.col_idx, q.slot_id, false));
-                    }
-                }
-            }
-        }
-        if (needs_keep_point || !matched.is_empty())
-            && txn.as_deref().is_some_and(Txn::tracks_reads)
-        {
-            if let Some(t) = txn.as_deref_mut() {
-                self.keep_point(t, tree, key)?;
-            }
-        }
-        let mut out: SmallVec<[(u16, i64); 2]> = SmallVec::new();
-        for (col_idx, slot_id, is_active) in matched {
-            let slot = state.table.slot(slot_id)?;
-            let domain = slot.domain();
-            match slot.value_at(snap_start) {
-                Ok(base) => {
-                    let mut val = i128::from(base);
-                    if is_active {
-                        if let Some(t) = txn.as_deref() {
-                            if t.escrow_state
-                                .as_ref()
-                                .is_some_and(|held| Arc::ptr_eq(held, state))
-                            {
-                                for entry in t.escrow.iter().filter(|e| e.slot == slot_id) {
-                                    val = val
-                                        .checked_add(i128::from(entry.delta))
-                                        .ok_or_else(|| on_overflow(domain))?;
-                                }
-                            }
-                        }
-                    }
-                    let final_val = slot.in_domain(val).map_err(|err| match err {
-                        LimboError::IntegerOverflow => on_overflow(domain),
-                        other => other,
-                    })?;
-                    out.push((col_idx, final_val));
-                }
-                Err(LimboError::InvalidArgument(_)) => {}
-                Err(LimboError::IntegerOverflow) => return Err(on_overflow(domain)),
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(out)
-    }
-
-    /// Reads the single escrow column override `(tree, key, col_idx)` at `snap_start` (checking
-    /// both active and pre-quiesce historical entries), or `Ok(None)` when the B-link cell holds
-    /// the exact value for `snap_start`.
-    pub(crate) fn escrow_column_override_at(
-        &self,
-        tree: u64,
-        key: &[u8],
-        col_idx: u16,
-        snap_start: Ts,
-        mut txn: Option<&mut Txn>,
-        on_overflow: impl Fn(IntDomain) -> LimboError,
+        txn: Option<&Txn>,
+        on_overflow: &impl Fn(IntDomain) -> LimboError,
     ) -> Result<Option<i64>> {
-        let Some(state) = self.escrow.get() else {
-            return Ok(None);
-        };
-        if state.active_rows.load(Ordering::Acquire) == 0
-            && state.quiesced_rows.load(Ordering::Acquire) == 0
-        {
-            return Ok(None);
-        }
-        let mut found: Option<(EscrowSlotId, bool)> = None;
-        let mut needs_keep_point = false;
-        {
-            let by_tree = state.keys.read();
-            let Some(escrowed) = by_tree.get(&tree) else {
-                return Ok(None);
-            };
-            if escrowed.dropped_at.is_some_and(|at| snap_start >= at) {
-                return Ok(None);
-            }
-            if let Some(active) = escrowed.rows.get(key) {
-                if let Some(col) = column_entry(&active.columns, col_idx) {
-                    if snap_start >= col.reg_at {
-                        found = Some((col.slot_id, true));
-                    } else {
-                        needs_keep_point = true;
-                    }
-                }
-            }
-            if found.is_none() {
-                if let Some(quiesced) = escrowed.quiesced.get(key) {
-                    if let Some(q) = quiesced
-                        .iter()
-                        .find(|q| {
-                            q.col_idx == col_idx
-                                && snap_start >= q.reg_at
-                                && snap_start < q.quiesced_at
-                        })
-                        .copied()
-                    {
-                        found = Some((q.slot_id, false));
-                    }
-                }
-            }
-        }
-        if (needs_keep_point || found.is_some()) && txn.as_deref().is_some_and(Txn::tracks_reads) {
-            if let Some(t) = txn.as_deref_mut() {
-                self.keep_point(t, tree, key)?;
-            }
-        }
-        let Some((slot_id, is_active)) = found else {
-            return Ok(None);
-        };
         let slot = state.table.slot(slot_id)?;
         let domain = slot.domain();
         match slot.value_at(snap_start) {
             Ok(base) => {
                 let mut val = i128::from(base);
                 if is_active {
-                    if let Some(t) = txn.as_deref() {
+                    if let Some(t) = txn {
                         if t.escrow_state
                             .as_ref()
                             .is_some_and(|held| Arc::ptr_eq(held, state))
@@ -22487,6 +22836,188 @@ impl Versioned {
         }
     }
 
+    /// Lock-free evaluation of all active and pre-quiesce escrow column overrides for row
+    /// `(tree, key)` at `snap_start` using a caller-pinned [`EscrowReadTree`] (zero `ArcSwap`
+    /// reload and zero `RwLock` acquisition per key). Preserves `dropped_at`, `reg_at`
+    /// pre-registration exclusion, SSI/Precision `keep_point`, own uncommitted `txn.escrow`
+    /// deltas, and `on_overflow` mapping (`22003` vs `IntegerOverflow`).
+    pub(crate) fn escrow_overrides_from_tree(
+        &self,
+        read_tree: &EscrowReadTree,
+        tree: u64,
+        key: &[u8],
+        snap_start: Ts,
+        mut txn: Option<&mut Txn>,
+        on_overflow: impl Fn(IntDomain) -> LimboError,
+    ) -> Result<SmallVec<[(u16, i64); 2]>> {
+        let Some(state) = self.escrow.get() else {
+            return Ok(SmallVec::new());
+        };
+        if read_tree.is_dropped_at(snap_start) {
+            return Ok(SmallVec::new());
+        }
+        let mut matched: SmallVec<[(u16, EscrowSlotId, bool); 2]> = SmallVec::new();
+        let mut needs_keep_point = false;
+        if !read_tree.rows.is_empty() {
+            if let Some(active) = read_tree.rows.get(key) {
+                for &col in &active.columns {
+                    if snap_start >= col.reg_at {
+                        matched.push((col.col_idx, col.slot_id, true));
+                    } else {
+                        needs_keep_point = true;
+                    }
+                }
+            }
+        }
+        if !read_tree.quiesced.is_empty() {
+            if let Some(quiesced) = read_tree.quiesced.get(key) {
+                for &q in quiesced.iter() {
+                    if snap_start >= q.reg_at && snap_start < q.quiesced_at {
+                        matched.push((q.col_idx, q.slot_id, false));
+                    }
+                }
+            }
+        }
+        if (needs_keep_point || !matched.is_empty())
+            && txn.as_deref().is_some_and(Txn::tracks_reads)
+        {
+            if let Some(t) = txn.as_deref_mut() {
+                self.keep_point(t, tree, key)?;
+            }
+        }
+        if matched.is_empty() {
+            return Ok(SmallVec::new());
+        }
+        let mut out: SmallVec<[(u16, i64); 2]> = SmallVec::new();
+        for (col_idx, slot_id, is_active) in matched {
+            if let Some(final_val) = Self::resolve_escrow_override_value(
+                state,
+                slot_id,
+                is_active,
+                snap_start,
+                txn.as_deref(),
+                &on_overflow,
+            )? {
+                out.push((col_idx, final_val));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Reads all active and pre-quiesce escrow column overrides for row `(tree, key)` at
+    /// `snap_start` (plus own uncommitted reservations when `txn` is `Some`), calling
+    /// `on_overflow` when an own-write sum exceeds a column's [`IntDomain`]. Lock-free on
+    /// `read_snapshot.load()` (zero `keys.read()` on hot reads; Dekker sync only while
+    /// `registering != 0`).
+    pub(crate) fn escrow_overrides_for_snapshot(
+        &self,
+        tree: u64,
+        key: &[u8],
+        snap_start: Ts,
+        txn: Option<&mut Txn>,
+        on_overflow: impl Fn(IntDomain) -> LimboError,
+    ) -> Result<SmallVec<[(u16, i64); 2]>> {
+        let Some(state) = self.escrow.get() else {
+            return Ok(SmallVec::new());
+        };
+        if state.registering.load(Ordering::SeqCst) != 0 {
+            let Some(read_tree) = Self::tree_escrow_read_snapshot_sync(state, tree) else {
+                return Ok(SmallVec::new());
+            };
+            return self.escrow_overrides_from_tree(
+                &read_tree,
+                tree,
+                key,
+                snap_start,
+                txn,
+                on_overflow,
+            );
+        }
+        let snap = state.read_snapshot.load();
+        let Some(read_tree) = snap.trees.get(&tree) else {
+            return Ok(SmallVec::new());
+        };
+        self.escrow_overrides_from_tree(read_tree, tree, key, snap_start, txn, on_overflow)
+    }
+
+    /// Reads the single escrow column override `(tree, key, col_idx)` at `snap_start` (checking
+    /// both active and pre-quiesce historical entries), or `Ok(None)` when the B-link cell holds
+    /// the exact value for `snap_start`. Lock-free on `read_snapshot.load()` (zero `keys.read()`
+    /// on hot reads; Dekker sync only while `registering != 0`).
+    pub(crate) fn escrow_column_override_at(
+        &self,
+        tree: u64,
+        key: &[u8],
+        col_idx: u16,
+        snap_start: Ts,
+        mut txn: Option<&mut Txn>,
+        on_overflow: impl Fn(IntDomain) -> LimboError,
+    ) -> Result<Option<i64>> {
+        let Some(state) = self.escrow.get() else {
+            return Ok(None);
+        };
+        let pinned_sync;
+        let snap_guard;
+        let read_tree: &EscrowReadTree = if state.registering.load(Ordering::SeqCst) != 0 {
+            let Some(rt) = Self::tree_escrow_read_snapshot_sync(state, tree) else {
+                return Ok(None);
+            };
+            pinned_sync = rt;
+            &pinned_sync
+        } else {
+            snap_guard = state.read_snapshot.load();
+            let Some(rt) = snap_guard.trees.get(&tree) else {
+                return Ok(None);
+            };
+            rt
+        };
+        if read_tree.is_dropped_at(snap_start) {
+            return Ok(None);
+        }
+        let mut found: Option<(EscrowSlotId, bool)> = None;
+        let mut needs_keep_point = false;
+        if !read_tree.rows.is_empty() {
+            if let Some(active) = read_tree.rows.get(key) {
+                if let Some(col) = column_entry(&active.columns, col_idx) {
+                    if snap_start >= col.reg_at {
+                        found = Some((col.slot_id, true));
+                    } else {
+                        needs_keep_point = true;
+                    }
+                }
+            }
+        }
+        if found.is_none() && !read_tree.quiesced.is_empty() {
+            if let Some(quiesced) = read_tree.quiesced.get(key) {
+                if let Some(q) = quiesced
+                    .iter()
+                    .find(|q| {
+                        q.col_idx == col_idx && snap_start >= q.reg_at && snap_start < q.quiesced_at
+                    })
+                    .copied()
+                {
+                    found = Some((q.slot_id, false));
+                }
+            }
+        }
+        if (needs_keep_point || found.is_some()) && txn.as_deref().is_some_and(Txn::tracks_reads) {
+            if let Some(t) = txn.as_deref_mut() {
+                self.keep_point(t, tree, key)?;
+            }
+        }
+        let Some((slot_id, is_active)) = found else {
+            return Ok(None);
+        };
+        Self::resolve_escrow_override_value(
+            state,
+            slot_id,
+            is_active,
+            snap_start,
+            txn.as_deref(),
+            &on_overflow,
+        )
+    }
+
     /// Refuses a general write (a put or a removal) of row `(tree, key)` while it has active
     /// escrow columns, with [`LimboError::InvalidArgument`]: its cell holds the values those
     /// columns were registered with, so a put would carry them back over every delta committed
@@ -22500,11 +23031,12 @@ impl Versioned {
             return Ok(());
         }
         if state
-            .active_lookup
+            .read_snapshot
             .load()
             .trees
             .get(&tree)
-            .and_then(|rows| rows.get(key))
+            .filter(|t| !t.is_dropped())
+            .and_then(|t| t.rows.get(key))
             .is_some_and(|entry| !entry.is_retired())
         {
             return Err(LimboError::InvalidArgument(format!(
@@ -22523,11 +23055,12 @@ impl Versioned {
             return None;
         }
         state
-            .active_lookup
+            .read_snapshot
             .load()
             .trees
             .get(&tree)
-            .and_then(|rows| rows.get(key))
+            .filter(|t| !t.is_dropped())
+            .and_then(|t| t.rows.get(key))
             .filter(|entry| !entry.is_retired())
             .and_then(|entry| column_slot(&entry.columns, col_idx))
     }
@@ -22559,14 +23092,20 @@ impl Versioned {
             _ => true,
         };
         let budget = self.clock.budget.credit_budget();
-        // Hold core-local `quiesce_gate.read()` + lock-free `active_lookup.load()` across
+        // Hold core-local `quiesce_gate.read()` + lock-free `read_snapshot.load()` across
         // `slot.reserve_held` so a concurrent `quiesce_one_escrow_key` (which transitions state to
         // `Quiescing` then drains `quiesce_gate.write()`) either sees `holds_reservations() ==
         // true` or forces this call to observe `Quiescing`/`Retired` — zero shared lock bouncing!
         let (slot_id, slot, held, shard, prev_cap) = {
             let _quiesce_guard = state.quiesce_gate.read();
-            let lookup = state.active_lookup.load();
-            let Some(entry) = lookup.trees.get(&tree).and_then(|rows| rows.get(key)) else {
+            let lookup = state.read_snapshot.load();
+            let Some(read_tree) = lookup.trees.get(&tree) else {
+                return Ok(EscrowAddOutcome::NotRegistered);
+            };
+            if read_tree.is_dropped() {
+                return Ok(EscrowAddOutcome::NotRegistered);
+            }
+            let Some(entry) = read_tree.rows.get(key) else {
                 return Ok(EscrowAddOutcome::NotRegistered);
             };
             match entry.state() {
@@ -22673,12 +23212,23 @@ impl Versioned {
         let snap = txn.snapshot();
         self.with_tree_at(tree, &snap, |_| Ok(()))?;
         let slot_id = {
-            let by_tree = state.keys.read();
-            let Some(escrowed) = by_tree.get(&tree) else {
-                return Ok(None);
+            let pinned_sync;
+            let snap_guard;
+            let read_tree: &EscrowReadTree = if state.registering.load(Ordering::SeqCst) != 0 {
+                let Some(rt) = Self::tree_escrow_read_snapshot_sync(state, tree) else {
+                    return Ok(None);
+                };
+                pinned_sync = rt;
+                &pinned_sync
+            } else {
+                snap_guard = state.read_snapshot.load();
+                let Some(rt) = snap_guard.trees.get(&tree) else {
+                    return Ok(None);
+                };
+                rt
             };
             let quiesced_match = || {
-                escrowed.quiesced.get(key).and_then(|cols| {
+                read_tree.quiesced.get(key).and_then(|cols| {
                     cols.iter().find_map(|q| {
                         if q.col_idx == col_idx
                             && snap.start >= q.reg_at
@@ -22691,7 +23241,7 @@ impl Versioned {
                     })
                 })
             };
-            if let Some(active) = escrowed.rows.get(key) {
+            if let Some(active) = read_tree.rows.get(key) {
                 if let Some(col) = column_entry(&active.columns, col_idx) {
                     if snap.start >= col.reg_at {
                         col.slot_id
@@ -22799,8 +23349,8 @@ impl Versioned {
     }
 
     /// Forgets the committed escrow deltas at or before `lwm`, the oldest open snapshot,
-    /// contracting each slot's history buffer and reclaiming quiesced entries whose `quiesced_at
-    /// <= lwm`, refunding freed bytes to the budget.
+    /// contracting each slot's history buffer, reclaiming quiesced entries whose `quiesced_at
+    /// <= lwm`, republishing [`EscrowReadSnapshot`], and refunding freed bytes to the budget.
     fn forget_escrow_history(&self, lwm: Ts) -> Result<()> {
         let Some(state) = self.escrow.get() else {
             return Ok(());
@@ -22810,29 +23360,47 @@ impl Versioned {
             let _ = slot.forget_through(lwm, budget, &state.history_bytes)?;
         }
         if state.quiesced_rows.load(Ordering::Acquire) > 0 {
-            let mut by_tree = state.keys.write();
+            let _quiesce_serial = state.quiesce_mu.lock();
+            let mut reg = state.keys.write();
             let mut freed = 0u64;
             let mut removed_rows = 0usize;
-            for escrowed in by_tree.values_mut() {
+            let mut modified_trees: SmallVec<[u64; 4]> = SmallVec::new();
+            for (&tree, escrowed) in &mut reg.by_tree {
                 if escrowed.dropped_at.is_some() || escrowed.quiesced.is_empty() {
                     continue;
                 }
-                let mut empty_keys: SmallVec<[Vec<u8>; 4]> = SmallVec::new();
+                let mut tree_changed = false;
+                let mut empty_keys: SmallVec<[Arc<[u8]>; 4]> = SmallVec::new();
                 for (key, cols) in &mut escrowed.quiesced {
+                    if cols.iter().all(|q| q.quiesced_at > lwm) {
+                        continue;
+                    }
                     let before_cap = cols.capacity();
-                    cols.retain(|q| q.quiesced_at > lwm);
-                    if cols.is_empty() {
+                    let remaining = cols.iter().filter(|q| q.quiesced_at > lwm).count();
+                    if remaining == 0 {
+                        tree_changed = true;
                         freed = freed
                             .checked_add(quiesced_row_bytes(key.len(), before_cap)?)
                             .ok_or(LimboError::IntegerOverflow)?;
-                        empty_keys.push(key.clone());
-                    } else if cols.len().saturating_mul(4) <= cols.capacity() {
-                        cols.shrink_to_fit();
+                        empty_keys.push(Arc::clone(key));
+                    } else {
+                        let mut next_cols = QuiescedColumns::new();
+                        let extra = remaining.saturating_sub(next_cols.inline_size());
+                        if extra > 0 && next_cols.try_reserve_exact(remaining).is_err() {
+                            continue;
+                        }
+                        tree_changed = true;
+                        for &q in cols.iter() {
+                            if q.quiesced_at > lwm {
+                                next_cols.push(q);
+                            }
+                        }
                         let before_b = quiesced_row_bytes(key.len(), before_cap)?;
-                        let after_b = quiesced_row_bytes(key.len(), cols.capacity())?;
+                        let after_b = quiesced_row_bytes(key.len(), next_cols.capacity())?;
                         freed = freed
                             .checked_add(before_b.saturating_sub(after_b))
                             .ok_or(LimboError::IntegerOverflow)?;
+                        *cols = Arc::new(next_cols);
                     }
                 }
                 for key in empty_keys {
@@ -22840,18 +23408,25 @@ impl Versioned {
                         removed_rows = removed_rows.saturating_add(1);
                     }
                 }
+                if tree_changed {
+                    modified_trees.push(tree);
+                }
             }
-            by_tree.retain(|_, escrowed| {
-                escrowed.dropped_at.is_some()
-                    || !escrowed.rows.is_empty()
-                    || !escrowed.quiesced.is_empty()
-            });
-            if removed_rows > 0 {
-                state
-                    .quiesced_rows
-                    .fetch_sub(removed_rows, Ordering::AcqRel);
+            if !modified_trees.is_empty() {
+                reg.by_tree.retain(|_, escrowed| {
+                    escrowed.dropped_at.is_some()
+                        || !escrowed.rows.is_empty()
+                        || !escrowed.quiesced.is_empty()
+                });
+                reg.epoch = reg.epoch.wrapping_add(1);
+                state.publish_read_snapshot_shrinking(&reg.by_tree, &modified_trees, budget);
+                if removed_rows > 0 {
+                    state
+                        .quiesced_rows
+                        .fetch_sub(removed_rows, Ordering::AcqRel);
+                }
             }
-            drop(by_tree);
+            drop(reg);
             if freed > 0 {
                 state.charged_bytes.fetch_sub(freed, Ordering::AcqRel);
                 budget.give(freed);
@@ -30758,19 +31333,19 @@ mod kept_write_sets {
             .unwrap()
             .unwrap();
         let state = v.escrow.get().unwrap();
-        // Capture the pre-retirement `active_lookup` snapshot containing both tree 0 and tree 1.
-        let stale_snapshot = state.active_lookup.load_full();
+        // Capture the pre-retirement `read_snapshot` containing both tree 0 and tree 1.
+        let stale_snapshot = state.read_snapshot.load_full();
         assert!(v.tree_has_active_escrow(0));
         assert!(v.row_has_active_escrow(0, b"k0"));
         assert_eq!(v.escrow_column_for(0, b"k0", 0), Some(slot0));
         assert!(v.escrow_registered_at(0, b"k0", 0).is_some());
         assert!(v.refuse_escrowed_write(0, b"k0").is_err());
 
-        // Retire tree 0 (marks tree 0's shared `ActiveEscrowEntry` as `Retired`), then restore
-        // `stale_snapshot` into `active_lookup` to simulate `publish_active_lookup_shrinking`
-        // failing to allocate a shrunk map under OOM / tight budget.
+        // Retire tree 0 (marks tree 0's shared `ActiveEscrowEntry` as `Retired` and sets
+        // `dropped_at` atomically in place on `EscrowReadTree`), then store `stale_snapshot` back
+        // to prove retirement takes effect without rebuilding the snapshot.
         v.retire_escrow_tree(0, 1).unwrap();
-        state.active_lookup.store(stale_snapshot);
+        state.read_snapshot.store(stale_snapshot);
 
         // Every lock-free reader must ignore the `Retired` entry on tree 0...
         assert!(!v.tree_has_active_escrow(0));
@@ -30804,6 +31379,314 @@ mod kept_write_sets {
         );
         let mut d = Descender::new();
         v.abort(txn, &mut d).unwrap();
+    }
+
+    /// W50-1 (`AC-MB.1.2`, `CLAUDE.md §2`): Phase-2 pre-allocation in `quiesce_one_escrow_key`
+    /// refuses cleanly with `MemoryBudget` BEFORE Phase 3 mutates the B-link cell, preserving the
+    /// active escrow row and leaking exact `0` bytes on refusal and drop.
+    #[test]
+    fn w50_1_quiesce_phase2_tight_budget_refusal_leaks_zero_and_preserves_state() {
+        let make_row = |k: i64, bal: i64| -> Vec<u8> {
+            crate::types::ImmutableRecord::from_values(
+                &[
+                    crate::types::Value::from_i64(k),
+                    crate::types::Value::from_i64(bal),
+                ],
+                2,
+            )
+            .unwrap()
+            .get_payload()
+            .to_vec()
+        };
+        let key = 1i64.to_be_bytes();
+        let capped = Arc::new(super::memory::Capped::new(64 * 1024 * 1024));
+        let src: Arc<dyn Source> = capped.clone();
+        let v = Versioned::new_in(Pool::shared(src), 1, |_| {
+            Box::new(|a: &[u8], b: &[u8]| a.cmp(b))
+        })
+        .unwrap();
+        let mut d = Descender::new();
+        let mut init = v.clock.begin().unwrap();
+        v.tree(0)
+            .unwrap()
+            .put(
+                &v.pool,
+                &mut d,
+                &v.clock,
+                &mut init,
+                &key,
+                &make_row(1, 100),
+            )
+            .unwrap();
+        v.commit(init, &mut d).unwrap();
+        v.enable_escrow(4).unwrap();
+        v.register_escrow_column(0, &key, 1, IntDomain::Int8, Some(100))
+            .unwrap()
+            .unwrap();
+        let snap_open = v.clock.snapshot().unwrap();
+        let mut t1 = v.clock.begin().unwrap();
+        v.escrow_add(
+            &mut t1,
+            0,
+            &key,
+            1,
+            EscrowDelta {
+                delta: 25,
+                min_bound: None,
+                max_bound: None,
+                where_min: None,
+                where_max: None,
+            },
+        )
+        .unwrap();
+        v.commit(t1, &mut d).unwrap();
+
+        // Tighten credit budget so Phase-2 `quiesced` + `EscrowReadSnapshot` pre-charge fails.
+        let held_before = v.clock.budget.held();
+        let tight_limit = held_before.saturating_add(64 * 1024);
+        let tight = Arc::new(super::memory::Capped::new(tight_limit));
+        let v_tight = Versioned::new_in(Pool::shared(tight.clone()), 1, |_| {
+            Box::new(|a: &[u8], b: &[u8]| a.cmp(b))
+        })
+        .unwrap();
+        let mut d2 = Descender::new();
+        let mut init2 = v_tight.clock.begin().unwrap();
+        v_tight
+            .tree(0)
+            .unwrap()
+            .put(
+                &v_tight.pool,
+                &mut d2,
+                &v_tight.clock,
+                &mut init2,
+                &key,
+                &make_row(1, 100),
+            )
+            .unwrap();
+        v_tight.commit(init2, &mut d2).unwrap();
+        v_tight.enable_escrow(2).unwrap();
+        v_tight
+            .register_escrow_column(0, &key, 1, IntDomain::Int8, Some(100))
+            .unwrap()
+            .unwrap();
+        let snap2 = v_tight.clock.snapshot().unwrap();
+        let mut t2 = v_tight.clock.begin().unwrap();
+        v_tight
+            .escrow_add(
+                &mut t2,
+                0,
+                &key,
+                1,
+                EscrowDelta {
+                    delta: 25,
+                    min_bound: None,
+                    max_bound: None,
+                    where_min: None,
+                    where_max: None,
+                },
+            )
+            .unwrap();
+        v_tight.commit(t2, &mut d2).unwrap();
+        // Drain remaining budget down to 8 bytes via a dummy hold so Phase-2 pre-charge refuses!
+        super::memory::reclaim_idle_credits();
+        let remaining = tight_limit.saturating_sub(tight.held());
+        let reserve = remaining.saturating_sub(8);
+        if reserve > 0 {
+            tight.take("pad", reserve).unwrap();
+        }
+        let held_pre_quiesce = tight.held();
+        let err = v_tight.quiesce_escrow_row(&mut d2, 0, &key);
+        assert!(
+            matches!(err, Err(LimboError::MemoryBudget(_))),
+            "expected MemoryBudget refusal in Phase 2 of quiesce_one_escrow_key; got {err:?}"
+        );
+        super::memory::reclaim_idle_credits();
+        assert_eq!(
+            tight.held(),
+            held_pre_quiesce,
+            "Phase-2 refusal must leak 0 bytes"
+        );
+        assert!(
+            v_tight.row_has_active_escrow(0, &key),
+            "Phase-2 refusal must keep active escrow entry intact and Active"
+        );
+        if reserve > 0 {
+            tight.give(reserve);
+        }
+        // Now quiesce succeeds cleanly, and closing snap2 + collect returns lookup_charged_bytes to 0.
+        assert!(v_tight.quiesce_escrow_row(&mut d2, 0, &key).unwrap());
+        v_tight.clock.close(snap2.start);
+        v_tight.collect(&mut d2).unwrap();
+        let st_tight = v_tight.escrow.get().unwrap();
+        assert_eq!(
+            st_tight.lookup_charged_bytes.load(Ordering::Acquire),
+            0,
+            "lookup_charged_bytes must return to 0 after quiesce + forget_escrow_history"
+        );
+        drop(v_tight);
+        super::memory::reclaim_idle_credits();
+        assert_eq!(tight.held(), 0);
+
+        v.clock.close(snap_open.start);
+        drop(v);
+        super::memory::reclaim_idle_credits();
+        assert_eq!(capped.held(), 0);
+    }
+
+    /// W50-1 (`no-shared-writes`, `AC-NS.2.1`): races `quiesce_one_escrow_key` (with
+    /// `keep_quiesced == true`), `register_escrow_column_at_if`, `forget_escrow_history`,
+    /// `retire_escrow_tree`, and `forget_dropped_escrow` against lock-free readers checking
+    /// `has_escrow`, `tree_has_escrow`, `escrow_overrides_for_snapshot`,
+    /// `escrow_column_override_at`, and `tree_escrow_read_snapshot` + `escrow_overrides_from_tree`.
+    /// Verifies zero `(0, 0)` stale-window misses and `lookup_charged_bytes == 0` / `held == 0`.
+    #[test]
+    fn w50_1_quiesce_active_to_quiesced_concurrent_zero_window_and_lookup_bytes_return_to_zero() {
+        let make_row = |k: i64, bal: i64| -> Vec<u8> {
+            crate::types::ImmutableRecord::from_values(
+                &[
+                    crate::types::Value::from_i64(k),
+                    crate::types::Value::from_i64(bal),
+                ],
+                2,
+            )
+            .unwrap()
+            .get_payload()
+            .to_vec()
+        };
+        let capped = Arc::new(super::memory::Capped::new(64 * 1024 * 1024));
+        let src: Arc<dyn Source> = capped.clone();
+        let v = Arc::new(
+            Versioned::new_in(Pool::shared(src), 2, |_| {
+                Box::new(|a: &[u8], b: &[u8]| a.cmp(b))
+            })
+            .unwrap(),
+        );
+        let key = 1i64.to_be_bytes();
+        let mut d = Descender::new();
+        let mut init = v.clock.begin().unwrap();
+        v.tree(0)
+            .unwrap()
+            .put(
+                &v.pool,
+                &mut d,
+                &v.clock,
+                &mut init,
+                &key,
+                &make_row(1, 1000),
+            )
+            .unwrap();
+        v.commit(init, &mut d).unwrap();
+        v.enable_escrow(256).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let delta = EscrowDelta {
+            delta: 1,
+            min_bound: None,
+            max_bound: None,
+            where_min: None,
+            where_max: None,
+        };
+
+        for cycle in 0..24u64 {
+            let expected_before_extra = 1000i64 + i64::try_from(cycle * 2).unwrap();
+            let reg_snap = v.clock.snapshot().unwrap();
+            let cur_stored = expected_before_extra;
+            v.register_escrow_column_at_if(
+                EscrowColSpec {
+                    tree: 0,
+                    key: &key,
+                    col_idx: 1,
+                    domain: IntDomain::Int8,
+                },
+                Some(cur_stored),
+                reg_snap.start,
+                || true,
+            )
+            .unwrap()
+            .unwrap();
+            v.clock.close(reg_snap.start);
+
+            // Commit +1, pin `mid_snap` (expects `expected_before_extra + 1`), then commit another +1.
+            let mut t_a = v.clock.begin().unwrap();
+            v.escrow_add(&mut t_a, 0, &key, 1, delta).unwrap();
+            v.commit(t_a, &mut d).unwrap();
+            let mid_snap = v.clock.snapshot().unwrap();
+            let expected_mid = expected_before_extra + 1;
+            let mut t_b = v.clock.begin().unwrap();
+            v.escrow_add(&mut t_b, 0, &key, 1, delta).unwrap();
+            v.commit(t_b, &mut d).unwrap();
+
+            // Hammer lock-free read paths across the active -> quiesced transition (`keep_quiesced == true`).
+            stop.store(false, Ordering::Release);
+            std::thread::scope(|s| {
+                for _ in 0..4 {
+                    let v = Arc::clone(&v);
+                    let stop = Arc::clone(&stop);
+                    let mid_ts = mid_snap.start;
+                    s.spawn(move || {
+                        while !stop.load(Ordering::Acquire) {
+                            assert!(
+                                v.has_escrow(),
+                                "has_escrow must never flash false across active->quiesced transition"
+                            );
+                            assert!(
+                                v.tree_has_escrow(0),
+                                "tree_has_escrow must never flash false across active->quiesced transition"
+                            );
+                            let ov = v
+                                .escrow_overrides_for_snapshot(0, &key, mid_ts, None, |_| {
+                                    LimboError::IntegerOverflow
+                                })
+                                .unwrap();
+                            assert_eq!(
+                                ov.as_slice(),
+                                &[(1, expected_mid)],
+                                "stale override across active->quiesced transition at cycle {cycle}"
+                            );
+                            let col_ov = v
+                                .escrow_column_override_at(0, &key, 1, mid_ts, None, |_| {
+                                    LimboError::IntegerOverflow
+                                })
+                                .unwrap();
+                            assert_eq!(col_ov, Some(expected_mid));
+                            let rt = v
+                                .tree_escrow_read_snapshot(0)
+                                .expect("tree_escrow_read_snapshot must stay Some across transition");
+                            let from_rt = v
+                                .escrow_overrides_from_tree(&rt, 0, &key, mid_ts, None, |_| {
+                                    LimboError::IntegerOverflow
+                                })
+                                .unwrap();
+                            assert_eq!(from_rt.as_slice(), &[(1, expected_mid)]);
+                        }
+                    });
+                }
+                assert!(v.quiesce_escrow_row(&mut d, 0, &key).unwrap());
+                // Also drop an ephemeral escrowed tree concurrently.
+                let eph = v
+                    .make_tree(Box::new(|a: &[u8], b: &[u8]| a.cmp(b)))
+                    .unwrap();
+                v.register_escrow_column(eph, &key, 1, IntDomain::Int8, Some(42))
+                    .unwrap()
+                    .unwrap();
+                v.drop_tree(eph).unwrap();
+                stop.store(true, Ordering::Release);
+            });
+
+            v.clock.close(mid_snap.start);
+            v.collect(&mut d).unwrap();
+        }
+
+        let st = v.escrow.get().unwrap();
+        assert!(!v.has_escrow());
+        assert_eq!(
+            st.lookup_charged_bytes.load(Ordering::Acquire),
+            0,
+            "lookup_charged_bytes must return to 0 after all quiesces/forgets/drops"
+        );
+        drop(v);
+        super::memory::reclaim_idle_credits();
+        assert_eq!(capped.held(), 0);
     }
 
     /// REV-L117-L120 P2 #7: dropping a `SnapshotPin` returned by public `Clock::snapshot_at`

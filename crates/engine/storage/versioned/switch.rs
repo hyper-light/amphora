@@ -2590,6 +2590,9 @@ pub(crate) struct FastRowidCache {
     /// pay only one pointer when idle.
     index: Option<Box<FastIndexCache>>,
     scratch: Vec<u8>,
+    /// Reusable row copy buffer for escrowed point lookups so steady-state reads of escrowed rows
+    /// allocate zero bytes and non-escrowed rows never touch it (`CLAUDE.md §2`).
+    escrow_row_buf: Vec<u8>,
     /// Recycled record buffer reused across steady-state direct writes (`PointInsert`,
     /// `PointUpdate`), released past [`RETAINED_ROW_BUF_BYTES`] (`CLAUDE.md §2`).
     record_buf: Option<RecordBuf>,
@@ -2633,6 +2636,7 @@ impl Default for FastRowidCache {
             descender: Descender::new(),
             index: None,
             scratch: Vec::new(),
+            escrow_row_buf: Vec::new(),
             record_buf: None,
             leased_slot: None,
             verified_unique_int_tree: 0,
@@ -2678,6 +2682,7 @@ impl FastRowidCache {
     pub(crate) fn heap_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             .saturating_add(self.scratch.capacity())
+            .saturating_add(self.escrow_row_buf.capacity())
             .saturating_add(self.record_buf.as_ref().map_or(0, RecordBuf::capacity))
             .saturating_add(self.descender.heap_bytes())
             .saturating_add(self.index.as_ref().map_or(0, |idx| idx.heap_bytes()))
@@ -2784,6 +2789,7 @@ pub(crate) enum FastRowidOutcome {
 /// [`Switch::read_rowid_point_batch_in_burst`].
 pub(crate) struct FastBatchSpec<'a> {
     pub(crate) in_txn: bool,
+    pub(crate) is_postgres: bool,
     pub(crate) route: PointLookupRoute,
     pub(crate) schema_cookie: u32,
     pub(crate) keys: &'a [i64],
@@ -2795,6 +2801,9 @@ struct BatchExecCtx<'a> {
     keys: &'a [i64],
     snap: &'a Snapshot,
     track: Option<(&'a SharedTxn, u64)>,
+    escrow_txn: Option<(&'a SharedTxn, u64)>,
+    is_postgres: bool,
+    escrow_tree: Option<Arc<super::version::EscrowReadTree>>,
     ssi_seq_before: Option<u64>,
     is_interrupted: &'a dyn Fn() -> bool,
 }
@@ -2807,6 +2816,9 @@ struct OverflowBatchRow<'a> {
     key_idx: usize,
     key: i64,
     rowid: i64,
+    escrow_tree: Option<&'a super::version::EscrowReadTree>,
+    txn: Option<(&'a SharedTxn, u64)>,
+    is_postgres: bool,
 }
 
 /// Outcome of [`Switch::read_rowid_point_batch_fast`].
@@ -2825,6 +2837,7 @@ struct PreparedTxnRead {
     snap: Snapshot,
     seen: Ts,
     tracks_reads: bool,
+    holds_escrow: bool,
     opened_txn: bool,
 }
 
@@ -3465,6 +3478,17 @@ struct Mark {
     made: usize,
     dropped: usize,
     staged_recorded_orders: usize,
+}
+
+/// Parameters for [`Switch::read_point_under_escrow`].
+struct EscrowPointRead<'a> {
+    table_tree: u64,
+    read_tree: &'a super::version::EscrowReadTree,
+    key: i64,
+    max_col_prefix: Option<u32>,
+    snap: &'a Snapshot,
+    txn: Option<(&'a SharedTxn, u64)>,
+    is_postgres: bool,
 }
 
 impl Switch {
@@ -5854,24 +5878,41 @@ impl Switch {
             return Ok(FastRowidOutcome::Fallback);
         }
 
-        let outcome = if !pinned_db.v.has_escrow() || !Self::route_has_escrow_on(pinned_db, route) {
-            let (outcome, _) = self.read_point_on_route_with_rowid(
-                &pinned_gen,
-                route,
-                (key, max_col_prefix),
-                &snap,
-                cache,
-                |rowid, val_bytes| decode(rowid, val_bytes, &[]),
-            )?;
-            outcome
+        let escrow_pin = if pinned_db.v.has_escrow() {
+            Self::route_escrow_read_tree(pinned_db, route)
         } else {
-            self.read_point_under_escrow(
-                &pinned_gen,
-                route,
-                (key, max_col_prefix, &snap, is_postgres),
-                cache,
-                &mut decode,
-            )?
+            None
+        };
+        let outcome = match escrow_pin {
+            None => {
+                let (outcome, _) = self.read_point_on_route_with_rowid(
+                    &pinned_gen,
+                    route,
+                    (key, max_col_prefix),
+                    &snap,
+                    cache,
+                    |rowid, val_bytes| decode(rowid, val_bytes, &[]),
+                )?;
+                outcome
+            }
+            Some((table_tree, read_tree)) => {
+                let (outcome, _) = self.read_point_under_escrow(
+                    &pinned_gen,
+                    route,
+                    EscrowPointRead {
+                        table_tree,
+                        read_tree: &read_tree,
+                        key,
+                        max_col_prefix,
+                        snap: &snap,
+                        txn: None,
+                        is_postgres,
+                    },
+                    cache,
+                    &mut decode,
+                )?;
+                outcome
+            }
         };
         drop(guard);
         if outcome == FastRowidOutcome::Fallback {
@@ -6134,35 +6175,115 @@ impl Switch {
         valid
     }
 
-    /// Whether the table `route` reads holds escrow rows its reads lay over the record on `db`.
+    /// Pins the table's lock-free [`EscrowReadTree`] when `route`'s table holds any active,
+    /// quiesced, or pre-drop escrow entries (`None` when the table is not escrowed).
     #[cold]
     #[inline(never)]
-    fn route_has_escrow_on(db: &VDatabase, route: PointLookupRoute) -> bool {
+    fn route_escrow_read_tree(
+        db: &VDatabase,
+        route: PointLookupRoute,
+    ) -> Option<(u64, Arc<super::version::EscrowReadTree>)> {
         let (PointLookupRoute::Rowid { table_root }
         | PointLookupRoute::UniqueIntIndex { table_root, .. }) = route;
-        tree_of(table_root).is_ok_and(|tree| db.v.tree_has_escrow(tree))
+        let table_tree = tree_of(table_root).ok()?;
+        db.v.tree_escrow_read_snapshot(table_tree)
+            .map(|read_tree| (table_tree, read_tree))
     }
 
-    /// [`Switch::read_rowid_point_fast`]'s read in a tree holding escrow slots: the row copied
-    /// out, then decoded with the escrow deltas `snap` sees laid over it. Out of line, so the
-    /// point read of a tree with none stays as small as it was before escrow.
+    #[inline]
+    fn escrow_overrides_for_read_tree(
+        db: &VDatabase,
+        read_tree: &super::version::EscrowReadTree,
+        table_tree: u64,
+        rowid8: &[u8; 8],
+        snap_start: Ts,
+        txn: Option<(&SharedTxn, u64)>,
+        is_postgres: bool,
+    ) -> Result<SmallVec<[(u16, i64); 2]>> {
+        let on_overflow = |domain| {
+            if is_postgres {
+                PgIntDomain::from_escrow_domain(domain).overflow_error()
+            } else {
+                LimboError::IntegerOverflow
+            }
+        };
+        match txn {
+            Some((shared, txn_id)) => {
+                let mut guard = shared.lock();
+                let txn_ref = guard.as_mut().filter(|t| t.id == txn_id).ok_or_else(|| {
+                    LimboError::TxError(
+                        "versioned storage: transaction ended during point read".into(),
+                    )
+                })?;
+                db.v.escrow_overrides_from_tree(
+                    read_tree,
+                    table_tree,
+                    rowid8,
+                    snap_start,
+                    Some(txn_ref),
+                    on_overflow,
+                )
+            }
+            None => db.v.escrow_overrides_from_tree(
+                read_tree,
+                table_tree,
+                rowid8,
+                snap_start,
+                None,
+                on_overflow,
+            ),
+        }
+    }
+
+    #[inline]
+    fn recycle_escrow_row_buf(cache: &mut FastRowidCache, mut buf: Vec<u8>) {
+        if buf.capacity() > RETAINED_ROW_BUF_BYTES {
+            buf.clear();
+            buf.shrink_to(super::page::MAX_CELL);
+        }
+        cache.escrow_row_buf = buf;
+    }
+
+    /// Point read in a table holding escrow slots: probes `read_tree` row presence first so
+    /// non-escrowed rows decode directly from B-link `val_bytes` with 0 heap allocations; when
+    /// the row *is* escrowed, copies into reusable `cache.escrow_row_buf` and evaluates escrow
+    /// overrides strictly after optimistic leaf seqlock validation.
     #[cold]
     #[inline(never)]
     fn read_point_under_escrow(
         &self,
         gen: &Generation,
         route: PointLookupRoute,
-        (key, max_col_prefix, snap, is_postgres): (i64, Option<u32>, &Snapshot, bool),
+        req: EscrowPointRead<'_>,
         cache: &mut FastRowidCache,
         decode: &mut PointDecode<'_>,
-    ) -> Result<FastRowidOutcome> {
-        let table_tree = match route {
-            PointLookupRoute::Rowid { table_root }
-            | PointLookupRoute::UniqueIntIndex { table_root, .. } => tree_of(table_root)?,
-        };
-        let mut copied = Vec::new();
+    ) -> Result<(FastRowidOutcome, Option<i64>)> {
+        let EscrowPointRead {
+            table_tree,
+            read_tree,
+            key,
+            max_col_prefix,
+            snap,
+            txn,
+            is_postgres,
+        } = req;
+        if matches!(route, PointLookupRoute::Rowid { .. }) {
+            let key8 = rowid_key(key);
+            if !read_tree.row_has_escrow_at(&key8, snap.start) {
+                return self.read_point_on_route_with_rowid(
+                    gen,
+                    route,
+                    (key, max_col_prefix),
+                    snap,
+                    cache,
+                    |rowid, val_bytes| decode(rowid, val_bytes, &[]),
+                );
+            }
+        }
+        let mut escrow_buf = std::mem::take(&mut cache.escrow_row_buf);
         let mut found_rowid = key;
-        let (outcome, _) = self.read_point_on_route_with_rowid(
+        let mut row_escrowed = false;
+        let read_res = self.read_point_on_route_with_rowid(
             gen,
             route,
             (key, max_col_prefix),
@@ -6170,23 +6291,46 @@ impl Switch {
             cache,
             |rowid, val_bytes| {
                 found_rowid = rowid;
-                copied.clear();
-                copied.extend_from_slice(val_bytes);
-                Ok(())
+                let rowid8 = rowid_key(rowid);
+                if read_tree.row_has_escrow_at(&rowid8, snap.start) {
+                    row_escrowed = true;
+                    escrow_buf.clear();
+                    escrow_buf.extend_from_slice(val_bytes);
+                    Ok(())
+                } else {
+                    row_escrowed = false;
+                    decode(rowid, val_bytes, &[])
+                }
             },
-        )?;
-        if outcome == FastRowidOutcome::Found {
-            let overrides = self.escrow_overrides_for_row(
+        );
+        let (outcome, resolved_rowid) = match read_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                Self::recycle_escrow_row_buf(cache, escrow_buf);
+                return Err(err);
+            }
+        };
+        if outcome == FastRowidOutcome::Found && row_escrowed {
+            let rowid8 = rowid_key(found_rowid);
+            let overrides_res = Self::escrow_overrides_for_read_tree(
                 &gen.db,
+                read_tree,
                 table_tree,
-                found_rowid,
+                &rowid8,
                 snap.start,
-                None,
+                txn,
                 is_postgres,
-            )?;
-            decode(found_rowid, &copied, &overrides)?;
+            );
+            let decode_res = match overrides_res {
+                Ok(overrides) => decode(found_rowid, &escrow_buf, &overrides),
+                Err(err) => Err(err),
+            };
+            Self::recycle_escrow_row_buf(cache, escrow_buf);
+            decode_res?;
+        } else {
+            Self::recycle_escrow_row_buf(cache, escrow_buf);
         }
-        Ok(outcome)
+        Ok((outcome, resolved_rowid))
     }
 
     #[inline]
@@ -6323,7 +6467,7 @@ impl Switch {
                 ActiveTx::ReadOnlySnap { .. } | ActiveTx::Speculative(_) => return Ok(None),
             }
         };
-        let (txn_id, snap, seen, tracks_reads) = {
+        let (txn_id, snap, seen, tracks_reads, holds_escrow) = {
             let guard = shared.lock();
             let Some(txn) = guard.as_ref() else {
                 drop(guard);
@@ -6340,6 +6484,7 @@ impl Switch {
                 txn.snapshot(),
                 txn.start.max(txn.max_seen_ts()),
                 txn.tracks_reads(),
+                txn.holds_escrow(),
             )
         };
         if self.read_waits_on(&gen.db, seen) {
@@ -6373,6 +6518,7 @@ impl Switch {
             snap,
             seen,
             tracks_reads,
+            holds_escrow,
             opened_txn,
         }))
     }
@@ -6442,100 +6588,52 @@ impl Switch {
                 }
             },
         };
-        let (outcome, found_rowid) = if !pinned_gen.db.v.tree_has_escrow(table_tree) {
-            let res = self.read_point_on_route_with_rowid(
+        let escrow_tree = if pinned_gen.db.v.has_escrow() {
+            pinned_gen.db.v.tree_escrow_read_snapshot(table_tree)
+        } else {
+            None
+        };
+        let txn_for_escrow =
+            (prep.holds_escrow || prep.tracks_reads).then_some((&prep.shared, prep.txn_id));
+        let read_res = match escrow_tree.as_deref() {
+            None => self.read_point_on_route_with_rowid(
                 &pinned_gen,
                 route,
                 (key, max_col_prefix),
                 &prep.snap,
                 cache,
                 |rowid, val_bytes| decode(rowid, val_bytes, &[]),
-            );
-            match res {
-                Ok((FastRowidOutcome::Fallback, _)) => {
-                    self.rollback_opened_for_fallback_on(&pinned_gen, prep.opened_txn)?;
-                    return Ok((FastRowidOutcome::Fallback, false));
-                }
-                Ok(pair) => pair,
-                Err(err) => {
-                    self.rollback_opened_after_error_on(
-                        &pinned_gen,
-                        prep.opened_txn,
-                        "read_rowid_point_in_txn",
-                    );
-                    return Err(err);
-                }
-            }
-        } else {
-            let mut copied = Vec::new();
-            let mut hit_rowid = key;
-            let res = self.read_point_on_route_with_rowid(
+            ),
+            Some(read_tree) => self.read_point_under_escrow(
                 &pinned_gen,
                 route,
-                (key, max_col_prefix),
-                &prep.snap,
-                cache,
-                |rowid, val_bytes| {
-                    hit_rowid = rowid;
-                    copied.clear();
-                    copied.extend_from_slice(val_bytes);
-                    Ok(())
+                EscrowPointRead {
+                    table_tree,
+                    read_tree,
+                    key,
+                    max_col_prefix,
+                    snap: &prep.snap,
+                    txn: txn_for_escrow,
+                    is_postgres,
                 },
-            );
-            let (outcome, found_rowid) = match res {
-                Ok((FastRowidOutcome::Fallback, _)) => {
-                    self.rollback_opened_for_fallback_on(&pinned_gen, prep.opened_txn)?;
-                    return Ok((FastRowidOutcome::Fallback, false));
-                }
-                Ok(pair) => pair,
-                Err(err) => {
-                    self.rollback_opened_after_error_on(
-                        &pinned_gen,
-                        prep.opened_txn,
-                        "read_rowid_point_in_txn",
-                    );
-                    return Err(err);
-                }
-            };
-            if outcome == FastRowidOutcome::Found {
-                let overrides_res = {
-                    let mut guard = prep.shared.lock();
-                    match guard.as_mut() {
-                        Some(txn) if txn.id == prep.txn_id => self.escrow_overrides_for_row(
-                            &pinned_gen.db,
-                            table_tree,
-                            hit_rowid,
-                            prep.snap.start,
-                            Some(txn),
-                            is_postgres,
-                        ),
-                        _ => Err(LimboError::TxError(
-                            "versioned storage: transaction ended during point read".into(),
-                        )),
-                    }
-                };
-                match overrides_res {
-                    Ok(overrides) => {
-                        if let Err(err) = decode(hit_rowid, &copied, &overrides) {
-                            self.rollback_opened_after_error_on(
-                                &pinned_gen,
-                                prep.opened_txn,
-                                "read_rowid_point_in_txn_decode",
-                            );
-                            return Err(err);
-                        }
-                    }
-                    Err(err) => {
-                        self.rollback_opened_after_error_on(
-                            &pinned_gen,
-                            prep.opened_txn,
-                            "read_rowid_point_in_txn_escrow",
-                        );
-                        return Err(err);
-                    }
-                }
+                cache,
+                &mut decode,
+            ),
+        };
+        let (outcome, found_rowid) = match read_res {
+            Ok((FastRowidOutcome::Fallback, _)) => {
+                self.rollback_opened_for_fallback_on(&pinned_gen, prep.opened_txn)?;
+                return Ok((FastRowidOutcome::Fallback, false));
             }
-            (outcome, found_rowid)
+            Ok(pair) => pair,
+            Err(err) => {
+                self.rollback_opened_after_error_on(
+                    &pinned_gen,
+                    prep.opened_txn,
+                    "read_rowid_point_in_txn",
+                );
+                return Err(err);
+            }
         };
         if prep.tracks_reads {
             let tracked = {
@@ -6573,8 +6671,9 @@ impl Switch {
     /// Executes a batch of integer point lookups for `spec.keys` against ONE pinned snapshot
     /// (either an autocommit leased snapshot or the connection's active explicit transaction
     /// snapshot) using staged hardware-derived B-link waves (`blink::Tree::route_batch_u64` +
-    /// `probe_routed_u64_with`), streaming each hit to `on_row(key_idx, key, rowid, record_bytes)`
-    /// in strict ascending `key_idx` order.
+    /// `probe_routed_u64_with`), streaming each hit to
+    /// `on_row(key_idx, key, rowid, record_bytes, escrow_overrides)` in strict ascending `key_idx`
+    /// order. Pins `Option<Arc<EscrowReadTree>>` once per batch.
     pub(crate) fn read_rowid_point_batch_fast(
         &self,
         spec: FastBatchSpec<'_>,
@@ -6582,10 +6681,11 @@ impl Switch {
         row_buf: &mut Vec<u8>,
         is_interrupted: &dyn Fn() -> bool,
         mut on_txn_ready: impl FnMut(bool),
-        on_row: impl FnMut(usize, i64, i64, &[u8]) -> Result<()>,
+        on_row: impl FnMut(usize, i64, i64, &[u8], &[(u16, i64)]) -> Result<()>,
     ) -> Result<BatchPointOutcome> {
         let FastBatchSpec {
             in_txn,
+            is_postgres,
             route,
             schema_cookie,
             keys,
@@ -6604,9 +6704,7 @@ impl Switch {
             let Some(prep) = self.prepare_txn_fast_read_on(&pinned_gen, schema_cookie)? else {
                 return Ok(BatchPointOutcome::Fallback);
             };
-            if pinned_gen.db.v.tree_has_escrow(table_tree)
-                || !self.ensure_route_trees(&pinned_gen, route, &prep.snap, cache)
-            {
+            if !self.ensure_route_trees(&pinned_gen, route, &prep.snap, cache) {
                 self.rollback_opened_for_fallback_on(&pinned_gen, prep.opened_txn)?;
                 return Ok(BatchPointOutcome::Fallback);
             }
@@ -6619,11 +6717,13 @@ impl Switch {
                 return Err(LimboError::Interrupt);
             }
             on_txn_ready(prep.opened_txn);
-            let track = if prep.tracks_reads {
-                Some((&prep.shared, prep.txn_id))
+            let escrow_tree = if pinned_gen.db.v.has_escrow() {
+                pinned_gen.db.v.tree_escrow_read_snapshot(table_tree)
             } else {
                 None
             };
+            let track = prep.tracks_reads.then_some((&prep.shared, prep.txn_id));
+            let escrow_txn = prep.holds_escrow.then_some((&prep.shared, prep.txn_id));
             let mode = self.sync_mode();
             let mut recorded_durability = false;
             let found = self.read_point_batch_on_route(
@@ -6633,17 +6733,20 @@ impl Switch {
                     keys,
                     snap: &prep.snap,
                     track,
+                    escrow_txn,
+                    is_postgres,
+                    escrow_tree,
                     ssi_seq_before: None,
                     is_interrupted,
                 },
                 cache,
                 row_buf,
-                |key_idx, key, rowid, record_bytes| {
+                |key_idx, key, rowid, record_bytes, overrides| {
                     if !recorded_durability {
                         recorded_durability = true;
                         self.record_batch_durability_on(&pinned_gen.db, mode, prep.seen);
                     }
-                    on_row(key_idx, key, rowid, record_bytes)
+                    on_row(key_idx, key, rowid, record_bytes, overrides)
                 },
             )?;
             if !recorded_durability {
@@ -6705,11 +6808,14 @@ impl Switch {
             }
             return Ok(BatchPointOutcome::Fallback);
         }
-        if (pinned_db.v.has_escrow() && pinned_db.v.tree_has_escrow(table_tree))
-            || !self.ensure_route_trees(&pinned_gen, route, &snap, cache)
-        {
+        if !self.ensure_route_trees(&pinned_gen, route, &snap, cache) {
             return Ok(BatchPointOutcome::Fallback);
         }
+        let escrow_tree = if pinned_db.v.has_escrow() {
+            pinned_db.v.tree_escrow_read_snapshot(table_tree)
+        } else {
+            None
+        };
 
         let mut recorded_durability = false;
         let found = self.read_point_batch_on_route(
@@ -6719,12 +6825,15 @@ impl Switch {
                 keys,
                 snap: &snap,
                 track: None,
+                escrow_txn: None,
+                is_postgres,
+                escrow_tree,
                 ssi_seq_before: seq_before,
                 is_interrupted,
             },
             cache,
             row_buf,
-            |key_idx, key, rowid, record_bytes| {
+            |key_idx, key, rowid, record_bytes, overrides| {
                 if !recorded_durability {
                     recorded_durability = true;
                     if durable_read {
@@ -6736,7 +6845,7 @@ impl Switch {
                         self.read_at_on(pinned_db, mode, snap.start);
                     }
                 }
-                on_row(key_idx, key, rowid, record_bytes)
+                on_row(key_idx, key, rowid, record_bytes, overrides)
             },
         )?;
         drop(guard);
@@ -6899,18 +7008,35 @@ impl Switch {
     }
 
     /// Joins overflow chunks into `row_buf` for an inline cell prefix that reached
-    /// `overflow::inline_len`, invokes `on_row`, and contracts `row_buf` under CLRS §17.4 so a
-    /// rare large row does not bloat long-lived statement buffers.
+    /// `overflow::inline_len`, evaluates any escrow overrides post-join, invokes `on_row`, and
+    /// contracts `row_buf` under CLRS §17.4 so a rare large row does not bloat statement buffers.
     #[cold]
     fn finish_overflow_batch_row(
         db: &VDatabase,
         d: &mut Descender,
         ovf: OverflowBatchRow<'_>,
         row_buf: &mut Vec<u8>,
-        on_row: &mut impl FnMut(usize, i64, i64, &[u8]) -> Result<()>,
+        on_row: &mut impl FnMut(usize, i64, i64, &[u8], &[(u16, i64)]) -> Result<()>,
     ) -> Result<()> {
         db.join(d, ovf.snap, ovf.table_tree, ovf.key8, row_buf)?;
-        let res = on_row(ovf.key_idx, ovf.key, ovf.rowid, row_buf);
+        let res = match ovf
+            .escrow_tree
+            .filter(|rt| rt.row_has_escrow_at(ovf.key8, ovf.snap.start))
+        {
+            Some(rt) => match Self::escrow_overrides_for_read_tree(
+                db,
+                rt,
+                ovf.table_tree,
+                ovf.key8,
+                ovf.snap.start,
+                ovf.txn,
+                ovf.is_postgres,
+            ) {
+                Ok(overrides) => on_row(ovf.key_idx, ovf.key, ovf.rowid, row_buf, &overrides),
+                Err(err) => Err(err),
+            },
+            None => on_row(ovf.key_idx, ovf.key, ovf.rowid, row_buf, &[]),
+        };
         if row_buf.capacity() > RETAINED_ROW_BUF_BYTES {
             row_buf.clear();
             row_buf.shrink_to(super::page::MAX_CELL);
@@ -6924,7 +7050,7 @@ impl Switch {
         ctx: BatchExecCtx<'_>,
         cache: &mut FastRowidCache,
         row_buf: &mut Vec<u8>,
-        mut on_row: impl FnMut(usize, i64, i64, &[u8]) -> Result<()>,
+        mut on_row: impl FnMut(usize, i64, i64, &[u8], &[(u16, i64)]) -> Result<()>,
     ) -> Result<usize> {
         let db = &gen.db;
         let BatchExecCtx {
@@ -6932,9 +7058,13 @@ impl Switch {
             keys,
             snap,
             track,
+            escrow_txn,
+            is_postgres,
+            escrow_tree,
             ssi_seq_before,
             is_interrupted,
         } = ctx;
+        let escrow_tree_ref = escrow_tree.as_deref();
         if keys.is_empty() {
             return Ok(0);
         }
@@ -7038,8 +7168,21 @@ impl Switch {
                                     row_buf.extend_from_slice(val_bytes);
                                     overflowed = true;
                                     Ok(())
+                                } else if let Some(rt) = escrow_tree_ref
+                                    .filter(|rt| rt.row_has_escrow_at(&key8, snap.start))
+                                {
+                                    let overrides = Self::escrow_overrides_for_read_tree(
+                                        db,
+                                        rt,
+                                        table_tree,
+                                        &key8,
+                                        snap.start,
+                                        escrow_txn,
+                                        is_postgres,
+                                    )?;
+                                    on_row(key_idx, key, key, val_bytes, &overrides)
                                 } else {
-                                    on_row(key_idx, key, key, val_bytes)
+                                    on_row(key_idx, key, key, val_bytes, &[])
                                 }
                             },
                         )?;
@@ -7066,6 +7209,9 @@ impl Switch {
                                             key_idx,
                                             key,
                                             rowid: key,
+                                            escrow_tree: escrow_tree_ref,
+                                            txn: escrow_txn,
+                                            is_postgres,
                                         },
                                         row_buf,
                                         &mut on_row,
@@ -7106,12 +7252,28 @@ impl Switch {
                                                 key_idx,
                                                 key,
                                                 rowid: key,
+                                                escrow_tree: escrow_tree_ref,
+                                                txn: escrow_txn,
+                                                is_postgres,
                                             },
                                             row_buf,
                                             &mut on_row,
                                         )?;
+                                    } else if let Some(rt) = escrow_tree_ref
+                                        .filter(|rt| rt.row_has_escrow_at(&key8, snap.start))
+                                    {
+                                        let overrides = Self::escrow_overrides_for_read_tree(
+                                            db,
+                                            rt,
+                                            table_tree,
+                                            &key8,
+                                            snap.start,
+                                            escrow_txn,
+                                            is_postgres,
+                                        )?;
+                                        on_row(key_idx, key, key, row_buf, &overrides)?;
                                     } else {
-                                        on_row(key_idx, key, key, row_buf)?;
+                                        on_row(key_idx, key, key, row_buf, &[])?;
                                     }
                                     found_total = found_total.saturating_add(1);
                                 }
@@ -7395,8 +7557,21 @@ impl Switch {
                                         row_buf.extend_from_slice(val_bytes);
                                         overflowed = true;
                                         Ok(())
+                                    } else if let Some(rt) = escrow_tree_ref
+                                        .filter(|rt| rt.row_has_escrow_at(&rowid8, snap.start))
+                                    {
+                                        let overrides = Self::escrow_overrides_for_read_tree(
+                                            db,
+                                            rt,
+                                            table_tree,
+                                            &rowid8,
+                                            snap.start,
+                                            escrow_txn,
+                                            is_postgres,
+                                        )?;
+                                        on_row(key_idx, key, rowid, val_bytes, &overrides)
                                     } else {
-                                        on_row(key_idx, key, rowid, val_bytes)
+                                        on_row(key_idx, key, rowid, val_bytes, &[])
                                     }
                                 },
                             )?;
@@ -7424,6 +7599,9 @@ impl Switch {
                                                 key_idx,
                                                 key,
                                                 rowid,
+                                                escrow_tree: escrow_tree_ref,
+                                                txn: escrow_txn,
+                                                is_postgres,
                                             },
                                             row_buf,
                                             &mut on_row,
@@ -7465,12 +7643,28 @@ impl Switch {
                                                     key_idx,
                                                     key,
                                                     rowid,
+                                                    escrow_tree: escrow_tree_ref,
+                                                    txn: escrow_txn,
+                                                    is_postgres,
                                                 },
                                                 row_buf,
                                                 &mut on_row,
                                             )?;
+                                        } else if let Some(rt) = escrow_tree_ref
+                                            .filter(|rt| rt.row_has_escrow_at(&rowid8, snap.start))
+                                        {
+                                            let overrides = Self::escrow_overrides_for_read_tree(
+                                                db,
+                                                rt,
+                                                table_tree,
+                                                &rowid8,
+                                                snap.start,
+                                                escrow_txn,
+                                                is_postgres,
+                                            )?;
+                                            on_row(key_idx, key, rowid, row_buf, &overrides)?;
                                         } else {
-                                            on_row(key_idx, key, rowid, row_buf)?;
+                                            on_row(key_idx, key, rowid, row_buf, &[])?;
                                         }
                                         found_total = found_total.saturating_add(1);
                                     }
@@ -7846,8 +8040,8 @@ impl Switch {
             route,
             schema_cookie,
             key,
+            is_postgres,
             max_col_prefix,
-            ..
         } = spec;
         if !std::ptr::eq(burst.switch, self)
             || schema_cookie != burst.schema_cookie_at_pin
@@ -7866,18 +8060,37 @@ impl Switch {
                 Err(_) => return Ok(FastRowidOutcome::Fallback),
             },
         };
-        if burst.gen.db.v.tree_has_escrow(table_tree) {
-            return Ok(FastRowidOutcome::Fallback);
-        }
         cache.invalidate_if_gen_changed(burst.gen.gen_id);
-        let (outcome, _) = self.read_point_on_route_with_rowid(
-            &burst.gen,
-            route,
-            (key, max_col_prefix),
-            &burst.snap,
-            cache,
-            |rowid, val_bytes| decode(rowid, val_bytes, &[]),
-        )?;
+        let escrow_tree = if burst.gen.db.v.has_escrow() {
+            burst.gen.db.v.tree_escrow_read_snapshot(table_tree)
+        } else {
+            None
+        };
+        let (outcome, _) = match escrow_tree.as_deref() {
+            None => self.read_point_on_route_with_rowid(
+                &burst.gen,
+                route,
+                (key, max_col_prefix),
+                &burst.snap,
+                cache,
+                |rowid, val_bytes| decode(rowid, val_bytes, &[]),
+            )?,
+            Some(read_tree) => self.read_point_under_escrow(
+                &burst.gen,
+                route,
+                EscrowPointRead {
+                    table_tree,
+                    read_tree,
+                    key,
+                    max_col_prefix,
+                    snap: &burst.snap,
+                    txn: None,
+                    is_postgres,
+                },
+                cache,
+                &mut decode,
+            )?,
+        };
         if outcome != FastRowidOutcome::Fallback {
             burst.served.store(true, Ordering::Relaxed);
             if burst.pinned_mode == SyncMode::Off {
@@ -7889,9 +8102,10 @@ impl Switch {
 
     /// Runs a staged batch of integer point lookups for `keys` directly on `burst`'s already-pinned
     /// lock-free snapshot with zero publish locks, zero redo flushes, and zero per-batch snapshot
-    /// pinning (`AC-NS.2.1`, `T-T1.3.1`). Returns [`BatchPointOutcome::Fallback`] if `burst` does
-    /// not match this connection/schema/state, if `table_tree` has active/quiesced escrow columns,
-    /// or if the route trees cannot be pinned at `burst.snap`.
+    /// pinning (`AC-NS.2.1`, `T-T1.3.1`). Pins `Option<Arc<EscrowReadTree>>` once per batch so
+    /// non-escrowed keys pass `&[]` overrides straight through AMAC and escrowed keys apply exact
+    /// post-seqlock overlays. Returns [`BatchPointOutcome::Fallback`] if `burst` does not match
+    /// this connection/schema/state or if the route trees cannot be pinned at `burst.snap`.
     pub(crate) fn read_rowid_point_batch_in_burst(
         &self,
         burst: &ReadBurstGuard<'_>,
@@ -7899,10 +8113,11 @@ impl Switch {
         cache: &mut FastRowidCache,
         row_buf: &mut Vec<u8>,
         is_interrupted: &dyn Fn() -> bool,
-        mut on_row: impl FnMut(usize, i64, i64, &[u8]) -> Result<()>,
+        mut on_row: impl FnMut(usize, i64, i64, &[u8], &[(u16, i64)]) -> Result<()>,
     ) -> Result<BatchPointOutcome> {
         let FastBatchSpec {
             in_txn,
+            is_postgres,
             route,
             schema_cookie,
             keys,
@@ -7925,9 +8140,6 @@ impl Switch {
                 Err(_) => return Ok(BatchPointOutcome::Fallback),
             },
         };
-        if burst.gen.db.v.tree_has_escrow(table_tree) {
-            return Ok(BatchPointOutcome::Fallback);
-        }
         // Strictly stay on `burst.gen` — never swap generations mid-burst!
         cache.invalidate_if_gen_changed(burst.gen.gen_id);
         if !self.ensure_route_trees(&burst.gen, route, &burst.snap, cache) {
@@ -7936,6 +8148,11 @@ impl Switch {
         if keys.is_empty() {
             return Ok(BatchPointOutcome::Served { found: 0 });
         }
+        let escrow_tree = if burst.gen.db.v.has_escrow() {
+            burst.gen.db.v.tree_escrow_read_snapshot(table_tree)
+        } else {
+            None
+        };
         let mut recorded_served = false;
         let found = self.read_point_batch_on_route(
             &burst.gen,
@@ -7944,12 +8161,15 @@ impl Switch {
                 keys,
                 snap: &burst.snap,
                 track: None,
+                escrow_txn: None,
+                is_postgres,
+                escrow_tree,
                 ssi_seq_before: burst.ssi_seq_before,
                 is_interrupted,
             },
             cache,
             row_buf,
-            |key_idx, key, rowid, record_bytes| {
+            |key_idx, key, rowid, record_bytes, overrides| {
                 if !recorded_served {
                     recorded_served = true;
                     burst.served.store(true, Ordering::Relaxed);
@@ -7957,7 +8177,7 @@ impl Switch {
                         burst.gen.db.record_unflushed_external(burst.snap.start);
                     }
                 }
-                on_row(key_idx, key, rowid, record_bytes)
+                on_row(key_idx, key, rowid, record_bytes, overrides)
             },
         )?;
         if !recorded_served {
@@ -18259,8 +18479,13 @@ mod tests {
             });
 
             assert_eq!(
-                batch_res, None,
-                "{mode:?}: batch fast read must fall back when escrow promotes before pin; got {batch_res:?} with vals={vals:?}"
+                batch_res,
+                Some(2),
+                "{mode:?}: W50-1 batch fast read must serve post-escrow rows directly via AMAC overlay; got {batch_res:?} with vals={vals:?}"
+            );
+            assert_eq!(
+                vals, [100_011, 999],
+                "{mode:?}: batch fast read must observe post-escrow delta + marker with zero torn pre-escrow row"
             );
 
             // Standard read path after fallback observes both the escrow delta and the marker row.

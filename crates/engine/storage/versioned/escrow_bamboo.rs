@@ -67,6 +67,57 @@ pub(crate) fn escrow_shards_bytes() -> Result<u64, LimboError> {
         .ok_or(LimboError::IntegerOverflow)
 }
 
+/// Linearizable committed balance and newest commit timestamp paired with an even/odd seqlock
+/// sequence counter on a single isolated 128-byte cache line (Boehm 2012, MSPC, Theorem 1).
+///
+/// Writers hold `EscrowSlot::history`, bump `seq` to odd, issue `fence(Release)`, update
+/// `value`/`newest_ts`, and publish even `seq` with `Release`. Readers observing equal even
+/// `seq` across `fence(Acquire)` with `start >= newest_ts` return `value` wait-free without
+/// acquiring `history.lock()`.
+#[derive(Debug)]
+struct CommittedReadLine {
+    seq: AtomicU64,
+    value: AtomicI64,
+    newest_ts: AtomicU64,
+}
+
+impl CommittedReadLine {
+    const fn new(value: i64, newest_ts: u64) -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            value: AtomicI64::new(value),
+            newest_ts: AtomicU64::new(newest_ts),
+        }
+    }
+}
+
+/// RAII seqlock write guard (caller must hold `EscrowSlot::history`). Restores an even sequence
+/// number even on error unwind so readers never observe a permanently odd seqlock.
+struct CommitSeqGuard<'a> {
+    seq: &'a AtomicU64,
+    done: u64,
+}
+
+impl<'a> CommitSeqGuard<'a> {
+    #[inline]
+    fn begin(seq: &'a AtomicU64) -> Self {
+        let s = seq.load(Ordering::Relaxed);
+        seq.store(s.wrapping_add(1), Ordering::Relaxed);
+        crate::sync::atomic::fence(Ordering::Release);
+        Self {
+            seq,
+            done: s.wrapping_add(2),
+        }
+    }
+}
+
+impl Drop for CommitSeqGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.seq.store(self.done, Ordering::Release);
+    }
+}
+
 /// One hot commutative column (a counter, balance or quota), with read-mostly envelope metadata
 /// separated from its linearizable committed balance and per-lane 128-byte padded headroom shards.
 ///
@@ -80,11 +131,10 @@ pub struct EscrowSlot {
     greatest: AtomicI64,
     env_min: AtomicI64,
     env_max: AtomicI64,
-    newest_commit_ts: AtomicU64,
     retired: AtomicBool,
     shards: ArcSwapOption<Box<[EscrowShard]>>,
-    /// Linearizable committed value on its own isolated 128-byte cache line.
-    committed: CachePadded<AtomicI64>,
+    /// Linearizable `(seq, committed, newest_commit_ts)` on its own isolated 128-byte cache line.
+    committed_line: CachePadded<CommittedReadLine>,
     /// Slow-path quota rebalance and exact-bound coordinator on its own isolated 128-byte line.
     rebalance: CachePadded<parking_lot::Mutex<RebalanceState>>,
     /// Snapshot history and capacity accounting on its own isolated 128-byte line.
@@ -398,10 +448,9 @@ impl EscrowSlot {
             greatest: AtomicI64::new(greatest),
             env_min: AtomicI64::new(least),
             env_max: AtomicI64::new(greatest),
-            newest_commit_ts: AtomicU64::new(0),
             retired: AtomicBool::new(false),
             shards: ArcSwapOption::empty(),
-            committed: CachePadded(AtomicI64::new(0)),
+            committed_line: CachePadded(CommittedReadLine::new(0, 0)),
             rebalance: CachePadded(parking_lot::Mutex::new(RebalanceState {
                 env_min: least,
                 env_max: greatest,
@@ -424,10 +473,9 @@ impl EscrowSlot {
             greatest: AtomicI64::new(greatest),
             env_min: AtomicI64::new(least),
             env_max: AtomicI64::new(greatest),
-            newest_commit_ts: AtomicU64::new(0),
             retired: AtomicBool::new(false),
             shards: ArcSwapOption::from(Some(Arc::new(shards))),
-            committed: CachePadded(AtomicI64::new(committed)),
+            committed_line: CachePadded(CommittedReadLine::new(committed, 0)),
             rebalance: CachePadded(parking_lot::Mutex::new(RebalanceState {
                 env_min: least,
                 env_max: greatest,
@@ -461,7 +509,7 @@ impl EscrowSlot {
     /// The value every committed delta has been applied to.
     #[inline]
     pub fn committed(&self) -> i64 {
-        self.committed.0.load(Ordering::Acquire)
+        self.committed_line.value.load(Ordering::Acquire)
     }
 
     /// The lowest value any combination of pending commits and aborts can leave.
@@ -740,7 +788,7 @@ impl EscrowSlot {
         } else {
             None
         };
-        let after = add_to(&self.committed.0, delta)?;
+        let after = add_to(&self.committed_line.value, delta)?;
         if let Some(held) = next_held {
             shard_state.held = held;
         }
@@ -966,10 +1014,12 @@ impl EscrowSlot {
             LimboError::InternalError(format!("escrow commit shard {shard} out of range"))
         })?;
         let mut s = target.state.lock();
+        let _seq = CommitSeqGuard::begin(&self.committed_line.seq);
         let after = self.settle_commit_on_shard(delta, &mut s, true)?;
         history.reserved_slots = next_reserved;
         history.deltas.push_back((ts, delta));
-        self.newest_commit_ts.store(ts, Ordering::Release);
+        self.committed_line.newest_ts.store(ts, Ordering::Relaxed);
+        drop(_seq);
         drop(s);
         Ok(after)
     }
@@ -1018,7 +1068,7 @@ impl EscrowSlot {
     /// delta's, or, with none kept, the newest forgotten or the one it was registered at.
     #[inline]
     pub(crate) fn newest_commit(&self) -> u64 {
-        self.newest_commit_ts.load(Ordering::Acquire)
+        self.committed_line.newest_ts.load(Ordering::Acquire)
     }
 
     /// Whether any transaction holds a reservation on the slot ([`EscrowSlot::reserve_held`]).
@@ -1161,7 +1211,28 @@ impl EscrowSlot {
     /// The committed value a snapshot taken at `start` sees: every delta committed at or before
     /// `start` and none after. A `start` older than the deltas forgotten is refused with
     /// [`LimboError::InvalidArgument`]: its value is no longer known.
+    ///
+    /// Takes a wait-free seqlock fast path with zero `history.lock()` when `start >= newest_ts`
+    /// (every steady-state read at or past the latest commit), falling back to `history.lock()`
+    /// for historical snapshots or concurrent commit overlap.
+    #[inline]
     pub fn value_at(&self, start: u64) -> Result<i64, LimboError> {
+        let seq1 = self.committed_line.seq.load(Ordering::Acquire);
+        if (seq1 & 1) == 0 {
+            let newest = self.committed_line.newest_ts.load(Ordering::Relaxed);
+            let value = self.committed_line.value.load(Ordering::Relaxed);
+            crate::sync::atomic::fence(Ordering::Acquire);
+            let seq2 = self.committed_line.seq.load(Ordering::Relaxed);
+            if seq1 == seq2 && start >= newest {
+                return Ok(value);
+            }
+        }
+        self.value_at_slow(start)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn value_at_slow(&self, start: u64) -> Result<i64, LimboError> {
         let history = self.history.0.lock();
         if start < history.floor {
             return Err(LimboError::InvalidArgument(format!(
@@ -1211,9 +1282,16 @@ impl EscrowSlot {
                 history.deltas.pop_front();
                 forgot = forgot.saturating_add(1);
             }
+            let _seq = CommitSeqGuard::begin(&self.committed_line.seq);
             history.floor = history.floor.max(floor);
             let newest = history.newest();
-            self.newest_commit_ts.fetch_max(newest, Ordering::Release);
+            let cur_newest = self.committed_line.newest_ts.load(Ordering::Relaxed);
+            if newest > cur_newest {
+                self.committed_line
+                    .newest_ts
+                    .store(newest, Ordering::Relaxed);
+            }
+            drop(_seq);
             let freed_bytes = history.contract_and_refund(history_bytes)?;
             (forgot, freed_bytes)
         };
@@ -1410,9 +1488,13 @@ impl EscrowTable {
             slot.greatest.store(greatest, Ordering::Release);
             slot.env_min.store(least, Ordering::Release);
             slot.env_max.store(greatest, Ordering::Release);
-            slot.newest_commit_ts.store(committed_at, Ordering::Release);
             slot.retired.store(false, Ordering::Release);
-            slot.committed.0.store(initial, Ordering::Release);
+            let _seq = CommitSeqGuard::begin(&slot.committed_line.seq);
+            slot.committed_line.value.store(initial, Ordering::Relaxed);
+            slot.committed_line
+                .newest_ts
+                .store(committed_at, Ordering::Relaxed);
+            drop(_seq);
             slot.shards.store(Some(Arc::new(shards)));
             *reb = RebalanceState {
                 env_min: least,
@@ -3057,5 +3139,81 @@ impl BambooCoordinator {
             }
         }
         outcome
+    }
+}
+
+#[cfg(test)]
+mod w50_1_seqlock_tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    /// W50-1 (`no-shared-writes`): multi-thread stress test racing `commit_held` and
+    /// `forget_through` against lock-free `EscrowSlot::value_at` readers, verifying monotonic
+    /// linearizable latest reads and exact historical reads with zero torn `(value, newest_ts)`
+    /// observations.
+    #[test]
+    fn w50_1_value_at_seqlock_concurrent_commits_and_forgets_linearizable() {
+        let table = Arc::new(EscrowTable::new(1));
+        let slot_id = table.claim_seeded(1000, IntDomain::Int8, 0).unwrap();
+        let budget = Arc::new(HierarchicalBudget::new(64 * 1024 * 1024, 16));
+        let history_bytes = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let committed_ts = Arc::new(AtomicU64::new(0));
+
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                let table = Arc::clone(&table);
+                let stop = Arc::clone(&stop);
+                let committed_ts = Arc::clone(&committed_ts);
+                s.spawn(move || {
+                    let slot = table.slot(slot_id).unwrap();
+                    let mut prev_val = 1000i64;
+                    while !stop.load(Ordering::Acquire) {
+                        let ts = committed_ts.load(Ordering::Acquire);
+                        let val = slot.value_at(ts).unwrap();
+                        assert!(
+                            val >= 1000 + i64::try_from(ts).unwrap(),
+                            "value_at({ts}) returned torn value {val}"
+                        );
+                        // Reading at u64::MAX must always be monotonically non-decreasing.
+                        let latest = slot.value_at(u64::MAX).unwrap();
+                        assert!(
+                            latest >= prev_val,
+                            "latest value_at regressed from {prev_val} to {latest}"
+                        );
+                        prev_val = latest;
+                    }
+                });
+            }
+
+            let slot = table.slot(slot_id).unwrap();
+            let delta = EscrowDelta {
+                delta: 1,
+                min_bound: None,
+                max_bound: None,
+                where_min: None,
+                where_max: None,
+            };
+            for ts in 1..=2000u64 {
+                let (d, shard, _) = slot.reserve_held(delta, &budget, &history_bytes).unwrap();
+                let after = slot.commit_held(d, shard, ts).unwrap();
+                assert_eq!(after, 1000 + i64::try_from(ts).unwrap());
+                committed_ts.store(ts, Ordering::Release);
+                if ts % 64 == 0 && ts >= 128 {
+                    let _ = slot
+                        .forget_through(ts - 128, &budget, &history_bytes)
+                        .unwrap();
+                }
+            }
+            stop.store(true, Ordering::Release);
+        });
+
+        let slot = table.slot(slot_id).unwrap();
+        assert_eq!(slot.value_at(2000).unwrap(), 3000);
+        assert_eq!(slot.value_at(1999).unwrap(), 2999);
+        assert!(matches!(
+            slot.value_at(1),
+            Err(LimboError::InvalidArgument(_))
+        ));
     }
 }

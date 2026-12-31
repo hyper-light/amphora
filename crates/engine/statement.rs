@@ -1523,6 +1523,7 @@ impl Statement {
         };
         let spec = FastBatchSpec {
             in_txn,
+            is_postgres: plan.is_postgres,
             route,
             schema_cookie,
             keys,
@@ -1534,10 +1535,20 @@ impl Statement {
                 cache,
                 row_buf,
                 &is_interrupted,
-                |key_idx, key, rowid, record_bytes| {
-                    plan.visit_row(key, rowid, record_bytes, |col_idx, val| {
-                        visit_row(key_idx, col_idx, val)
-                    })
+                |key_idx, key, rowid, record_bytes, overrides| {
+                    if overrides.is_empty() {
+                        plan.visit_row(key, rowid, record_bytes, |col_idx, val| {
+                            visit_row(key_idx, col_idx, val)
+                        })
+                    } else {
+                        plan.visit_row_with_escrow(
+                            key,
+                            rowid,
+                            record_bytes,
+                            overrides,
+                            |col_idx, val| visit_row(key_idx, col_idx, val),
+                        )
+                    }
                 },
             ),
             None => switch.read_rowid_point_batch_fast(
@@ -1551,10 +1562,20 @@ impl Statement {
                         txn_state_committed = true;
                     }
                 },
-                |key_idx, key, rowid, record_bytes| {
-                    plan.visit_row(key, rowid, record_bytes, |col_idx, val| {
-                        visit_row(key_idx, col_idx, val)
-                    })
+                |key_idx, key, rowid, record_bytes, overrides| {
+                    if overrides.is_empty() {
+                        plan.visit_row(key, rowid, record_bytes, |col_idx, val| {
+                            visit_row(key_idx, col_idx, val)
+                        })
+                    } else {
+                        plan.visit_row_with_escrow(
+                            key,
+                            rowid,
+                            record_bytes,
+                            overrides,
+                            |col_idx, val| visit_row(key_idx, col_idx, val),
+                        )
+                    }
                 },
             ),
         };
