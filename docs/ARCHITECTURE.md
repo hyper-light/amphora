@@ -133,7 +133,7 @@ sequenceDiagram
     participant W as Worker Core (Private Cache Line)
     participant P as OptimisticPool + SIEVE
     participant L as B-Link Leaf (AtomicU64[512])
-    participant U as UndoSlabBank (Immutable OnceLock)
+    participant U as UndoSlabBank (ArcSwapOption + AtomicU64)
 
     W->>W: EpochGuard::enter() — 1 store to own 128B WorkerSlot (0 shared locks!)
     Note over W: Check LogTailOverlay (1 Relaxed atomic load: snap_ts <= materialized_ts -> SKIP!)

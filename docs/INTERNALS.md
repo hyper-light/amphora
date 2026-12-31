@@ -65,7 +65,7 @@ flowchart TB
     Tree["4. Latch-Free B-Link Descent\nSeqlockPagePool (Boehm AtomicU64 words)\n+ LeanStore Hints[16] (1 cache line)\n+ CoroBase prefetch if runnable > 1"]
     Tree --> Version{"5. Cell bit 14\nFLAG_HAS_OLDER_VERSIONS?"}
     Version -->|"0 (99% Common Case)"| Return["Return Borrowed Row / Arrow Slab\n(0 MVCC overhead, 0 heap allocs!)"]
-    Version -->|"1 (Concurrent Writer)"| Undo["Walk 8B VersionHandle -> UndoSlabBank\nBox<[AtomicU8]> lock-free decode\n+ Skip GraveyardIndex if snap_ts >= max_ts"]
+    Version -->|"1 (Concurrent Writer)"| Undo["Walk 8B VersionHandle -> UndoSlabBank\n8B-aligned Box<[AtomicU64]> wait-free decode\n+ Skip GraveyardIndex if snap_ts >= max_ts"]
     Undo --> Return
     Merge --> Return
 ```
@@ -87,7 +87,7 @@ flowchart TB
    * Hot hits under `SIEVE` (`sieve_touch`) check `visited` before writing — executing **0 cache-line writes** on hot pages.
 5. **MVCC Visibility & `GraveyardIndex` Fast Skip (`undo_slab.rs`):**
    * Unversioned cells (`bit 14 == 0`) return immediately with zero version check.
-   * Versioned cells follow the inline 8-byte `VersionHandle` into lock-free `Box<[AtomicU8]>` undo segments and check `CommitBatchHeader` (1 `AtomicU64` load).
+   * Versioned cells follow the inline 8-byte `VersionHandle` into wait-free 8B-aligned `Box<[AtomicU64]>` undo segments (`ArcSwapOption<Segment>`) and check `CommitBatchHeader` (1 `AtomicU64` load).
    * Deleted tombstones live in `GraveyardIndex`; any snapshot with `snap_ts >= graveyard_max_ts` skips the graveyard in **1 atomic load**.
 6. **Wait-Free Distributed Read Tiers:**
    * **Linearizable (`ReadIndex` + `ReadRounds`):** Concurrent leader reads share **1** quorum heartbeat round (`0` WAL writes).
@@ -402,7 +402,7 @@ VersionHandle (u64 — 0 = VersionHandle::NONE)
 └─────────────────┴─────────────────────────┴───────────────────────────────────┘
 ```
 
-* Active segments inside each worker's **`UndoSlabBank`** store `Box<[AtomicU8]>` so the worker appends new deltas at higher offsets while 63 other cores decode older deltas concurrently with **0 locks, 0 `Arc`, 0 `Vec<u8>` clones, and 0 `unsafe`**.
+* Active segments inside each worker's **`UndoSlabBank`** store 8-byte-aligned `Box<[AtomicU64]>` words published via `ArcSwapOption<Segment>` so the worker appends new deltas at higher 8-byte-aligned offsets while 63 other cores decode older deltas concurrently with **0 reader locks, 0 `Vec<u8>` clones, and 0 `unsafe`**.
 * **Worked Timeline (`acct:1` starts at `ts=10, val=100`):**
   1. Snapshot reader `R1` pins `snap_ts = 15` in its 128B `WorkerSlot`.
   2. `T1` (`commit_ts = 20`) appends `U1 = {ts:10, val:100, prev:NONE}` to Worker 1's slab, updates leaf to `(val=150, handle=U1)`, and flips `CommitBatchHeader[T1] = 20`.
@@ -496,7 +496,7 @@ Statement #9 of a 10-statement batch collides on `k_hot`. Instead of discarding 
 | **Page Eviction** | **`CAR`** (FAST 2004), **`SIEVE`** (NSDI 2024) & **`S3-FIFO`** (SOSP 2023) in flat index-linked `EvictionRing` | $O(1)$ amortized evict (bounded $\le 2N$ scan) | 0 lock / 0 write on hot `sieve_touch`; async `KickDirtyWriteback` | `crates/engine/storage/versioned/{seqlock_pool,sieve_page}.rs` |
 | **Reader Checkout** | `ReadCheckout::Slots` (`#[repr(align(128))] Slot<R>`) | $O(1)$ local slot acquire | 0 cross-core cache-line bouncing across 32–256 readers | `crates/amphora/src/store/checkout.rs` |
 | **Epoch & GC** | `WorkerTable` 128B `WorkerSlot` + `publish_stable` Asymmetric `SeqCst` Barrier + `TreeTable` (`OnceLock` buckets) | $O(1)$ enter/exit; $O(W)$ async GC watermark | 0 locks, 0 `Arc::clone`, provably safe Steam intervals | `crates/engine/storage/versioned/epoch_slots.rs` |
-| **MVCC History** | Inline 8B `VersionHandle (12b|20b|32b)` + `UndoSlabBank` (`Box<[AtomicU8]>`) + `GraveyardIndex` + Steam GC | $O(1)$ unversioned cell; 1-load graveyard skip | Lock-free concurrent append + read; 0 `unsafe`, 0 `Vec` clones | `crates/engine/storage/versioned/undo_slab.rs` |
+| **MVCC History** | Inline 8B `VersionHandle (12b|20b|32b)` + `UndoSlabBank` (`Box<[AtomicU64]>`, `ArcSwapOption`) + `GraveyardIndex` + O(segments) & Steam GC | $O(1)$ unversioned cell; 1-load graveyard skip | Wait-free concurrent append + read; 0 `unsafe`, 0 `Vec` clones | `crates/engine/storage/versioned/undo_slab.rs` |
 | **Stall Hiding** | `CoreCoroScheduler` Flat Stackless `ProbeStep` Coroutines + `io_uring`/`CreateIoRing` + NVMe FDP (`WriteStreamHint`) | Hides 60%+ DRAM/NVMe stalls (3× MLP) | Pre-allocated fixed slot table; single-probe 0-overhead bypass | `crates/engine/storage/versioned/{coro_sched,io_ring}.rs` |
 | **Txn Memory** | Contiguous `TxnArena` + `SavepointMark` + Thread-Local `CreditLease` + 48B `"ACE1"` `CommitEnvelope` | $O(1)$ savepoint/abort; 1 encode+hash per txn | 0 steady-state heap allocs; CAS refill only on empty bucket | `crates/engine/storage/versioned/{txn_arena,credit_lease,commit_envelope}.rs` |
 | **Validation & Commit** | Core-Pinned `ResolverShard` + Iterative AVL `IntervalArena` (`MAX_AVL_STACK=64`) + `HlcClock (48b|16b)` + 128B `CommitBatchHeader` + Safe Vyukov `BoundedMpscRing` + `HotKeySketch` + `EventBell` | $O(\log K)$ interval check; **$O(1)$ 1-word batch commit** | Single-owner 0-mutex shard; 0 recursion; 0 polling | `crates/engine/storage/versioned/resolver.rs` |
