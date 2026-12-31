@@ -1740,6 +1740,51 @@ impl ReturnSample {
     }
 }
 
+/// Result of evaluating the single-wave break-even rule for `(waiting, missing)`.
+enum SingleWaveHold {
+    /// Holding until this deadline saves more returning client-time than waiting clients lose.
+    Hold(Instant),
+    /// All single-wave preconditions held (`expected_back < flush`), and holding was declined
+    /// solely because `expected_back * waiting >= (flush - expected_back) * missing`.
+    InequalityFailed { ended: Instant, flush: Duration },
+    /// Preconditions were not met (no sample, `Missed`, `expected_back >= flush`, or `missing == 0`).
+    NotEligible,
+}
+
+/// Per-probe baseline carried across coalescing and post-merge verification flushes.
+#[derive(Clone, Copy)]
+struct MergeProbe {
+    base_commits: u64,
+    base_ns: u64,
+    prev_end: Instant,
+    baseline_total: u64,
+    next_cooldown_cap: u64,
+    hold_timed_out: bool,
+}
+
+/// Explicit state machine for adaptive two-wave coalescing.
+#[derive(Clone, Copy, Default)]
+enum MergeProbeState {
+    /// Normal single-wave operation with zero backoff (`cooldown_cap == 1`, `cooldown == 0`).
+    #[default]
+    Steady,
+    /// Holding a stabilized two-wave split once (up to `ended + flush`) to coalesce both waves
+    /// into one flush and verify Little's Law throughput against `(base_commits, base_ns)`.
+    ProbingCoalesce(MergeProbe),
+    /// First full wave released after a coalescing flush: holds up to `ended + flush` to measure
+    /// `back_merged` and verify Little's Law before accepting, catching slow-merge
+    /// (`back_merged >= flush`) on the first probe without oscillation.
+    VerifyingMerged(MergeProbe),
+    /// Exponentially backed off after a rejected probe or timeout without collecting `missing`
+    /// (CLRS §17.4 doubling: `1, 2, 4, 8, ...`). Resets to [`Self::Steady`] when total wave
+    /// concurrency shifts by `>= 2×` or `<= 0.5×` from `baseline_total`.
+    BackedOff {
+        cooldown: u64,
+        cooldown_cap: u64,
+        baseline_total: u64,
+    },
+}
+
 /// What the last flushes say about holding the next one back for the clients just released.
 ///
 /// Clients that commit, wait and commit again settle into two groups under plain group commit:
@@ -1762,9 +1807,45 @@ struct Regroup {
     /// Return outcome of the flush before that: in a two-wave split (`A` vs `B`), `back` measures
     /// wave `B` while `prev_back` holds wave `A`'s most recent observation.
     prev_back: Option<ReturnSample>,
+    /// Adaptive two-wave merger state machine.
+    probe: MergeProbeState,
 }
 
 impl Regroup {
+    /// Exact integer Little's Law cross-product: `merged_commits / merged_ns > base_commits / base_ns`.
+    /// All inputs are `u64`, so widening to `u128` cannot overflow (`(2^64 - 1)^2 < 2^128 - 1`).
+    #[inline]
+    fn beats_baseline(
+        merged_commits: u64,
+        merged_ns: u64,
+        base_commits: u64,
+        base_ns: u64,
+    ) -> bool {
+        u128::from(merged_commits).saturating_mul(u128::from(base_ns))
+            > u128::from(base_commits).saturating_mul(u128::from(merged_ns))
+    }
+
+    /// CLRS §17.4 exponential backoff transition (`cooldown = cap`, `next_cap = cap * 2`).
+    #[inline]
+    fn backoff_from(next_cooldown_cap: u64, baseline_total: u64) -> MergeProbeState {
+        let cooldown = next_cooldown_cap.max(1);
+        let cooldown_cap = cooldown.saturating_mul(2).max(1);
+        MergeProbeState::BackedOff {
+            cooldown,
+            cooldown_cap,
+            baseline_total,
+        }
+    }
+
+    /// Whether total in-flight concurrency shifted by `>= 2×` or `<= 0.5×` from `baseline_total`.
+    #[inline]
+    fn concurrency_shifted(total: u64, baseline_total: u64) -> bool {
+        total > 0
+            && baseline_total > 0
+            && (u128::from(total) >= u128::from(baseline_total).saturating_mul(2)
+                || u128::from(total).saturating_mul(2) <= u128::from(baseline_total))
+    }
+
     /// A flush took `took`, armed a return target for `released` commits (`0` when no clean
     /// target could be armed), and ended at `ended`; the clients the one before it released were
     /// all back `back` after that one ended (`None` if they had not all returned yet).
@@ -1787,6 +1868,46 @@ impl Regroup {
         } else {
             None
         };
+        self.probe = match self.probe {
+            MergeProbeState::Steady => MergeProbeState::Steady,
+            MergeProbeState::BackedOff {
+                cooldown,
+                cooldown_cap,
+                baseline_total,
+            } => MergeProbeState::BackedOff {
+                cooldown,
+                cooldown_cap,
+                baseline_total,
+            },
+            MergeProbeState::ProbingCoalesce(p) => {
+                let merged_ns =
+                    u64::try_from(ended.saturating_duration_since(p.prev_end).as_nanos())
+                        .unwrap_or(u64::MAX);
+                if !p.hold_timed_out
+                    && Self::beats_baseline(released, merged_ns, p.base_commits, p.base_ns)
+                {
+                    MergeProbeState::VerifyingMerged(MergeProbe {
+                        prev_end: ended,
+                        hold_timed_out: false,
+                        ..p
+                    })
+                } else {
+                    Self::backoff_from(p.next_cooldown_cap, p.baseline_total)
+                }
+            }
+            MergeProbeState::VerifyingMerged(p) => {
+                let merged_ns =
+                    u64::try_from(ended.saturating_duration_since(p.prev_end).as_nanos())
+                        .unwrap_or(u64::MAX);
+                if !p.hold_timed_out
+                    && Self::beats_baseline(released, merged_ns, p.base_commits, p.base_ns)
+                {
+                    MergeProbeState::Steady
+                } else {
+                    Self::backoff_from(p.next_cooldown_cap, p.baseline_total)
+                }
+            }
+        };
     }
 
     /// Picks the recent return observation whose wave size best matches `missing`, breaking ties
@@ -1806,53 +1927,197 @@ impl Regroup {
         }
     }
 
-    /// Until when the next flush is worth holding for the `missing` released clients not back yet,
-    /// while `waiting` commits wait on it: not at all unless what the returning save (a flush, less
-    /// the time they are expected to take) passes what the waiting lose (that time); then no longer
-    /// than it takes the waiting to lose as much as the missing could save (`ended + flush *
-    /// missing / (waiting + missing)`).
-    ///
-    /// Expected return time comes from the recent wave whose size best matches `missing`
-    /// ([`Self::select_sample`]), scaled up by `missing / back_count` when `missing > back_count`
-    /// (never down below `back_dur`): under a steady CPU-paced arrival stream a small fast flush
-    /// never fools a much larger following batch into waiting past a flush duration.
-    fn hold_until(&self, waiting: u64, missing: u64) -> Option<Instant> {
+    /// Evaluates the single-wave break-even rule for `(waiting, missing)`: holds until at most
+    /// `ended + flush * missing / (waiting + missing)` iff returning clients save more than waiting
+    /// clients lose (`expected_back * waiting < (flush - expected_back) * missing`). Expected
+    /// return time comes from [`Self::select_sample`], scaled up by `missing / back_count` when
+    /// `missing > back_count` (never down below `back_dur`). Distinguishes precondition failures
+    /// from declining solely on the break-even inequality so [`Self::plan_hold`] can evaluate the
+    /// adaptive two-wave coalescer.
+    fn evaluate_single_wave(&self, waiting: u64, missing: u64) -> SingleWaveHold {
         if missing == 0 {
-            return None;
+            return SingleWaveHold::NotEligible;
         }
-        let (ended, took) = self.last?;
+        let Some((ended, took)) = self.last else {
+            return SingleWaveHold::NotEligible;
+        };
         // One slow flush says little of the next: the shorter of the last two bounds the hold.
         let flush = took.min(self.before);
         let flush_ns = flush.as_nanos();
-        let ReturnSample::Returned {
+        let Some(ReturnSample::Returned {
             dur: back_dur,
             count: back_count,
-        } = self.select_sample(missing)?
+        }) = self.select_sample(missing)
         else {
-            return None;
+            return SingleWaveHold::NotEligible;
         };
         if back_count == 0 {
-            return None;
+            return SingleWaveHold::NotEligible;
         }
         let back_ns = back_dur.as_nanos();
-        let scaled_ns = back_ns
-            .checked_mul(u128::from(missing))?
-            .checked_div(u128::from(back_count))?;
+        let Some(scaled_ns) = back_ns
+            .checked_mul(u128::from(missing))
+            .and_then(|prod| prod.checked_div(u128::from(back_count)))
+        else {
+            return SingleWaveHold::NotEligible;
+        };
         let expected_back_ns = back_ns.max(scaled_ns);
         if expected_back_ns >= flush_ns {
-            return None;
+            return SingleWaveHold::NotEligible;
         }
-        let lost = expected_back_ns.checked_mul(u128::from(waiting))?;
-        let saved = flush_ns
+        let Some(lost) = expected_back_ns.checked_mul(u128::from(waiting)) else {
+            return SingleWaveHold::NotEligible;
+        };
+        let Some(saved) = flush_ns
             .saturating_sub(expected_back_ns)
-            .checked_mul(u128::from(missing))?;
+            .checked_mul(u128::from(missing))
+        else {
+            return SingleWaveHold::NotEligible;
+        };
         if lost >= saved {
+            return SingleWaveHold::InequalityFailed { ended, flush };
+        }
+        let Some(until) = flush_ns
+            .checked_mul(u128::from(missing))
+            .and_then(|num| {
+                u128::from(waiting)
+                    .checked_add(u128::from(missing))
+                    .and_then(|den| num.checked_div(den))
+            })
+            .and_then(|share| u64::try_from(share).ok())
+            .and_then(|ns| ended.checked_add(Duration::from_nanos(ns)))
+        else {
+            return SingleWaveHold::NotEligible;
+        };
+        SingleWaveHold::Hold(until)
+    }
+
+    /// Single-wave break-even deadline alone (used by tests to assert single-wave behavior and
+    /// compare the adaptive two-wave merger against the non-merging baseline).
+    #[cfg(test)]
+    fn hold_until(&self, waiting: u64, missing: u64) -> Option<Instant> {
+        match self.evaluate_single_wave(waiting, missing) {
+            SingleWaveHold::Hold(until) => Some(until),
+            SingleWaveHold::InequalityFailed { .. } | SingleWaveHold::NotEligible => None,
+        }
+    }
+
+    /// Plans a hold deadline for `(waiting, missing)` at `now`, combining single-wave break-even
+    /// with the adaptive two-wave coalescing state machine.
+    fn plan_hold(&mut self, waiting: u64, missing: u64, now: Instant) -> Option<Instant> {
+        let total = waiting.saturating_add(missing);
+        match self.probe {
+            MergeProbeState::Steady => {}
+            MergeProbeState::BackedOff { baseline_total, .. } => {
+                if Self::concurrency_shifted(total, baseline_total) {
+                    self.probe = MergeProbeState::Steady;
+                }
+            }
+            MergeProbeState::ProbingCoalesce(p) | MergeProbeState::VerifyingMerged(p) => {
+                if Self::concurrency_shifted(total, p.baseline_total) {
+                    self.probe = MergeProbeState::Steady;
+                }
+            }
+        }
+
+        if missing == 0 {
             return None;
         }
-        let share = flush_ns
-            .checked_mul(u128::from(missing))?
-            .checked_div(u128::from(waiting).checked_add(u128::from(missing))?)?;
-        ended.checked_add(Duration::from_nanos(u64::try_from(share).ok()?))
+
+        match &mut self.probe {
+            MergeProbeState::ProbingCoalesce(p) | MergeProbeState::VerifyingMerged(p) => {
+                if waiting == 0 {
+                    return None;
+                }
+                let (ended, took) = self.last?;
+                let flush = took.min(self.before);
+                if flush.is_zero() {
+                    return None;
+                }
+                let until = ended.checked_add(flush)?;
+                if now >= until {
+                    p.hold_timed_out = true;
+                    return None;
+                }
+                return Some(until);
+            }
+            MergeProbeState::Steady | MergeProbeState::BackedOff { .. } => {}
+        }
+
+        match self.evaluate_single_wave(waiting, missing) {
+            SingleWaveHold::Hold(until) => (now < until).then_some(until),
+            SingleWaveHold::NotEligible => None,
+            SingleWaveHold::InequalityFailed { ended, flush } => {
+                // Pigeonhole: `waiting + missing == self.released` means only one wave is in
+                // flight; a second wave exists iff `total > self.released`.
+                if waiting == 0 || total <= self.released {
+                    return None;
+                }
+                let (
+                    Some(ReturnSample::Returned {
+                        dur: back_dur,
+                        count: r0,
+                    }),
+                    Some(ReturnSample::Returned {
+                        dur: prev_back_dur, ..
+                    }),
+                ) = (self.back, self.prev_back)
+                else {
+                    return None;
+                };
+                if r0 == 0 || self.released == 0 || back_dur >= flush || prev_back_dur >= flush {
+                    return None;
+                }
+                let until = ended.checked_add(flush)?;
+                if now >= until {
+                    return None;
+                }
+                let next_cooldown_cap = match &mut self.probe {
+                    MergeProbeState::Steady => 1,
+                    MergeProbeState::BackedOff {
+                        cooldown,
+                        cooldown_cap,
+                        ..
+                    } => {
+                        if *cooldown > 0 {
+                            *cooldown = cooldown.saturating_sub(1);
+                            return None;
+                        }
+                        (*cooldown_cap).max(1)
+                    }
+                    MergeProbeState::ProbingCoalesce(_) | MergeProbeState::VerifyingMerged(_) => {
+                        return None;
+                    }
+                };
+                let (_, took1) = self.last?;
+                let base_commits = r0.saturating_add(self.released);
+                let base_ns =
+                    u64::try_from(self.before.as_nanos().saturating_add(took1.as_nanos()))
+                        .unwrap_or(u64::MAX);
+                self.probe = MergeProbeState::ProbingCoalesce(MergeProbe {
+                    base_commits,
+                    base_ns,
+                    prev_end: ended,
+                    baseline_total: total,
+                    next_cooldown_cap,
+                    hold_timed_out: false,
+                });
+                Some(until)
+            }
+        }
+    }
+
+    /// Records whether an active hold collected all `missing` commits before its deadline.
+    fn finish_hold(&mut self, collected_all: bool) {
+        if collected_all {
+            return;
+        }
+        match &mut self.probe {
+            MergeProbeState::ProbingCoalesce(p) | MergeProbeState::VerifyingMerged(p) => {
+                p.hold_timed_out = true;
+            }
+            MergeProbeState::Steady | MergeProbeState::BackedOff { .. } => {}
+        }
     }
 }
 
@@ -2117,23 +2382,17 @@ impl DurableFlusher {
     /// Holds the flush about to begin for the clients the last one released, while `regroup` says
     /// it pays: wakes early when all released commits return, and stops at `until` or stop.
     /// Returns `true` if `regroup` actively held this flush.
-    fn hold_for_returning(&self, db: &Database, regroup: &Regroup) -> bool {
+    fn hold_for_returning(&self, db: &Database, regroup: &mut Regroup) -> bool {
         let at = self.regroup_at.load(Ordering::Acquire);
         if at == 0 {
             return false;
         }
         let committed = db.v.clock.committed_commits();
         let missing = at.saturating_sub(committed);
-        if missing == 0 {
-            return false;
-        }
         let waiting = committed.saturating_sub(db.v.clock.durable_commits());
-        let Some(until) = regroup.hold_until(waiting, missing) else {
+        let Some(until) = regroup.plan_hold(waiting, missing, Instant::now()) else {
             return false;
         };
-        if Instant::now() >= until {
-            return false;
-        }
         let mut work = self.work.lock();
         self.holding.store(true, Ordering::SeqCst);
         while at.saturating_sub(db.v.clock.committed_commits()) > 0
@@ -2145,6 +2404,9 @@ impl DurableFlusher {
             }
         }
         self.holding.store(false, Ordering::SeqCst);
+        drop(work);
+        let collected_all = at.saturating_sub(db.v.clock.committed_commits()) == 0;
+        regroup.finish_hold(collected_all);
         true
     }
 
@@ -2449,7 +2711,7 @@ impl DurableFlusher {
                 if !pool.has_queued() {
                     let held_by_regroup = regroup_guard
                         .val
-                        .as_ref()
+                        .as_mut()
                         .is_some_and(|r| self.hold_for_returning(&db, r));
                     if woke_from_sleep && !self.has_waiters() && !held_by_regroup {
                         self.hold_cold_speculative(&db);
@@ -15287,7 +15549,7 @@ mod seal_settlement_tests {
             flusher_bg.request(&db_bg, ts32);
         });
 
-        flusher.hold_for_returning(&db, &regroup);
+        flusher.hold_for_returning(&db, &mut regroup);
         let committed_at_exit = db.v.clock.committed_commits();
         let all_done_at_exit = returned_all.load(Ordering::SeqCst);
         feeder.join().unwrap();
@@ -15301,6 +15563,726 @@ mod seal_settlement_tests {
             all_done_at_exit && committed_at_exit >= target_at,
             "hold_for_returning split 32-client wave early at committed={committed_at_exit} < target={target_at}"
         );
+    }
+
+    struct ClosedLoopWaveResult {
+        commits_per_flush: Vec<u64>,
+        held_per_flush: Vec<bool>,
+        timed_out_per_flush: Vec<bool>,
+        total_commits: u64,
+        elapsed: Duration,
+    }
+
+    struct ClosedLoopSim {
+        use_adaptive: bool,
+        start: Instant,
+        clients: Vec<Instant>,
+        regroup_at: u64,
+        prev_ended: Instant,
+        flushes: usize,
+    }
+
+    /// Deterministic discrete-event closed-loop simulator mirroring `DurableFlusher`'s exact
+    /// `regroup_at` / `hold_for_returning` / `regroup_after` lifecycle without wall-clock sleeps.
+    fn simulate_closed_loop_waves(
+        regroup: &mut super::Regroup,
+        sim: ClosedLoopSim,
+        flush_dur: impl Fn(u64) -> Duration,
+        return_spread: impl Fn(u64) -> (Duration, Duration),
+    ) -> ClosedLoopWaveResult {
+        let ClosedLoopSim {
+            use_adaptive,
+            start,
+            mut clients,
+            mut regroup_at,
+            mut prev_ended,
+            flushes,
+        } = sim;
+        let mut now = start;
+        let mut durable_commits = 0u64;
+        let mut commits_per_flush = Vec::with_capacity(flushes);
+        let mut held_per_flush = Vec::with_capacity(flushes);
+        let mut timed_out_per_flush = Vec::with_capacity(flushes);
+
+        for _ in 0..flushes {
+            clients.sort_unstable();
+            if clients[0] > now {
+                now = clients[0];
+            }
+            let mut waiting = clients.iter().filter(|&&t| t <= now).count() as u64;
+            let committed_now = durable_commits + waiting;
+            let missing = if regroup_at == 0 {
+                0
+            } else {
+                regroup_at.saturating_sub(committed_now)
+            };
+
+            let mut held = false;
+            let mut timed_out = false;
+            if regroup_at != 0 {
+                let deadline = if use_adaptive {
+                    regroup.plan_hold(waiting, missing, now)
+                } else {
+                    regroup.hold_until(waiting, missing).filter(|&u| now < u)
+                };
+                if let Some(until) = deadline {
+                    held = true;
+                    let target_idx = (waiting + missing - 1) as usize;
+                    let collected_all = match clients.get(target_idx).copied() {
+                        Some(t_hit) if t_hit <= until => {
+                            if t_hit > now {
+                                now = t_hit;
+                            }
+                            true
+                        }
+                        _ => {
+                            now = until;
+                            false
+                        }
+                    };
+                    timed_out = !collected_all;
+                    if use_adaptive {
+                        regroup.finish_hold(collected_all);
+                    }
+                    waiting = clients.iter().filter(|&&t| t <= now).count() as u64;
+                }
+            }
+
+            let released = waiting;
+            let took = flush_dur(released);
+            let ended = now + took;
+            let back = if regroup_at != 0 && regroup_at > durable_commits {
+                let hit_idx = (regroup_at - durable_commits - 1) as usize;
+                clients.get(hit_idx).copied().and_then(|t_hit| {
+                    (t_hit <= ended).then(|| t_hit.saturating_duration_since(prev_ended))
+                })
+            } else {
+                None
+            };
+            let arrived_by_end = clients.iter().filter(|&&t| t <= ended).count() as u64;
+            let committed_at_end = durable_commits + arrived_by_end;
+            let next_at = committed_at_end + released;
+            let armed = if released == 0 || (regroup_at != 0 && next_at <= regroup_at) {
+                0
+            } else {
+                released
+            };
+            regroup.flushed(ended, took, armed, back);
+
+            durable_commits += released;
+            prev_ended = ended;
+            regroup_at = if armed > 0 { next_at } else { 0 };
+
+            let (first_ret, last_ret) = return_spread(released);
+            let span_ns = last_ret.saturating_sub(first_ret).as_nanos();
+            let released_usize = released as usize;
+            for (i, slot) in clients.iter_mut().take(released_usize).enumerate() {
+                let offset_ns = if released_usize <= 1 {
+                    span_ns
+                } else {
+                    span_ns * (i as u128) / ((released_usize - 1) as u128)
+                };
+                *slot = ended + first_ret + Duration::from_nanos(offset_ns as u64);
+            }
+
+            commits_per_flush.push(released);
+            held_per_flush.push(held);
+            timed_out_per_flush.push(timed_out);
+            now = ended;
+        }
+
+        ClosedLoopWaveResult {
+            commits_per_flush,
+            held_per_flush,
+            timed_out_per_flush,
+            total_commits: durable_commits,
+            elapsed: now.saturating_duration_since(start),
+        }
+    }
+
+    fn seed_two_wave_clients(
+        start: Instant,
+        half: usize,
+        first_ret: Duration,
+        last_ret: Duration,
+    ) -> Vec<Instant> {
+        let mut clients = Vec::with_capacity(half * 2);
+        for _ in 0..half {
+            clients.push(start);
+        }
+        let span_ns = last_ret.saturating_sub(first_ret).as_nanos();
+        for i in 0..half {
+            let offset_ns = if half <= 1 {
+                span_ns
+            } else {
+                span_ns * (i as u128) / ((half - 1) as u128)
+            };
+            clients.push(start + first_ret + Duration::from_nanos(offset_ns as u64));
+        }
+        clients
+    }
+
+    /// AC-T1.1.1, T-PG.10.1: (a) a serial `c=1` client never triggers any `Regroup` hold.
+    #[test]
+    fn regroup_c1_serial_client_never_holds() {
+        let ms = Duration::from_millis;
+        let us = Duration::from_micros;
+        let start = Instant::now();
+        let mut regroup = super::Regroup::default();
+        let res = simulate_closed_loop_waves(
+            &mut regroup,
+            ClosedLoopSim {
+                use_adaptive: true,
+                start,
+                clients: vec![start],
+                regroup_at: 0,
+                prev_ended: start,
+                flushes: 64,
+            },
+            |_| ms(4),
+            |_| (us(500), us(500)),
+        );
+        assert!(
+            res.held_per_flush.iter().all(|&held| !held),
+            "c=1 serial client must incur 0 holds across all flushes"
+        );
+        assert!(res.commits_per_flush.iter().all(|&c| c == 1));
+        assert_eq!(regroup.hold_until(1, 0), None);
+        assert_eq!(regroup.plan_hold(1, 0, start + ms(500)), None);
+    }
+
+    /// AC-T1.1.1, T-PG.10.1: (b) `c=8` and `c=32` 1-wave baselines produce identical zero-added-
+    /// delay behavior under the adaptive two-wave merger as under standard `hold_until`, including
+    /// when a single wave's tail has `waiting > missing` (`28 waiting, 4 missing`).
+    #[test]
+    fn regroup_c8_and_c32_one_wave_baselines_match_standard_hold_until() {
+        let ms = Duration::from_millis;
+        let us = Duration::from_micros;
+        let start = Instant::now();
+
+        for (n, first_ret, last_ret) in [(8usize, us(200), us(600)), (32usize, us(300), us(1_200))]
+        {
+            let mut base = super::Regroup::default();
+            let mut adaptive = super::Regroup::default();
+            let initial = vec![start; n];
+            let base_res = simulate_closed_loop_waves(
+                &mut base,
+                ClosedLoopSim {
+                    use_adaptive: false,
+                    start,
+                    clients: initial.clone(),
+                    regroup_at: 0,
+                    prev_ended: start,
+                    flushes: 40,
+                },
+                |_| ms(4),
+                |_| (first_ret, last_ret),
+            );
+            let adaptive_res = simulate_closed_loop_waves(
+                &mut adaptive,
+                ClosedLoopSim {
+                    use_adaptive: true,
+                    start,
+                    clients: initial,
+                    regroup_at: 0,
+                    prev_ended: start,
+                    flushes: 40,
+                },
+                |_| ms(4),
+                |_| (first_ret, last_ret),
+            );
+            assert_eq!(
+                adaptive_res.commits_per_flush, base_res.commits_per_flush,
+                "c={n} 1-wave commits/flush must match standard hold_until"
+            );
+            assert_eq!(
+                adaptive_res.held_per_flush, base_res.held_per_flush,
+                "c={n} 1-wave hold decisions must match standard hold_until"
+            );
+            assert_eq!(
+                adaptive_res.elapsed, base_res.elapsed,
+                "c={n} 1-wave total elapsed time must add zero delay"
+            );
+        }
+
+        // Single-wave tail (`28 waiting, 4 missing`, total 32 == released 32): standard hold_until
+        // refuses because holding 28 for 4 loses more than it saves, and adaptive must NOT treat a
+        // single wave as a two-wave split.
+        let mut wave32 = super::Regroup::default();
+        wave32.flushed(start, ms(4), 32, None);
+        wave32.flushed(start + ms(5), ms(4), 32, Some(ms(1)));
+        wave32.flushed(start + ms(10), ms(4), 32, Some(ms(1)));
+        assert_eq!(wave32.hold_until(28, 4), None);
+        assert_eq!(wave32.plan_hold(28, 4, start + ms(10) + us(900)), None);
+    }
+
+    /// AC-T1.1.1, T-PG.10.1: (c) a stabilized 2-wave `c=128` (`64 + 64`) split where
+    /// `expected_back >= flush / 2` and `back_merged < flush` fails to coalesce under standard
+    /// `hold_until` alone, whereas the adaptive merger probes once, coalesces into one 128-client
+    /// wave, verifies Little's Law (`merged_commits * base_ns > base_commits * merged_ns`), and
+    /// measurably raises simulated TPS.
+    #[test]
+    fn regroup_two_wave_c128_coalesces_into_one_wave_and_raises_tps() {
+        let ms = Duration::from_millis;
+        let us = Duration::from_micros;
+        let start = Instant::now();
+        let initial = seed_two_wave_clients(start, 64, ms(1), us(2_500));
+        let spread = |released: u64| {
+            if released <= 64 {
+                (ms(1), us(2_500))
+            } else {
+                (ms(1), ms(3))
+            }
+        };
+
+        let mut base = super::Regroup::default();
+        let base_res = simulate_closed_loop_waves(
+            &mut base,
+            ClosedLoopSim {
+                use_adaptive: false,
+                start,
+                clients: initial.clone(),
+                regroup_at: 128,
+                prev_ended: start,
+                flushes: 40,
+            },
+            |_| ms(4),
+            spread,
+        );
+        // Non-vacuity: standard `hold_until` stays trapped in 64+64 two-wave mode forever
+        // (`16,000 TPS` = 64 commits / 4 ms).
+        assert!(
+            base_res.commits_per_flush.iter().all(|&c| c == 64),
+            "baseline must remain trapped in 64+64 two-wave split: {:?}",
+            base_res.commits_per_flush
+        );
+        assert!(base_res.held_per_flush.iter().all(|&h| !h));
+
+        let mut adaptive = super::Regroup::default();
+        let adaptive_res = simulate_closed_loop_waves(
+            &mut adaptive,
+            ClosedLoopSim {
+                use_adaptive: true,
+                start,
+                clients: initial,
+                regroup_at: 128,
+                prev_ended: start,
+                flushes: 40,
+            },
+            |_| ms(4),
+            spread,
+        );
+        // Must coalesce into 128-client waves and stay stabilized in 1 wave for all subsequent
+        // flushes without timeouts.
+        let tail = &adaptive_res.commits_per_flush[6..];
+        assert!(
+            tail.iter().all(|&c| c == 128),
+            "adaptive merger must stabilize c=128 into 128-commit single wave, got {:?}",
+            adaptive_res.commits_per_flush
+        );
+        assert!(
+            adaptive_res.timed_out_per_flush.iter().all(|&t| !t),
+            "mergeable c=128 wave must wake event-driven before deadline without timeouts"
+        );
+        // Little's Law integer cross-product: adaptive TPS > base TPS (`128/7ms > 128/8ms`).
+        let adaptive_commits = u128::from(adaptive_res.total_commits);
+        let adaptive_ns = adaptive_res.elapsed.as_nanos();
+        let base_commits = u128::from(base_res.total_commits);
+        let base_ns = base_res.elapsed.as_nanos();
+        assert!(
+            adaptive_commits * base_ns > base_commits * adaptive_ns,
+            "adaptive TPS must strictly exceed 2-wave baseline: adaptive={}/{}ns vs base={}/{}ns",
+            adaptive_commits,
+            adaptive_ns,
+            base_commits,
+            base_ns
+        );
+    }
+
+    /// AC-T1.1.1, T-PG.10.1: (d) slow-merge (`back_merged >= flush` or slow merged flush failing
+    /// Little's Law) is rejected on the first probe and backs off exponentially per CLRS §17.4
+    /// (`1, 2, 4, 8, ...`) with zero oscillation.
+    #[test]
+    fn regroup_slow_merge_rejects_and_backs_off_exponentially() {
+        let ms = Duration::from_millis;
+        let us = Duration::from_micros;
+        let start = Instant::now();
+
+        // Subcase 1: realistic closed-loop slow-merge where 64 clients return in 2.5 ms (< 4 ms)
+        // but 128 merged clients contend and need 5.0 ms (>= 4 ms flush).
+        let mut slow_loop = super::Regroup::default();
+        let initial = seed_two_wave_clients(start, 64, ms(1), us(2_500));
+        let loop_res = simulate_closed_loop_waves(
+            &mut slow_loop,
+            ClosedLoopSim {
+                use_adaptive: true,
+                start,
+                clients: initial,
+                regroup_at: 128,
+                prev_ended: start,
+                flushes: 80,
+            },
+            |_| ms(4),
+            |released| {
+                if released <= 64 {
+                    (ms(1), us(2_500))
+                } else {
+                    (ms(1), ms(5))
+                }
+            },
+        );
+        let timed_out_count = loop_res.timed_out_per_flush.iter().filter(|&&t| t).count();
+        assert!(
+            (1..=6).contains(&timed_out_count),
+            "exponential backoff must bound slow-merge probe timeouts to O(log N), saw {timed_out_count} across 80 flushes"
+        );
+
+        // Subcase 2: exact CLRS §17.4 exponential backoff spacing (`1, 2, 4, 8` skipped eligible
+        // two-wave opportunities between probes) verified directly via observable `plan_hold`
+        // outputs when a slow merged wave (`back_merged >= flush` or slow merged flush) fails.
+        let mut regroup = super::Regroup::default();
+        let mut t = start;
+        regroup.flushed(t, ms(4), 64, None);
+        t += ms(4);
+        regroup.flushed(t, ms(4), 64, Some(us(2_500)));
+        t += ms(4);
+        regroup.flushed(t, ms(4), 64, Some(us(2_500)));
+
+        let mut skipped_between_probes = Vec::new();
+        let mut skipped = 0u64;
+        for _ in 0..30 {
+            if let Some(_until) = regroup.plan_hold(64, 64, t) {
+                skipped_between_probes.push(skipped);
+                skipped = 0;
+                // M1 coalesces wave A (2.5 ms) + flushes 128 in 4 ms -> enters VerifyingMerged.
+                regroup.finish_hold(true);
+                t += us(6_500);
+                regroup.flushed(t, ms(4), 128, Some(us(2_500)));
+                // M2: merged 128-client return takes >= flush (times out without collecting).
+                let m2_until = regroup.plan_hold(1, 127, t + ms(1));
+                assert!(
+                    m2_until.is_some(),
+                    "VerifyingMerged must hold M2 to measure back_merged"
+                );
+                regroup.finish_hold(false);
+                t += ms(8);
+                regroup.flushed(t, ms(4), 96, None);
+                // Re-establish two clean Returned 64-client waves.
+                t += ms(4);
+                regroup.flushed(t, ms(4), 64, Some(us(2_500)));
+                t += ms(4);
+                regroup.flushed(t, ms(4), 64, Some(us(2_500)));
+            } else {
+                skipped += 1;
+                t += ms(4);
+                regroup.flushed(t, ms(4), 64, Some(us(2_500)));
+            }
+        }
+        assert_eq!(
+            skipped_between_probes,
+            vec![0, 1, 2, 4, 8],
+            "CLRS §17.4 exponential backoff must skip exactly 1, 2, 4, 8 eligible probes"
+        );
+
+        // Subcase 3: M1 itself fails Little's Law (merged flush slows to 6 ms: 2.5 + 6.0 > 8.0 ms)
+        // -> rejected immediately on M1 with exact `1, 2, 4` exponential backoff.
+        let mut slow_m1 = super::Regroup::default();
+        let mut t = start;
+        slow_m1.flushed(t, ms(4), 64, None);
+        t += ms(4);
+        slow_m1.flushed(t, ms(4), 64, Some(us(2_500)));
+        t += ms(4);
+        slow_m1.flushed(t, ms(4), 64, Some(us(2_500)));
+
+        let mut m1_skips = Vec::new();
+        let mut s = 0u64;
+        for _ in 0..14 {
+            if slow_m1.plan_hold(64, 64, t).is_some() {
+                m1_skips.push(s);
+                s = 0;
+                slow_m1.finish_hold(true);
+                t += us(8_500);
+                slow_m1.flushed(t, ms(6), 128, Some(us(2_500)));
+                t += ms(4);
+                slow_m1.flushed(t, ms(4), 64, Some(us(2_500)));
+                t += ms(4);
+                slow_m1.flushed(t, ms(4), 64, Some(us(2_500)));
+            } else {
+                s += 1;
+                t += ms(4);
+                slow_m1.flushed(t, ms(4), 64, Some(us(2_500)));
+            }
+        }
+        assert_eq!(m1_skips, vec![0, 1, 2, 4]);
+    }
+
+    /// AC-T1.1.1, T-PG.10.1: (e) open-loop non-returning arrival traces (`ReturnSample::Missed`)
+    /// trigger zero holds, and even a constant-rate open-loop stream whose new arrivals trip
+    /// `regroup_at` fails strict Little's Law (`==`, not `>`) and backs off exponentially.
+    #[test]
+    fn regroup_open_loop_missed_and_constant_rate_traces_avoid_steady_holds() {
+        let ms = Duration::from_millis;
+        let us = Duration::from_micros;
+        let start = Instant::now();
+
+        // Non-returning open-loop bursts (`back == None` -> `ReturnSample::Missed`): 0 holds ever.
+        let mut missed = super::Regroup::default();
+        let mut t = start;
+        for i in 0..32u64 {
+            let back = if i % 2 == 0 { None } else { Some(us(2_500)) };
+            missed.flushed(t, ms(4), 64, back);
+            assert_eq!(
+                missed.plan_hold(64, 64, t),
+                None,
+                "any Missed sample in back/prev_back must prevent merge probes (step {i})"
+            );
+            t += ms(4);
+        }
+
+        // Constant-rate open-loop arrival stream (lambda = 16 commits/ms, flush = 4 ms): holding
+        // 2.5 ms collects 40 newly arrived commits and flushes 104 commits in 6.5 ms — exact same
+        // rate (104 / 6.5 ms == 128 / 8.0 ms == 16 / ms), NOT strictly greater, so Little's Law
+        // rejects and backs off `1, 2, 4, 8`.
+        let mut open_const = super::Regroup::default();
+        let mut t = start;
+        open_const.flushed(t, ms(4), 64, None);
+        t += ms(4);
+        open_const.flushed(t, ms(4), 64, Some(us(2_500)));
+        t += ms(4);
+        open_const.flushed(t, ms(4), 64, Some(us(2_500)));
+        let mut skips = Vec::new();
+        let mut s = 0u64;
+        for _ in 0..20 {
+            if open_const.plan_hold(64, 64, t).is_some() {
+                skips.push(s);
+                s = 0;
+                open_const.finish_hold(true);
+                t += us(6_500);
+                // 16 commits/ms * 6.5 ms = 104 commits (equal rate, not strictly higher).
+                open_const.flushed(t, ms(4), 104, Some(us(2_500)));
+                t += ms(4);
+                open_const.flushed(t, ms(4), 64, Some(us(2_500)));
+                t += ms(4);
+                open_const.flushed(t, ms(4), 64, Some(us(2_500)));
+            } else {
+                s += 1;
+                t += ms(4);
+                open_const.flushed(t, ms(4), 64, Some(us(2_500)));
+            }
+        }
+        assert_eq!(skips, vec![0, 1, 2, 4, 8]);
+    }
+
+    /// AC-T1.1.1, T-PG.10.1: (f) shifting total wave concurrency by `>= 2×` or `<= 0.5×` after
+    /// exponential backoff resets `cooldown_cap = 1, cooldown = 0` immediately and re-probes when a
+    /// new mergeable 2-wave forms, while intermediate shifts inside `(0.5×, 2×)` preserve backoff.
+    #[test]
+    fn regroup_concurrency_shift_resets_backoff_and_reprobes() {
+        let ms = Duration::from_millis;
+        let us = Duration::from_micros;
+        let start = Instant::now();
+
+        let drive_to_deep_backoff = |t: &mut Instant| {
+            let mut regroup = super::Regroup::default();
+            regroup.flushed(*t, ms(4), 64, None);
+            *t += ms(4);
+            regroup.flushed(*t, ms(4), 64, Some(us(2_500)));
+            *t += ms(4);
+            regroup.flushed(*t, ms(4), 64, Some(us(2_500)));
+            // Drive 4 failed probes -> cooldown = 8, cooldown_cap = 16, baseline_total = 128.
+            let mut failed = 0usize;
+            for _ in 0..32 {
+                if failed == 4 {
+                    break;
+                }
+                if regroup.plan_hold(64, 64, *t).is_some() {
+                    regroup.finish_hold(false);
+                    *t += ms(8);
+                    regroup.flushed(*t, ms(4), 64, None);
+                    *t += ms(4);
+                    regroup.flushed(*t, ms(4), 64, Some(us(2_500)));
+                    *t += ms(4);
+                    regroup.flushed(*t, ms(4), 64, Some(us(2_500)));
+                    failed += 1;
+                } else {
+                    *t += ms(4);
+                    regroup.flushed(*t, ms(4), 64, Some(us(2_500)));
+                }
+            }
+            assert_eq!(failed, 4, "expected 4 backoff probes within 32 steps");
+            regroup
+        };
+
+        // Intermediate change inside `(0.5×, 2×)` (`total = 192` vs `128`) does NOT reset backoff.
+        let mut t = start;
+        let mut no_reset = drive_to_deep_backoff(&mut t);
+        t += ms(4);
+        no_reset.flushed(t, ms(4), 96, Some(us(2_500)));
+        t += ms(4);
+        no_reset.flushed(t, ms(4), 96, Some(us(2_500)));
+        assert_eq!(
+            no_reset.plan_hold(96, 96, t),
+            None,
+            "1.5× concurrency shift (192 vs 128) must NOT clear backoff"
+        );
+
+        // `>= 2×` concurrency shift (`128 -> 256`): resets cooldown immediately and probes!
+        let mut t = start;
+        let mut shift_up = drive_to_deep_backoff(&mut t);
+        t += ms(4);
+        shift_up.flushed(t, ms(4), 128, Some(us(2_500)));
+        t += ms(4);
+        shift_up.flushed(t, ms(4), 128, Some(us(2_500)));
+        assert_eq!(
+            shift_up.plan_hold(128, 128, t),
+            Some(t + ms(4)),
+            "2× shift (256 vs 128) must immediately reset backoff and re-probe"
+        );
+        // Complete a failing probe after reset and verify cooldown restarted at 1 (not 16).
+        shift_up.finish_hold(false);
+        t += ms(8);
+        shift_up.flushed(t, ms(4), 128, None);
+        t += ms(4);
+        shift_up.flushed(t, ms(4), 128, Some(us(2_500)));
+        t += ms(4);
+        shift_up.flushed(t, ms(4), 128, Some(us(2_500)));
+        assert_eq!(
+            shift_up.plan_hold(128, 128, t),
+            None,
+            "first eligible opportunity after reset failure skips cooldown=1"
+        );
+        t += ms(4);
+        shift_up.flushed(t, ms(4), 128, Some(us(2_500)));
+        assert_eq!(
+            shift_up.plan_hold(128, 128, t),
+            Some(t + ms(4)),
+            "second eligible opportunity re-probes (proving cooldown_cap reset to 1)"
+        );
+
+        // `<= 0.5×` concurrency shift (`128 -> 64`): resets cooldown immediately and merges!
+        let mut t = start;
+        let mut shift_down = drive_to_deep_backoff(&mut t);
+        t += ms(4);
+        shift_down.flushed(t, ms(4), 32, Some(us(2_500)));
+        t += ms(4);
+        shift_down.flushed(t, ms(4), 32, Some(us(2_500)));
+        assert_eq!(
+            shift_down.plan_hold(32, 32, t),
+            Some(t + ms(4)),
+            "0.5× shift (64 vs 128) must immediately reset backoff and re-probe"
+        );
+        // Verify full merge acceptance on the 64-client workload resets cleanly to steady state.
+        shift_down.finish_hold(true);
+        t += us(6_500);
+        shift_down.flushed(t, ms(4), 64, Some(us(2_500)));
+        assert_eq!(shift_down.plan_hold(1, 63, t + ms(1)), Some(t + ms(4)));
+        shift_down.finish_hold(true);
+        t += ms(7);
+        shift_down.flushed(t, ms(4), 64, Some(ms(3)));
+        // Now back in 1-wave steady state: standard hold_until holds automatically!
+        assert!(shift_down.hold_until(1, 63).is_some());
+    }
+
+    /// AC-T1.1.1, T-PG.10.1: `DurableFlusher::hold_for_returning` wakes event-driven on
+    /// `missing == 0` during an adaptive merge probe (never waiting out the deadline) and records
+    /// a timeout with `missing > 0` so `Regroup::flushed` rejects and enters backoff.
+    #[test]
+    fn regroup_hold_for_returning_wakes_immediately_on_probe_and_records_timeout() {
+        let ms = Duration::from_millis;
+        let disk = Arc::new(Simulated::new(53, 2).unwrap());
+        let db = Arc::new(Database::open(disk, 2_000, 1, cmp).unwrap());
+        let flusher = db.durable_flusher();
+        flusher.hold_for_test();
+        let mut d = Descender::new();
+
+        // Part 1: event-driven early wake on `missing == 0` during a merge probe (`waiting = 4`,
+        // `missing = 4`, `back = 1500 ms >= flush / 2 = 1000 ms` so standard `hold_until` returns
+        // `None`, while adaptive probe holds up to `now + 2000 ms` and wakes immediately).
+        for i in 0..4u8 {
+            let ts = parallel_commit(&db, &mut d, &[b'w', i]);
+            flusher.request(&db, ts);
+        }
+        let target_at = db.v.clock.committed_commits() + 4;
+        flusher.regroup_at.store(target_at, Ordering::SeqCst);
+        flusher.regrouped_us.store(u64::MAX, Ordering::SeqCst);
+
+        let now = Instant::now();
+        let mut regroup = super::Regroup::default();
+        regroup.flushed(now, ms(2_000), 4, None);
+        regroup.flushed(now, ms(2_000), 4, Some(ms(1_500)));
+        regroup.flushed(now, ms(2_000), 4, Some(ms(1_500)));
+        assert_eq!(regroup.hold_until(4, 4), None);
+
+        let db_bg = Arc::clone(&db);
+        let flusher_bg = Arc::clone(flusher);
+        let feeder = std::thread::spawn(move || {
+            let mut bd = Descender::new();
+            while !flusher_bg.holding.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            for i in 0..4u8 {
+                let ts = parallel_commit(&db_bg, &mut bd, &[b'm', i]);
+                flusher_bg.request(&db_bg, ts);
+            }
+        });
+
+        let held = flusher.hold_for_returning(&db, &mut regroup);
+        let committed_after = db.v.clock.committed_commits();
+        feeder.join().unwrap();
+        assert!(held, "adaptive probe must actively hold 4+4 two-wave split");
+        assert!(
+            committed_after >= target_at,
+            "hold_for_returning must wake on missing==0: committed={committed_after} < target={target_at}"
+        );
+        // Completing the coalesced flush with better-than-baseline duration advances to
+        // `VerifyingMerged`, which holds the merged 8-client wave (`1 waiting, 7 missing`).
+        let merged_end = now + ms(3_500);
+        regroup.flushed(merged_end, ms(2_000), 8, Some(ms(1_500)));
+        assert_eq!(regroup.hold_until(1, 7), None);
+        assert_eq!(
+            regroup.plan_hold(1, 7, merged_end + ms(100)),
+            Some(merged_end + ms(2_000))
+        );
+
+        // Part 2: timeout with `missing > 0` records `collected_all = false`, forcing rejection
+        // and backoff even if the subsequent `flushed()` timestamp alone looked fast.
+        let target_miss = db.v.clock.committed_commits() + 4;
+        flusher.regroup_at.store(target_miss, Ordering::SeqCst);
+        flusher.regrouped_us.store(u64::MAX, Ordering::SeqCst);
+        let mut timeout_regroup = super::Regroup::default();
+        let t0 = Instant::now();
+        timeout_regroup.flushed(t0, ms(10), 4, None);
+        timeout_regroup.flushed(t0, ms(10), 4, Some(ms(7)));
+        timeout_regroup.flushed(t0, ms(10), 4, Some(ms(7)));
+        let held_timeout = flusher.hold_for_returning(&db, &mut timeout_regroup);
+        assert!(held_timeout);
+        assert!(db.v.clock.committed_commits() < target_miss);
+        // Even with an artificially short duration (15 ms < 20 ms baseline for 8 commits), the
+        // recorded timeout MUST reject and engage cooldown=1 on the next eligible 2-wave trigger.
+        let t1 = t0 + ms(15);
+        timeout_regroup.flushed(t1, ms(10), 8, None);
+        let t2 = t1 + ms(10);
+        timeout_regroup.flushed(t2, ms(10), 4, Some(ms(7)));
+        let t3 = t2 + ms(10);
+        timeout_regroup.flushed(t3, ms(10), 4, Some(ms(7)));
+        assert_eq!(
+            timeout_regroup.plan_hold(8, 4, t3),
+            None,
+            "timeout without collecting missing must reject and engage cooldown=1"
+        );
+        let t4 = t3 + ms(10);
+        timeout_regroup.flushed(t4, ms(10), 4, Some(ms(7)));
+        assert_eq!(
+            timeout_regroup.plan_hold(8, 4, t4),
+            Some(t4 + ms(10)),
+            "after skipping cooldown=1, next eligible two-wave opportunity re-probes"
+        );
+
+        {
+            let mut work = flusher.work.lock();
+            work.held = false;
+            flusher.work_cv.notify_all();
+        }
     }
 
     /// AC-T1.1.1, T-PG.10.1: a held flush never waits on a client that doesn't come back. Do: make
