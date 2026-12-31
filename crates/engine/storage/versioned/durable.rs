@@ -9909,6 +9909,10 @@ mod tests {
         let conn = db
             .connect(crate::ConnectOpts::new().with_versioned_storage())
             .unwrap();
+        conn.versioned_storage()
+            .unwrap()
+            .db()
+            .stop_background_checkpoint();
         fill_rows(&conn, "t", 0..n, wide);
         (db, conn)
     }
@@ -10777,6 +10781,10 @@ mod tests {
         let conn = db
             .connect(crate::ConnectOpts::new().with_versioned_storage())
             .unwrap();
+        conn.versioned_storage()
+            .unwrap()
+            .db()
+            .stop_background_checkpoint();
         conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT)")
             .unwrap();
         let wide = "x".repeat(PAGE_SIZE / 8);
@@ -10817,6 +10825,10 @@ mod tests {
         let conn = db
             .connect(crate::ConnectOpts::new().with_versioned_storage())
             .unwrap();
+        conn.versioned_storage()
+            .unwrap()
+            .db()
+            .stop_background_checkpoint();
         conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT)")
             .unwrap();
         let wide = "y".repeat(PAGE_SIZE / 8);
