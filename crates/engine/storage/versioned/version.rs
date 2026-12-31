@@ -68,8 +68,8 @@ use super::txn_arena::{
     BufferedLookup, HeaderDelta, HeaderMetadata, SavepointMark, TxnArena, WriteKind,
 };
 use super::undo_slab::{
-    default_segment_bytes, GraveyardIndex, PerHeadCompaction, UndoSlabBank, VersionHandle,
-    RECORD_HEADER_BYTES, SEGMENT_HEADER_BYTES, UNDO_FLAG_REMOVED,
+    default_segment_bytes, GraveyardIndex, PerHeadCompaction, UndoSlabBank, UndoSlabCounters,
+    VersionHandle, RECORD_HEADER_BYTES, SEGMENT_HEADER_BYTES, UNDO_FLAG_REMOVED,
 };
 use crate::error::LimboError;
 use crate::sync::atomic::{
@@ -779,6 +779,15 @@ pub struct Clock {
     /// Lock-free 128B cache-line-isolated worker table pinning long-lived snapshots & transactions
     /// (pointer isolated on its own 128-byte cache line from mutable tail fields).
     snap_workers: CachePadded<Arc<WorkerTable>>,
+    /// High-water length of transaction `WorkerSlot` indices ever pinned (`0..max_txn_slots_len`),
+    /// bounding `min_active_writer_gen` scans to active concurrency instead of `max_cap`.
+    max_txn_slots_len: CachePadded<AtomicUsize>,
+    /// Store-wide lock-free counters coupling `UndoSlabBank` segment seals/drops with writer
+    /// epochs and background collection wakeups (`no-shared-writes`).
+    undo_counters: Arc<UndoSlabCounters>,
+    /// Bundled handle shared with [`Txn`] and [`TxnScratch`] so per-transaction storage carries
+    /// one 8-byte `Arc` instead of three separate `Option<Arc<_>>` pointers.
+    txn_handles: Arc<TxnClockHandles>,
     /// Lock-free 128B cache-line-isolated worker table pinning short operation reclamation epochs
     /// (protects `TreeTable` reads and `TxnStatusTable` slab recycling independently of long reads).
     op_workers: Arc<WorkerTable>,
@@ -2855,14 +2864,22 @@ pub(crate) enum ScratchRecycle {
     KeepInPlace,
 }
 
+/// Bundled per-database handles shared with [`Txn`] and [`TxnScratch`] so each transaction
+/// stores a single `Option<Arc<TxnClockHandles>>` (8 B) and `Clock::begin` performs one
+/// `Arc::ptr_eq` / `Arc::clone` instead of three.
+struct TxnClockHandles {
+    snap_workers: Arc<WorkerTable>,
+    statuses: Arc<TxnStatusTable>,
+    undo_counters: Arc<UndoSlabCounters>,
+}
+
 /// Reusable per-connection transaction scratch bundle holding a warm [`TxnArena`], [`CreditLease`],
 /// and pooled commit buffers (`redo`, `changed`, recycled key buffers, `trees`, `locked`, `reads`)
 /// across transactions (`Switch` reuse path). All retained capacities stay strictly accounted in
 /// `budget` and contract adaptively via CLRS §17.4 / RFC 6298 §2.3 EWMA.
 pub struct TxnScratch {
     budget: Option<Arc<BudgetInner>>,
-    snap_workers: Option<Arc<WorkerTable>>,
-    statuses: Option<Arc<TxnStatusTable>>,
+    clock_handles: Option<Arc<TxnClockHandles>>,
     /// Unused leased transaction ID block `[tx_next, tx_end)` within one active `StatusSlab`.
     tx_next: u64,
     tx_end: u64,
@@ -2899,8 +2916,7 @@ pub struct TxnScratch {
 
 struct TxnScratchParts {
     budget: Option<Arc<BudgetInner>>,
-    snap_workers: Option<Arc<WorkerTable>>,
-    statuses: Option<Arc<TxnStatusTable>>,
+    clock_handles: Option<Arc<TxnClockHandles>>,
     tx_next: u64,
     tx_end: u64,
     arena: Option<TxnArena<'static>>,
@@ -2947,8 +2963,7 @@ impl TxnScratch {
         let cb = budget.credit_budget();
         Self {
             budget: Some(Arc::clone(&budget.inner)),
-            snap_workers: None,
-            statuses: None,
+            clock_handles: None,
             tx_next: 0,
             tx_end: 0,
             arena: Some(TxnArena::new_shared(Arc::clone(cb))),
@@ -2977,8 +2992,7 @@ impl TxnScratch {
 
     fn into_parts(mut self) -> TxnScratchParts {
         let budget = self.budget.take();
-        let snap_workers = self.snap_workers.take();
-        let statuses = self.statuses.take();
+        let clock_handles = self.clock_handles.take();
         let tx_next = std::mem::take(&mut self.tx_next);
         let tx_end = std::mem::take(&mut self.tx_end);
         let arena = self.arena.take();
@@ -2998,8 +3012,7 @@ impl TxnScratch {
         let commit_waiter = self.commit_waiter.take();
         TxnScratchParts {
             budget,
-            snap_workers,
-            statuses,
+            clock_handles,
             tx_next,
             tx_end,
             arena,
@@ -3044,8 +3057,8 @@ impl TxnScratch {
 impl Drop for TxnScratch {
     fn drop(&mut self) {
         if self.tx_next < self.tx_end {
-            if let Some(ref statuses) = self.statuses {
-                statuses.abandon_unused(self.tx_next, self.tx_end);
+            if let Some(ref handles) = self.clock_handles {
+                handles.statuses.abandon_unused(self.tx_next, self.tx_end);
             }
             self.tx_next = self.tx_end;
         }
@@ -3116,8 +3129,7 @@ pub struct Txn {
     schema_seen: Ts,
     /// Dedicated slot index inside `Clock::snap_workers` holding this transaction's watermark.
     snap_slot: usize,
-    snap_workers: Option<Arc<WorkerTable>>,
-    statuses: Option<Arc<TxnStatusTable>>,
+    clock_handles: Option<Arc<TxnClockHandles>>,
     /// Remaining unused leased transaction IDs `[tx_next, tx_end)` within one active `StatusSlab`,
     /// carried across [`TxnScratch`] reuse so each writer thread owns a dedicated L1-local slab.
     tx_next: u64,
@@ -5293,14 +5305,22 @@ impl Txn {
     }
 
     /// Records this transaction as an active writer once on its L1-exclusive `WorkerSlot` so
-    /// blocking checkpoints and `DurableFlusher` observe active writers with zero RMWs.
+    /// blocking checkpoints, `DurableFlusher`, and O(segments) undo reclamation observe active
+    /// writers with zero per-commit shared writes.
     #[inline]
     pub(super) fn mark_writing(&mut self) {
         if self.is_writing || self.slot_released {
             return;
         }
-        if let Some(ref snap_workers) = self.snap_workers {
-            snap_workers.set_slot_writing_gen(self.snap_slot, 1);
+        if let Some(ref handles) = self.clock_handles {
+            let gen = handles.undo_counters.current_writer_epoch();
+            handles
+                .snap_workers
+                .set_slot_writing_gen(self.snap_slot, gen);
+            // Dekker fence pairing with `UndoSlabCounters::advance_writer_epoch()` (`SeqCst`) and
+            // `Clock::min_active_writer_gen()` (`SeqCst`) so any segment sealed after this writer
+            // appends is guaranteed to observe `writing_gen <= seal_epoch`.
+            atomic::fence(Ordering::SeqCst);
             self.is_writing = true;
         }
     }
@@ -5313,8 +5333,8 @@ impl Txn {
         }
         self.is_writing = false;
         if !self.slot_released {
-            if let Some(ref snap_workers) = self.snap_workers {
-                snap_workers.set_slot_writing_gen(self.snap_slot, 0);
+            if let Some(ref handles) = self.clock_handles {
+                handles.snap_workers.set_slot_writing_gen(self.snap_slot, 0);
             }
         }
     }
@@ -6361,8 +6381,7 @@ impl Txn {
                 return;
             };
 
-            let snap_workers = self.snap_workers.take();
-            let statuses = self.statuses.take();
+            let clock_handles = self.clock_handles.take();
             let tx_next = std::mem::take(&mut self.tx_next);
             let tx_end = std::mem::take(&mut self.tx_end);
             let redo = std::mem::replace(&mut self.redo, RedoBuf::new());
@@ -6383,8 +6402,7 @@ impl Txn {
 
             *out = Some(TxnScratch {
                 budget: Some(budget),
-                snap_workers,
-                statuses,
+                clock_handles,
                 tx_next,
                 tx_end,
                 arena: Some(arena),
@@ -6497,6 +6515,13 @@ impl Drop for Txn {
         // Mark the transaction aborted BEFORE releasing rowid allocator active-user registrations
         // so no concurrent sole-user rewind can observe this transaction as still open.
         if !self.finalized {
+            if !self.changed.is_empty() {
+                // Signal orphan abort BEFORE releasing `WorkerSlot` so concurrent O(segments)
+                // undo sweeps defer fast reclamation until Step 2 (`dropped_over`) restores heads.
+                if let Some(ref handles) = self.clock_handles {
+                    handles.undo_counters.note_orphan_abort();
+                }
+            }
             let raw = self.id ^ TX;
             if let Some(overflow) = self.overflow.take() {
                 // A row this transaction wrote still names `raw` until collection stamps it, so
@@ -6510,20 +6535,20 @@ impl Drop for Txn {
                 } else {
                     let _ = overflow.set_status(raw, STATUS_ABORTED);
                 }
-            } else if let Some(ref statuses) = self.statuses {
+            } else if let Some(ref handles) = self.clock_handles {
                 // Dropped with no pool to take its versions out, the heads and inline cells it
                 // wrote keep naming `raw`, so its slab must outlive them.
                 let _ = if self.changed.is_empty() {
-                    statuses.abort(raw)
+                    handles.statuses.abort(raw)
                 } else {
-                    statuses.abort_holding(raw)
+                    handles.statuses.abort_holding(raw)
                 };
             }
             self.finalized = true;
         }
         if self.tx_next < self.tx_end {
-            if let Some(ref statuses) = self.statuses {
-                statuses.abandon_unused(self.tx_next, self.tx_end);
+            if let Some(ref handles) = self.clock_handles {
+                handles.statuses.abandon_unused(self.tx_next, self.tx_end);
             }
             self.tx_next = self.tx_end;
         }
@@ -6566,8 +6591,8 @@ impl Drop for Txn {
         }
         self.clear_writing();
         if !self.slot_released {
-            if let Some(ref snap_workers) = self.snap_workers {
-                snap_workers.release_txn_slot(self.snap_slot);
+            if let Some(ref handles) = self.clock_handles {
+                handles.snap_workers.release_txn_slot(self.snap_slot);
             }
             self.slot_released = true;
         }
@@ -6686,6 +6711,20 @@ impl Clock {
         let par_lane_count = contention_shard_count();
         let par_lanes: Box<[ParEpochLane]> = (0..par_lane_count).map(ParEpochLane::new).collect();
         let par_lane_mask = u64::try_from(par_lane_count.saturating_sub(1)).unwrap_or(0);
+        let statuses = Arc::new(TxnStatusTable::new_ring_infallible(
+            STATUS_SLAB_LEN,
+            status_max_slabs(),
+        ));
+        let snap_workers = Arc::new(WorkerTable::new_segmented_infallible(
+            initial_workers,
+            max_workers,
+        ));
+        let undo_counters = Arc::new(UndoSlabCounters::new());
+        let txn_handles = Arc::new(TxnClockHandles {
+            snap_workers: Arc::clone(&snap_workers),
+            statuses: Arc::clone(&statuses),
+            undo_counters: Arc::clone(&undo_counters),
+        });
         Self {
             visible: CachePadded(AtomicU64::new(0)),
             committed_floor: CachePadded(AtomicU64::new(0)),
@@ -6713,15 +6752,12 @@ impl Clock {
             parallel_max_ts: CachePadded(AtomicU64::new(0)),
             any_parallel: CachePadded(AtomicBool::new(false)),
             next_tx: CachePadded(AtomicU64::new(0)),
-            statuses: Arc::new(TxnStatusTable::new_ring_infallible(
-                STATUS_SLAB_LEN,
-                status_max_slabs(),
-            )),
+            statuses,
             overflow: OnceLock::new(),
-            snap_workers: CachePadded(Arc::new(WorkerTable::new_segmented_infallible(
-                initial_workers,
-                max_workers,
-            ))),
+            snap_workers: CachePadded(snap_workers),
+            max_txn_slots_len: CachePadded(AtomicUsize::new(0)),
+            undo_counters,
+            txn_handles,
             op_workers: Arc::new(WorkerTable::new_segmented_infallible(
                 initial_workers,
                 max_workers,
@@ -6882,6 +6918,60 @@ impl Clock {
             self.reclaimed_floor.fetch_max(ts, Ordering::SeqCst);
         }
         self.advance_validation_floor(ts);
+    }
+
+    #[inline]
+    pub(super) fn reclaimed_floor(&self) -> Ts {
+        self.reclaimed_floor.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(super) fn sealed_undo_bytes(&self) -> u64 {
+        self.undo_counters.sealed_bytes()
+    }
+
+    #[inline]
+    pub(super) fn active_undo_bytes(&self) -> u64 {
+        self.undo_counters.active_bytes()
+    }
+
+    #[inline]
+    pub(super) fn orphan_abort_gen(&self) -> u64 {
+        self.undo_counters.orphan_abort_gen()
+    }
+
+    /// Smallest nonzero `writing_gen` across all currently active `WorkerSlot`s, or `u64::MAX`
+    /// when no transaction is actively writing. Issued after a `SeqCst` fence pairing with
+    /// [`Txn::mark_writing`] and segment sealing.
+    pub(super) fn min_active_writer_gen(&self) -> u64 {
+        atomic::fence(Ordering::SeqCst);
+        if !self.snap_workers.has_active_writers() {
+            return u64::MAX;
+        }
+        let len = self.max_txn_slots_len.load(Ordering::Acquire);
+        let mut min_gen = u64::MAX;
+        for idx in 0..len {
+            if let Some(slot) = self.snap_workers.slot(idx) {
+                let gen = slot.writing_gen();
+                if gen != 0 && gen < min_gen {
+                    min_gen = gen;
+                }
+            }
+        }
+        min_gen
+    }
+
+    /// Highest commit timestamp assigned to any commit whose transaction has completed status
+    /// publication (including unsealed parallel-epoch lanes). Reads `par_lanes` before `visible`
+    /// (reverse of `seal_locked`) so a concurrent seal cannot cause an under-read.
+    pub(super) fn max_assigned_commit_ts(&self) -> Ts {
+        let par_max = self
+            .par_lanes
+            .iter()
+            .map(|lane| lane.committed_max.load(Ordering::Acquire))
+            .fold(0, Ts::max);
+        let vis = self.visible.load(Ordering::Acquire);
+        par_max.max(vis)
     }
 
     /// Advances `gc_floor` alone, strictly before dropping validation history no open
@@ -7223,12 +7313,17 @@ impl Clock {
             &self.visible
         };
         let (snap_slot, start) = self.snap_workers.pin_txn_snapshot(clock_source)?;
+        let needed_slots = snap_slot.saturating_add(1);
+        if needed_slots > self.max_txn_slots_len.load(Ordering::Relaxed) {
+            self.max_txn_slots_len
+                .fetch_max(needed_slots, Ordering::SeqCst);
+        }
         let slab_len_u64 = u64::try_from(self.statuses.slab_len()).unwrap_or(1);
 
         let same_clock = txn
-            .statuses
+            .clock_handles
             .as_ref()
-            .is_some_and(|st| Arc::ptr_eq(st, &self.statuses));
+            .is_some_and(|h| Arc::ptr_eq(h, &self.txn_handles));
         let reused_from_slab = same_clock && txn.tx_next < txn.tx_end;
         let (n, mut tx_next, mut tx_end) = if reused_from_slab {
             let n = txn.tx_next;
@@ -7236,8 +7331,8 @@ impl Clock {
             (n, next, txn.tx_end)
         } else {
             if txn.tx_next < txn.tx_end {
-                if let Some(ref st) = txn.statuses {
-                    st.abandon_unused(txn.tx_next, txn.tx_end);
+                if let Some(ref handles) = txn.clock_handles {
+                    handles.statuses.abandon_unused(txn.tx_next, txn.tx_end);
                 }
                 txn.tx_next = 0;
                 txn.tx_end = 0;
@@ -7320,14 +7415,7 @@ impl Clock {
             let _ = lease.resume();
         }
         if !same_clock {
-            txn.statuses = Some(Arc::clone(&self.statuses));
-        }
-        if !txn
-            .snap_workers
-            .as_ref()
-            .is_some_and(|w| Arc::ptr_eq(w, &self.snap_workers.0))
-        {
-            txn.snap_workers = Some(Arc::clone(&self.snap_workers.0));
+            txn.clock_handles = Some(Arc::clone(&self.txn_handles));
         }
         debug_assert!(!txn.is_writing);
 
@@ -7387,14 +7475,19 @@ impl Clock {
             }
         };
         let (snap_slot, start) = self.snap_workers.pin_txn_snapshot(clock_source)?;
+        let needed_slots = snap_slot.saturating_add(1);
+        if needed_slots > self.max_txn_slots_len.load(Ordering::Relaxed) {
+            self.max_txn_slots_len
+                .fetch_max(needed_slots, Ordering::SeqCst);
+        }
         let slab_len_u64 = u64::try_from(self.statuses.slab_len()).unwrap_or(1);
 
         let has_scratch = scratch.is_some();
         let reused_from_scratch = scratch.as_mut().and_then(|s| {
             let same_clock = s
-                .statuses
+                .clock_handles
                 .as_ref()
-                .is_some_and(|st| Arc::ptr_eq(st, &self.statuses));
+                .is_some_and(|h| Arc::ptr_eq(h, &self.txn_handles));
             if same_clock && s.tx_next < s.tx_end {
                 let n = s.tx_next;
                 s.tx_next = n.saturating_add(1);
@@ -7493,8 +7586,7 @@ impl Clock {
 
         let (
             parts_budget,
-            parts_snap_workers,
-            parts_statuses,
+            parts_clock_handles,
             credit_lease,
             arena,
             redo,
@@ -7523,22 +7615,22 @@ impl Clock {
                     let _ = lease.resume();
                 }
                 let same_clock = parts
-                    .statuses
+                    .clock_handles
                     .as_ref()
-                    .is_some_and(|st| Arc::ptr_eq(st, &self.statuses));
+                    .is_some_and(|h| Arc::ptr_eq(h, &self.txn_handles));
                 if reused_from_scratch.is_none() && parts.tx_next < parts.tx_end {
-                    if let Some(ref st) = parts.statuses {
-                        st.abandon_unused(parts.tx_next, parts.tx_end);
+                    if let Some(ref handles) = parts.clock_handles {
+                        handles.statuses.abandon_unused(parts.tx_next, parts.tx_end);
                     }
                 }
-                let reused_statuses = if same_clock { parts.statuses } else { None };
-                let reused_workers = parts
-                    .snap_workers
-                    .filter(|w| Arc::ptr_eq(w, &self.snap_workers.0));
+                let reused_handles = if same_clock {
+                    parts.clock_handles
+                } else {
+                    None
+                };
                 (
                     parts.budget,
-                    reused_workers,
-                    reused_statuses,
+                    reused_handles,
                     parts.lease,
                     parts.arena,
                     parts.redo,
@@ -7566,7 +7658,6 @@ impl Clock {
                 tx_next = 0;
                 tx_end = 0;
                 (
-                    None,
                     None,
                     None,
                     bare_lease,
@@ -7610,10 +7701,9 @@ impl Clock {
             mutation_seq: 0,
             schema_seen: start,
             snap_slot,
-            snap_workers: Some(
-                parts_snap_workers.unwrap_or_else(|| Arc::clone(&self.snap_workers.0)),
+            clock_handles: Some(
+                parts_clock_handles.unwrap_or_else(|| Arc::clone(&self.txn_handles)),
             ),
-            statuses: Some(parts_statuses.unwrap_or_else(|| Arc::clone(&self.statuses))),
             tx_next,
             tx_end,
             finalized: false,
@@ -8908,12 +8998,12 @@ fn head_entry_bytes(key_len: usize) -> usize {
     size_of::<(ReadKey, Head)>().saturating_add(heap)
 }
 
-/// Per-tree segmented undo slab bank paired with per-lane OS-parked write locks (acquired via
-/// uncontended lock-free `try_lock` probing on the common path, falling back cleanly to OS-parked
-/// blocking under >cores writer oversubscription with zero spinning/sleeping).
-struct UndoLaneBank {
-    bank: RwLock<UndoSlabBank>,
-    lane_locks: Box<[Mutex<()>]>,
+/// Monotonic thread-ID allocator assigning each OS worker thread a dedicated cache-line-isolated
+/// `UndoSlabBank` lane (`no-shared-writes`).
+static NEXT_UNDO_LANE_ID: AtomicUsize = AtomicUsize::new(0);
+
+std::thread_local! {
+    static LOCAL_UNDO_LANE: usize = NEXT_UNDO_LANE_ID.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Cache-line isolated head shard eliminating false sharing and read-read serialization across
@@ -9884,8 +9974,8 @@ pub struct VTree {
     /// (zero shared writes in steady state); gates inline read-set probes in SSI/Precision/OCC.
     has_inline_writes: CachePadded<AtomicBool>,
     rowid_alloc: Arc<RowidAllocator>,
-    /// Segmented undo slab bank (initialized lazily on first non-empty undo version append).
-    undo: OnceLock<UndoLaneBank>,
+    /// Lock-free segmented undo slab bank (initialized lazily on first non-empty undo append).
+    undo: OnceLock<Arc<UndoSlabBank>>,
     /// Auxiliary tombstone graveyard (initialized lazily when `collect` moves a committed delete
     /// out of hot leaves; bypassed in 1 `Acquire` load when empty or `snap_ts >= graveyard_max_ts`).
     graveyard: OnceLock<GraveyardIndex>,
@@ -10419,10 +10509,11 @@ impl VTree {
         }
     }
 
-    fn ensure_undo(&self, budget: &Budget) -> Result<&UndoLaneBank> {
-        if let Some(undo) = self.undo.get() {
-            return Ok(undo);
+    fn ensure_undo(&self, clock: &Clock) -> Result<&Arc<UndoSlabBank>> {
+        if let Some(bank) = self.undo.get() {
+            return Ok(bank);
         }
+        let budget = &clock.budget;
         let worker_count = budget_shard_count().clamp(1, SHARDS);
         let min_seg = SEGMENT_HEADER_BYTES
             .checked_add(RECORD_HEADER_BYTES)
@@ -10438,15 +10529,13 @@ impl VTree {
                 .unwrap_or(default_seg)
                 .clamp(min_seg, default_seg)
         };
-        let bank = UndoSlabBank::with_source(worker_count, segment_bytes, budget.credit_source())?;
-        let lane_locks = (0..worker_count)
-            .map(|_| Mutex::new(()))
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-        let _ = self.undo.set(UndoLaneBank {
-            bank: RwLock::new(bank),
-            lane_locks,
-        });
+        let bank = UndoSlabBank::with_source_and_counters(
+            worker_count,
+            segment_bytes,
+            budget.credit_source(),
+            Arc::clone(&clock.undo_counters),
+        )?;
+        let _ = self.undo.set(Arc::new(bank));
         self.undo.get().ok_or_else(|| {
             LimboError::InternalError("versioned storage: missing undo slab bank".into())
         })
@@ -10468,71 +10557,75 @@ impl VTree {
 
     fn append_undo(
         &self,
-        budget: &Budget,
-        hint: usize,
+        clock: &Clock,
         commit_ts: Ts,
         prev: VersionHandle,
         flags: u8,
         payload: &[u8],
+        known_pusher_end_ts: Ts,
     ) -> Result<VersionHandle> {
-        let undo = self.ensure_undo(budget)?;
-        let bank = undo.bank.read();
-        let len = undo.lane_locks.len();
-        let start = hint.checked_rem(len).unwrap_or(0);
-        for offset in 0..len {
-            let raw = start.saturating_add(offset);
-            let idx = if raw >= len {
-                raw.saturating_sub(len)
-            } else {
-                raw
-            };
-            let Some(lock) = undo.lane_locks.get(idx) else {
-                continue;
-            };
-            if let Some(_guard) = lock.try_lock() {
-                let worker_id = u16::try_from(idx).map_err(|_| LimboError::IntegerOverflow)?;
-                return bank.append(worker_id, commit_ts, prev, flags, payload);
-            }
-        }
-        let lock = undo.lane_locks.get(start).ok_or_else(|| {
-            LimboError::InternalError("versioned storage: missing undo lane lock".into())
-        })?;
-        let _guard = lock.lock();
-        let worker_id = u16::try_from(start).map_err(|_| LimboError::IntegerOverflow)?;
-        bank.append(worker_id, commit_ts, prev, flags, payload)
+        let bank = self.ensure_undo(clock)?;
+        let lane_hint = LOCAL_UNDO_LANE.with(|&id| id);
+        bank.append_routed(
+            lane_hint,
+            commit_ts,
+            prev,
+            flags,
+            payload,
+            known_pusher_end_ts,
+        )
     }
 
-    /// Drops the sealed undo segments that no head or graveyard entry reaches, beside writers: no
-    /// head is changed, no segment is copied, and each shard is only read. Deferred, dropping
-    /// nothing, when the memory budget has no room for the marks.
-    fn sweep_sealed_undo(&self, undo: &UndoLaneBank) -> Result<()> {
-        let candidates = {
-            let bank = undo.bank.read();
-            match bank.snapshot_sealed_candidates() {
-                Ok(candidates) => candidates,
-                Err(LimboError::MemoryBudget(_) | LimboError::OutOfMemory) => None,
-                Err(e) => return Err(e),
+    /// Reclaims sealed undo segments safely beside active writers:
+    /// 1. When invoked after Step 2 (`dropped_over` aborted-head cleanup) with a stable
+    ///    `orphan_abort_gen`, drops every sealed segment whose `all_pushers_ended_ts <= lwm` in
+    ///    O(segments) with zero head-shard locks and zero mark-table allocations.
+    /// 2. Falls back to bounded-memory `mark_chain_segments_as_of` reachability scanning only for
+    ///    sealed segments still pinned by active writers, `all_pushers_ended_ts > lwm`, or
+    ///    `MustScan`.
+    fn sweep_sealed_undo(
+        &self,
+        bank: &Arc<UndoSlabBank>,
+        clock: &Clock,
+        step2_lwm: Option<(Ts, u64)>,
+    ) -> Result<()> {
+        if let Some((lwm, orphan_before)) = step2_lwm {
+            let allow_pre = clock.orphan_abort_gen() == orphan_before;
+            let min_active_gen = clock.min_active_writer_gen();
+            let max_commit_ts = clock.max_assigned_commit_ts();
+            let allow = allow_pre && clock.orphan_abort_gen() == orphan_before;
+            let (_stats, has_remaining_sealed) =
+                bank.reclaim_sealed_by_watermark(min_active_gen, max_commit_ts, lwm, allow);
+            if !has_remaining_sealed {
+                return Ok(());
             }
+        }
+        let candidates = match bank.snapshot_sealed_candidates() {
+            Ok(candidates) => candidates,
+            Err(LimboError::MemoryBudget(_) | LimboError::OutOfMemory) => None,
+            Err(e) => return Err(e),
         };
         let Some(mut marks) = candidates else {
             return Ok(());
         };
+        let lwm_stop = step2_lwm.map(|(lwm, _)| lwm);
         for shard in &self.heads {
             if marks.all_marked() {
                 break;
             }
             #[cfg(test)]
             before_sweep_lock();
-            // Taken though `shard.len` may say 0: a write appends its undo record under this lock
-            // and puts in place the head that names it before it lets go, so until the lock is had
-            // a candidate may be reachable through a head not there yet. Heads before the bank, as
-            // writes lock them.
+            // Taken though `shard.len` may read 0: a concurrent write appends its undo record
+            // under this lock and installs the head naming it before unlocking.
             let heads = shard.read();
-            let mut bank_guard = None;
             for head in heads.values() {
                 if head.undo_head.is_some() {
-                    let bank = bank_guard.get_or_insert_with(|| undo.bank.read());
-                    bank.mark_chain_segments(head.undo_head, &mut marks)?;
+                    if let Some(lwm) = lwm_stop {
+                        if matches!(clock.resolve_head(head)?, Writer::Committed(ts) if ts <= lwm) {
+                            continue;
+                        }
+                    }
+                    bank.mark_chain_segments_as_of(head.undo_head, lwm_stop, &mut marks)?;
                     if marks.all_marked() {
                         break;
                     }
@@ -10545,13 +10638,11 @@ impl VTree {
                     if marks.all_marked() {
                         return Ok(());
                     }
-                    let bank = undo.bank.read();
-                    bank.mark_chain_segments(handle, &mut marks)
+                    bank.mark_chain_segments_as_of(handle, lwm_stop, &mut marks)
                 })?;
             }
         }
         if !marks.all_marked() {
-            let mut bank = undo.bank.write();
             let _ = bank.drop_unreferenced_sealed_segments(&marks);
         }
         Ok(())
@@ -10561,33 +10652,32 @@ impl VTree {
         if head.is_none() {
             return Ok(None);
         }
-        let Some(undo) = self.undo.get() else {
+        let Some(bank) = self.undo.get() else {
             return Err(LimboError::Corrupt(
                 "versioned storage: undo handle present without undo slab bank".into(),
             ));
         };
-        let bank = undo.bank.read();
-        match bank.resolve_as_of(head, snap_ts)? {
+        bank.with_resolved_as_of(head, snap_ts, |found| match found {
             Some(delta) if !delta.is_removed() => Ok(Some(delta.payload.to_vec()?)),
             _ => Ok(None),
-        }
+        })
     }
 
     fn resolve_undo_top_value(&self, head: VersionHandle) -> Result<Option<Vec<u8>>> {
         if head.is_none() {
             return Ok(None);
         }
-        let Some(undo) = self.undo.get() else {
+        let Some(bank) = self.undo.get() else {
             return Err(LimboError::Corrupt(
                 "versioned storage: undo handle present without undo slab bank".into(),
             ));
         };
-        let bank = undo.bank.read();
-        let delta = bank.get(head)?;
-        Ok(if delta.is_removed() {
-            None
-        } else {
-            Some(delta.payload.to_vec()?)
+        bank.with_get(head, |delta| {
+            Ok(if delta.is_removed() {
+                None
+            } else {
+                Some(delta.payload.to_vec()?)
+            })
         })
     }
 
@@ -10595,13 +10685,12 @@ impl VTree {
         if head.is_none() {
             return Ok(0);
         }
-        let Some(undo) = self.undo.get() else {
+        let Some(bank) = self.undo.get() else {
             return Err(LimboError::Corrupt(
                 "versioned storage: undo handle present without undo slab bank".into(),
             ));
         };
-        let bank = undo.bank.read();
-        Ok(bank.get(head)?.commit_ts)
+        bank.with_get(head, |delta| Ok(delta.commit_ts))
     }
 
     fn lookup_graveyard_as_of(&self, key: &[u8], snap_ts: Ts) -> Result<Option<Vec<u8>>> {
@@ -10620,19 +10709,18 @@ impl VTree {
         };
         gy.lookup_with(key, snap_ts, |entry| match entry {
             Some(e) if e.prev_handle.is_some() => {
-                let Some(undo) = self.undo.get() else {
+                let Some(bank) = self.undo.get() else {
                     return Err(LimboError::Corrupt(
                         "versioned storage: undo handle present without undo slab bank".into(),
                     ));
                 };
-                let bank = undo.bank.read();
-                match bank.resolve_as_of(e.prev_handle, snap_ts)? {
+                bank.with_resolved_as_of(e.prev_handle, snap_ts, |found| match found {
                     Some(delta) if !delta.is_removed() => {
                         delta.payload.append_to(out)?;
                         Ok(true)
                     }
                     _ => Ok(false),
-                }
+                })
             }
             _ => Ok(false),
         })
@@ -10647,16 +10735,14 @@ impl VTree {
                 if e.prev_handle.is_none() {
                     return Ok(false);
                 }
-                let Some(undo) = self.undo.get() else {
+                let Some(bank) = self.undo.get() else {
                     return Err(LimboError::Corrupt(
                         "versioned storage: undo handle present without undo slab bank".into(),
                     ));
                 };
-                let bank = undo.bank.read();
-                Ok(matches!(
-                    bank.resolve_as_of(e.prev_handle, snap_ts)?,
-                    Some(delta) if !delta.is_removed()
-                ))
+                bank.with_resolved_as_of(e.prev_handle, snap_ts, |found| {
+                    Ok(matches!(found, Some(delta) if !delta.is_removed()))
+                })
             }
             None => Ok(false),
         })
@@ -10720,20 +10806,19 @@ impl VTree {
             Writer::Open(_) | Writer::Aborted => {}
         }
         if head.undo_head.is_some() {
-            if let Some(undo) = self.undo.get() {
-                let bank = undo.bank.read();
+            if let Some(bank) = self.undo.get() {
                 let mut cur = head.undo_head;
                 let max_steps = head.older_len.saturating_add(1);
                 for _ in 0..max_steps {
                     if cur.is_none() {
                         break;
                     }
-                    let delta = bank.get(cur)?;
-                    if delta.commit_ts <= after_ts {
+                    let (commit_ts, prev) = bank.with_get(cur, |d| Ok((d.commit_ts, d.prev)))?;
+                    if commit_ts <= after_ts {
                         break;
                     }
-                    min_ts = Some(min_ts.map_or(delta.commit_ts, |m| m.min(delta.commit_ts)));
-                    cur = delta.prev;
+                    min_ts = Some(min_ts.map_or(commit_ts, |m| m.min(commit_ts)));
+                    cur = prev;
                 }
             }
         }
@@ -10749,22 +10834,21 @@ impl VTree {
         if handle.is_none() {
             return Ok(None);
         }
-        let Some(undo) = self.undo.get() else {
+        let Some(bank) = self.undo.get() else {
             return Ok(None);
         };
-        let bank = undo.bank.read();
         let mut cur = handle;
         let mut min_ts: Option<Ts> = None;
         // Counted bound matching UndoSlabBank chain safety (`CLAUDE.md §2`).
         let mut steps = 0usize;
         let limit = page::PAGE_SIZE.saturating_mul(16);
         while cur.is_some() && steps < limit {
-            let delta = bank.get(cur)?;
-            if delta.commit_ts <= after_ts {
+            let (commit_ts, prev) = bank.with_get(cur, |d| Ok((d.commit_ts, d.prev)))?;
+            if commit_ts <= after_ts {
                 break;
             }
-            min_ts = Some(min_ts.map_or(delta.commit_ts, |m| m.min(delta.commit_ts)));
-            cur = delta.prev;
+            min_ts = Some(min_ts.map_or(commit_ts, |m| m.min(commit_ts)));
+            cur = prev;
             steps = steps.saturating_add(1);
         }
         if min_ts.is_some() && self.last_compacted_ts.load(Ordering::Acquire) > after_ts {
@@ -10812,14 +10896,18 @@ impl VTree {
             return Ok(row_of(Some(c)));
         }
         if head.undo_head.is_some() {
-            if let Some(undo) = self.undo.get() {
-                let bank = undo.bank.read();
-                if let Some(delta) = bank.resolve_as_of(head.undo_head, snap.start)? {
-                    return Ok(if delta.is_removed() {
-                        None
-                    } else {
-                        Some(delta.payload.to_vec()?)
-                    });
+            if let Some(bank) = self.undo.get() {
+                if let Some(row) =
+                    bank.with_resolved_as_of(head.undo_head, snap.start, |found| match found {
+                        Some(delta) => Ok(Some(if delta.is_removed() {
+                            None
+                        } else {
+                            Some(delta.payload.to_vec()?)
+                        })),
+                        None => Ok(None),
+                    })?
+                {
+                    return Ok(row);
                 }
             }
         }
@@ -10864,10 +10952,13 @@ impl VTree {
             return Ok(!c.flags.removed);
         }
         if head.undo_head.is_some() {
-            if let Some(undo) = self.undo.get() {
-                let bank = undo.bank.read();
-                if let Some(delta) = bank.resolve_as_of(head.undo_head, snap.start)? {
-                    return Ok(!delta.is_removed());
+            if let Some(bank) = self.undo.get() {
+                if let Some(present) =
+                    bank.with_resolved_as_of(head.undo_head, snap.start, |found| {
+                        Ok(found.map(|delta| !delta.is_removed()))
+                    })?
+                {
+                    return Ok(present);
                 }
             }
         }
@@ -10927,14 +11018,21 @@ impl VTree {
             return Ok(true);
         }
         if head.undo_head.is_some() {
-            if let Some(undo) = self.undo.get() {
-                let bank = undo.bank.read();
-                if let Some(delta) = bank.resolve_as_of(head.undo_head, snap.start)? {
-                    if delta.is_removed() {
-                        return Ok(false);
-                    }
-                    delta.payload.append_to(out)?;
-                    return Ok(true);
+            if let Some(bank) = self.undo.get() {
+                if let Some(present) =
+                    bank.with_resolved_as_of(head.undo_head, snap.start, |found| match found {
+                        Some(delta) => {
+                            if delta.is_removed() {
+                                Ok(Some(false))
+                            } else {
+                                delta.payload.append_to(out)?;
+                                Ok(Some(true))
+                            }
+                        }
+                        None => Ok(None),
+                    })?
+                {
+                    return Ok(present);
                 }
             }
         }
@@ -10992,14 +11090,18 @@ impl VTree {
             });
         }
         if head.undo_head.is_some() {
-            if let Some(undo) = self.undo.get() {
-                let bank = undo.bank.read();
-                if let Some(delta) = bank.resolve_as_of(head.undo_head, snap.start)? {
-                    return Ok(if delta.is_removed() {
-                        None
-                    } else {
-                        Some(Cow::Owned(delta.payload.to_vec()?))
-                    });
+            if let Some(bank) = self.undo.get() {
+                if let Some(row) =
+                    bank.with_resolved_as_of(head.undo_head, snap.start, |found| match found {
+                        Some(delta) => Ok(Some(if delta.is_removed() {
+                            None
+                        } else {
+                            Some(Cow::Owned(delta.payload.to_vec()?))
+                        })),
+                        None => Ok(None),
+                    })?
+                {
+                    return Ok(row);
                 }
             }
         }
@@ -11068,16 +11170,14 @@ impl VTree {
         if prev_handle.is_none() {
             return Ok(false);
         }
-        let Some(undo) = self.undo.get() else {
+        let Some(bank) = self.undo.get() else {
             return Err(LimboError::Corrupt(
                 "versioned storage: undo handle present without undo slab bank".into(),
             ));
         };
-        let bank = undo.bank.read();
-        Ok(matches!(
-            bank.resolve_as_of(prev_handle, snap_ts)?,
-            Some(delta) if !delta.is_removed()
-        ))
+        bank.with_resolved_as_of(prev_handle, snap_ts, |found| {
+            Ok(matches!(found, Some(delta) if !delta.is_removed()))
+        })
     }
 
     /// The row under `key` as `snap` sees it. Both unversioned and versioned cells use the
@@ -11210,7 +11310,6 @@ impl VTree {
         Tree::check_row(key, patched_value)?;
         self.check_budget(&clock.budget)?;
         self.bind_budget(&clock.budget)?;
-        let lane_hint = thread_stripe_index(self.heads.len());
         let lwm = clock.low_watermark();
         self.tree.modify(pool, d, key, |cell| {
             let Some(c) = cell.filter(|c| !c.flags.removed) else {
@@ -11222,17 +11321,21 @@ impl VTree {
                 Some(head) => match clock.resolve_head(head)? {
                     Writer::Open(_) => return Err(LimboError::WriteWriteConflict),
                     Writer::Committed(old_ts) => {
-                        let handle = self.append_undo(
-                            &clock.budget,
-                            lane_hint,
-                            old_ts,
-                            head.undo_head,
-                            0,
-                            c.value,
-                        )?;
+                        let prev = if old_ts <= clock.reclaimed_floor() {
+                            VersionHandle::NONE
+                        } else {
+                            head.undo_head
+                        };
+                        let pusher_ts = effective_ts.max(old_ts);
+                        let handle =
+                            self.append_undo(clock, old_ts, prev, 0, c.value, pusher_ts)?;
                         head.undo_head = handle;
-                        head.older_len = head.older_len.saturating_add(1);
-                        head.set_writer(effective_ts.max(old_ts));
+                        head.older_len = if prev.is_none() {
+                            1
+                        } else {
+                            head.older_len.saturating_add(1)
+                        };
+                        head.set_writer(pusher_ts);
                         head.removed = false;
                     }
                     Writer::Aborted => {
@@ -11265,12 +11368,12 @@ impl VTree {
                         .credit_budget()
                         .take("a row's version", head_bytes)?;
                     let handle = match self.append_undo(
-                        &clock.budget,
-                        lane_hint,
+                        clock,
                         old_ts,
                         VersionHandle::NONE,
                         0,
                         c.value,
+                        effective_ts.max(old_ts),
                     ) {
                         Ok(h) => h,
                         Err(e) => {
@@ -12016,7 +12119,6 @@ impl VTree {
             .filter(|c| !c.flags.removed)
             .map(|c| Cow::Borrowed(c.value));
         clock.writes_to(txn, self.id)?;
-        let lane_hint = txn.snap_slot;
         match heads.get_mut(key) {
             Some(head) => match clock.resolve_head(head)? {
                 Writer::Open(id) if id == txn.id => {
@@ -12038,14 +12140,12 @@ impl VTree {
                         Some(v) => (0, v),
                         None => (UNDO_FLAG_REMOVED, &[]),
                     };
-                    let handle = match self.append_undo(
-                        &clock.budget,
-                        lane_hint,
-                        ts,
-                        head.undo_head,
-                        flags,
-                        payload,
-                    ) {
+                    let prev = if ts <= clock.reclaimed_floor() {
+                        VersionHandle::NONE
+                    } else {
+                        head.undo_head
+                    };
+                    let handle = match self.append_undo(clock, ts, prev, flags, payload, 0) {
                         Ok(h) => h,
                         Err(e) => {
                             txn.undo_prepared_changed_push(noted_key);
@@ -12053,7 +12153,11 @@ impl VTree {
                         }
                     };
                     head.undo_head = handle;
-                    head.older_len = head.older_len.saturating_add(1);
+                    head.older_len = if prev.is_none() {
+                        1
+                    } else {
+                        head.older_len.saturating_add(1)
+                    };
                     head.set_writer(txn.id);
                     if let Some(r) = next_removed {
                         head.removed = r;
@@ -12090,6 +12194,11 @@ impl VTree {
                         return Err(txn.taken(None));
                     }
                     let noted_key = txn.prepare_changed_push(key)?;
+                    // Pin the adopted undo segment to exact reachability scanning so O(1)
+                    // watermark drop cannot reclaim it under the adopting transaction.
+                    if let Some(bank) = self.undo.get() {
+                        bank.mark_segment_must_scan(head.undo_head);
+                    }
                     head.set_writer(txn.id);
                     head.removed = next_removed.unwrap_or_else(|| prior_value.is_none());
                     before = prior_value.map(Cow::Owned);
@@ -12192,12 +12301,12 @@ impl VTree {
                 } else {
                     match before.as_deref() {
                         Some(v) => match self.append_undo(
-                            &clock.budget,
-                            lane_hint,
+                            clock,
                             inline_prior_ts,
                             VersionHandle::NONE,
                             0,
                             v,
+                            0,
                         ) {
                             Ok(h) => (h, 1usize),
                             Err(e) => {
@@ -13132,16 +13241,16 @@ impl VTree {
                     continue;
                 }
                 let then = if head.undo_head.is_some() {
-                    if let Some(undo) = self.undo.get() {
-                        let bank = undo.bank.read();
-                        match bank.resolve_as_of(head.undo_head, ts)? {
-                            Some(delta) => {
-                                if delta.is_removed() {
-                                    None
-                                } else {
-                                    Some(delta.payload.to_vec()?)
-                                }
-                            }
+                    if let Some(bank) = self.undo.get() {
+                        match bank.with_resolved_as_of(head.undo_head, ts, |found| match found {
+                            Some(delta) => Ok(Some(if delta.is_removed() {
+                                None
+                            } else {
+                                Some(delta.payload.to_vec()?)
+                            })),
+                            None => Ok(None),
+                        })? {
+                            Some(row) => row,
                             None => self.lookup_graveyard_as_of(key, ts)?,
                         }
                     } else {
@@ -14378,8 +14487,13 @@ impl VTree {
                 let popped_undo = head.undo_head;
                 let (prior_ts, prior_prev, prior_value) = self.undo_top(popped_undo)?;
                 head.set_writer(prior_ts);
-                head.undo_head = prior_prev;
-                head.older_len = head.older_len.saturating_sub(1);
+                if prior_ts <= clock.reclaimed_floor() {
+                    head.undo_head = VersionHandle::NONE;
+                    head.older_len = 0;
+                } else {
+                    head.undo_head = prior_prev;
+                    head.older_len = head.older_len.saturating_sub(1);
+                }
                 head.removed = prior_value.is_none();
                 detached.undo = self.undo.get();
                 detached.undo_handle = Some(popped_undo);
@@ -14406,19 +14520,19 @@ impl VTree {
     /// The undo record `handle` names: its commit timestamp, the record before it, and its value
     /// (`None`: the row was removed).
     fn undo_top(&self, handle: VersionHandle) -> Result<(Ts, VersionHandle, Option<Vec<u8>>)> {
-        let Some(undo) = self.undo.get() else {
+        let Some(bank) = self.undo.get() else {
             return Err(LimboError::Corrupt(
                 "versioned storage: undo handle present without undo slab bank".into(),
             ));
         };
-        let bank = undo.bank.read();
-        let delta = bank.get(handle)?;
-        let value = if delta.is_removed() {
-            None
-        } else {
-            Some(delta.payload.to_vec()?)
-        };
-        Ok((delta.commit_ts, delta.prev, value))
+        bank.with_get(handle, |delta| {
+            let value = if delta.is_removed() {
+                None
+            } else {
+                Some(delta.payload.to_vec()?)
+            };
+            Ok((delta.commit_ts, delta.prev, value))
+        })
     }
 
     /// The commit timestamp of the undo record `handle` names (`None`: no record).
@@ -14426,13 +14540,12 @@ impl VTree {
         if handle.is_none() {
             return Ok(None);
         }
-        let Some(undo) = self.undo.get() else {
+        let Some(bank) = self.undo.get() else {
             return Err(LimboError::Corrupt(
                 "versioned storage: undo handle present without undo slab bank".into(),
             ));
         };
-        let bank = undo.bank.read();
-        Ok(Some(bank.get(handle)?.commit_ts))
+        bank.with_get(handle, |delta| Ok(Some(delta.commit_ts)))
     }
 }
 
@@ -14449,7 +14562,7 @@ pub(super) struct LeafSlice<'a> {
 /// locks and leaf latches).
 struct DetachedCharges<'a> {
     budget: &'a Budget,
-    undo: Option<&'a UndoLaneBank>,
+    undo: Option<&'a Arc<UndoSlabBank>>,
     undo_handle: Option<VersionHandle>,
     detached: Option<(ReadKey, Head)>,
     bytes: u64,
@@ -14470,8 +14583,7 @@ impl<'a> DetachedCharges<'a> {
 impl Drop for DetachedCharges<'_> {
     fn drop(&mut self) {
         drop(self.detached.take());
-        if let (Some(undo), Some(handle)) = (self.undo, self.undo_handle.take()) {
-            let mut bank = undo.bank.write();
+        if let (Some(bank), Some(handle)) = (self.undo, self.undo_handle.take()) {
             let _ = bank.pop_tail(handle);
         }
         if self.bytes > 0 {
@@ -21558,6 +21670,11 @@ impl Versioned {
                 let _ = gy.prune_below(lwm);
             }
 
+            // Capture orphan-abort generation strictly BEFORE Step 2 (`dropped_over` cleanup) so
+            // Step 5 O(segments) reclamation only runs if no concurrent orphan abort occurred
+            // after Step 2 scanned `t.heads`.
+            let orphan_gen_before_step2 = self.clock.orphan_abort_gen();
+
             // 2. Scan each head shard under a shared read lock so concurrent readers and writers
             //    are never blocked by scanning; take `shard.write()` only in bounded `chunk_len`
             //    batches for ripe live heads (`!head.removed && ts <= lwm`), re-verifying each
@@ -21757,18 +21874,19 @@ impl Versioned {
                 }
             }
 
-            // 5. UndoSlabBank reclamation: background idle collection drops unreferenced sealed
-            //    segments using per-shard `shard.read()` scans (zero `HeadShard::write()` locks,
-            //    zero segment rewrites), whereas explicit `Full` collection runs full per-head
-            //    Steam interval compaction under `heads[0..SHARDS] -> graveyard -> undo.bank.write()`.
-            if let Some(undo) = t.undo.get() {
+            // 5. UndoSlabBank reclamation: background idle collection drops sealed segments whose
+            //    `all_pushers_ended_ts <= lwm` in O(segments) strictly after Step 2 (`dropped_over`)
+            //    with fallback reachability scans for remaining sealed segments; explicit `Full`
+            //    collection runs full per-head Steam compaction acquiring lanes `0..N` in order.
+            if let Some(bank) = t.undo.get() {
                 match undo_mode {
-                    UndoCompaction::SealedOnly => t.sweep_sealed_undo(undo)?,
+                    UndoCompaction::SealedOnly => t.sweep_sealed_undo(
+                        bank,
+                        &self.clock,
+                        Some((lwm, orphan_gen_before_step2)),
+                    )?,
                     UndoCompaction::Full => {
-                        let has_undo = {
-                            let bank = undo.bank.read();
-                            bank.live_records() > 0 || bank.live_segments() > 0
-                        };
+                        let has_undo = bank.live_records() > 0 || bank.live_segments() > 0;
                         if has_undo {
                             let mut shard_guards: Vec<_> =
                                 t.heads.iter().map(|s| s.write()).collect();
@@ -21795,7 +21913,6 @@ impl Versioned {
                             let mut compacted = false;
                             if let Some(gy) = t.graveyard.get() {
                                 gy.compact_with_lock(&mut specs, |all_specs| {
-                                    let mut bank = undo.bank.write();
                                     let stats = bank.compact_for_per_head_snapshots(
                                         &open, visible, all_specs,
                                     )?;
@@ -21803,7 +21920,6 @@ impl Versioned {
                                     Ok(())
                                 })?;
                             } else {
-                                let mut bank = undo.bank.write();
                                 let stats = bank
                                     .compact_for_per_head_snapshots(&open, visible, &mut specs)?;
                                 compacted = !specs.is_empty() && stats.records_dropped > 0;
@@ -23443,6 +23559,18 @@ impl Versioned {
     /// The heads' shards of every tree not dropped: what a collection visits besides its rows.
     pub fn head_shards(&self) -> usize {
         self.live().len().saturating_mul(head_shard_count())
+    }
+
+    /// Total bytes held in sealed undo slab segments across all trees in this store.
+    #[inline]
+    pub(super) fn sealed_undo_bytes(&self) -> u64 {
+        self.clock.sealed_undo_bytes()
+    }
+
+    /// Total bytes held in active (open) undo slab segments across all trees in this store.
+    #[inline]
+    pub(super) fn active_undo_bytes(&self) -> u64 {
+        self.clock.active_undo_bytes()
     }
 
     /// Rows with versions kept beside the pages (in version heads or graveyard), in every tree.
@@ -29415,9 +29543,8 @@ mod tests {
 
         // Part 1: UndoSlabBank::pop_tail exact O(1) behavior on active, multi-record, and overflow.
         let slab_budget = Arc::new(HierarchicalBudget::new(1024 * 1024, 4));
-        let mut bank =
-            UndoSlabBank::with_source(4, 4096, Arc::clone(&slab_budget) as Arc<dyn Source>)
-                .unwrap();
+        let bank = UndoSlabBank::with_source(4, 4096, Arc::clone(&slab_budget) as Arc<dyn Source>)
+            .unwrap();
         let h1 = bank.append(0, 1, VersionHandle::NONE, 0, b"v1").unwrap();
         let bytes_one_seg = slab_budget.global_used();
         assert!(bytes_one_seg >= 4096);
@@ -32004,77 +32131,57 @@ mod kept_write_sets {
         let t = v.tree(0).unwrap();
         let mut d = Descender::new();
 
-        // 1. Open active segment 0 and create 16 sealed segments on `k_small` so the bounded
-        //    GC scratch (`>= 16 * 8 = 128 B`) strictly exceeds the single ripe head (~62 B) freed
-        //    in Step 2 before Step 5 runs.
-        {
-            let mut txn = v.clock.begin().unwrap();
-            t.put(&v.pool, &mut d, &v.clock, &mut txn, b"k_small", b"s0")
-                .unwrap();
-            v.commit(txn, &mut d).unwrap();
-        }
-        for round in 1u8..=16 {
-            let mut txn = v.clock.begin().unwrap();
-            t.put(&v.pool, &mut d, &v.clock, &mut txn, b"k_small", &[round; 4])
-                .unwrap();
-            v.commit(txn, &mut d).unwrap();
-            let undo = t.undo.get().expect("undo bank initialized");
-            let bank = undo.bank.read();
-            for w in 0..bank.worker_count() {
-                if let Ok(mut lane) = bank.acquire_worker(u16::try_from(w).unwrap()) {
-                    lane.seal_active();
-                }
-            }
-        }
-
-        // 2. Allocate a sealed overflow segment for `k_dead`, then supersede it so its overflow
-        //    segment becomes unreachable once `k_dead`'s head is collected.
-        let dead_big = vec![0xAAu8; overflow_len];
-        {
-            let mut txn = v.clock.begin().unwrap();
-            t.put(&v.pool, &mut d, &v.clock, &mut txn, b"k_dead", &dead_big)
-                .unwrap();
-            v.commit(txn, &mut d).unwrap();
-        }
-        {
-            let mut txn = v.clock.begin().unwrap();
-            t.put(&v.pool, &mut d, &v.clock, &mut txn, b"k_dead", b"tiny")
-                .unwrap();
-            v.commit(txn, &mut d).unwrap();
-        }
-
-        // 3. Allocate a reachable sealed overflow segment held by an open reader transaction
-        //    `snap_txn` on `k_live`.
+        // 1. Seed `k_live` (`live_big`) and two small keys, then open `snap_txn` (`lwm = t0`).
+        //    Subsequent sealed segments have `all_pushers_ended_ts > lwm`, so O(1) watermark drop
+        //    leaves them to the bounded `SealedGcMarkTable` reachability scan.
         let live_big = vec![0x55u8; overflow_len];
         {
             let mut txn = v.clock.begin().unwrap();
             t.put(&v.pool, &mut d, &v.clock, &mut txn, b"k_live", &live_big)
                 .unwrap();
+            t.put(&v.pool, &mut d, &v.clock, &mut txn, b"k_a", b"a0")
+                .unwrap();
+            t.put(&v.pool, &mut d, &v.clock, &mut txn, b"k_b", b"b0")
+                .unwrap();
             v.commit(txn, &mut d).unwrap();
         }
         let snap_txn = v.clock.begin().unwrap();
         let snap_view = snap_txn.snapshot();
+
+        // Advance clock strictly above `snap_txn.start` so rolled-back sealed segments latch
+        // `all_pushers_ended_ts > lwm`.
         {
             let mut txn = v.clock.begin().unwrap();
             t.put(&v.pool, &mut d, &v.clock, &mut txn, b"k_live", b"new")
                 .unwrap();
             v.commit(txn, &mut d).unwrap();
         }
-        {
-            let undo = t.undo.get().expect("undo bank initialized");
-            let bank = undo.bank.read();
+
+        // Create 16 unreachable sealed segments after `snap_txn` by writing two records per
+        // segment, sealing the active segment (preventing `pop_tail` from freeing the 2-record
+        // segment), and rolling back so zero heads reference those 16 sealed segments.
+        for round in 1u8..=16 {
+            let mut txn = v.clock.begin().unwrap();
+            t.put(&v.pool, &mut d, &v.clock, &mut txn, b"k_a", &[round; 4])
+                .unwrap();
+            t.put(&v.pool, &mut d, &v.clock, &mut txn, b"k_b", &[round; 4])
+                .unwrap();
+            let bank = t.undo.get().expect("undo bank initialized");
             for w in 0..bank.worker_count() {
                 if let Ok(mut lane) = bank.acquire_worker(u16::try_from(w).unwrap()) {
                     lane.seal_active();
                 }
             }
+            v.abort(txn, &mut d).unwrap();
         }
+
+        let dead_big = vec![0xAAu8; overflow_len];
 
         // 4. (P2 #5) Exhaust 100% of remaining budget room so background GC scratch cannot be
         //    reserved: `SealedOnly` must defer cleanly without exceeding `limit` or dropping any
         //    sealed undo segment!
-        let undo = t.undo.get().expect("undo bank initialized");
-        let segs_before_pinned = undo.bank.read().live_segments();
+        let bank = t.undo.get().expect("undo bank initialized");
+        let segs_before_pinned = bank.live_segments();
         assert!(segs_before_pinned >= 16);
 
         let cb = v.clock.budget.credit_budget();
@@ -32091,7 +32198,7 @@ mod kept_write_sets {
             v.clock.budget.held()
         );
         assert_eq!(
-            undo.bank.read().live_segments(),
+            bank.live_segments(),
             segs_before_pinned,
             "SealedOnly GC must defer without dropping segments when scratch cannot be budgeted"
         );
@@ -32107,7 +32214,7 @@ mod kept_write_sets {
         v.collect_with_gate_mode(&mut d, None, UndoCompaction::SealedOnly)
             .unwrap();
         assert!(
-            undo.bank.read().live_segments() < segs_before_pinned,
+            bank.live_segments() < segs_before_pinned,
             "SealedOnly GC must reclaim unreachable sealed segments once scratch fits in budget"
         );
         assert_eq!(
@@ -32150,9 +32257,9 @@ mod kept_write_sets {
                 .unwrap();
             v2.commit(txn, &mut d2).unwrap();
         }
-        let undo2 = t2.undo.get().expect("undo bank initialized");
-        let bytes_before = undo2.bank.read().allocated_bytes();
-        let segs_before = undo2.bank.read().live_segments();
+        let bank2 = t2.undo.get().expect("undo bank initialized");
+        let bytes_before = bank2.allocated_bytes();
+        let segs_before = bank2.live_segments();
         assert!(
             bytes_before >= u64::try_from(overflow_len).unwrap() && segs_before >= 2,
             "expected open segment 0 + sealed overflow segment (bytes={bytes_before}, segs={segs_before})"
@@ -32160,8 +32267,8 @@ mod kept_write_sets {
 
         v2.collect_with_gate_mode(&mut d2, None, UndoCompaction::SealedOnly)
             .unwrap();
-        let bytes_after = undo2.bank.read().allocated_bytes();
-        let segs_after = undo2.bank.read().live_segments();
+        let bytes_after = bank2.allocated_bytes();
+        let segs_after = bank2.live_segments();
         assert!(
             bytes_after < u64::try_from(overflow_len).unwrap() && segs_after < segs_before,
             "SealedOnly GC must reclaim unreachable sealed overflow segment newer than open segment 0 \
@@ -32218,14 +32325,15 @@ mod kept_write_sets {
                 BEFORE_SWEEP_LOCK.with(|h| {
                     *h.borrow_mut() = Some(Box::new(move || at_a_lock.send(()).unwrap()));
                 });
-                t.sweep_sealed_undo(t.undo.get().unwrap()).unwrap();
+                t.sweep_sealed_undo(t.undo.get().unwrap(), &v.clock, None)
+                    .unwrap();
                 // Nobody listens when the write went on at the lock.
                 let _ = swept_tx.send(());
             });
         });
 
-        let undo = t.undo.get().unwrap();
-        assert_eq!(undo.bank.read().live_segments(), 1);
+        let bank = t.undo.get().unwrap();
+        assert_eq!(bank.live_segments(), 1);
         assert_eq!(
             t.get(&v.pool, &mut d, &v.clock, &reader.snapshot(), b"row")
                 .unwrap(),
@@ -32234,12 +32342,379 @@ mod kept_write_sets {
         drop(reader);
         v.collect_with_gate_mode(&mut d, None, UndoCompaction::SealedOnly)
             .unwrap();
-        assert_eq!(undo.bank.read().live_segments(), 0);
+        assert_eq!(bank.live_segments(), 0);
         let now = v.clock.begin().unwrap();
         assert_eq!(
             t.get(&v.pool, &mut d, &v.clock, &now.snapshot(), b"row")
                 .unwrap(),
             Some(b"new".to_vec())
+        );
+    }
+
+    /// W50-2a exact MVCC counterexample: row `R` inserted at `t1` (`v1`), open snapshot `SnapA` at
+    /// `t_mid > t1` (`lwm = t_mid`), row `R` overwritten at `t2 > t_mid` (placing prior `v1 @ t1`
+    /// into sealed segment `S1` whose `max_commit_ts == t1 < lwm`). Proves `S1` is NOT reclaimed
+    /// while `SnapA` is open (`all_pushers_ended_ts >= t2 > lwm`), `SnapA` reads exact `v1`, and
+    /// once `SnapA` closes (`lwm >= t2`), `S1` IS reclaimed in O(segments) with zero head-shard
+    /// scan locks (`BEFORE_SWEEP_LOCK` count == 0).
+    #[test]
+    fn w50_2a_mvcc_counterexample_all_pushers_ended_o1_reclamation() {
+        let _global = memory::test_global_memory_lock();
+        let workers = budget_shard_count().clamp(1, SHARDS);
+        let limit = u64::try_from(workers.saturating_mul(4).saturating_mul(512)).unwrap();
+        let v1_bytes = vec![0xA1u8; 800]; // > 512B segment -> sealed overflow segment S1!
+
+        let v = Versioned::new(64, 1, |_| Box::new(|a: &[u8], b: &[u8]| a.cmp(b)))
+            .unwrap()
+            .with_budget(limit);
+        let t = v.tree(0).unwrap();
+        let mut d = Descender::new();
+
+        // Insert R = v1 at t1.
+        let mut tx1 = v.clock.begin().unwrap();
+        t.put(&v.pool, &mut d, &v.clock, &mut tx1, b"R", &v1_bytes)
+            .unwrap();
+        let t1 = v.commit(tx1, &mut d).unwrap();
+
+        // Advance clock to t_mid > t1 via unrelated commit so lwm = t_mid > t1 == S1.max_commit_ts.
+        let mut tx_mid = v.clock.begin().unwrap();
+        t.put(&v.pool, &mut d, &v.clock, &mut tx_mid, b"U", b"mid")
+            .unwrap();
+        let t_mid = v.commit(tx_mid, &mut d).unwrap();
+        assert!(t_mid > t1);
+
+        // Open SnapA at start = t_mid -> lwm == t_mid > t1!
+        let snap_a = v.clock.begin().unwrap();
+        assert_eq!(snap_a.start, t_mid);
+
+        // Overwrite R = v2 at t2 > t_mid, pushing prior (v1, commit_ts = t1) into sealed S1.
+        let mut tx2 = v.clock.begin().unwrap();
+        t.put(&v.pool, &mut d, &v.clock, &mut tx2, b"R", b"v2")
+            .unwrap();
+        let t2 = v.commit(tx2, &mut d).unwrap();
+        assert!(t2 > t_mid);
+
+        let bank = t.undo.get().expect("undo bank initialized");
+        assert_eq!(bank.live_segments(), 1);
+
+        // While SnapA is open (lwm = t_mid > t1 = S1.max_commit_ts), S1 MUST NOT be reclaimed!
+        v.collect_with_gate_mode(&mut d, None, UndoCompaction::SealedOnly)
+            .unwrap();
+        assert_eq!(
+            bank.live_segments(),
+            1,
+            "S1 must NOT be reclaimed while SnapA (lwm={t_mid} < t2={t2}) is open"
+        );
+        assert_eq!(
+            t.get(&v.pool, &mut d, &v.clock, &snap_a.snapshot(), b"R")
+                .unwrap(),
+            Some(v1_bytes.clone()),
+            "SnapA must read exact v1 from S1"
+        );
+
+        // Close SnapA (lwm advances to >= t2): S1 MUST be reclaimed in O(segments) with 0 head
+        // shard scan locks!
+        drop(snap_a);
+        let shard_locks = Arc::new(AtomicUsize::new(0));
+        let shard_locks_hook = Arc::clone(&shard_locks);
+        BEFORE_SWEEP_LOCK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                shard_locks_hook.fetch_add(1, Ordering::Relaxed);
+            }));
+        });
+        v.collect_with_gate_mode(&mut d, None, UndoCompaction::SealedOnly)
+            .unwrap();
+        BEFORE_SWEEP_LOCK.with(|h| {
+            *h.borrow_mut() = None;
+        });
+
+        assert_eq!(
+            bank.live_segments(),
+            0,
+            "S1 must be reclaimed once SnapA closes"
+        );
+        assert_eq!(bank.allocated_bytes(), 0);
+        assert_eq!(
+            shard_locks.load(Ordering::Relaxed),
+            0,
+            "O(segments) reclamation must drop S1 with 0 head-shard scan locks"
+        );
+
+        let now = v.clock.begin().unwrap();
+        assert_eq!(
+            t.get(&v.pool, &mut d, &v.clock, &now.snapshot(), b"R")
+                .unwrap(),
+            Some(b"v2".to_vec())
+        );
+    }
+
+    /// W50-2a uncommitted-writer rollback & orphaned-abort counterexample: open writer updates row
+    /// (`prior v1 @ t1` in sealed `S1`), advances its own snapshot (`READ COMMITTED` renew so
+    /// `lwm > t1` while writer is STILL OPEN): proves `S1` is NOT reclaimed while writer is open,
+    /// and both explicit rollback (`VTree::restore`) and orphaned drop (`dropped_over`) restore
+    /// `v1` cleanly before `S1` is reclaimed in O(segments).
+    #[test]
+    fn w50_2a_uncommitted_writer_rollback_and_orphan_abort_counterexample() {
+        let _global = memory::test_global_memory_lock();
+        let workers = budget_shard_count().clamp(1, SHARDS);
+        let limit = u64::try_from(workers.saturating_mul(4).saturating_mul(512)).unwrap();
+        let v1_bytes = vec![0xB2u8; 800]; // sealed overflow segment S1
+
+        let v = Versioned::new(64, 1, |_| Box::new(|a: &[u8], b: &[u8]| a.cmp(b)))
+            .unwrap()
+            .with_budget(limit);
+        let t = v.tree(0).unwrap();
+        let mut d = Descender::new();
+
+        // Insert R = v1 at t1.
+        let mut tx1 = v.clock.begin().unwrap();
+        t.put(&v.pool, &mut d, &v.clock, &mut tx1, b"R", &v1_bytes)
+            .unwrap();
+        let t1 = v.commit(tx1, &mut d).unwrap();
+
+        // Advance clock to t_mid > t1.
+        let mut tx_mid = v.clock.begin().unwrap();
+        t.put(&v.pool, &mut d, &v.clock, &mut tx_mid, b"U", b"u1")
+            .unwrap();
+        let _ = v.commit(tx_mid, &mut d).unwrap();
+
+        // Open writer T2 updates R = v2 (pushes prior v1 @ t1 into sealed S1), stays OPEN.
+        let mut tx2 = v.clock.begin().unwrap();
+        t.put(&v.pool, &mut d, &v.clock, &mut tx2, b"R", b"v2_uncommitted")
+            .unwrap();
+
+        // Advance clock via T3 and renew T2's snapshot (READ COMMITTED statement 2): now lwm > t1
+        // even though T2 is still open and has NOT committed or aborted!
+        let mut tx3 = v.clock.begin().unwrap();
+        t.put(&v.pool, &mut d, &v.clock, &mut tx3, b"U2", b"u2")
+            .unwrap();
+        let t3 = v.commit(tx3, &mut d).unwrap();
+        v.clock.renew(&mut tx2).unwrap();
+        assert!(v.clock.low_watermark() >= t3 && t3 > t1);
+
+        let bank = t.undo.get().expect("undo bank initialized");
+        assert_eq!(bank.live_segments(), 1);
+
+        // SealedOnly GC MUST NOT reclaim S1 while uncommitted writer T2 is still open!
+        v.collect_with_gate_mode(&mut d, None, UndoCompaction::SealedOnly)
+            .unwrap();
+        assert_eq!(
+            bank.live_segments(),
+            1,
+            "S1 must NOT be reclaimed while uncommitted writer T2 is open"
+        );
+
+        // Roll back T2 -> VTree::restore MUST restore exact v1 from S1!
+        v.abort(tx2, &mut d).unwrap();
+        let after_rb = v.clock.begin().unwrap();
+        assert_eq!(
+            t.get(&v.pool, &mut d, &v.clock, &after_rb.snapshot(), b"R")
+                .unwrap(),
+            Some(v1_bytes.clone())
+        );
+        drop(after_rb);
+
+        // Now S1 is reclaimed (or already popped by pop_tail during restore).
+        v.collect_with_gate_mode(&mut d, None, UndoCompaction::SealedOnly)
+            .unwrap();
+        assert_eq!(bank.live_segments(), 0);
+        assert_eq!(bank.allocated_bytes(), 0);
+
+        // Part B: Orphaned writer dropped WITHOUT calling abort (Writer::Aborted left in head)
+        // whose prior version sits inside a sealed multi-record segment (so `pop_tail` cannot free
+        // the segment during Step 2 `put_back`, forcing Step 5 to reclaim it in O(segments)).
+        let mut tx_keep = v.clock.begin().unwrap();
+        t.put(&v.pool, &mut d, &v.clock, &mut tx_keep, b"K1", b"val1")
+            .unwrap();
+        v.commit(tx_keep, &mut d).unwrap();
+        let mut tx_keep2 = v.clock.begin().unwrap();
+        t.put(&v.pool, &mut d, &v.clock, &mut tx_keep2, b"K1", b"val2")
+            .unwrap();
+        v.commit(tx_keep2, &mut d).unwrap();
+
+        let mut tx_orphan = v.clock.begin().unwrap();
+        t.put(&v.pool, &mut d, &v.clock, &mut tx_orphan, b"R", b"v_orphan")
+            .unwrap();
+        for w in 0..bank.worker_count() {
+            if let Ok(mut lane) = bank.acquire_worker(u16::try_from(w).unwrap()) {
+                lane.seal_active();
+            }
+        }
+        assert!(bank.live_segments() >= 2);
+        drop(tx_orphan);
+
+        // Step 2 (dropped_over) MUST restore v1 BEFORE Step 5 reclaims all sealed segments in
+        // O(segments) with 0 head-shard scan locks!
+        let shard_locks = Arc::new(AtomicUsize::new(0));
+        let shard_locks_hook = Arc::clone(&shard_locks);
+        BEFORE_SWEEP_LOCK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                shard_locks_hook.fetch_add(1, Ordering::Relaxed);
+            }));
+        });
+        v.collect_with_gate_mode(&mut d, None, UndoCompaction::SealedOnly)
+            .unwrap();
+        BEFORE_SWEEP_LOCK.with(|h| {
+            *h.borrow_mut() = None;
+        });
+
+        let after_orphan = v.clock.begin().unwrap();
+        assert_eq!(
+            t.get(&v.pool, &mut d, &v.clock, &after_orphan.snapshot(), b"R")
+                .unwrap(),
+            Some(v1_bytes)
+        );
+        assert_eq!(bank.live_segments(), 0);
+        assert_eq!(bank.allocated_bytes(), 0);
+        assert_eq!(
+            shard_locks.load(Ordering::Relaxed),
+            0,
+            "after Step 2 restores dropped_over, Step 5 must reclaim with 0 head-shard scan locks"
+        );
+    }
+
+    /// W50-2a multi-thread concurrent stress: 4 writer threads (disjoint keys with mixed commit,
+    /// rollback, and odd payload sizes), 2 concurrent snapshot reader threads (verifying zero
+    /// `LimboError::Corrupt` and exact per-key byte oracle), and 1 background `SealedOnly` +
+    /// periodic `Full` collector thread, proving zero corruption and exact 0 held budget on drop.
+    #[test]
+    fn w50_2a_concurrent_append_resolve_and_sealed_sweep_stress() {
+        let _global = memory::test_global_memory_lock();
+        let workers = budget_shard_count().clamp(1, SHARDS);
+        let limit = u64::try_from(workers.saturating_mul(4).saturating_mul(1024)).unwrap();
+
+        let v = Arc::new(
+            Versioned::new(256, 1, |_| Box::new(|a: &[u8], b: &[u8]| a.cmp(b)))
+                .unwrap()
+                .with_budget(limit),
+        );
+        let t = v.tree(0).unwrap();
+        let upstream = Arc::clone(v.clock.budget.credit_budget());
+
+        let writer_count = 4usize;
+        let keys_per_writer = 8usize;
+        let rounds = 80usize;
+
+        // Seed all keys so every writer round overwrites and pushes undo records.
+        {
+            let mut d = Descender::new();
+            for w in 0..writer_count {
+                for k in 0..keys_per_writer {
+                    let key = format!("w{w:02}_k{k:02}").into_bytes();
+                    let val = vec![u8::try_from((w * 16 + k) & 0xFF).unwrap(); 65];
+                    let mut txn = v.clock.begin().unwrap();
+                    t.put(&v.pool, &mut d, &v.clock, &mut txn, &key, &val)
+                        .unwrap();
+                    v.commit(txn, &mut d).unwrap();
+                }
+            }
+        }
+
+        let done_writers = Arc::new(AtomicUsize::new(0));
+        let stop_bg = Arc::new(AtomicBool::new(false));
+
+        std::thread::scope(|scope| {
+            // 4 concurrent writer threads with mixed odd/boundary payloads and periodic rollbacks.
+            for w in 0..writer_count {
+                let v = Arc::clone(&v);
+                let t = Arc::clone(&t);
+                let done_writers = Arc::clone(&done_writers);
+                scope.spawn(move || {
+                    let mut d = Descender::new();
+                    let sizes = [1usize, 7, 8, 9, 15, 63, 64, 137];
+                    for r in 0..rounds {
+                        let k = r % keys_per_writer;
+                        let key = format!("w{w:02}_k{k:02}").into_bytes();
+                        let len = sizes[r % sizes.len()];
+                        let fill = u8::try_from(((w * 31) + r + 1) & 0xFF).unwrap();
+                        let val = vec![fill; len];
+                        let mut txn = v.clock.begin().unwrap();
+                        match t.put(&v.pool, &mut d, &v.clock, &mut txn, &key, &val) {
+                            Ok(_) => {
+                                if r % 7 == 0 {
+                                    v.abort(txn, &mut d).unwrap();
+                                } else {
+                                    let _ = v.commit(txn, &mut d);
+                                }
+                            }
+                            Err(LimboError::MemoryBudget(_)) => {
+                                v.abort(txn, &mut d).unwrap();
+                            }
+                            Err(e) => panic!("unexpected write error: {e:?}"),
+                        }
+                    }
+                    done_writers.fetch_add(1, Ordering::Release);
+                });
+            }
+
+            // 2 concurrent snapshot readers continuously reading across staggered snapshots.
+            for _ in 0..2 {
+                let v = Arc::clone(&v);
+                let t = Arc::clone(&t);
+                let stop_bg = Arc::clone(&stop_bg);
+                scope.spawn(move || {
+                    let mut d = Descender::new();
+                    let mut reads = 0usize;
+                    while !stop_bg.load(Ordering::Acquire) || reads < 16 {
+                        let snap_txn = v.clock.begin().unwrap();
+                        let snap = snap_txn.snapshot();
+                        for w in 0..writer_count {
+                            for k in 0..keys_per_writer {
+                                let key = format!("w{w:02}_k{k:02}").into_bytes();
+                                let row = t
+                                    .get(&v.pool, &mut d, &v.clock, &snap, &key)
+                                    .expect("concurrent snapshot read must never return Corrupt")
+                                    .expect("seeded key must remain present");
+                                assert!(
+                                    !row.is_empty() && row.iter().all(|&b| b == row[0]),
+                                    "torn read detected on key {:?}: len={}",
+                                    key,
+                                    row.len()
+                                );
+                            }
+                        }
+                        drop(snap_txn);
+                        reads += 1;
+                    }
+                });
+            }
+
+            // 1 concurrent collector alternating `SealedOnly` and occasional `Full`.
+            let v_gc = Arc::clone(&v);
+            let done_gc = Arc::clone(&done_writers);
+            let stop_gc = Arc::clone(&stop_bg);
+            scope.spawn(move || {
+                let mut d = Descender::new();
+                let mut pass = 0usize;
+                while done_gc.load(Ordering::Acquire) < writer_count {
+                    let mode = if pass % 8 == 7 {
+                        UndoCompaction::Full
+                    } else {
+                        UndoCompaction::SealedOnly
+                    };
+                    v_gc.collect_with_gate_mode(&mut d, None, mode)
+                        .expect("concurrent collection must never fail with Corrupt");
+                    pass += 1;
+                }
+                stop_gc.store(true, Ordering::Release);
+            });
+        });
+
+        let mut d = Descender::new();
+        v.collect_with_gate_mode(&mut d, None, UndoCompaction::Full)
+            .unwrap();
+        let bank = t.undo.get().expect("undo bank initialized");
+        assert_eq!(bank.live_segments(), 0);
+        assert_eq!(bank.allocated_bytes(), 0);
+        assert_eq!(v.sealed_undo_bytes(), 0);
+        assert_eq!(v.active_undo_bytes(), 0);
+
+        drop(t);
+        drop(v);
+        assert_eq!(
+            upstream.global_used(),
+            0,
+            "dropping Versioned must return exact 0 bytes to HierarchicalBudget"
         );
     }
 }

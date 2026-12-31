@@ -1,36 +1,45 @@
-//! Inline 8-byte [`VersionHandle`], safe-Rust segmented [`UndoSlabBank`], and LeanStore
-//! [`GraveyardIndex`] (Phase 1 Item 1.3, `docs/CONCURRENCY_DESIGN.md`).
+//! Inline 8-byte [`VersionHandle`], safe-Rust 8B-aligned `AtomicU64` [`UndoSlabBank`], and
+//! LeanStore [`GraveyardIndex`] (Phase 1 Item 1.3, `docs/CONCURRENCY_DESIGN.md`).
 //!
 //! - [`VersionHandle`] packs `(worker: 12b, segment: 20b, offset: 32b)` into a `u64` with `0`
 //!   reserved for [`VersionHandle::NONE`].
 //! - [`UndoSlabBank`] stores historical undo deltas in per-worker cache-line-isolated append-only
-//!   segmented byte slabs backed by doubling [`OnceLock`] segment buckets (never moving or
-//!   reallocating prior segments). Active segments store bytes in `Box<[AtomicU8]>` so an owning
-//!   worker appends at higher offsets while concurrent readers decode earlier offsets with zero
-//!   locks, zero `Arc`, zero `Vec<u8>` clones, and zero `unsafe`. Overflow and Steam-compacted
-//!   segments are published as immutable `Box<[u8]>` slices.
+//!   segmented slabs backed by doubling [`ArcSwapOption`] segment buckets (never moving or
+//!   reallocating prior segments). Active segments store 8-byte-aligned records in
+//!   `Box<[AtomicU64]>` so an owning worker appends at higher word boundaries while concurrent
+//!   readers decode earlier offsets wait-free with zero locks, zero overlapping words, zero
+//!   `Vec<u8>` clones, and zero `unsafe`. Overflow and Steam-compacted segments are published as
+//!   immutable `Box<[u8]>` slices.
 //! - [`GraveyardIndex`] stores logically deleted tombstones outside hot primary leaves. Snapshots
 //!   with `snap_ts >= graveyard_max_ts` skip the graveyard in one `Acquire` load.
 
 use super::memory::Source;
 use super::page::PAGE_SIZE;
 use crate::error::LimboError;
-use crate::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use crate::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use crate::sync::{Arc, OnceLock, RwLock};
 use crate::Result;
+use arc_swap::{ArcSwapOption, Guard};
+use crossbeam_utils::CachePadded;
+use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::FxHashSet;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::mem::size_of;
 use std::ops::{Bound, RangeBounds};
 
-/// Bit 0 of [`UndoDelta::flags`]: this version marks a logical row deletion (tombstone).
+/// Bit 0 of [`UndoDeltaGuard::flags`]: this version marks a logical row deletion (tombstone).
 pub const UNDO_FLAG_REMOVED: u8 = 1 << 0;
 
-/// Bit 1 of [`UndoDelta::flags`]: payload encodes a delta rather than a full row image.
+/// Bit 1 of [`UndoDeltaGuard::flags`]: payload encodes a delta rather than a full row image.
 pub const UNDO_FLAG_DELTA: u8 = 1 << 1;
 
 const UNDO_FLAGS_VALID_MASK: u8 = UNDO_FLAG_REMOVED | UNDO_FLAG_DELTA;
+
+/// Width in bytes of one active-segment atomic word (`u64`).
+const WORD_BYTES: usize = size_of::<u64>();
+const WORD_MASK: usize = WORD_BYTES.saturating_sub(1);
+const WORD_SHIFT: u32 = WORD_BYTES.trailing_zeros();
 
 /// Fixed 8-byte segment header (`magic: [u8; 4]` + `worker_and_flags: u32`).
 /// Ensures every valid record starts at `offset >= 8`, so even `(worker=0, segment=0)` never
@@ -40,6 +49,7 @@ pub const SEGMENT_HEADER_BYTES: usize = 8;
 /// Fixed 32-byte undo record header:
 /// `magic(4) + flags(1) + reserved(3) + payload_len(4) + header_tag(4) + commit_ts(8) + prev(8)`.
 pub const RECORD_HEADER_BYTES: usize = 32;
+const RECORD_HEADER_WORDS: usize = RECORD_HEADER_BYTES.wrapping_shr(WORD_SHIFT);
 
 const SEGMENT_MAGIC: [u8; 4] = *b"AUS1";
 const RECORD_MAGIC: u32 = 0x554E_444F; // "UNDO"
@@ -52,6 +62,121 @@ const SEGMENT_BUCKETS: usize = 21;
 
 /// The segment id that names none: no active append segment is open, or a lane's live segments end.
 const NO_SEGMENT: u32 = u32::MAX;
+
+#[inline]
+fn align_up_word(bytes: usize) -> Result<usize> {
+    let rem = bytes & WORD_MASK;
+    if rem == 0 {
+        Ok(bytes)
+    } else {
+        bytes
+            .checked_add(WORD_BYTES.saturating_sub(rem))
+            .ok_or(LimboError::TooBig)
+    }
+}
+
+#[inline]
+fn words_for_aligned(aligned_bytes: usize) -> usize {
+    aligned_bytes.wrapping_shr(WORD_SHIFT)
+}
+
+/// Shared cache-line-isolated counters coupling [`UndoSlabBank`] segment seals/drops with MVCC
+/// writer epochs and background collection wakeups (`no-shared-writes`).
+pub struct UndoSlabCounters {
+    /// Monotonic writer-epoch counter starting at `1`; incremented (`SeqCst`) strictly on segment
+    /// seal so writers read a read-mostly line without per-commit shared writes.
+    writer_epoch: CachePadded<AtomicU64>,
+    /// Incremented (`SeqCst`) on the cold orphan-abort path (`Txn::drop` with uncommitted changes)
+    /// before releasing the writer's `WorkerSlot`.
+    orphan_abort_gen: CachePadded<AtomicU64>,
+    /// Total bytes held across currently sealed undo segments sharing these counters.
+    sealed_bytes: CachePadded<AtomicU64>,
+    /// Total bytes held across currently active (open) undo segments sharing these counters.
+    active_bytes: CachePadded<AtomicU64>,
+}
+
+impl UndoSlabCounters {
+    pub fn new() -> Self {
+        Self {
+            writer_epoch: CachePadded::new(AtomicU64::new(1)),
+            orphan_abort_gen: CachePadded::new(AtomicU64::new(0)),
+            sealed_bytes: CachePadded::new(AtomicU64::new(0)),
+            active_bytes: CachePadded::new(AtomicU64::new(0)),
+        }
+    }
+
+    #[inline]
+    pub fn current_writer_epoch(&self) -> u64 {
+        self.writer_epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn advance_writer_epoch(&self) -> u64 {
+        self.writer_epoch.fetch_add(1, Ordering::SeqCst)
+    }
+
+    #[inline]
+    pub fn orphan_abort_gen(&self) -> u64 {
+        self.orphan_abort_gen.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn note_orphan_abort(&self) {
+        self.orphan_abort_gen.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[inline]
+    pub fn sealed_bytes(&self) -> u64 {
+        self.sealed_bytes.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn active_bytes(&self) -> u64 {
+        self.active_bytes.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn add_active(&self, bytes: u64) {
+        if bytes > 0 {
+            self.active_bytes.fetch_add(bytes, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn sub_active(&self, bytes: u64) {
+        if bytes > 0 {
+            self.active_bytes.fetch_sub(bytes, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn add_sealed(&self, bytes: u64) {
+        if bytes > 0 {
+            self.sealed_bytes.fetch_add(bytes, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn sub_sealed(&self, bytes: u64) {
+        if bytes > 0 {
+            self.sealed_bytes.fetch_sub(bytes, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn transition_active_to_sealed(&self, bytes: u64) {
+        if bytes > 0 {
+            self.sealed_bytes.fetch_add(bytes, Ordering::Release);
+            self.active_bytes.fetch_sub(bytes, Ordering::Release);
+        }
+    }
+}
+
+impl Default for UndoSlabCounters {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Default active segment byte size derived at runtime from the host kernel's virtual memory page
 /// size (`sysconf(_SC_PAGESIZE)` / `GetSystemInfo().dwPageSize`), falling back to [`PAGE_SIZE`].
@@ -138,22 +263,27 @@ impl VersionHandle {
     }
 }
 
-/// Zero-copy borrowed payload view inside an undo slab segment.
+/// Zero-copy borrowed payload view valid inside wait-free callback reads
+/// ([`UndoSlabBank::with_get`], [`UndoSlabBank::with_resolved_as_of`]) and from
+/// [`UndoPayload::borrow`].
 #[derive(Clone, Copy)]
-pub enum UndoPayload<'a> {
+pub enum BorrowedUndoPayload<'a> {
     /// Immutable byte slice from a sealed, overflow, or compacted segment.
     Sealed(&'a [u8]),
-    /// Atomic byte slice from an active append-only segment, synchronized by the segment's
-    /// `committed_len` Acquire/Release watermark.
-    Active(&'a [AtomicU8]),
+    /// Word-wide atomic slice from an 8-byte-aligned active append-only segment, synchronized by
+    /// the segment's `committed_len` Acquire/Release watermark (zero overlapping words).
+    Active {
+        words: &'a [AtomicU64],
+        byte_len: usize,
+    },
 }
 
-impl<'a> UndoPayload<'a> {
+impl<'a> BorrowedUndoPayload<'a> {
     #[inline]
     pub const fn len(&self) -> usize {
         match self {
             Self::Sealed(s) => s.len(),
-            Self::Active(s) => s.len(),
+            Self::Active { byte_len, .. } => *byte_len,
         }
     }
 
@@ -167,7 +297,7 @@ impl<'a> UndoPayload<'a> {
     pub const fn as_slice(&self) -> Option<&'a [u8]> {
         match self {
             Self::Sealed(s) => Some(s),
-            Self::Active(_) => None,
+            Self::Active { .. } => None,
         }
     }
 
@@ -176,21 +306,45 @@ impl<'a> UndoPayload<'a> {
     pub fn get(&self, idx: usize) -> Option<u8> {
         match self {
             Self::Sealed(s) => s.get(idx).copied(),
-            Self::Active(s) => s.get(idx).map(|b| b.load(Ordering::Relaxed)),
+            Self::Active { words, byte_len } => {
+                if idx >= *byte_len {
+                    return None;
+                }
+                let word = words
+                    .get(idx.wrapping_shr(WORD_SHIFT))?
+                    .load(Ordering::Relaxed);
+                let shift = u32::try_from(idx & WORD_MASK).ok()?.wrapping_mul(8);
+                u8::try_from(word.wrapping_shr(shift) & 0xFF).ok()
+            }
         }
     }
 
-    /// Compares payload bytes against `expected` without allocating.
+    /// Compares payload bytes against `expected` without allocating (word-wide on active slabs).
     pub fn eq_bytes(&self, expected: &[u8]) -> bool {
         match self {
             Self::Sealed(s) => *s == expected,
-            Self::Active(s) => {
-                if s.len() != expected.len() {
+            Self::Active { words, byte_len } => {
+                if *byte_len != expected.len() {
                     return false;
                 }
-                s.iter()
-                    .zip(expected.iter())
-                    .all(|(a, &b)| a.load(Ordering::Relaxed) == b)
+                let (chunks, rem) = expected.as_chunks::<WORD_BYTES>();
+                let mut word_iter = words.iter();
+                for arr in chunks {
+                    let Some(w) = word_iter.next() else {
+                        return false;
+                    };
+                    if w.load(Ordering::Relaxed) != u64::from_le_bytes(*arr) {
+                        return false;
+                    }
+                }
+                if rem.is_empty() {
+                    return true;
+                }
+                let Some(last) = word_iter.next() else {
+                    return false;
+                };
+                let bytes = last.load(Ordering::Relaxed).to_le_bytes();
+                bytes.get(..rem.len()) == Some(rem)
             }
         }
     }
@@ -203,9 +357,21 @@ impl<'a> UndoPayload<'a> {
         }
         match self {
             Self::Sealed(s) => dst.copy_from_slice(s),
-            Self::Active(s) => {
-                for (d, src) in dst.iter_mut().zip(s.iter()) {
-                    *d = src.load(Ordering::Relaxed);
+            Self::Active { words, .. } => {
+                let (chunks, rem) = dst.as_chunks_mut::<WORD_BYTES>();
+                let mut word_iter = words.iter();
+                for chunk in chunks {
+                    if let Some(w) = word_iter.next() {
+                        *chunk = w.load(Ordering::Relaxed).to_le_bytes();
+                    }
+                }
+                if !rem.is_empty() {
+                    if let Some(last) = word_iter.next() {
+                        let bytes = last.load(Ordering::Relaxed).to_le_bytes();
+                        if let Some(src) = bytes.get(..rem.len()) {
+                            rem.copy_from_slice(src);
+                        }
+                    }
                 }
             }
         }
@@ -217,14 +383,7 @@ impl<'a> UndoPayload<'a> {
         let mut out = Vec::new();
         out.try_reserve_exact(self.len())
             .map_err(|_| LimboError::OutOfMemory)?;
-        match self {
-            Self::Sealed(s) => out.extend_from_slice(s),
-            Self::Active(s) => {
-                for b in *s {
-                    out.push(b.load(Ordering::Relaxed));
-                }
-            }
-        }
+        self.extend_into(&mut out);
         Ok(out)
     }
 
@@ -240,48 +399,248 @@ impl<'a> UndoPayload<'a> {
     fn extend_into(&self, dst: &mut Vec<u8>) {
         match self {
             Self::Sealed(s) => dst.extend_from_slice(s),
-            Self::Active(s) => {
-                for b in *s {
-                    dst.push(b.load(Ordering::Relaxed));
+            Self::Active { words, byte_len } => {
+                let full_words = byte_len.wrapping_shr(WORD_SHIFT);
+                let rem = *byte_len & WORD_MASK;
+                if let Some(full) = words.get(..full_words) {
+                    for w in full {
+                        dst.extend_from_slice(&w.load(Ordering::Relaxed).to_le_bytes());
+                    }
+                }
+                if rem > 0 {
+                    if let Some(last) = words.get(full_words) {
+                        let bytes = last.load(Ordering::Relaxed).to_le_bytes();
+                        if let Some(prefix) = bytes.get(..rem) {
+                            dst.extend_from_slice(prefix);
+                        }
+                    }
                 }
             }
         }
     }
 }
 
-impl PartialEq<[u8]> for UndoPayload<'_> {
+impl PartialEq<[u8]> for BorrowedUndoPayload<'_> {
     fn eq(&self, other: &[u8]) -> bool {
         self.eq_bytes(other)
     }
 }
 
-impl PartialEq<&[u8]> for UndoPayload<'_> {
+impl PartialEq<&[u8]> for BorrowedUndoPayload<'_> {
     fn eq(&self, other: &&[u8]) -> bool {
         self.eq_bytes(other)
     }
 }
 
-impl PartialEq for UndoPayload<'_> {
+impl PartialEq for BorrowedUndoPayload<'_> {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Sealed(a), Self::Sealed(b)) => a == b,
-            (Self::Active(a), Self::Sealed(b)) => Self::Active(a).eq_bytes(b),
-            (Self::Sealed(a), Self::Active(b)) => Self::Active(b).eq_bytes(a),
-            (Self::Active(a), Self::Active(b)) => {
-                if a.len() != b.len() {
+            (a @ Self::Active { .. }, Self::Sealed(b)) => a.eq_bytes(b),
+            (Self::Sealed(a), b @ Self::Active { .. }) => b.eq_bytes(a),
+            (
+                Self::Active {
+                    words: aw,
+                    byte_len: alen,
+                },
+                Self::Active {
+                    words: bw,
+                    byte_len: blen,
+                },
+            ) => {
+                if alen != blen {
                     return false;
                 }
-                a.iter()
-                    .zip(b.iter())
+                let full = alen.wrapping_shr(WORD_SHIFT);
+                let rem = *alen & WORD_MASK;
+                let (Some(af), Some(bf)) = (aw.get(..full), bw.get(..full)) else {
+                    return false;
+                };
+                if !af
+                    .iter()
+                    .zip(bf.iter())
                     .all(|(x, y)| x.load(Ordering::Relaxed) == y.load(Ordering::Relaxed))
+                {
+                    return false;
+                }
+                if rem == 0 {
+                    return true;
+                }
+                let (Some(al), Some(bl)) = (aw.get(full), bw.get(full)) else {
+                    return false;
+                };
+                let ab = al.load(Ordering::Relaxed).to_le_bytes();
+                let bb = bl.load(Ordering::Relaxed).to_le_bytes();
+                ab.get(..rem) == bb.get(..rem)
             }
         }
     }
 }
 
-impl Eq for UndoPayload<'_> {}
+impl Eq for BorrowedUndoPayload<'_> {}
 
-impl fmt::Debug for UndoPayload<'_> {
+impl fmt::Debug for BorrowedUndoPayload<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match self {
+            Self::Sealed(_) => "Sealed",
+            Self::Active { .. } => "Active",
+        };
+        write!(f, "BorrowedUndoPayload::{kind}(len={})", self.len())
+    }
+}
+
+/// Zero-copy borrowed view over an undo delta record valid inside wait-free callbacks.
+#[derive(Clone, Copy, Debug)]
+pub struct BorrowedUndoDelta<'a> {
+    pub commit_ts: u64,
+    pub prev: VersionHandle,
+    pub flags: u8,
+    pub payload: BorrowedUndoPayload<'a>,
+}
+
+impl BorrowedUndoDelta<'_> {
+    #[inline]
+    pub const fn is_removed(&self) -> bool {
+        self.flags & UNDO_FLAG_REMOVED != 0
+    }
+
+    #[inline]
+    pub const fn is_delta(&self) -> bool {
+        self.flags & UNDO_FLAG_DELTA != 0
+    }
+}
+
+/// Guard-pinned immutable byte payload inside a sealed, overflow, or compacted segment.
+pub struct SealedUndoPayload {
+    guard: Guard<Option<std::sync::Arc<Segment>>>,
+    start: usize,
+    end: usize,
+}
+
+/// Guard-pinned word-wide atomic payload inside an 8-byte-aligned active segment.
+pub struct ActiveUndoPayload {
+    guard: Guard<Option<std::sync::Arc<Segment>>>,
+    word_start: usize,
+    word_end: usize,
+    byte_len: usize,
+}
+
+impl ActiveUndoPayload {
+    #[inline]
+    pub fn words(&self) -> &[AtomicU64] {
+        match self.guard.as_ref().map(|s| &s.storage) {
+            Some(SegmentStorage::Active(words)) => {
+                words.get(self.word_start..self.word_end).unwrap_or(&[])
+            }
+            _ => &[],
+        }
+    }
+
+    #[inline]
+    pub const fn byte_len(&self) -> usize {
+        self.byte_len
+    }
+}
+
+/// Wait-free guard-pinned zero-copy payload view inside an undo slab segment.
+pub enum UndoPayload {
+    /// Immutable byte slice from a sealed, overflow, or compacted segment.
+    Sealed(SealedUndoPayload),
+    /// Word-wide `AtomicU64` slice from an 8-byte-aligned active segment.
+    Active(ActiveUndoPayload),
+}
+
+impl UndoPayload {
+    /// Borrows this pinned payload as a zero-copy [`BorrowedUndoPayload`].
+    #[inline]
+    pub fn borrow(&self) -> BorrowedUndoPayload<'_> {
+        match self {
+            Self::Sealed(s) => {
+                let slice = match s.guard.as_ref().map(|seg| &seg.storage) {
+                    Some(SegmentStorage::Sealed(bytes)) => bytes.get(s.start..s.end).unwrap_or(&[]),
+                    _ => &[],
+                };
+                BorrowedUndoPayload::Sealed(slice)
+            }
+            Self::Active(a) => BorrowedUndoPayload::Active {
+                words: a.words(),
+                byte_len: a.byte_len,
+            },
+        }
+    }
+
+    #[inline]
+    pub const fn len(&self) -> usize {
+        match self {
+            Self::Sealed(s) => s.end.saturating_sub(s.start),
+            Self::Active(a) => a.byte_len,
+        }
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns the plain byte slice directly when backed by an immutable sealed segment.
+    #[inline]
+    pub fn as_slice(&self) -> Option<&[u8]> {
+        self.borrow().as_slice()
+    }
+
+    /// Reads the byte at `idx` without allocating.
+    #[inline]
+    pub fn get(&self, idx: usize) -> Option<u8> {
+        self.borrow().get(idx)
+    }
+
+    /// Compares payload bytes against `expected` without allocating.
+    #[inline]
+    pub fn eq_bytes(&self, expected: &[u8]) -> bool {
+        self.borrow().eq_bytes(expected)
+    }
+
+    /// Copies payload bytes into `dst`, returning [`LimboError::InvalidBlobSize`] if lengths
+    /// differ.
+    #[inline]
+    pub fn copy_to_slice(&self, dst: &mut [u8]) -> Result<()> {
+        self.borrow().copy_to_slice(dst)
+    }
+
+    /// Materializes an owned copy using fallible allocation.
+    #[inline]
+    pub fn to_vec(&self) -> Result<Vec<u8>> {
+        self.borrow().to_vec()
+    }
+
+    /// Appends payload bytes onto `dst` using fallible capacity reservation.
+    #[inline]
+    pub fn append_to(&self, dst: &mut Vec<u8>) -> Result<()> {
+        self.borrow().append_to(dst)
+    }
+}
+
+impl PartialEq<[u8]> for UndoPayload {
+    fn eq(&self, other: &[u8]) -> bool {
+        self.eq_bytes(other)
+    }
+}
+
+impl PartialEq<&[u8]> for UndoPayload {
+    fn eq(&self, other: &&[u8]) -> bool {
+        self.eq_bytes(other)
+    }
+}
+
+impl PartialEq for UndoPayload {
+    fn eq(&self, other: &Self) -> bool {
+        self.borrow() == other.borrow()
+    }
+}
+
+impl Eq for UndoPayload {}
+
+impl fmt::Debug for UndoPayload {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let kind = match self {
             Self::Sealed(_) => "Sealed",
@@ -291,16 +650,16 @@ impl fmt::Debug for UndoPayload<'_> {
     }
 }
 
-/// Zero-copy borrowed view over an immutable undo delta record inside a slab segment.
-#[derive(Clone, Copy, Debug)]
-pub struct UndoDelta<'a> {
+/// Wait-free guard-pinned view over an immutable undo delta record inside a slab segment.
+#[derive(Debug)]
+pub struct UndoDeltaGuard {
     pub commit_ts: u64,
     pub prev: VersionHandle,
     pub flags: u8,
-    pub payload: UndoPayload<'a>,
+    pub payload: UndoPayload,
 }
 
-impl UndoDelta<'_> {
+impl UndoDeltaGuard {
     #[inline]
     pub const fn is_removed(&self) -> bool {
         self.flags & UNDO_FLAG_REMOVED != 0
@@ -471,33 +830,74 @@ impl Drop for BudgetBacking {
     }
 }
 
-#[repr(u8)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SegmentState {
-    Active = 0,
-    Sealed = 1,
+/// Explicit reclamation lifecycle of a [`Segment`] (`no-implicit-states`), packed into one
+/// `AtomicU64` (`[tag: 2b | value: 62b]`) so transitions (`Active -> SealedPending ->
+/// AllPushersEnded`) are single-instruction atomic CAS operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReclaimState {
+    Active,
+    SealedPending(u64),
+    AllPushersEnded(u64),
+    MustScan,
 }
 
-impl SegmentState {
-    fn from_u8(raw: u8) -> Option<Self> {
-        match raw {
-            0 => Some(Self::Active),
-            1 => Some(Self::Sealed),
-            _ => None,
+impl ReclaimState {
+    const TAG_SHIFT: u32 = 62;
+    const VAL_MASK: u64 = 0x3FFF_FFFF_FFFF_FFFF;
+    const TAG_ACTIVE: u64 = 0;
+    const TAG_SEALED_PENDING: u64 = 1u64.wrapping_shl(Self::TAG_SHIFT);
+    const TAG_ALL_PUSHERS_ENDED: u64 = 2u64.wrapping_shl(Self::TAG_SHIFT);
+    const TAG_MUST_SCAN: u64 = 3u64.wrapping_shl(Self::TAG_SHIFT);
+
+    #[inline]
+    const fn encode(self) -> u64 {
+        match self {
+            Self::Active => Self::TAG_ACTIVE,
+            Self::SealedPending(epoch) => {
+                if epoch == 0 || epoch > Self::VAL_MASK {
+                    Self::TAG_MUST_SCAN
+                } else {
+                    Self::TAG_SEALED_PENDING | epoch
+                }
+            }
+            Self::AllPushersEnded(ts) => {
+                if ts > Self::VAL_MASK {
+                    Self::TAG_MUST_SCAN
+                } else {
+                    Self::TAG_ALL_PUSHERS_ENDED | ts
+                }
+            }
+            Self::MustScan => Self::TAG_MUST_SCAN,
+        }
+    }
+
+    #[inline]
+    const fn decode(raw: u64) -> Self {
+        let tag = raw & Self::TAG_MUST_SCAN;
+        let val = raw & Self::VAL_MASK;
+        if tag == Self::TAG_ACTIVE {
+            Self::Active
+        } else if tag == Self::TAG_SEALED_PENDING {
+            Self::SealedPending(val)
+        } else if tag == Self::TAG_ALL_PUSHERS_ENDED {
+            Self::AllPushersEnded(val)
+        } else {
+            Self::MustScan
         }
     }
 }
 
 enum SegmentStorage {
     Sealed(Box<[u8]>),
-    Active(Box<[AtomicU8]>),
+    Active(Box<[AtomicU64]>),
 }
 
 impl SegmentStorage {
+    #[inline]
     fn capacity(&self) -> usize {
         match self {
             Self::Sealed(b) => b.len(),
-            Self::Active(b) => b.len(),
+            Self::Active(w) => w.len().saturating_mul(WORD_BYTES),
         }
     }
 }
@@ -507,58 +907,167 @@ struct Segment {
     committed_len: AtomicUsize,
     min_commit_ts: AtomicU64,
     max_commit_ts: AtomicU64,
+    /// Lower bound on the end timestamp of already-committed pushers (e.g. escrow materialization).
+    min_end_ts: AtomicU64,
     record_count: AtomicU32,
-    state: AtomicU8,
-    /// Its lane's live segments before and after it by id ([`WorkerLane::live`]).
+    reclaim_state: AtomicU64,
+    /// Set wait-free if an orphaned `Writer::Aborted` head referencing this segment is adopted by
+    /// another writer, forcing exact reachability scanning instead of O(1) watermark drop.
+    must_scan: AtomicBool,
+    /// Intrusive live-segment doubly-linked list maintained strictly under `WorkerLane::writer`.
     prev_live: AtomicU32,
     next_live: AtomicU32,
+    budget: Arc<BudgetBacking>,
+    counters: Option<Arc<UndoSlabCounters>>,
+    /// Tracks whether this segment's capacity is still charged to `budget` and `counters`;
+    /// cleared atomically once on unlink or `Drop` so charges are never leaked or double-refunded.
+    charged: AtomicBool,
 }
 
 impl Segment {
-    fn new_active(bytes: Box<[AtomicU8]>) -> Self {
+    fn new_active(
+        words: Box<[AtomicU64]>,
+        budget: Arc<BudgetBacking>,
+        counters: Option<Arc<UndoSlabCounters>>,
+    ) -> Self {
+        let cap = u64::try_from(words.len().saturating_mul(WORD_BYTES)).unwrap_or(u64::MAX);
+        if let Some(ref c) = counters {
+            c.add_active(cap);
+        }
         Self {
-            storage: SegmentStorage::Active(bytes),
+            storage: SegmentStorage::Active(words),
             committed_len: AtomicUsize::new(SEGMENT_HEADER_BYTES),
             min_commit_ts: AtomicU64::new(u64::MAX),
             max_commit_ts: AtomicU64::new(0),
+            min_end_ts: AtomicU64::new(0),
             record_count: AtomicU32::new(0),
-            state: AtomicU8::new(SegmentState::Active as u8),
+            reclaim_state: AtomicU64::new(ReclaimState::Active.encode()),
+            must_scan: AtomicBool::new(false),
             prev_live: AtomicU32::new(NO_SEGMENT),
             next_live: AtomicU32::new(NO_SEGMENT),
+            budget,
+            counters,
+            charged: AtomicBool::new(true),
         }
     }
 
     fn new_sealed(
         bytes: Box<[u8]>,
-        min_commit_ts: u64,
-        max_commit_ts: u64,
-        record_count: u32,
+        meta: SealedInit,
+        budget: Arc<BudgetBacking>,
+        counters: Option<Arc<UndoSlabCounters>>,
     ) -> Self {
         let len = bytes.len();
+        let cap = u64::try_from(len).unwrap_or(u64::MAX);
+        if let Some(ref c) = counters {
+            c.add_sealed(cap);
+        }
+        let initial_state = match meta.seal_epoch {
+            Some(epoch) => ReclaimState::SealedPending(epoch),
+            None => ReclaimState::MustScan,
+        };
         Self {
             storage: SegmentStorage::Sealed(bytes),
             committed_len: AtomicUsize::new(len),
-            min_commit_ts: AtomicU64::new(min_commit_ts),
-            max_commit_ts: AtomicU64::new(max_commit_ts),
-            record_count: AtomicU32::new(record_count),
-            state: AtomicU8::new(SegmentState::Sealed as u8),
+            min_commit_ts: AtomicU64::new(meta.min_commit_ts),
+            max_commit_ts: AtomicU64::new(meta.max_commit_ts),
+            min_end_ts: AtomicU64::new(meta.min_end_ts),
+            record_count: AtomicU32::new(meta.record_count),
+            reclaim_state: AtomicU64::new(initial_state.encode()),
+            must_scan: AtomicBool::new(false),
             prev_live: AtomicU32::new(NO_SEGMENT),
             next_live: AtomicU32::new(NO_SEGMENT),
+            budget,
+            counters,
+            charged: AtomicBool::new(true),
         }
     }
 
+    #[inline]
+    fn claim_charge(&self) -> bool {
+        self.charged.swap(false, Ordering::AcqRel)
+    }
+
+    #[inline]
     fn capacity_bytes(&self) -> u64 {
         u64::try_from(self.storage.capacity()).unwrap_or(u64::MAX)
     }
 
+    #[inline]
+    fn reclaim_state(&self) -> ReclaimState {
+        ReclaimState::decode(self.reclaim_state.load(Ordering::Acquire))
+    }
+
+    /// Transitions an `Active` segment to sealed once (`Active -> SealedPending | MustScan`),
+    /// allocating a monotonic `seal_epoch` strictly after sealing so every writer that appended
+    /// into this segment holds `0 < writing_gen <= seal_epoch`.
     fn seal(&self) {
-        self.state
-            .store(SegmentState::Sealed as u8, Ordering::Release);
+        if self.is_sealed() {
+            return;
+        }
+        let next_state = if self.must_scan.load(Ordering::Acquire) {
+            ReclaimState::MustScan
+        } else if let Some(ref c) = self.counters {
+            ReclaimState::SealedPending(c.advance_writer_epoch())
+        } else {
+            ReclaimState::MustScan
+        };
+        if self
+            .reclaim_state
+            .compare_exchange(
+                ReclaimState::Active.encode(),
+                next_state.encode(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            if let Some(ref c) = self.counters {
+                c.transition_active_to_sealed(self.capacity_bytes());
+            }
+        }
+    }
+
+    #[inline]
+    fn mark_must_scan(&self) {
+        self.must_scan.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    fn try_latch_pushers_ended(&self, seal_epoch: u64, ended_ts: u64) -> Option<u64> {
+        if self.must_scan.load(Ordering::Acquire) {
+            return None;
+        }
+        let final_ts = ended_ts.max(self.min_end_ts.load(Ordering::Acquire));
+        let next_state = ReclaimState::AllPushersEnded(final_ts);
+        let next_raw = next_state.encode();
+        if self
+            .reclaim_state
+            .compare_exchange(
+                ReclaimState::SealedPending(seal_epoch).encode(),
+                next_raw,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            if self.must_scan.load(Ordering::Acquire) {
+                return None;
+            }
+            match ReclaimState::decode(next_raw) {
+                ReclaimState::AllPushersEnded(ts) => Some(ts),
+                ReclaimState::Active | ReclaimState::SealedPending(_) | ReclaimState::MustScan => {
+                    None
+                }
+            }
+        } else {
+            None
+        }
     }
 
     #[inline]
     fn is_sealed(&self) -> bool {
-        SegmentState::from_u8(self.state.load(Ordering::Acquire)) == Some(SegmentState::Sealed)
+        self.reclaim_state() != ReclaimState::Active
     }
 
     fn meta(&self) -> SegmentMeta {
@@ -574,14 +1083,13 @@ impl Segment {
             record_count: count,
             capacity_bytes: self.storage.capacity(),
             committed_bytes: self.committed_len.load(Ordering::Acquire),
-            is_sealed: SegmentState::from_u8(self.state.load(Ordering::Acquire))
-                == Some(SegmentState::Sealed),
+            is_sealed: self.is_sealed(),
         }
     }
 
-    /// Reads and validates a single record starting at `offset` with zero locks and zero heap
-    /// allocations.
-    fn decode_at(&self, offset: usize) -> Result<UndoDelta<'_>> {
+    /// Validates and decodes the record header and payload bounds starting at `offset` with zero
+    /// locks and zero heap allocations.
+    fn decode_header_and_bounds(&self, offset: usize) -> Result<DecodedRecordBounds> {
         let committed = self.committed_len.load(Ordering::Acquire);
         if offset < SEGMENT_HEADER_BYTES {
             return Err(corrupt("undo handle offset points inside segment header"));
@@ -593,30 +1101,88 @@ impl Segment {
             return Err(corrupt("undo record header truncated or out of bounds"));
         }
 
-        let header = read_header_bytes(&self.storage, offset, header_end)?;
-        let magic = read_u32_le(&header, 0)?;
-        if magic != RECORD_MAGIC {
-            return Err(corrupt("undo record magic mismatch"));
-        }
-        let flags = header
-            .get(4)
-            .copied()
-            .ok_or_else(|| corrupt("missing undo record flags"))?;
-        if flags & !UNDO_FLAGS_VALID_MASK != 0 {
-            return Err(corrupt("unknown undo record flag bits"));
-        }
-        if header.get(5..8) != Some(&[0u8, 0, 0][..]) {
-            return Err(corrupt("non-zero undo record reserved header bytes"));
-        }
-        let payload_len_u32 = read_u32_le(&header, 8)?;
-        let header_tag = read_u32_le(&header, 12)?;
-        let commit_ts = read_u64_le(&header, 16)?;
-        let prev_raw = read_u64_le(&header, 24)?;
+        let (flags, payload_len_u32, commit_ts, prev_raw) = match &self.storage {
+            SegmentStorage::Sealed(bytes) => {
+                let header = bytes
+                    .get(offset..header_end)
+                    .ok_or_else(|| corrupt("sealed header slice out of bounds"))?;
+                let magic = read_u32_le(header, 0)?;
+                if magic != RECORD_MAGIC {
+                    return Err(corrupt("undo record magic mismatch"));
+                }
+                let flags = header
+                    .get(4)
+                    .copied()
+                    .ok_or_else(|| corrupt("missing undo record flags"))?;
+                if flags & !UNDO_FLAGS_VALID_MASK != 0 {
+                    return Err(corrupt("unknown undo record flag bits"));
+                }
+                if header.get(5..8) != Some(&[0u8, 0, 0][..]) {
+                    return Err(corrupt("non-zero undo record reserved header bytes"));
+                }
+                let payload_len_u32 = read_u32_le(header, 8)?;
+                let header_tag = read_u32_le(header, 12)?;
+                let commit_ts = read_u64_le(header, 16)?;
+                let prev_raw = read_u64_le(header, 24)?;
+                let expected_tag = compute_header_tag(flags, payload_len_u32, commit_ts, prev_raw);
+                if header_tag != expected_tag {
+                    return Err(corrupt("undo record header integrity tag mismatch"));
+                }
+                (flags, payload_len_u32, commit_ts, prev_raw)
+            }
+            SegmentStorage::Active(words) => {
+                if (offset & WORD_MASK) != 0 {
+                    return Err(corrupt("active undo record offset not 8-byte aligned"));
+                }
+                let w_start = words_for_aligned(offset);
+                let w_end = w_start
+                    .checked_add(RECORD_HEADER_WORDS)
+                    .ok_or_else(|| corrupt("active header word offset overflow"))?;
+                let hdr_words = words
+                    .get(w_start..w_end)
+                    .ok_or_else(|| corrupt("active header word slice out of bounds"))?;
+                let w0 = hdr_words
+                    .first()
+                    .ok_or_else(|| corrupt("missing active header word 0"))?
+                    .load(Ordering::Relaxed);
+                let w1 = hdr_words
+                    .get(1)
+                    .ok_or_else(|| corrupt("missing active header word 1"))?
+                    .load(Ordering::Relaxed);
+                let commit_ts = hdr_words
+                    .get(2)
+                    .ok_or_else(|| corrupt("missing active header word 2"))?
+                    .load(Ordering::Relaxed);
+                let prev_raw = hdr_words
+                    .get(3)
+                    .ok_or_else(|| corrupt("missing active header word 3"))?
+                    .load(Ordering::Relaxed);
 
-        let expected_tag = compute_header_tag(flags, payload_len_u32, commit_ts, prev_raw);
-        if header_tag != expected_tag {
-            return Err(corrupt("undo record header integrity tag mismatch"));
-        }
+                let magic = u32::try_from(w0 & 0xFFFF_FFFF)
+                    .map_err(|_| corrupt("active header magic truncation"))?;
+                if magic != RECORD_MAGIC {
+                    return Err(corrupt("undo record magic mismatch"));
+                }
+                let flags_and_res = w0.wrapping_shr(32);
+                let flags = u8::try_from(flags_and_res & 0xFF)
+                    .map_err(|_| corrupt("active header flags truncation"))?;
+                if flags & !UNDO_FLAGS_VALID_MASK != 0 {
+                    return Err(corrupt("unknown undo record flag bits"));
+                }
+                if flags_and_res.wrapping_shr(8) != 0 {
+                    return Err(corrupt("non-zero undo record reserved header bytes"));
+                }
+                let payload_len_u32 = u32::try_from(w1 & 0xFFFF_FFFF)
+                    .map_err(|_| corrupt("active payload len truncation"))?;
+                let header_tag = u32::try_from(w1.wrapping_shr(32))
+                    .map_err(|_| corrupt("active header tag truncation"))?;
+                let expected_tag = compute_header_tag(flags, payload_len_u32, commit_ts, prev_raw);
+                if header_tag != expected_tag {
+                    return Err(corrupt("undo record header integrity tag mismatch"));
+                }
+                (flags, payload_len_u32, commit_ts, prev_raw)
+            }
+        };
 
         let payload_len = usize::try_from(payload_len_u32)
             .map_err(|_| corrupt("undo payload length exceeds platform address space"))?;
@@ -627,28 +1193,121 @@ impl Segment {
             return Err(corrupt("undo record payload truncated past committed end"));
         }
 
-        let payload = match &self.storage {
+        let payload_bounds = match &self.storage {
             SegmentStorage::Sealed(bytes) => {
-                let slice = bytes
-                    .get(header_end..payload_end)
-                    .ok_or_else(|| corrupt("sealed payload slice out of bounds"))?;
-                UndoPayload::Sealed(slice)
+                if bytes.get(header_end..payload_end).is_none() {
+                    return Err(corrupt("sealed payload slice out of bounds"));
+                }
+                DecodedPayloadBounds::Sealed {
+                    start: header_end,
+                    end: payload_end,
+                }
             }
-            SegmentStorage::Active(bytes) => {
-                let slice = bytes
-                    .get(header_end..payload_end)
-                    .ok_or_else(|| corrupt("active payload slice out of bounds"))?;
-                UndoPayload::Active(slice)
+            SegmentStorage::Active(words) => {
+                let aligned_payload_len = align_up_word(payload_len)
+                    .map_err(|_| corrupt("active payload alignment overflow"))?;
+                let aligned_end = header_end
+                    .checked_add(aligned_payload_len)
+                    .ok_or_else(|| corrupt("active payload aligned end overflow"))?;
+                if aligned_end > committed {
+                    return Err(corrupt("active undo record truncated past committed end"));
+                }
+                let word_start = words_for_aligned(header_end);
+                let word_end = words_for_aligned(aligned_end);
+                if words.get(word_start..word_end).is_none() {
+                    return Err(corrupt("active payload word slice out of bounds"));
+                }
+                DecodedPayloadBounds::Active {
+                    word_start,
+                    word_end,
+                    byte_len: payload_len,
+                }
             }
         };
 
-        Ok(UndoDelta {
+        Ok(DecodedRecordBounds {
             commit_ts,
             prev: VersionHandle::from_raw(prev_raw),
             flags,
+            payload: payload_bounds,
+        })
+    }
+
+    /// Reads and validates a single record starting at `offset` as a borrowed view.
+    fn decode_at(&self, offset: usize) -> Result<BorrowedUndoDelta<'_>> {
+        let decoded = self.decode_header_and_bounds(offset)?;
+        let payload = match (&self.storage, decoded.payload) {
+            (SegmentStorage::Sealed(bytes), DecodedPayloadBounds::Sealed { start, end }) => {
+                let slice = bytes
+                    .get(start..end)
+                    .ok_or_else(|| corrupt("sealed payload slice out of bounds"))?;
+                BorrowedUndoPayload::Sealed(slice)
+            }
+            (
+                SegmentStorage::Active(words),
+                DecodedPayloadBounds::Active {
+                    word_start,
+                    word_end,
+                    byte_len,
+                },
+            ) => {
+                let slice = words
+                    .get(word_start..word_end)
+                    .ok_or_else(|| corrupt("active payload word slice out of bounds"))?;
+                BorrowedUndoPayload::Active {
+                    words: slice,
+                    byte_len,
+                }
+            }
+            _ => return Err(corrupt("segment storage mismatch during decode")),
+        };
+        Ok(BorrowedUndoDelta {
+            commit_ts: decoded.commit_ts,
+            prev: decoded.prev,
+            flags: decoded.flags,
             payload,
         })
     }
+}
+
+impl Drop for Segment {
+    fn drop(&mut self) {
+        let cap = self.capacity_bytes();
+        let was_sealed = self.is_sealed();
+        // Free the backing buffer BEFORE updating counters and refunding budget (`CLAUDE.md §2`).
+        self.storage = SegmentStorage::Sealed(Box::new([]));
+        if self.claim_charge() {
+            if let Some(ref c) = self.counters {
+                if was_sealed {
+                    c.sub_sealed(cap);
+                } else {
+                    c.sub_active(cap);
+                }
+            }
+            self.budget.give(cap);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DecodedPayloadBounds {
+    Sealed {
+        start: usize,
+        end: usize,
+    },
+    Active {
+        word_start: usize,
+        word_end: usize,
+        byte_len: usize,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct DecodedRecordBounds {
+    commit_ts: u64,
+    prev: VersionHandle,
+    flags: u8,
+    payload: DecodedPayloadBounds,
 }
 
 fn corrupt(what: &str) -> LimboError {
@@ -714,31 +1373,6 @@ fn encode_record_header(
     hdr
 }
 
-fn read_header_bytes(
-    storage: &SegmentStorage,
-    start: usize,
-    end: usize,
-) -> Result<[u8; RECORD_HEADER_BYTES]> {
-    let mut hdr = [0u8; RECORD_HEADER_BYTES];
-    match storage {
-        SegmentStorage::Sealed(bytes) => {
-            let slice = bytes
-                .get(start..end)
-                .ok_or_else(|| corrupt("sealed header slice out of bounds"))?;
-            hdr.copy_from_slice(slice);
-        }
-        SegmentStorage::Active(bytes) => {
-            let slice = bytes
-                .get(start..end)
-                .ok_or_else(|| corrupt("active header slice out of bounds"))?;
-            for (dst, src) in hdr.iter_mut().zip(slice.iter()) {
-                *dst = src.load(Ordering::Relaxed);
-            }
-        }
-    }
-    Ok(hdr)
-}
-
 fn read_u32_le(buf: &[u8], at: usize) -> Result<u32> {
     let end = at
         .checked_add(4)
@@ -765,28 +1399,43 @@ fn read_u64_le(buf: &[u8], at: usize) -> Result<u64> {
     Ok(u64::from_le_bytes(arr))
 }
 
-/// 128-byte aligned per-worker undo slab lane preventing false sharing on both 64 B x86_64
-/// spatial prefetch pairs and 128 B Apple Silicon cache lines (`docs/CONCURRENCY_DESIGN.md` §0).
+/// Exclusive per-lane mutable state guarded by [`WorkerLane::writer`]: owns segment ID allocation,
+/// the intrusive live-segment list, and the currently open active segment handle.
+struct LaneWriterState {
+    next_segment_id: u32,
+    first_live: u32,
+    last_live: u32,
+    active_segment_id: u32,
+    active_segment: Option<std::sync::Arc<Segment>>,
+}
+
+impl LaneWriterState {
+    fn new() -> Self {
+        Self {
+            next_segment_id: 0,
+            first_live: NO_SEGMENT,
+            last_live: NO_SEGMENT,
+            active_segment_id: NO_SEGMENT,
+            active_segment: None,
+        }
+    }
+}
+
+/// Cache-line-isolated per-worker undo slab lane (`no-shared-writes`).
+///
+/// Readers load segments wait-free from [`WorkerLane::buckets`] via [`ArcSwapOption::load`]
+/// without acquiring [`WorkerLane::writer`]. Writers, tail pops, and per-lane segment drops
+/// serialize strictly on this lane's own [`WorkerLane::writer`].
 #[repr(align(128))]
 struct WorkerLane {
-    writer_busy: AtomicBool,
-    next_segment_id: AtomicU32,
-    /// The oldest and the newest live segment. Those between are linked in id order, so a walk of
-    /// them ([`WorkerLane::live`]) costs nothing for the ids reclaimed among them.
-    first_live: AtomicU32,
-    last_live: AtomicU32,
-    active_segment_id: AtomicU32,
-    buckets: [OnceLock<Box<[OnceLock<Segment>]>>; SEGMENT_BUCKETS],
+    writer: CachePadded<Mutex<LaneWriterState>>,
+    buckets: [OnceLock<Box<[ArcSwapOption<Segment>]>>; SEGMENT_BUCKETS],
 }
 
 impl WorkerLane {
     fn new() -> Self {
         Self {
-            writer_busy: AtomicBool::new(false),
-            next_segment_id: AtomicU32::new(0),
-            first_live: AtomicU32::new(NO_SEGMENT),
-            last_live: AtomicU32::new(NO_SEGMENT),
-            active_segment_id: AtomicU32::new(NO_SEGMENT),
+            writer: CachePadded::new(Mutex::new(LaneWriterState::new())),
             buckets: std::array::from_fn(|_| OnceLock::new()),
         }
     }
@@ -811,67 +1460,136 @@ impl WorkerLane {
     }
 
     #[inline]
-    fn get_segment(&self, segment_id: u32) -> Option<&Segment> {
+    fn load_segment(&self, segment_id: u32) -> Option<Guard<Option<std::sync::Arc<Segment>>>> {
         #[cfg(test)]
         SLOT_LOOKUPS.with(|n| n.set(n.get().saturating_add(1)));
         let (b, i) = Self::at(segment_id)?;
-        self.buckets.get(b)?.get()?.get(i)?.get()
+        let guard = self.buckets.get(b)?.get()?.get(i)?.load();
+        if guard.is_some() {
+            Some(guard)
+        } else {
+            None
+        }
     }
 
-    /// Puts `segment` in the lane as its newest, under `segment_id`, past every id it gave before.
-    /// For the lane's one writer, beside readers and [`WorkerLane::live`] walks.
-    fn publish(&self, segment_id: u32, segment: Segment) -> Result<()> {
-        let last = self.last_live.load(Ordering::Acquire);
-        segment.prev_live.store(last, Ordering::Relaxed);
-        if self.ensure_slot(segment_id)?.set(segment).is_err() {
+    /// Publishes `segment` at `segment_id` as the lane's newest live segment while holding
+    /// `state` (`self.writer.lock()`).
+    fn publish_locked(
+        &self,
+        state: &mut LaneWriterState,
+        segment_id: u32,
+        segment: std::sync::Arc<Segment>,
+    ) -> Result<()> {
+        let slot = self.ensure_slot(segment_id)?;
+        if slot.load().is_some() {
             return Err(corrupt("segment slot already occupied"));
         }
-        match self.get_segment(last) {
-            Some(before) => before.next_live.store(segment_id, Ordering::Release),
-            None => self.first_live.store(segment_id, Ordering::Release),
+        let last = state.last_live;
+        segment.prev_live.store(last, Ordering::Relaxed);
+        segment.next_live.store(NO_SEGMENT, Ordering::Relaxed);
+        slot.store(Some(segment));
+        if last != NO_SEGMENT {
+            if let Some(before) = self.load_segment(last) {
+                if let Some(seg) = before.as_ref() {
+                    seg.next_live.store(segment_id, Ordering::Release);
+                }
+            }
+        } else {
+            state.first_live = segment_id;
         }
-        self.last_live.store(segment_id, Ordering::Release);
+        state.last_live = segment_id;
         Ok(())
     }
 
-    fn take_segment(&mut self, segment_id: u32) -> Option<Segment> {
+    /// Removes `segment_id` from `buckets` and unlinks it from the lane's live list while holding
+    /// `state` (`self.writer.lock()`). Clears `state.active_segment` if `segment_id` was active so
+    /// dropping the returned `Arc<Segment>` frees the buffer immediately when no reader pins it.
+    fn take_segment_locked(
+        &self,
+        state: &mut LaneWriterState,
+        segment_id: u32,
+    ) -> Option<std::sync::Arc<Segment>> {
         let (b, i) = Self::at(segment_id)?;
-        let taken = self.buckets.get_mut(b)?.get_mut()?.get_mut(i)?.take()?;
+        let slot = self.buckets.get(b)?.get()?.get(i)?;
+        let taken = slot.swap(None)?;
+        if state.active_segment_id == segment_id {
+            state.active_segment_id = NO_SEGMENT;
+            state.active_segment = None;
+        }
         let before = taken.prev_live.load(Ordering::Acquire);
         let after = taken.next_live.load(Ordering::Acquire);
-        match self.get_segment(before) {
-            Some(segment) => segment.next_live.store(after, Ordering::Release),
-            None => self.first_live.store(after, Ordering::Release),
+        if before != NO_SEGMENT {
+            if let Some(prev_guard) = self.load_segment(before) {
+                if let Some(seg) = prev_guard.as_ref() {
+                    seg.next_live.store(after, Ordering::Release);
+                }
+            }
+        } else {
+            state.first_live = after;
         }
-        match self.get_segment(after) {
-            Some(segment) => segment.prev_live.store(before, Ordering::Release),
-            None => self.last_live.store(before, Ordering::Release),
+        if after != NO_SEGMENT {
+            if let Some(next_guard) = self.load_segment(after) {
+                if let Some(seg) = next_guard.as_ref() {
+                    seg.prev_live.store(before, Ordering::Release);
+                }
+            }
+        } else {
+            state.last_live = before;
         }
         Some(taken)
     }
 
-    /// The lane's live segments by id, oldest first. One its writer publishes meanwhile may be
-    /// left out.
-    fn live(&self) -> impl Iterator<Item = (u32, &Segment)> + '_ {
-        let mut at = self.first_live.load(Ordering::Acquire);
-        std::iter::from_fn(move || {
-            let id = at;
-            let segment = self.get_segment(id)?;
-            at = segment.next_live.load(Ordering::Acquire);
-            Some((id, segment))
-        })
+    /// Iterates live segment IDs oldest-first while holding `state`.
+    fn for_each_live_locked(&self, state: &LaneWriterState, mut f: impl FnMut(u32, &Segment)) {
+        let mut at = state.first_live;
+        while at != NO_SEGMENT {
+            let Some(guard) = self.load_segment(at) else {
+                break;
+            };
+            let Some(seg) = guard.as_ref() else {
+                break;
+            };
+            let next = seg.next_live.load(Ordering::Acquire);
+            f(at, seg);
+            at = next;
+        }
     }
 
-    /// The live segments a sweep may drop while the lane's writer goes on: every sealed one but the
-    /// active one, which its writer seals in place as it fills.
-    fn sealed(&self) -> impl Iterator<Item = u32> + '_ {
-        let active = self.active_segment_id.load(Ordering::Acquire);
-        self.live()
-            .filter(move |(id, segment)| *id != active && segment.is_sealed())
-            .map(|(id, _)| id)
+    /// Counts non-active sealed segments in this lane while holding `state`.
+    fn count_sealed_locked(&self, state: &LaneWriterState) -> usize {
+        let active = state.active_segment_id;
+        let mut count = 0usize;
+        self.for_each_live_locked(state, |id, seg| {
+            if id != active && seg.is_sealed() {
+                count = count.saturating_add(1);
+            }
+        });
+        count
     }
 
-    fn ensure_slot(&self, segment_id: u32) -> Result<&OnceLock<Segment>> {
+    /// Collects non-active sealed segment IDs into `out` up to `room` while holding `state`.
+    fn collect_sealed_locked(
+        &self,
+        state: &LaneWriterState,
+        worker: u16,
+        room: usize,
+        out: &mut Vec<SealedCandidate>,
+    ) {
+        let active = state.active_segment_id;
+        let mut added = 0usize;
+        self.for_each_live_locked(state, |seg_id, seg| {
+            if added < room && seg_id != active && seg.is_sealed() {
+                out.push(SealedCandidate {
+                    seg_id,
+                    worker,
+                    referenced: false,
+                });
+                added = added.saturating_add(1);
+            }
+        });
+    }
+
+    fn ensure_slot(&self, segment_id: u32) -> Result<&ArcSwapOption<Segment>> {
         let (b, i) = Self::at(segment_id).ok_or(LimboError::IntegerOverflow)?;
         let cell = self.buckets.get(b).ok_or(LimboError::IntegerOverflow)?;
         if cell.get().is_none() {
@@ -880,7 +1598,7 @@ impl WorkerLane {
             slots
                 .try_reserve_exact(len)
                 .map_err(|_| LimboError::OutOfMemory)?;
-            slots.resize_with(len, OnceLock::new);
+            slots.resize_with(len, ArcSwapOption::empty);
             let _ = cell.set(slots.into_boxed_slice());
         }
         cell.get()
@@ -889,10 +1607,12 @@ impl WorkerLane {
     }
 }
 
-/// Exclusive structural handle to a single worker's append lane (zero mutexes).
+/// Exclusive handle to a single worker's append lane, guarding its [`LaneWriterState`].
 pub struct WorkerSlab<'a> {
     bank: &'a UndoSlabBank,
+    lane: &'a WorkerLane,
     worker_id: u16,
+    state: MutexGuard<'a, LaneWriterState>,
 }
 
 impl WorkerSlab<'_> {
@@ -902,8 +1622,8 @@ impl WorkerSlab<'_> {
     }
 
     /// Appends one undo delta record to this worker's slab, returning its packed
-    /// [`VersionHandle`]. Concurrent readers may immediately read the returned handle with zero
-    /// locks and zero allocations.
+    /// [`VersionHandle`]. Concurrent readers may immediately read the returned handle wait-free
+    /// with zero locks and zero allocations.
     pub fn append(
         &mut self,
         commit_ts: u64,
@@ -911,217 +1631,38 @@ impl WorkerSlab<'_> {
         flags: u8,
         payload: &[u8],
     ) -> Result<VersionHandle> {
-        if flags & !UNDO_FLAGS_VALID_MASK != 0 {
-            return Err(LimboError::InvalidArgument(
-                "undo record contains unknown flag bits".into(),
-            ));
-        }
-        let payload_len_u32 = u32::try_from(payload.len()).map_err(|_| LimboError::TooBig)?;
-        let record_len = RECORD_HEADER_BYTES
-            .checked_add(payload.len())
-            .ok_or(LimboError::TooBig)?;
-        let min_needed_seg = SEGMENT_HEADER_BYTES
-            .checked_add(record_len)
-            .ok_or(LimboError::TooBig)?;
-        let _ = u32::try_from(min_needed_seg).map_err(|_| LimboError::TooBig)?;
-
-        let lane = self
-            .bank
-            .workers
-            .get(usize::from(self.worker_id))
-            .ok_or_else(|| LimboError::InvalidArgument("worker_id out of range".into()))?;
-
-        if min_needed_seg > self.bank.segment_bytes {
-            return self.append_overflow(lane, commit_ts, prev, flags, payload_len_u32, payload);
-        }
-
-        let active_id = lane.active_segment_id.load(Ordering::Acquire);
-        let reuse_active = if active_id != NO_SEGMENT {
-            if let Some(seg) = lane.get_segment(active_id) {
-                let committed = seg.committed_len.load(Ordering::Relaxed);
-                let end = committed.checked_add(record_len);
-                match end {
-                    Some(e) if e <= seg.storage.capacity() => Some((active_id, seg, committed, e)),
-                    _ => {
-                        seg.seal();
-                        None
-                    }
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let (seg_id, seg, offset, end) = match reuse_active {
-            Some(found) => found,
-            None => {
-                let new_seg_id = self.open_active_segment(lane)?;
-                let seg = lane
-                    .get_segment(new_seg_id)
-                    .ok_or_else(|| corrupt("newly published active segment missing"))?;
-                let end = SEGMENT_HEADER_BYTES
-                    .checked_add(record_len)
-                    .ok_or(LimboError::TooBig)?;
-                (new_seg_id, seg, SEGMENT_HEADER_BYTES, end)
-            }
-        };
-
-        let offset_u32 = u32::try_from(offset).map_err(|_| LimboError::TooBig)?;
-        let handle = VersionHandle::pack(self.worker_id, seg_id, offset_u32)?;
-        let header = encode_record_header(flags, payload_len_u32, commit_ts, prev);
-
-        match &seg.storage {
-            SegmentStorage::Active(bytes) => {
-                let hdr_end = offset
-                    .checked_add(RECORD_HEADER_BYTES)
-                    .ok_or(LimboError::TooBig)?;
-                let hdr_dst = bytes
-                    .get(offset..hdr_end)
-                    .ok_or_else(|| corrupt("active header destination out of bounds"))?;
-                for (dst, &src) in hdr_dst.iter().zip(header.iter()) {
-                    dst.store(src, Ordering::Relaxed);
-                }
-                let payload_dst = bytes
-                    .get(hdr_end..end)
-                    .ok_or_else(|| corrupt("active payload destination out of bounds"))?;
-                for (dst, &src) in payload_dst.iter().zip(payload.iter()) {
-                    dst.store(src, Ordering::Relaxed);
-                }
-            }
-            SegmentStorage::Sealed(_) => {
-                return Err(corrupt("active segment unexpectedly sealed"));
-            }
-        }
-
-        // Update timestamp metadata and record counters before the Release publish fence.
-        seg.min_commit_ts.fetch_min(commit_ts, Ordering::Relaxed);
-        seg.max_commit_ts.fetch_max(commit_ts, Ordering::Relaxed);
-        seg.record_count.fetch_add(1, Ordering::Relaxed);
-        self.bank.total_records.fetch_add(1, Ordering::Relaxed);
-        seg.committed_len.store(end, Ordering::Release);
-
-        Ok(handle)
+        self.bank.append_in_lane(
+            self.lane,
+            &mut self.state,
+            self.worker_id,
+            AppendSpec {
+                commit_ts,
+                prev,
+                flags,
+                payload,
+                known_pusher_end_ts: 0,
+            },
+        )
     }
 
     /// Seals this worker's currently active segment so subsequent appends open a new segment.
     pub fn seal_active(&mut self) {
-        if let Some(lane) = self.bank.workers.get(usize::from(self.worker_id)) {
-            let active_id = lane.active_segment_id.swap(NO_SEGMENT, Ordering::AcqRel);
-            if active_id != NO_SEGMENT {
-                if let Some(seg) = lane.get_segment(active_id) {
-                    seg.seal();
-                }
-            }
+        if let Some(seg) = self.state.active_segment.take() {
+            seg.seal();
         }
-    }
-
-    fn open_active_segment(&self, lane: &WorkerLane) -> Result<u32> {
-        let seg_id = lane.next_segment_id.load(Ordering::Acquire);
-        if seg_id >= VersionHandle::MAX_SEGMENTS {
-            return Err(LimboError::IntegerOverflow);
-        }
-        let seg_bytes_u64 =
-            u64::try_from(self.bank.segment_bytes).map_err(|_| LimboError::IntegerOverflow)?;
-        self.bank.budget.take("undo slab segment", seg_bytes_u64)?;
-
-        let mut buf = Vec::new();
-        if buf.try_reserve_exact(self.bank.segment_bytes).is_err() {
-            self.bank.budget.give(seg_bytes_u64);
-            return Err(LimboError::OutOfMemory);
-        }
-        buf.resize_with(self.bank.segment_bytes, || AtomicU8::new(0));
-        let seg_hdr = encode_segment_header(self.worker_id, 0);
-        if let Some(dst) = buf.get(0..SEGMENT_HEADER_BYTES) {
-            for (slot, &b) in dst.iter().zip(seg_hdr.iter()) {
-                slot.store(b, Ordering::Relaxed);
-            }
-        }
-
-        if let Err(e) = lane.publish(seg_id, Segment::new_active(buf.into_boxed_slice())) {
-            self.bank.budget.give(seg_bytes_u64);
-            return Err(e);
-        }
-
-        let next_id = seg_id.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
-        lane.next_segment_id.store(next_id, Ordering::Release);
-        lane.active_segment_id.store(seg_id, Ordering::Release);
-        self.bank.live_segments.fetch_add(1, Ordering::AcqRel);
-        Ok(seg_id)
-    }
-
-    fn append_overflow(
-        &self,
-        lane: &WorkerLane,
-        commit_ts: u64,
-        prev: VersionHandle,
-        flags: u8,
-        payload_len_u32: u32,
-        payload: &[u8],
-    ) -> Result<VersionHandle> {
-        let seg_id = lane.next_segment_id.load(Ordering::Acquire);
-        if seg_id >= VersionHandle::MAX_SEGMENTS {
-            return Err(LimboError::IntegerOverflow);
-        }
-        let total_bytes = SEGMENT_HEADER_BYTES
-            .checked_add(RECORD_HEADER_BYTES)
-            .and_then(|n| n.checked_add(payload.len()))
-            .ok_or(LimboError::TooBig)?;
-        let total_bytes_u64 =
-            u64::try_from(total_bytes).map_err(|_| LimboError::IntegerOverflow)?;
-        let offset_u32 =
-            u32::try_from(SEGMENT_HEADER_BYTES).map_err(|_| LimboError::IntegerOverflow)?;
-        let handle = VersionHandle::pack(self.worker_id, seg_id, offset_u32)?;
-
-        self.bank
-            .budget
-            .take("undo slab overflow segment", total_bytes_u64)?;
-
-        let mut buf = Vec::new();
-        if buf.try_reserve_exact(total_bytes).is_err() {
-            self.bank.budget.give(total_bytes_u64);
-            return Err(LimboError::OutOfMemory);
-        }
-        buf.extend_from_slice(&encode_segment_header(self.worker_id, SEG_FLAG_OVERFLOW));
-        buf.extend_from_slice(&encode_record_header(
-            flags,
-            payload_len_u32,
-            commit_ts,
-            prev,
-        ));
-        buf.extend_from_slice(payload);
-
-        let segment = Segment::new_sealed(buf.into_boxed_slice(), commit_ts, commit_ts, 1);
-        if let Err(e) = lane.publish(seg_id, segment) {
-            self.bank.budget.give(total_bytes_u64);
-            return Err(e);
-        }
-
-        let next_id = seg_id.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
-        lane.next_segment_id.store(next_id, Ordering::Release);
-        self.bank.live_segments.fetch_add(1, Ordering::AcqRel);
-        self.bank.total_records.fetch_add(1, Ordering::AcqRel);
-        Ok(handle)
+        self.state.active_segment_id = NO_SEGMENT;
     }
 }
 
-impl Drop for WorkerSlab<'_> {
-    fn drop(&mut self) {
-        if let Some(lane) = self.bank.workers.get(usize::from(self.worker_id)) {
-            lane.writer_busy.store(false, Ordering::Release);
-        }
-    }
-}
-
-/// Per-worker append-only segmented byte slab bank for MVCC undo deltas.
+/// Per-worker append-only segmented undo slab bank for MVCC history.
 ///
-/// Readers resolve [`VersionHandle`]s via `&UndoSlabBank` with zero locks, zero `Arc`, zero
-/// `Vec<u8>` clones, and zero `unsafe`.
+/// Readers resolve [`VersionHandle`]s wait-free via [`ArcSwapOption::load`] with zero locks,
+/// zero `RwLock`, zero `Vec<u8>` clones, and zero `unsafe`.
 pub struct UndoSlabBank {
     workers: Box<[WorkerLane]>,
     segment_bytes: usize,
     budget: Arc<BudgetBacking>,
+    counters: Option<Arc<UndoSlabCounters>>,
     live_segments: AtomicUsize,
     total_records: AtomicU64,
 }
@@ -1143,6 +1684,7 @@ impl UndoSlabBank {
             config.worker_count,
             config.segment_bytes,
             BudgetBacking::capped(config.budget_bytes),
+            None,
         )
     }
 
@@ -1152,10 +1694,36 @@ impl UndoSlabBank {
         segment_bytes: usize,
         source: Arc<dyn Source>,
     ) -> Result<Self> {
-        Self::build(worker_count, segment_bytes, BudgetBacking::shared(source))
+        Self::build(
+            worker_count,
+            segment_bytes,
+            BudgetBacking::shared(source),
+            None,
+        )
     }
 
-    fn build(worker_count: usize, segment_bytes: usize, budget: BudgetBacking) -> Result<Self> {
+    /// Creates a bank charging allocated segment buffers to a shared [`Source`] and coupling
+    /// segment seal/drop lifecycle with store-wide [`UndoSlabCounters`].
+    pub fn with_source_and_counters(
+        worker_count: usize,
+        segment_bytes: usize,
+        source: Arc<dyn Source>,
+        counters: Arc<UndoSlabCounters>,
+    ) -> Result<Self> {
+        Self::build(
+            worker_count,
+            segment_bytes,
+            BudgetBacking::shared(source),
+            Some(counters),
+        )
+    }
+
+    fn build(
+        worker_count: usize,
+        segment_bytes: usize,
+        budget: BudgetBacking,
+        counters: Option<Arc<UndoSlabCounters>>,
+    ) -> Result<Self> {
         let max_workers = usize::from(VersionHandle::MAX_WORKERS);
         if worker_count == 0 || worker_count > max_workers {
             return Err(LimboError::InvalidArgument(format!(
@@ -1171,6 +1739,16 @@ impl UndoSlabBank {
                 u32::MAX
             )));
         }
+        let aligned_segment_bytes = align_up_word(segment_bytes).map_err(|_| {
+            LimboError::InvalidArgument(format!(
+                "undo slab segment_bytes {segment_bytes} overflows 8-byte alignment"
+            ))
+        })?;
+        if u32::try_from(aligned_segment_bytes).is_err() {
+            return Err(LimboError::InvalidArgument(format!(
+                "undo slab aligned segment_bytes {aligned_segment_bytes} exceeds u32::MAX"
+            )));
+        }
         let mut workers = Vec::new();
         workers
             .try_reserve_exact(worker_count)
@@ -1178,34 +1756,31 @@ impl UndoSlabBank {
         workers.resize_with(worker_count, WorkerLane::new);
         Ok(Self {
             workers: workers.into_boxed_slice(),
-            segment_bytes,
+            segment_bytes: aligned_segment_bytes,
             budget: Arc::new(budget),
+            counters,
             live_segments: AtomicUsize::new(0),
             total_records: AtomicU64::new(0),
         })
     }
 
-    /// Acquires exclusive structural write ownership of `worker_id`'s lane (lock-free CAS).
+    /// Acquires exclusive write ownership of `worker_id`'s lane without blocking (`try_lock`).
     /// Returns [`LimboError::Busy`] if another caller currently owns the same lane.
     pub fn acquire_worker(&self, worker_id: u16) -> Result<WorkerSlab<'_>> {
         let lane = self
             .workers
             .get(usize::from(worker_id))
             .ok_or_else(|| LimboError::InvalidArgument("worker_id out of range".into()))?;
-        if lane
-            .writer_busy
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(LimboError::Busy);
-        }
+        let state = lane.writer.try_lock().ok_or(LimboError::Busy)?;
         Ok(WorkerSlab {
             bank: self,
+            lane,
             worker_id,
+            state,
         })
     }
 
-    /// Convenience single-record append acquiring and releasing `worker_id`'s lane.
+    /// Convenience single-record append acquiring and releasing `worker_id`'s lane non-blockingly.
     pub fn append(
         &self,
         worker_id: u16,
@@ -1218,10 +1793,306 @@ impl UndoSlabBank {
         worker.append(commit_ts, prev, flags, payload)
     }
 
-    /// Decodes `handle` into a zero-copy [`UndoDelta`] with zero locks, zero `Arc`, and zero
-    /// heap allocations.
+    /// Thread-affine routed append: tries the thread's preferred lane non-blockingly first,
+    /// probes remaining lanes on oversubscription, and falls back to OS-parked locking on the
+    /// preferred lane with zero global bank lock.
+    pub fn append_routed(
+        &self,
+        lane_hint: usize,
+        commit_ts: u64,
+        prev: VersionHandle,
+        flags: u8,
+        payload: &[u8],
+        known_pusher_end_ts: u64,
+    ) -> Result<VersionHandle> {
+        let len = self.workers.len();
+        let start = lane_hint.checked_rem(len).unwrap_or(0);
+        let spec = AppendSpec {
+            commit_ts,
+            prev,
+            flags,
+            payload,
+            known_pusher_end_ts,
+        };
+        for offset in 0..len {
+            let raw = start.saturating_add(offset);
+            let idx = if raw >= len {
+                raw.saturating_sub(len)
+            } else {
+                raw
+            };
+            let Some(lane) = self.workers.get(idx) else {
+                continue;
+            };
+            if let Some(mut state) = lane.writer.try_lock() {
+                let worker_id = u16::try_from(idx).map_err(|_| LimboError::IntegerOverflow)?;
+                return self.append_in_lane(lane, &mut state, worker_id, spec);
+            }
+        }
+        let lane = self
+            .workers
+            .get(start)
+            .ok_or_else(|| LimboError::InvalidArgument("worker lane out of range".into()))?;
+        let mut state = lane.writer.lock();
+        let worker_id = u16::try_from(start).map_err(|_| LimboError::IntegerOverflow)?;
+        self.append_in_lane(lane, &mut state, worker_id, spec)
+    }
+
+    fn append_in_lane(
+        &self,
+        lane: &WorkerLane,
+        state: &mut LaneWriterState,
+        worker_id: u16,
+        spec: AppendSpec<'_>,
+    ) -> Result<VersionHandle> {
+        let AppendSpec {
+            commit_ts,
+            prev,
+            flags,
+            payload,
+            known_pusher_end_ts,
+        } = spec;
+        if flags & !UNDO_FLAGS_VALID_MASK != 0 {
+            return Err(LimboError::InvalidArgument(
+                "undo record contains unknown flag bits".into(),
+            ));
+        }
+        let payload_len_u32 = u32::try_from(payload.len()).map_err(|_| LimboError::TooBig)?;
+        let raw_record_len = RECORD_HEADER_BYTES
+            .checked_add(payload.len())
+            .ok_or(LimboError::TooBig)?;
+        let aligned_record_len = align_up_word(raw_record_len)?;
+        let min_needed_active = SEGMENT_HEADER_BYTES
+            .checked_add(aligned_record_len)
+            .ok_or(LimboError::TooBig)?;
+        let _ = u32::try_from(min_needed_active).map_err(|_| LimboError::TooBig)?;
+
+        if min_needed_active > self.segment_bytes {
+            return self.append_overflow_locked(lane, state, worker_id, payload_len_u32, spec);
+        }
+
+        let reuse = match state.active_segment.as_ref() {
+            Some(seg) => {
+                let committed = seg.committed_len.load(Ordering::Relaxed);
+                match committed.checked_add(aligned_record_len) {
+                    Some(end) if end <= seg.storage.capacity() => {
+                        Some((state.active_segment_id, committed, end))
+                    }
+                    _ => {
+                        if let Some(old) = state.active_segment.take() {
+                            old.seal();
+                        }
+                        state.active_segment_id = NO_SEGMENT;
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+
+        let (seg_id, offset, end) = match reuse {
+            Some(found) => found,
+            None => {
+                let new_seg_id = self.open_active_segment_locked(lane, state, worker_id)?;
+                let end = SEGMENT_HEADER_BYTES
+                    .checked_add(aligned_record_len)
+                    .ok_or(LimboError::TooBig)?;
+                (new_seg_id, SEGMENT_HEADER_BYTES, end)
+            }
+        };
+
+        let seg = state
+            .active_segment
+            .as_deref()
+            .ok_or_else(|| corrupt("active segment missing after open"))?;
+        let offset_u32 = u32::try_from(offset).map_err(|_| LimboError::TooBig)?;
+        let handle = VersionHandle::pack(worker_id, seg_id, offset_u32)?;
+        let prev_raw = prev.to_raw();
+        let header_tag = compute_header_tag(flags, payload_len_u32, commit_ts, prev_raw);
+        let w0 = u64::from(RECORD_MAGIC) | u64::from(flags).wrapping_shl(32);
+        let w1 = u64::from(payload_len_u32) | u64::from(header_tag).wrapping_shl(32);
+
+        match &seg.storage {
+            SegmentStorage::Active(words) => {
+                let word_start = words_for_aligned(offset);
+                let payload_word_start = word_start
+                    .checked_add(RECORD_HEADER_WORDS)
+                    .ok_or(LimboError::TooBig)?;
+                let word_end = words_for_aligned(end);
+
+                let hdr_dst = words
+                    .get(word_start..payload_word_start)
+                    .ok_or_else(|| corrupt("active header word destination out of bounds"))?;
+                if let Some(slot) = hdr_dst.first() {
+                    slot.store(w0, Ordering::Relaxed);
+                }
+                if let Some(slot) = hdr_dst.get(1) {
+                    slot.store(w1, Ordering::Relaxed);
+                }
+                if let Some(slot) = hdr_dst.get(2) {
+                    slot.store(commit_ts, Ordering::Relaxed);
+                }
+                if let Some(slot) = hdr_dst.get(3) {
+                    slot.store(prev_raw, Ordering::Relaxed);
+                }
+
+                let payload_dst = words
+                    .get(payload_word_start..word_end)
+                    .ok_or_else(|| corrupt("active payload word destination out of bounds"))?;
+                let (chunks, rem) = payload.as_chunks::<WORD_BYTES>();
+                let mut dst_iter = payload_dst.iter();
+                for arr in chunks {
+                    if let Some(dst) = dst_iter.next() {
+                        dst.store(u64::from_le_bytes(*arr), Ordering::Relaxed);
+                    }
+                }
+                if !rem.is_empty() {
+                    let mut tail = [0u8; WORD_BYTES];
+                    if let Some(prefix) = tail.get_mut(..rem.len()) {
+                        prefix.copy_from_slice(rem);
+                    }
+                    if let Some(dst) = dst_iter.next() {
+                        dst.store(u64::from_le_bytes(tail), Ordering::Relaxed);
+                    }
+                }
+            }
+            SegmentStorage::Sealed(_) => {
+                return Err(corrupt("active segment unexpectedly sealed"));
+            }
+        }
+
+        // Update timestamp metadata and counters before the Release publish fence.
+        seg.min_commit_ts.fetch_min(commit_ts, Ordering::Relaxed);
+        seg.max_commit_ts.fetch_max(commit_ts, Ordering::Relaxed);
+        if known_pusher_end_ts > 0 {
+            seg.min_end_ts
+                .fetch_max(known_pusher_end_ts, Ordering::Relaxed);
+        }
+        seg.record_count.fetch_add(1, Ordering::Relaxed);
+        self.total_records.fetch_add(1, Ordering::Relaxed);
+        seg.committed_len.store(end, Ordering::Release);
+
+        Ok(handle)
+    }
+
+    fn open_active_segment_locked(
+        &self,
+        lane: &WorkerLane,
+        state: &mut LaneWriterState,
+        worker_id: u16,
+    ) -> Result<u32> {
+        let seg_id = state.next_segment_id;
+        if seg_id >= VersionHandle::MAX_SEGMENTS {
+            return Err(LimboError::IntegerOverflow);
+        }
+        let seg_bytes_u64 =
+            u64::try_from(self.segment_bytes).map_err(|_| LimboError::IntegerOverflow)?;
+        let word_count = words_for_aligned(self.segment_bytes);
+        self.budget.take("undo slab segment", seg_bytes_u64)?;
+
+        let mut buf = Vec::new();
+        if buf.try_reserve_exact(word_count).is_err() {
+            self.budget.give(seg_bytes_u64);
+            return Err(LimboError::OutOfMemory);
+        }
+        buf.resize_with(word_count, || AtomicU64::new(0));
+        let seg_hdr = u64::from_le_bytes(encode_segment_header(worker_id, 0));
+        if let Some(first) = buf.first() {
+            first.store(seg_hdr, Ordering::Relaxed);
+        }
+
+        // From this point on, `Segment::drop` owns refunding `seg_bytes_u64` and `active_bytes`.
+        let seg_arc = std::sync::Arc::new(Segment::new_active(
+            buf.into_boxed_slice(),
+            Arc::clone(&self.budget),
+            self.counters.clone(),
+        ));
+        lane.publish_locked(state, seg_id, std::sync::Arc::clone(&seg_arc))?;
+
+        let next_id = seg_id.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+        state.next_segment_id = next_id;
+        state.active_segment_id = seg_id;
+        state.active_segment = Some(seg_arc);
+        self.live_segments.fetch_add(1, Ordering::AcqRel);
+        Ok(seg_id)
+    }
+
+    fn append_overflow_locked(
+        &self,
+        lane: &WorkerLane,
+        state: &mut LaneWriterState,
+        worker_id: u16,
+        payload_len_u32: u32,
+        spec: AppendSpec<'_>,
+    ) -> Result<VersionHandle> {
+        let AppendSpec {
+            commit_ts,
+            prev,
+            flags,
+            payload,
+            known_pusher_end_ts,
+        } = spec;
+        let seg_id = state.next_segment_id;
+        if seg_id >= VersionHandle::MAX_SEGMENTS {
+            return Err(LimboError::IntegerOverflow);
+        }
+        let total_bytes = SEGMENT_HEADER_BYTES
+            .checked_add(RECORD_HEADER_BYTES)
+            .and_then(|n| n.checked_add(payload.len()))
+            .ok_or(LimboError::TooBig)?;
+        let total_bytes_u64 =
+            u64::try_from(total_bytes).map_err(|_| LimboError::IntegerOverflow)?;
+        let offset_u32 =
+            u32::try_from(SEGMENT_HEADER_BYTES).map_err(|_| LimboError::IntegerOverflow)?;
+        let handle = VersionHandle::pack(worker_id, seg_id, offset_u32)?;
+
+        self.budget
+            .take("undo slab overflow segment", total_bytes_u64)?;
+
+        let mut buf = Vec::new();
+        if buf.try_reserve_exact(total_bytes).is_err() {
+            self.budget.give(total_bytes_u64);
+            return Err(LimboError::OutOfMemory);
+        }
+        buf.extend_from_slice(&encode_segment_header(worker_id, SEG_FLAG_OVERFLOW));
+        buf.extend_from_slice(&encode_record_header(
+            flags,
+            payload_len_u32,
+            commit_ts,
+            prev,
+        ));
+        buf.extend_from_slice(payload);
+
+        let seal_epoch = self.counters.as_ref().map(|c| c.advance_writer_epoch());
+        let segment = std::sync::Arc::new(Segment::new_sealed(
+            buf.into_boxed_slice(),
+            SealedInit {
+                min_commit_ts: commit_ts,
+                max_commit_ts: commit_ts,
+                record_count: 1,
+                seal_epoch,
+                min_end_ts: known_pusher_end_ts,
+            },
+            Arc::clone(&self.budget),
+            self.counters.clone(),
+        ));
+        lane.publish_locked(state, seg_id, segment)?;
+
+        let next_id = seg_id.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+        state.next_segment_id = next_id;
+        self.live_segments.fetch_add(1, Ordering::AcqRel);
+        self.total_records.fetch_add(1, Ordering::AcqRel);
+        Ok(handle)
+    }
+
+    /// Wait-free callback-scoped decode of `handle` into a zero-copy [`BorrowedUndoDelta`] with
+    /// zero locks, zero `Arc` refcount bouncing, and zero heap allocations.
     #[inline]
-    pub fn get(&self, handle: VersionHandle) -> Result<UndoDelta<'_>> {
+    pub fn with_get<R>(
+        &self,
+        handle: VersionHandle,
+        f: impl FnOnce(BorrowedUndoDelta<'_>) -> Result<R>,
+    ) -> Result<R> {
         let (worker, segment, offset) = handle
             .unpack()
             .ok_or_else(|| corrupt("cannot read VersionHandle::NONE"))?;
@@ -1231,15 +2102,116 @@ impl UndoSlabBank {
             .ok_or_else(|| corrupt("VersionHandle worker out of range"))?;
         let seg_id = u32::try_from(segment)
             .map_err(|_| corrupt("VersionHandle segment exceeds u32 range"))?;
-        let seg = lane
-            .get_segment(seg_id)
+        let guard = lane
+            .load_segment(seg_id)
             .ok_or_else(|| corrupt("VersionHandle points to missing or reclaimed segment"))?;
-        seg.decode_at(offset)
+        let seg = guard
+            .as_ref()
+            .ok_or_else(|| corrupt("VersionHandle points to missing or reclaimed segment"))?;
+        let delta = seg.decode_at(offset)?;
+        f(delta)
+    }
+
+    /// Decodes `handle` into a wait-free guard-pinned [`UndoDeltaGuard`] with zero locks and zero
+    /// heap allocations.
+    #[inline]
+    pub fn get(&self, handle: VersionHandle) -> Result<UndoDeltaGuard> {
+        let (worker, segment, offset) = handle
+            .unpack()
+            .ok_or_else(|| corrupt("cannot read VersionHandle::NONE"))?;
+        let lane = self
+            .workers
+            .get(worker)
+            .ok_or_else(|| corrupt("VersionHandle worker out of range"))?;
+        let seg_id = u32::try_from(segment)
+            .map_err(|_| corrupt("VersionHandle segment exceeds u32 range"))?;
+        let guard = lane
+            .load_segment(seg_id)
+            .ok_or_else(|| corrupt("VersionHandle points to missing or reclaimed segment"))?;
+        let decoded = {
+            let seg = guard
+                .as_ref()
+                .ok_or_else(|| corrupt("VersionHandle points to missing or reclaimed segment"))?;
+            seg.decode_header_and_bounds(offset)?
+        };
+        let payload = match decoded.payload {
+            DecodedPayloadBounds::Sealed { start, end } => {
+                UndoPayload::Sealed(SealedUndoPayload { guard, start, end })
+            }
+            DecodedPayloadBounds::Active {
+                word_start,
+                word_end,
+                byte_len,
+            } => UndoPayload::Active(ActiveUndoPayload {
+                guard,
+                word_start,
+                word_end,
+                byte_len,
+            }),
+        };
+        Ok(UndoDeltaGuard {
+            commit_ts: decoded.commit_ts,
+            prev: decoded.prev,
+            flags: decoded.flags,
+            payload,
+        })
+    }
+
+    /// Wait-free callback-scoped version chain walk returning the newest [`BorrowedUndoDelta`]
+    /// with `commit_ts <= snap_ts` (or `None` if absent at `snap_ts`).
+    pub fn with_resolved_as_of<R>(
+        &self,
+        head: VersionHandle,
+        snap_ts: u64,
+        f: impl FnOnce(Option<BorrowedUndoDelta<'_>>) -> Result<R>,
+    ) -> Result<R> {
+        if head.is_none() {
+            return f(None);
+        }
+        let max_steps = self.total_records.load(Ordering::Acquire);
+        let mut steps = 0u64;
+        let mut cur = head;
+        let mut prev_seen_ts = u64::MAX;
+
+        while cur.is_some() {
+            if steps >= max_steps {
+                return Err(corrupt("undo version chain cycle detected"));
+            }
+            let (worker, segment, offset) = cur
+                .unpack()
+                .ok_or_else(|| corrupt("cannot read VersionHandle::NONE"))?;
+            let lane = self
+                .workers
+                .get(worker)
+                .ok_or_else(|| corrupt("VersionHandle worker out of range"))?;
+            let seg_id = u32::try_from(segment)
+                .map_err(|_| corrupt("VersionHandle segment exceeds u32 range"))?;
+            let guard = lane
+                .load_segment(seg_id)
+                .ok_or_else(|| corrupt("VersionHandle points to missing or reclaimed segment"))?;
+            let seg = guard
+                .as_ref()
+                .ok_or_else(|| corrupt("VersionHandle points to missing or reclaimed segment"))?;
+            let delta = seg.decode_at(offset)?;
+            if steps > 0 && delta.commit_ts > prev_seen_ts {
+                return Err(corrupt("non-monotonic commit_ts in undo version chain"));
+            }
+            if delta.commit_ts <= snap_ts {
+                return f(Some(delta));
+            }
+            if delta.prev == cur {
+                return Err(corrupt("self-referential handle in undo version chain"));
+            }
+            prev_seen_ts = delta.commit_ts;
+            cur = delta.prev;
+            steps = steps.saturating_add(1);
+        }
+        f(None)
     }
 
     /// Iteratively walks the version chain starting at `head` (newest-first) and returns the
-    /// newest [`UndoDelta`] with `commit_ts <= snap_ts`, or `None` if the row did not yet exist
-    /// at `snap_ts`.
+    /// newest [`UndoDeltaGuard`] with `commit_ts <= snap_ts`, or `None` if the row did not yet
+    /// exist at `snap_ts`.
     ///
     /// Bounded strictly by live record count (`CLAUDE.md §2, §11`) so cycles and corrupted links
     /// always return [`LimboError::Corrupt`] without recursing or looping forever.
@@ -1247,7 +2219,7 @@ impl UndoSlabBank {
         &self,
         head: VersionHandle,
         snap_ts: u64,
-    ) -> Result<Option<UndoDelta<'_>>> {
+    ) -> Result<Option<UndoDeltaGuard>> {
         if head.is_none() {
             return Ok(None);
         }
@@ -1289,52 +2261,175 @@ impl UndoSlabBank {
             if steps >= max_steps {
                 return Err(corrupt("undo version chain cycle detected"));
             }
-            let delta = self.get(cur)?;
-            if steps > 0 && delta.commit_ts > prev_seen_ts {
+            let (commit_ts, prev) = self.with_get(cur, |d| Ok((d.commit_ts, d.prev)))?;
+            if steps > 0 && commit_ts > prev_seen_ts {
                 return Err(corrupt("non-monotonic commit_ts in undo version chain"));
             }
-            if delta.prev == cur {
+            if prev == cur {
                 return Err(corrupt("self-referential handle in undo version chain"));
             }
-            prev_seen_ts = delta.commit_ts;
-            cur = delta.prev;
+            prev_seen_ts = commit_ts;
+            cur = prev;
             steps = steps.saturating_add(1);
         }
         usize::try_from(steps).map_err(|_| LimboError::IntegerOverflow)
     }
 
+    /// Marks the segment named by `handle` as requiring exact reachability scanning (used when an
+    /// orphaned `Writer::Aborted` head is adopted by a newer transaction).
+    pub fn mark_segment_must_scan(&self, handle: VersionHandle) {
+        let Some((worker, segment, _)) = handle.unpack() else {
+            return;
+        };
+        let Some(lane) = self.workers.get(worker) else {
+            return;
+        };
+        let Ok(seg_id) = u32::try_from(segment) else {
+            return;
+        };
+        if let Some(guard) = lane.load_segment(seg_id) {
+            if let Some(seg) = guard.as_ref() {
+                seg.mark_must_scan();
+            }
+        }
+    }
+
+    /// Drops an unlinked segment, freeing its backing buffer before refunding its exact charge
+    /// to `budget` and `counters` (`CLAUDE.md §2`).
+    fn release_unlinked_segment(&self, segment: std::sync::Arc<Segment>) -> (u64, u64) {
+        let cap = segment.capacity_bytes();
+        let was_sealed = segment.is_sealed();
+        let recs = u64::from(segment.record_count.load(Ordering::Acquire));
+        let refund = segment.claim_charge();
+        drop(segment);
+        if refund {
+            if let Some(ref c) = self.counters {
+                if was_sealed {
+                    c.sub_sealed(cap);
+                } else {
+                    c.sub_active(cap);
+                }
+            }
+            self.budget.give(cap);
+        }
+        self.live_segments.fetch_sub(1, Ordering::AcqRel);
+        self.total_records.fetch_sub(recs, Ordering::AcqRel);
+        (cap, recs)
+    }
+
+    /// Sound O(segments) sealed-segment reclamation (`all_pushers_ended_ts <= low_watermark`):
+    /// latches `all_pushers_ended_ts` for any sealed segment whose `seal_epoch <
+    /// min_active_writer_gen` (once `allow_latch_and_drop` confirms zero concurrent orphan
+    /// aborts), drops every sealed segment whose `all_pushers_ended_ts <= low_watermark` in O(1)
+    /// without walking live heads, and reports whether any non-active sealed segment still remains
+    /// for fallback reachability scanning.
+    pub fn reclaim_sealed_by_watermark(
+        &self,
+        min_active_writer_gen: u64,
+        current_max_commit_ts: u64,
+        low_watermark: u64,
+        allow_latch_and_drop: bool,
+    ) -> (ReclaimStats, bool) {
+        let mut stats = ReclaimStats::default();
+        let mut has_remaining_sealed = false;
+
+        for lane in &self.workers {
+            let mut state = lane.writer.lock();
+            let active_id = state.active_segment_id;
+            let mut at = state.first_live;
+            while at != NO_SEGMENT {
+                let id = at;
+                let (next_id, can_drop, is_non_active_sealed) = {
+                    let Some(guard) = lane.load_segment(id) else {
+                        break;
+                    };
+                    let Some(seg) = guard.as_ref() else {
+                        break;
+                    };
+                    let next = seg.next_live.load(Ordering::Acquire);
+                    if id == active_id || !seg.is_sealed() {
+                        (next, false, false)
+                    } else if seg.must_scan.load(Ordering::Acquire) {
+                        (next, false, true)
+                    } else {
+                        let drop_now = match seg.reclaim_state() {
+                            ReclaimState::Active | ReclaimState::MustScan => false,
+                            ReclaimState::SealedPending(seal_epoch) => {
+                                if allow_latch_and_drop && min_active_writer_gen > seal_epoch {
+                                    seg.try_latch_pushers_ended(seal_epoch, current_max_commit_ts)
+                                        .is_some_and(|ended_ts| ended_ts <= low_watermark)
+                                } else {
+                                    false
+                                }
+                            }
+                            ReclaimState::AllPushersEnded(ended_ts) => {
+                                allow_latch_and_drop && ended_ts <= low_watermark
+                            }
+                        };
+                        (next, drop_now, true)
+                    }
+                };
+                at = next_id;
+                if can_drop {
+                    if let Some(removed) = lane.take_segment_locked(&mut state, id) {
+                        let (cap, recs) = self.release_unlinked_segment(removed);
+                        stats.segments_reclaimed = stats.segments_reclaimed.saturating_add(1);
+                        stats.bytes_reclaimed = stats.bytes_reclaimed.saturating_add(cap);
+                        stats.records_reclaimed = stats.records_reclaimed.saturating_add(recs);
+                    }
+                } else if is_non_active_sealed {
+                    has_remaining_sealed = true;
+                }
+            }
+        }
+
+        (stats, has_remaining_sealed)
+    }
+
     /// Reclaims every segment whose `max_commit_ts <= low_watermark` in O(1) per segment,
     /// dropping its backing buffer and returning its exact bytes to the memory budget.
     pub fn reclaim(&mut self, low_watermark: u64) -> ReclaimStats {
-        self.drop_segments(|_, _, segment| {
+        let mut guards = self.lock_all_lanes();
+        self.drop_segments_locked(&mut guards, |_, _, segment| {
             segment.max_commit_ts.load(Ordering::Acquire) <= low_watermark
         })
     }
 
-    /// Drops every live segment `dead` picks, by its lane's index and its id: its buffer freed, then
-    /// its exact bytes given back to the memory budget.
-    fn drop_segments(&mut self, dead: impl Fn(usize, u32, &Segment) -> bool) -> ReclaimStats {
+    fn lock_all_lanes(&self) -> Vec<MutexGuard<'_, LaneWriterState>> {
+        self.workers.iter().map(|l| l.writer.lock()).collect()
+    }
+
+    /// Drops every live segment `dead` picks while all lanes are locked in ascending order.
+    fn drop_segments_locked(
+        &self,
+        lane_states: &mut [MutexGuard<'_, LaneWriterState>],
+        dead: impl Fn(usize, u32, &Segment) -> bool,
+    ) -> ReclaimStats {
         let mut stats = ReclaimStats::default();
-        for (w_idx, lane) in self.workers.iter_mut().enumerate() {
-            let mut at = lane.first_live.load(Ordering::Acquire);
-            while let Some(segment) = lane.get_segment(at) {
+        for (w_idx, (lane, state)) in self.workers.iter().zip(lane_states.iter_mut()).enumerate() {
+            let mut at = state.first_live;
+            while at != NO_SEGMENT {
                 let id = at;
-                at = segment.next_live.load(Ordering::Acquire);
-                if !dead(w_idx, id, segment) {
+                let (next_id, should_drop) = {
+                    let Some(guard) = lane.load_segment(id) else {
+                        break;
+                    };
+                    let Some(segment) = guard.as_ref() else {
+                        break;
+                    };
+                    (
+                        segment.next_live.load(Ordering::Acquire),
+                        dead(w_idx, id, segment),
+                    )
+                };
+                at = next_id;
+                if !should_drop {
                     continue;
                 }
-                let Some(segment) = lane.take_segment(id) else {
+                let Some(segment) = lane.take_segment_locked(state, id) else {
                     continue;
                 };
-                if lane.active_segment_id.load(Ordering::Acquire) == id {
-                    lane.active_segment_id.store(NO_SEGMENT, Ordering::Release);
-                }
-                let cap = segment.capacity_bytes();
-                let recs = u64::from(segment.record_count.load(Ordering::Acquire));
-                drop(segment);
-                self.budget.give(cap);
-                self.live_segments.fetch_sub(1, Ordering::AcqRel);
-                self.total_records.fetch_sub(recs, Ordering::AcqRel);
+                let (cap, recs) = self.release_unlinked_segment(segment);
                 stats.segments_reclaimed = stats.segments_reclaimed.saturating_add(1);
                 stats.bytes_reclaimed = stats.bytes_reclaimed.saturating_add(cap);
                 stats.records_reclaimed = stats.records_reclaimed.saturating_add(recs);
@@ -1355,6 +2450,7 @@ impl UndoSlabBank {
         open_snaps: &[u64],
         heads: &mut [VersionHandle],
     ) -> Result<CompactionStats> {
+        let mut lane_states = self.lock_all_lanes();
         let mut snaps = Vec::new();
         snaps
             .try_reserve_exact(open_snaps.len())
@@ -1390,14 +2486,14 @@ impl UndoSlabBank {
             planned_chains.push((worker_id, kept));
         }
 
-        let old_next = self.next_segment_ids()?;
+        let old_next = Self::next_segment_ids_locked(&lane_states)?;
         let pre_total_records = self.total_records.load(Ordering::Acquire);
 
         if total_kept == 0 {
             for head in heads.iter_mut() {
                 *head = VersionHandle::NONE;
             }
-            let dropped = self.drop_segments_before(&old_next);
+            let dropped = self.drop_segments_before_locked(&mut lane_states, &old_next);
             return Ok(CompactionStats {
                 segments_reclaimed: dropped.segments_reclaimed,
                 bytes_reclaimed: dropped.bytes_reclaimed,
@@ -1421,30 +2517,36 @@ impl UndoSlabBank {
 
         self.budget
             .take("undo slab compacted segments", total_new_bytes)?;
+        let mut unowned_bytes = total_new_bytes;
 
-        let materialized = match self.materialize_compacted_chunks(&chunk_plans) {
+        let materialized = match self.materialize_compacted_chunks(&chunk_plans, &mut unowned_bytes)
+        {
             Ok(chunks) => chunks,
             Err(e) => {
-                self.budget.give(total_new_bytes);
+                self.budget.give(unowned_bytes);
                 return Err(e);
             }
         };
 
         let compacted_segments = materialized.len();
         for (worker_id, seg_id, segment) in materialized {
+            let w_idx = usize::from(worker_id);
             let lane = self
                 .workers
-                .get(usize::from(worker_id))
+                .get(w_idx)
                 .ok_or_else(|| corrupt("compacted worker lane missing"))?;
-            lane.publish(seg_id, segment)?;
+            let state = lane_states
+                .get_mut(w_idx)
+                .ok_or_else(|| corrupt("compacted lane state missing"))?;
+            lane.publish_locked(state, seg_id, segment)?;
             let next_after = seg_id.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
-            lane.next_segment_id.fetch_max(next_after, Ordering::AcqRel);
+            state.next_segment_id = state.next_segment_id.max(next_after);
             self.live_segments.fetch_add(1, Ordering::AcqRel);
         }
         self.total_records.fetch_add(total_kept, Ordering::AcqRel);
 
         heads.copy_from_slice(&new_heads);
-        let dropped = self.drop_segments_before(&old_next);
+        let dropped = self.drop_segments_before_locked(&mut lane_states, &old_next);
 
         Ok(CompactionStats {
             segments_reclaimed: dropped.segments_reclaimed,
@@ -1471,11 +2573,12 @@ impl UndoSlabBank {
             if steps >= max_steps {
                 return Err(corrupt("undo version chain cycle detected"));
             }
-            let delta = self.get(cur)?;
-            if steps > 0 && delta.commit_ts > prev_seen_ts {
+            let (commit_ts, prev, flags, payload_len) =
+                self.with_get(cur, |d| Ok((d.commit_ts, d.prev, d.flags, d.payload.len())))?;
+            if steps > 0 && commit_ts > prev_seen_ts {
                 return Err(corrupt("non-monotonic commit_ts in undo version chain"));
             }
-            if delta.prev == cur {
+            if prev == cur {
                 return Err(corrupt("self-referential handle in undo version chain"));
             }
 
@@ -1485,7 +2588,7 @@ impl UndoSlabBank {
                 let Some(&snap_ts) = sorted_snaps.get(probe_idx) else {
                     break;
                 };
-                if snap_ts >= delta.commit_ts {
+                if snap_ts >= commit_ts {
                     snap_idx = probe_idx;
                     satisfied = true;
                 } else {
@@ -1494,19 +2597,18 @@ impl UndoSlabBank {
             }
 
             if satisfied {
-                let payload_len_u32 =
-                    u32::try_from(delta.payload.len()).map_err(|_| LimboError::TooBig)?;
+                let payload_len_u32 = u32::try_from(payload_len).map_err(|_| LimboError::TooBig)?;
                 kept.try_reserve(1).map_err(|_| LimboError::OutOfMemory)?;
                 kept.push(PlannedRecord {
                     src_handle: cur,
-                    commit_ts: delta.commit_ts,
-                    flags: delta.flags,
+                    commit_ts,
+                    flags,
                     payload_len_u32,
                 });
             }
 
-            prev_seen_ts = delta.commit_ts;
-            cur = delta.prev;
+            prev_seen_ts = commit_ts;
+            cur = prev;
             steps = steps.saturating_add(1);
         }
 
@@ -1633,7 +2735,8 @@ impl UndoSlabBank {
     fn materialize_compacted_chunks(
         &self,
         chunk_plans: &[ChunkPlan],
-    ) -> Result<Vec<(u16, u32, Segment)>> {
+        unowned_bytes: &mut u64,
+    ) -> Result<Vec<(u16, u32, std::sync::Arc<Segment>)>> {
         let mut out = Vec::new();
         out.try_reserve_exact(chunk_plans.len())
             .map_err(|_| LimboError::OutOfMemory)?;
@@ -1650,46 +2753,60 @@ impl UndoSlabBank {
             buf.extend_from_slice(&encode_segment_header(plan.worker_id, seg_flags));
 
             for entry in &plan.entries {
-                let src = self.get(entry.src_handle)?;
-                buf.extend_from_slice(&encode_record_header(
-                    entry.flags,
-                    entry.payload_len_u32,
-                    entry.commit_ts,
-                    entry.new_prev,
-                ));
-                src.payload.extend_into(&mut buf);
+                self.with_get(entry.src_handle, |src| {
+                    buf.extend_from_slice(&encode_record_header(
+                        entry.flags,
+                        entry.payload_len_u32,
+                        entry.commit_ts,
+                        entry.new_prev,
+                    ));
+                    src.payload.extend_into(&mut buf);
+                    Ok(())
+                })?;
             }
 
             let record_count =
                 u32::try_from(plan.entries.len()).map_err(|_| LimboError::IntegerOverflow)?;
-            let segment = Segment::new_sealed(
+            let chunk_bytes = u64::try_from(buf.len()).map_err(|_| LimboError::IntegerOverflow)?;
+            // Compacted segments carry surviving records pinned by open snapshots; mark MustScan
+            // so future sweeps check reachability rather than dropping on an obsolete seal epoch.
+            let segment = std::sync::Arc::new(Segment::new_sealed(
                 buf.into_boxed_slice(),
-                plan.min_commit_ts,
-                plan.max_commit_ts,
-                record_count,
-            );
+                SealedInit {
+                    min_commit_ts: plan.min_commit_ts,
+                    max_commit_ts: plan.max_commit_ts,
+                    record_count,
+                    seal_epoch: None,
+                    min_end_ts: 0,
+                },
+                Arc::clone(&self.budget),
+                self.counters.clone(),
+            ));
+            *unowned_bytes = unowned_bytes.saturating_sub(chunk_bytes);
             out.push((plan.worker_id, plan.seg_id, segment));
         }
 
         Ok(out)
     }
 
-    /// The next segment id of each lane.
-    fn next_segment_ids(&self) -> Result<Vec<u32>> {
+    fn next_segment_ids_locked(
+        lane_states: &[MutexGuard<'_, LaneWriterState>],
+    ) -> Result<Vec<u32>> {
         let mut ids = Vec::new();
-        ids.try_reserve_exact(self.workers.len())
+        ids.try_reserve_exact(lane_states.len())
             .map_err(|_| LimboError::OutOfMemory)?;
-        ids.extend(
-            self.workers
-                .iter()
-                .map(|lane| lane.next_segment_id.load(Ordering::Acquire)),
-        );
+        ids.extend(lane_states.iter().map(|s| s.next_segment_id));
         Ok(ids)
     }
 
-    /// Drops every segment a lane made before its id in `next` ([`UndoSlabBank::next_segment_ids`]).
-    fn drop_segments_before(&mut self, next: &[u32]) -> ReclaimStats {
-        self.drop_segments(|w_idx, id, _| next.get(w_idx).is_some_and(|next| id < *next))
+    fn drop_segments_before_locked(
+        &self,
+        lane_states: &mut [MutexGuard<'_, LaneWriterState>],
+        next: &[u32],
+    ) -> ReclaimStats {
+        self.drop_segments_locked(lane_states, |w_idx, id, _| {
+            next.get(w_idx).is_some_and(|n| id < *n)
+        })
     }
 
     #[inline]
@@ -1730,8 +2847,9 @@ impl UndoSlabBank {
     pub fn snapshot_sealed_candidates(&self) -> Result<Option<SealedGcMarkTable>> {
         let mut total_candidates = 0usize;
         for lane in &self.workers {
+            let state = lane.writer.lock();
             total_candidates = total_candidates
-                .checked_add(lane.sealed().count())
+                .checked_add(lane.count_sealed_locked(&state))
                 .ok_or(LimboError::IntegerOverflow)?;
         }
         if total_candidates == 0 {
@@ -1754,13 +2872,12 @@ impl UndoSlabBank {
             let Ok(worker) = u16::try_from(w_idx) else {
                 break;
             };
-            // Segments published since they were counted wait for the next sweep.
             let room = total_candidates.saturating_sub(candidates.len());
-            candidates.extend(lane.sealed().take(room).map(|seg_id| SealedCandidate {
-                seg_id,
-                worker,
-                referenced: false,
-            }));
+            if room == 0 {
+                break;
+            }
+            let state = lane.writer.lock();
+            lane.collect_sealed_locked(&state, worker, room, &mut candidates);
         }
         let unmarked = candidates.len();
         Ok(Some(SealedGcMarkTable {
@@ -1778,6 +2895,19 @@ impl UndoSlabBank {
         head: VersionHandle,
         marks: &mut SealedGcMarkTable,
     ) -> Result<()> {
+        self.mark_chain_segments_as_of(head, None, marks)
+    }
+
+    /// Marks every candidate `(worker_id, segment_id)` reachable along `head`'s undo chain up to
+    /// and including the first record with `commit_ts <= stop_at_or_below_ts` (if provided).
+    /// Records older than that boundary can never be read by any snapshot `>= lwm` and may have
+    /// already been reclaimed in O(1) via `all_pushers_ended_ts <= lwm`.
+    pub fn mark_chain_segments_as_of(
+        &self,
+        head: VersionHandle,
+        stop_at_or_below_ts: Option<u64>,
+        marks: &mut SealedGcMarkTable,
+    ) -> Result<()> {
         let max_steps = self.total_records.load(Ordering::Acquire).max(1);
         let mut steps = 0u64;
         let mut cur = head;
@@ -1791,40 +2921,51 @@ impl UndoSlabBank {
             if let (Ok(w_u16), Ok(seg_u32)) = (u16::try_from(w), u32::try_from(seg)) {
                 marks.mark(w_u16, seg_u32);
             }
-            let delta = self.get(cur)?;
-            if delta.prev == cur {
+            let (commit_ts, prev) = self.with_get(cur, |d| Ok((d.commit_ts, d.prev)))?;
+            if stop_at_or_below_ts.is_some_and(|lwm| commit_ts <= lwm) {
+                break;
+            }
+            if prev == cur {
                 return Err(corrupt("self-referential handle in undo version chain"));
             }
-            cur = delta.prev;
+            cur = prev;
             steps = steps.saturating_add(1);
         }
         Ok(())
     }
 
     /// Reclaims every snapshotted sealed candidate segment in `marks` not marked reachable without
-    /// rewriting surviving chains or blocking concurrent head-shard writers on active segments.
-    pub fn drop_unreferenced_sealed_segments(&mut self, marks: &SealedGcMarkTable) -> (usize, u64) {
+    /// rewriting surviving chains or holding a global bank lock.
+    pub fn drop_unreferenced_sealed_segments(&self, marks: &SealedGcMarkTable) -> (usize, u64) {
         let mut segments_reclaimed = 0usize;
         let mut bytes_reclaimed = 0u64;
+
+        let mut cur_worker: Option<u16> = None;
+        let mut cur_guard: Option<MutexGuard<'_, LaneWriterState>> = None;
 
         for candidate in &marks.candidates {
             if candidate.referenced {
                 continue;
             }
-            let Some(lane) = self.workers.get_mut(usize::from(candidate.worker)) else {
+            if cur_worker != Some(candidate.worker) {
+                drop(cur_guard.take());
+                cur_worker = Some(candidate.worker);
+                cur_guard = self
+                    .workers
+                    .get(usize::from(candidate.worker))
+                    .map(|l| l.writer.lock());
+            }
+            let (Some(lane), Some(state)) = (
+                self.workers.get(usize::from(candidate.worker)),
+                cur_guard.as_mut(),
+            ) else {
                 continue;
             };
-            let active = lane.active_segment_id.load(Ordering::Acquire);
-            if candidate.seg_id == active {
+            if candidate.seg_id == state.active_segment_id {
                 continue;
             }
-            if let Some(seg) = lane.take_segment(candidate.seg_id) {
-                let cap = seg.capacity_bytes();
-                let recs = u64::from(seg.record_count.load(Ordering::Acquire));
-                drop(seg);
-                self.budget.give(cap);
-                self.live_segments.fetch_sub(1, Ordering::AcqRel);
-                self.total_records.fetch_sub(recs, Ordering::AcqRel);
+            if let Some(seg) = lane.take_segment_locked(state, candidate.seg_id) {
+                let (cap, _) = self.release_unlinked_segment(seg);
                 segments_reclaimed = segments_reclaimed.saturating_add(1);
                 bytes_reclaimed = bytes_reclaimed.saturating_add(cap);
             }
@@ -1835,10 +2976,9 @@ impl UndoSlabBank {
 
     /// Returns timestamp bounds and occupancy metadata for `(worker_id, segment_id)` if live.
     pub fn segment_meta(&self, worker_id: u16, segment_id: u32) -> Option<SegmentMeta> {
-        self.workers
-            .get(usize::from(worker_id))?
-            .get_segment(segment_id)
-            .map(Segment::meta)
+        let lane = self.workers.get(usize::from(worker_id))?;
+        let guard = lane.load_segment(segment_id)?;
+        guard.as_ref().map(|s| s.meta())
     }
 
     /// O(1) active-segment tail pop for an uncommitted detached undo record (used by rollback /
@@ -1849,43 +2989,49 @@ impl UndoSlabBank {
     /// - If `handle` sits at the exact tail of an active segment with earlier records preceding
     ///   it, rewinds `committed_len` in place so subsequent appends immediately reuse those bytes.
     /// - Otherwise returns [`PopTailOutcome::NotAtTail`] without mutating state.
-    pub fn pop_tail(&mut self, handle: VersionHandle) -> Result<PopTailOutcome> {
+    pub fn pop_tail(&self, handle: VersionHandle) -> Result<PopTailOutcome> {
         let Some((worker, segment, offset)) = handle.unpack() else {
             return Ok(PopTailOutcome::NotAtTail);
         };
-        let Some(lane) = self.workers.get_mut(worker) else {
+        let Some(lane) = self.workers.get(worker) else {
             return Ok(PopTailOutcome::NotAtTail);
         };
         let Ok(seg_id) = u32::try_from(segment) else {
             return Ok(PopTailOutcome::NotAtTail);
         };
-        let Some(seg) = lane.get_segment(seg_id) else {
-            return Ok(PopTailOutcome::NotAtTail);
+        let mut state = lane.writer.lock();
+        let (record_len, count) = {
+            let Some(guard) = lane.load_segment(seg_id) else {
+                return Ok(PopTailOutcome::NotAtTail);
+            };
+            let Some(seg) = guard.as_ref() else {
+                return Ok(PopTailOutcome::NotAtTail);
+            };
+            let committed = seg.committed_len.load(Ordering::Acquire);
+            let decoded = seg.decode_header_and_bounds(offset)?;
+            let raw_len = match decoded.payload {
+                DecodedPayloadBounds::Sealed { start, end } => RECORD_HEADER_BYTES
+                    .checked_add(end.saturating_sub(start))
+                    .ok_or(LimboError::IntegerOverflow)?,
+                DecodedPayloadBounds::Active { byte_len, .. } => align_up_word(
+                    RECORD_HEADER_BYTES
+                        .checked_add(byte_len)
+                        .ok_or(LimboError::IntegerOverflow)?,
+                )?,
+            };
+            let record_end = offset
+                .checked_add(raw_len)
+                .ok_or(LimboError::IntegerOverflow)?;
+            if record_end != committed {
+                return Ok(PopTailOutcome::NotAtTail);
+            }
+            (raw_len, seg.record_count.load(Ordering::Acquire))
         };
-        let committed = seg.committed_len.load(Ordering::Acquire);
-        let delta = seg.decode_at(offset)?;
-        let record_len = RECORD_HEADER_BYTES
-            .checked_add(delta.payload.len())
-            .ok_or(LimboError::IntegerOverflow)?;
-        let record_end = offset
-            .checked_add(record_len)
-            .ok_or(LimboError::IntegerOverflow)?;
-        if record_end != committed {
-            return Ok(PopTailOutcome::NotAtTail);
-        }
 
-        let count = seg.record_count.load(Ordering::Acquire);
-        let active_id = lane.active_segment_id.load(Ordering::Acquire);
+        let active_id = state.active_segment_id;
         if count == 1 && offset == SEGMENT_HEADER_BYTES {
-            if let Some(removed) = lane.take_segment(seg_id) {
-                let cap = removed.capacity_bytes();
-                drop(removed);
-                self.budget.give(cap);
-                self.live_segments.fetch_sub(1, Ordering::AcqRel);
-                self.total_records.fetch_sub(1, Ordering::AcqRel);
-                if seg_id == active_id {
-                    lane.active_segment_id.store(NO_SEGMENT, Ordering::Release);
-                }
+            if let Some(removed) = lane.take_segment_locked(&mut state, seg_id) {
+                let (cap, _) = self.release_unlinked_segment(removed);
                 return Ok(PopTailOutcome::SegmentFreed {
                     bytes_reclaimed: cap,
                 });
@@ -1895,12 +3041,15 @@ impl UndoSlabBank {
         if seg_id != active_id {
             return Ok(PopTailOutcome::NotAtTail);
         }
-        seg.committed_len.store(offset, Ordering::Release);
-        seg.record_count.fetch_sub(1, Ordering::AcqRel);
-        self.total_records.fetch_sub(1, Ordering::AcqRel);
-        Ok(PopTailOutcome::Rewound {
-            bytes_reusable: record_len,
-        })
+        if let Some(seg) = state.active_segment.as_deref() {
+            seg.committed_len.store(offset, Ordering::Release);
+            seg.record_count.fetch_sub(1, Ordering::AcqRel);
+            self.total_records.fetch_sub(1, Ordering::AcqRel);
+            return Ok(PopTailOutcome::Rewound {
+                bytes_reusable: record_len,
+            });
+        }
+        Ok(PopTailOutcome::NotAtTail)
     }
 }
 
@@ -1999,13 +3148,15 @@ impl UndoSlabBank {
     /// Per-head Steam interval compaction (`Head::prune` semantics): prunes undo records no open
     /// snapshot needs given each head's own `cell_ts`, drops unreferenced segments FIRST (zero
     /// temporary headroom required), and compacts surviving fragmented/gapped chains into sealed
-    /// segments when memory budget permits.
+    /// segments when memory budget permits. Acquires all per-lane writer mutexes in strictly
+    /// ascending order `0..N` to prevent deadlock.
     pub fn compact_for_per_head_snapshots(
-        &mut self,
+        &self,
         open_snaps: &[u64],
         visible: u64,
         specs: &mut [PerHeadCompaction],
     ) -> Result<CompactionStats> {
+        let mut lane_states = self.lock_all_lanes();
         let mut snaps = Vec::new();
         snaps
             .try_reserve_exact(open_snaps.len())
@@ -2013,6 +3164,7 @@ impl UndoSlabBank {
         snaps.extend_from_slice(open_snaps);
         snaps.sort_unstable();
         snaps.dedup();
+        let lwm = snaps.first().copied().unwrap_or(visible).min(visible);
 
         let pre_total_records = self.total_records.load(Ordering::Acquire);
         let mut planned_chains: Vec<(u16, Vec<PlannedRecord>)> = Vec::new();
@@ -2050,7 +3202,7 @@ impl UndoSlabBank {
             }
 
             let (chain, kept, is_suffix) =
-                self.plan_chain_with_cell_ts(spec.head, spec.cell_ts, &snaps, visible)?;
+                self.plan_chain_with_cell_ts(spec.head, spec.cell_ts, &snaps, visible, lwm)?;
             let orig_len = chain.len();
             let kept_len = kept.len();
             let kept_u64 = u64::try_from(kept_len).map_err(|_| LimboError::IntegerOverflow)?;
@@ -2085,8 +3237,9 @@ impl UndoSlabBank {
 
         // Phase 1 (zero headroom required): drop every segment no longer referenced by any live
         // head or graveyard handle BEFORE attempting any compacted copy allocation.
-        let unreferenced =
-            self.drop_segments(|w_idx, id, _| !referenced_segments.contains(&(w_idx, id)));
+        let unreferenced = self.drop_segments_locked(&mut lane_states, |w_idx, id, _| {
+            !referenced_segments.contains(&(w_idx, id))
+        });
         let mut segments_reclaimed = unreferenced.segments_reclaimed;
         let mut bytes_reclaimed = unreferenced.bytes_reclaimed;
 
@@ -2103,13 +3256,11 @@ impl UndoSlabBank {
         let live_after_phase1 = self.total_records.load(Ordering::Acquire);
         let needs_copy = any_non_suffix || live_after_phase1 > total_kept;
         if !needs_copy {
-            for lane in self.workers.iter() {
-                let active_id = lane.active_segment_id.swap(NO_SEGMENT, Ordering::AcqRel);
-                if active_id != NO_SEGMENT {
-                    if let Some(seg) = lane.get_segment(active_id) {
-                        seg.seal();
-                    }
+            for state in lane_states.iter_mut() {
+                if let Some(seg) = state.active_segment.take() {
+                    seg.seal();
                 }
+                state.active_segment_id = NO_SEGMENT;
             }
             return Ok(CompactionStats {
                 segments_reclaimed,
@@ -2120,7 +3271,7 @@ impl UndoSlabBank {
             });
         }
 
-        let old_next = self.next_segment_ids()?;
+        let old_next = Self::next_segment_ids_locked(&lane_states)?;
 
         let (chunk_plans, new_heads, total_new_bytes) =
             self.build_compaction_chunks(&planned_chains, &old_next)?;
@@ -2164,23 +3315,29 @@ impl UndoSlabBank {
             Err(other) => return Err(other),
         }
 
-        let materialized = match self.materialize_compacted_chunks(&chunk_plans) {
+        let mut unowned_bytes = total_new_bytes;
+        let materialized = match self.materialize_compacted_chunks(&chunk_plans, &mut unowned_bytes)
+        {
             Ok(chunks) => chunks,
             Err(e) => {
-                self.budget.give(total_new_bytes);
+                self.budget.give(unowned_bytes);
                 return Err(e);
             }
         };
 
         let compacted_segments = materialized.len();
         for (worker_id, seg_id, segment) in materialized {
+            let w_idx = usize::from(worker_id);
             let lane = self
                 .workers
-                .get(usize::from(worker_id))
+                .get(w_idx)
                 .ok_or_else(|| corrupt("compacted worker lane missing"))?;
-            lane.publish(seg_id, segment)?;
+            let state = lane_states
+                .get_mut(w_idx)
+                .ok_or_else(|| corrupt("compacted lane state missing"))?;
+            lane.publish_locked(state, seg_id, segment)?;
             let next_after = seg_id.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
-            lane.next_segment_id.fetch_max(next_after, Ordering::AcqRel);
+            state.next_segment_id = state.next_segment_id.max(next_after);
             self.live_segments.fetch_add(1, Ordering::AcqRel);
         }
         self.total_records.fetch_add(total_kept, Ordering::AcqRel);
@@ -2188,7 +3345,7 @@ impl UndoSlabBank {
         for (spec, &new_head) in specs.iter_mut().zip(new_heads.iter()) {
             spec.head = new_head;
         }
-        let copied = self.drop_segments_before(&old_next);
+        let copied = self.drop_segments_before_locked(&mut lane_states, &old_next);
         segments_reclaimed = segments_reclaimed.saturating_add(copied.segments_reclaimed);
         bytes_reclaimed = bytes_reclaimed.saturating_add(copied.bytes_reclaimed);
 
@@ -2207,7 +3364,15 @@ impl UndoSlabBank {
         cell_ts: Option<u64>,
         sorted_snaps: &[u64],
         visible: u64,
+        lwm: u64,
     ) -> Result<(Vec<VersionHandle>, Vec<PlannedRecord>, bool)> {
+        // When the leaf cell itself is committed at `<= lwm`, every open and future snapshot sees
+        // the leaf cell directly and zero older undo records are reachable (and older segments
+        // below `lwm` may already have been dropped in O(1) via `all_pushers_ended_ts <= lwm`).
+        if cell_ts.is_some_and(|c| c <= lwm) {
+            return Ok((Vec::new(), Vec::new(), true));
+        }
+
         let max_steps = self.total_records.load(Ordering::Acquire);
         let mut steps = 0u64;
         let mut cur = head;
@@ -2219,15 +3384,15 @@ impl UndoSlabBank {
             if steps >= max_steps {
                 return Err(corrupt("undo version chain cycle detected"));
             }
-            let delta = self.get(cur)?;
-            if steps > 0 && delta.commit_ts > prev_seen_ts {
+            let (commit_ts, prev, flags, payload_len) =
+                self.with_get(cur, |d| Ok((d.commit_ts, d.prev, d.flags, d.payload.len())))?;
+            if steps > 0 && commit_ts > prev_seen_ts {
                 return Err(corrupt("non-monotonic commit_ts in undo version chain"));
             }
-            if delta.prev == cur {
+            if prev == cur {
                 return Err(corrupt("self-referential handle in undo version chain"));
             }
-            let payload_len_u32 =
-                u32::try_from(delta.payload.len()).map_err(|_| LimboError::TooBig)?;
+            let payload_len_u32 = u32::try_from(payload_len).map_err(|_| LimboError::TooBig)?;
             all_handles
                 .try_reserve(1)
                 .map_err(|_| LimboError::OutOfMemory)?;
@@ -2237,12 +3402,17 @@ impl UndoSlabBank {
             all_handles.push(cur);
             all_records.push(PlannedRecord {
                 src_handle: cur,
-                commit_ts: delta.commit_ts,
-                flags: delta.flags,
+                commit_ts,
+                flags,
                 payload_len_u32,
             });
-            prev_seen_ts = delta.commit_ts;
-            cur = delta.prev;
+            // Stop at the first record `<= lwm`: no snapshot `>= lwm` can ever traverse past it,
+            // and its `prev` may already reference an O(1)-reclaimed segment.
+            if commit_ts <= lwm {
+                break;
+            }
+            prev_seen_ts = commit_ts;
+            cur = prev;
             steps = steps.saturating_add(1);
         }
 
@@ -2290,6 +3460,24 @@ impl UndoSlabBank {
 
         Ok((all_handles, kept, is_suffix))
     }
+}
+
+#[derive(Clone, Copy)]
+struct SealedInit {
+    min_commit_ts: u64,
+    max_commit_ts: u64,
+    record_count: u32,
+    seal_epoch: Option<u64>,
+    min_end_ts: u64,
+}
+
+#[derive(Clone, Copy)]
+struct AppendSpec<'a> {
+    commit_ts: u64,
+    prev: VersionHandle,
+    flags: u8,
+    payload: &'a [u8],
+    known_pusher_end_ts: u64,
 }
 
 struct PlannedRecord {
@@ -3039,7 +4227,7 @@ mod rev_l137_tests {
         // With enough room for the mark table, sealed overflow segment 1 (> open segment 0) is
         // snapshotted, charged while held, reclaimed without rotating segment 0, and refunded.
         let room_cap = exact_cap + 64;
-        let mut bank2 = UndoSlabBank::with_config(UndoSlabConfig {
+        let bank2 = UndoSlabBank::with_config(UndoSlabConfig {
             worker_count: 1,
             segment_bytes: seg_bytes,
             budget_bytes: room_cap,
@@ -3092,7 +4280,7 @@ mod rev_l137_tests {
     fn a_sealed_sweep_looks_up_no_reclaimed_segment() {
         let large = vec![7u8; 512];
         let swept = |reclaimed: u64| {
-            let mut bank = UndoSlabBank::with_config(UndoSlabConfig {
+            let bank = UndoSlabBank::with_config(UndoSlabConfig {
                 worker_count: 1,
                 segment_bytes: 256,
                 budget_bytes: u64::MAX,
@@ -3187,31 +4375,44 @@ mod rev_l137_tests {
 
             let mut live = 0;
             for lane in &bank.workers {
-                let next = lane.next_segment_id.load(Ordering::Acquire);
+                let state = lane.writer.lock();
+                let next = state.next_segment_id;
                 let filled: Vec<u32> = (0..next)
-                    .filter(|id| lane.get_segment(*id).is_some())
+                    .filter(|id| lane.load_segment(*id).is_some())
                     .collect();
-                let forwards: Vec<u32> = lane.live().map(|(id, _)| id).collect();
+                let mut forwards = Vec::new();
+                lane.for_each_live_locked(&state, |id, _| forwards.push(id));
                 assert_eq!(forwards, filled, "after change {ts}");
                 let mut backwards = Vec::new();
-                let mut at = lane.last_live.load(Ordering::Acquire);
-                while let Some(segment) = lane.get_segment(at) {
+                let mut at = state.last_live;
+                while at != NO_SEGMENT {
+                    let Some(guard) = lane.load_segment(at) else {
+                        break;
+                    };
+                    let Some(segment) = guard.as_ref() else {
+                        break;
+                    };
                     backwards.push(at);
                     at = segment.prev_live.load(Ordering::Acquire);
                 }
                 backwards.reverse();
                 assert_eq!(backwards, filled, "after change {ts}");
-                let active = lane.active_segment_id.load(Ordering::Acquire);
+                let active = state.active_segment_id;
                 let sealed: Vec<u32> = filled
                     .iter()
                     .copied()
-                    .filter(|id| *id != active && lane.get_segment(*id).unwrap().is_sealed())
+                    .filter(|id| {
+                        *id != active
+                            && lane
+                                .load_segment(*id)
+                                .and_then(|g| g.as_ref().map(|s| s.is_sealed()))
+                                .unwrap_or(false)
+                    })
                     .collect();
-                assert_eq!(
-                    lane.sealed().collect::<Vec<_>>(),
-                    sealed,
-                    "after change {ts}"
-                );
+                let mut collected_sealed = Vec::new();
+                lane.collect_sealed_locked(&state, 0, filled.len(), &mut collected_sealed);
+                let collected_ids: Vec<u32> = collected_sealed.iter().map(|c| c.seg_id).collect();
+                assert_eq!(collected_ids, sealed, "after change {ts}");
                 live += filled.len();
             }
             assert_eq!(bank.live_segments(), live, "after change {ts}");
@@ -3224,5 +4425,145 @@ mod rev_l137_tests {
             sweeps > 100 && compactions > 100,
             "{sweeps} sweeps, {compactions} compactions"
         );
+    }
+
+    /// W50-2a: active segments round odd `segment_bytes` up to 8-byte word boundaries, align every
+    /// active record to an 8-byte offset (`AtomicU64` words with zero overlap), round-trip exact
+    /// payload boundaries (`0, 1, 7, 8, 9, 15, 16, 63, 64, 4097` bytes), and support aligned O(1)
+    /// `pop_tail` rewind and sole-record segment freeing.
+    #[test]
+    fn w50_2a_word_aligned_atomic_u64_boundaries_odd_segment_and_pop_tail() {
+        let pattern = |len: usize, seed: u8| -> Vec<u8> {
+            (0..len)
+                .map(|i| {
+                    seed.wrapping_add(u8::try_from(i & 0xFF).unwrap())
+                        .wrapping_mul(31)
+                })
+                .collect()
+        };
+
+        // 1. Odd segment_bytes values round safely up to a multiple of 8 bytes.
+        for &odd_seg in &[41usize, 47, 73, 257] {
+            let expected_aligned = (odd_seg + 7) & !7;
+            let bank = UndoSlabBank::with_config(UndoSlabConfig {
+                worker_count: 1,
+                segment_bytes: odd_seg,
+                budget_bytes: 1024 * 1024,
+            })
+            .unwrap();
+            assert_eq!(
+                bank.segment_bytes(),
+                expected_aligned,
+                "odd segment_bytes {odd_seg} must round up to 8B multiple {expected_aligned}"
+            );
+            let p1 = pattern(1, 0x11);
+            let h1 = bank.append(0, 1, VersionHandle::NONE, 0, &p1).unwrap();
+            let (_, _, off1) = h1.unpack().unwrap();
+            assert_eq!(off1 % 8, 0, "record 1 offset {off1} must be 8B-aligned");
+            assert_eq!(bank.get(h1).unwrap().payload, p1.as_slice());
+
+            let p7 = pattern(7, 0x22);
+            let h2 = bank.append(0, 2, h1, 0, &p7).unwrap();
+            let (_, _, off2) = h2.unpack().unwrap();
+            assert_eq!(off2 % 8, 0, "record 2 offset {off2} must be 8B-aligned");
+            assert_eq!(bank.get(h2).unwrap().payload, p7.as_slice());
+            assert_eq!(bank.get(h1).unwrap().payload, p1.as_slice());
+
+            // Pop tail on odd-sized payload must rewind or free cleanly.
+            let popped = bank.pop_tail(h2).unwrap();
+            assert_ne!(popped, PopTailOutcome::NotAtTail);
+            assert!(matches!(bank.get(h2), Err(LimboError::Corrupt(_))));
+            assert_eq!(bank.get(h1).unwrap().payload, p1.as_slice());
+        }
+
+        // 2. Boundary payload lengths across active and overflow segments + pop_tail fuzz.
+        let lengths = [0usize, 1, 7, 8, 9, 15, 16, 63, 64, 4097];
+        let bank = UndoSlabBank::with_config(UndoSlabConfig {
+            worker_count: 2,
+            segment_bytes: 513, // odd -> rounds up to 520
+            budget_bytes: 4 * 1024 * 1024,
+        })
+        .unwrap();
+        assert_eq!(bank.segment_bytes(), 520);
+
+        let mut history: Vec<(VersionHandle, Vec<u8>, u64)> = Vec::new();
+        let mut prev = VersionHandle::NONE;
+        for (idx, &len) in lengths.iter().enumerate() {
+            let ts = u64::try_from(idx + 1).unwrap();
+            let payload = pattern(len, u8::try_from(idx * 17 + 3).unwrap());
+            let h = bank.append(0, ts, prev, 0, &payload).unwrap();
+            let (_, _, off) = h.unpack().unwrap();
+            assert_eq!(
+                off % 8,
+                0,
+                "payload len {len} record offset {off} must be 8B-aligned"
+            );
+            // Verify every previously written record remains byte-identical (zero word overlap).
+            let delta = bank.get(h).unwrap();
+            assert_eq!(delta.payload.len(), len);
+            assert!(delta.payload.eq_bytes(&payload));
+            let mut copied = vec![0u8; len];
+            delta.payload.copy_to_slice(&mut copied).unwrap();
+            assert_eq!(copied, payload);
+            assert_eq!(delta.payload.to_vec().unwrap(), payload);
+            let mut appended = Vec::new();
+            delta.payload.append_to(&mut appended).unwrap();
+            assert_eq!(appended, payload);
+            for check_idx in [0usize, len / 2, len.saturating_sub(1)] {
+                assert_eq!(
+                    delta.payload.get(check_idx),
+                    payload.get(check_idx).copied()
+                );
+            }
+            assert_eq!(delta.payload.get(len), None);
+
+            history.push((h, payload, ts));
+            prev = h;
+        }
+        // Re-verify full chain after all appends.
+        for (h, expected, ts) in &history {
+            let d = bank.resolve_as_of(prev, *ts).unwrap().unwrap();
+            assert_eq!(d.commit_ts, *ts);
+            assert!(d.payload.eq_bytes(expected));
+            assert_eq!(bank.get(*h).unwrap().payload, expected.as_slice());
+        }
+
+        // 3. Active pop_tail rewind and immediate reuse across every boundary payload length.
+        let reuse_bank = UndoSlabBank::with_config(UndoSlabConfig {
+            worker_count: 1,
+            segment_bytes: 256,
+            budget_bytes: 1024 * 1024,
+        })
+        .unwrap();
+        let anchor = reuse_bank
+            .append(0, 1, VersionHandle::NONE, 0, b"anchor!")
+            .unwrap();
+        for (i, &len) in [0usize, 1, 7, 8, 9, 15, 16, 63, 64].iter().enumerate() {
+            let p = pattern(len, u8::try_from(i + 5).unwrap());
+            let h = reuse_bank
+                .append(0, u64::try_from(i + 2).unwrap(), anchor, 0, &p)
+                .unwrap();
+            let (_, _, off) = h.unpack().unwrap();
+            assert_eq!(off % 8, 0);
+            assert_eq!(reuse_bank.get(h).unwrap().payload, p.as_slice());
+            let outcome = reuse_bank.pop_tail(h).unwrap();
+            assert!(
+                matches!(outcome, PopTailOutcome::Rewound { bytes_reusable } if bytes_reusable % 8 == 0 && bytes_reusable >= RECORD_HEADER_BYTES + len),
+                "pop_tail on len={len} expected 8B-aligned Rewound, got {outcome:?}"
+            );
+            assert!(matches!(reuse_bank.get(h), Err(LimboError::Corrupt(_))));
+            assert_eq!(
+                reuse_bank.get(anchor).unwrap().payload,
+                b"anchor!".as_slice()
+            );
+        }
+        assert!(matches!(
+            reuse_bank.pop_tail(anchor).unwrap(),
+            PopTailOutcome::SegmentFreed {
+                bytes_reclaimed: 256
+            }
+        ));
+        assert_eq!(reuse_bank.allocated_bytes(), 0);
+        assert_eq!(reuse_bank.live_segments(), 0);
     }
 }

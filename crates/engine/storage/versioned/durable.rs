@@ -1208,7 +1208,9 @@ fn run_bg_ckpt_state(worker_state: &Arc<BgCkptState>, bg_descender: &mut Descend
             }
         }
         if (run_collect || ran_checkpoint)
-            && (db.v.versioned_rows() > 0 || db.v.has_pending_drops())
+            && (db.v.versioned_rows() > 0
+                || db.v.has_pending_drops()
+                || db.v.sealed_undo_bytes() > 0)
         {
             db.collect_if_idle(bg_descender);
         }
@@ -3334,6 +3336,9 @@ struct Collection {
     owed: AtomicU64,
     /// The heads' shards the last collection visited plus the rows with versions it kept.
     kept: AtomicU64,
+    /// Next sealed-undo byte watermark at which background collection wakes (`0` = wake once
+    /// sealed undo bytes reach active working-set undo segment bytes; updated via CLRS §17.4).
+    sealed_undo_threshold: AtomicU64,
     /// A collection is under way: a commit owed one meanwhile leaves it to the next.
     running: AtomicBool,
     runs: AtomicU64,
@@ -3349,10 +3354,46 @@ impl Collection {
             owed_shards,
             owed: AtomicU64::new(0),
             kept: AtomicU64::new(0),
+            sealed_undo_threshold: AtomicU64::new(0),
             running: AtomicBool::new(false),
             runs: AtomicU64::new(0),
             refused: AtomicU64::new(0),
         }
+    }
+
+    #[inline]
+    fn sealed_undo_due(&self, db: &Database) -> bool {
+        let sealed = db.v.sealed_undo_bytes();
+        if sealed == 0 {
+            return false;
+        }
+        let threshold = self.sealed_undo_threshold.load(Ordering::Acquire);
+        if threshold == 0 {
+            sealed >= db.v.active_undo_bytes()
+        } else {
+            sealed >= threshold
+        }
+    }
+
+    /// Updates the sealed-undo wake threshold strictly from live retained sealed bytes, active
+    /// working-set segment bytes, and the live memory budget via CLRS §17.4 amortized doubling.
+    fn update_sealed_undo_threshold(&self, db: &Database) {
+        let retained = db.v.sealed_undo_bytes();
+        let active = db.v.active_undo_bytes();
+        let mut step = retained.max(active);
+        let limit = db.v.clock.budget().limit();
+        if limit < u64::MAX {
+            let half_headroom = limit.saturating_sub(retained).checked_div(2).unwrap_or(0);
+            if half_headroom > 0 {
+                step = step.min(half_headroom);
+            }
+        }
+        let next = if retained > 0 && step == 0 {
+            retained.saturating_add(1)
+        } else {
+            retained.saturating_add(step)
+        };
+        self.sealed_undo_threshold.store(next, Ordering::Release);
     }
 
     fn drain_all_owed(&self) -> u64 {
@@ -6875,8 +6916,12 @@ impl Database {
                 }
                 self.owe(changes, d);
             }
-            CommitDurability::GroupFlusher | CommitDurability::Deferred => {
+            CommitDurability::GroupFlusher => {
                 self.record_owed_only(changes);
+            }
+            CommitDurability::Deferred => {
+                self.record_owed_only(changes);
+                self.wake_bg_collect_if_sealed_undo_due();
             }
             CommitDurability::Unflushed => {
                 if !self.v.clock.has_unsettled_seal() && self.redo.durable() >= ts {
@@ -7022,6 +7067,7 @@ impl Database {
     #[inline(never)]
     pub(crate) fn flush_behind(self: &Arc<Self>, ts: Ts) {
         self.record_unflushed_external(ts);
+        self.wake_bg_collect_if_sealed_undo_due();
         self.kick_durable_flusher_through(ts);
     }
 
@@ -7228,12 +7274,14 @@ impl Database {
                 .saturating_add(changes)
         };
         let kept = c.kept.load(Ordering::Acquire);
-        if stripe_owed == 0 && c.owed.load(Ordering::Acquire) == 0 {
+        let sealed_due = c.sealed_undo_due(self);
+        if !sealed_due && stripe_owed == 0 && c.owed.load(Ordering::Acquire) == 0 {
             return;
         }
         let shard_count = u64::try_from(c.owed_shards.len()).unwrap_or(1).max(1);
         let per_shard_threshold = kept.checked_div(shard_count).unwrap_or(0);
-        if stripe_owed < per_shard_threshold && c.owed.load(Ordering::Acquire) < kept {
+        if !sealed_due && stripe_owed < per_shard_threshold && c.owed.load(Ordering::Acquire) < kept
+        {
             return;
         }
         if self.v.clock.has_deferred_writers() {
@@ -7251,7 +7299,7 @@ impl Database {
             return;
         }
         let owed = c.drain_all_owed();
-        if owed == 0 || owed < kept {
+        if !sealed_due && (owed == 0 || owed < kept) {
             c.owed.fetch_add(owed, Ordering::AcqRel);
             c.running.store(false, Ordering::Release);
             return;
@@ -7264,6 +7312,7 @@ impl Database {
                     .saturating_add(contention_shard_count());
                 c.kept
                     .store(u64::try_from(kept).unwrap_or(u64::MAX), Ordering::Release);
+                c.update_sealed_undo_threshold(self);
                 c.runs.fetch_add(1, Ordering::Relaxed);
             }
             Err(error) => {
@@ -7606,10 +7655,20 @@ impl Database {
         self.redo.counters()
     }
 
+    #[inline]
+    fn wake_bg_collect_if_sealed_undo_due(&self) {
+        if self.collection.sealed_undo_due(self) && !self.collection.running.load(Ordering::Acquire)
+        {
+            if let Some(bg) = self.bg_checkpoint.get() {
+                bg.wake_collect();
+            }
+        }
+    }
+
     /// Wakes the background checkpointer thread to collect ripe versions once owed changes reach
-    /// the amortized threshold after durability completes. The atomic counters are read first:
-    /// counting the versioned rows walks every tree's head shards, so it runs only once the
-    /// threshold is reached.
+    /// the amortized threshold after durability completes, or when sealed undo segment bytes reach
+    /// their budget-derived watermark. The atomic counters are read first: counting versioned rows
+    /// walks every tree's head shards, so it runs only once a threshold is reached.
     pub(crate) fn wake_background_collect_if_due(&self) {
         let Some(bg) = self.bg_checkpoint.get() else {
             return;
@@ -7618,9 +7677,12 @@ impl Database {
         if c.running.load(Ordering::Acquire) {
             return;
         }
+        let sealed_due = c.sealed_undo_due(self);
         let owed = c.peek_all_owed();
         let kept = c.kept.load(Ordering::Acquire);
-        if !self.v.has_pending_drops() && (owed == 0 || owed < kept || self.v.versioned_rows() == 0)
+        if !self.v.has_pending_drops()
+            && !sealed_due
+            && (owed == 0 || owed < kept || self.v.versioned_rows() == 0)
         {
             return;
         }
@@ -7637,7 +7699,8 @@ impl Database {
         }
         let owed = c.drain_all_owed();
         let kept = c.kept.load(Ordering::Acquire);
-        if owed == 0 || owed < kept {
+        let sealed_due = c.sealed_undo_due(self);
+        if !sealed_due && (owed == 0 || owed < kept) {
             if owed > 0 {
                 c.owed.fetch_add(owed, Ordering::AcqRel);
             }
@@ -7660,6 +7723,7 @@ impl Database {
         match self.collect_with_mode(d, super::version::UndoCompaction::SealedOnly) {
             Ok(collected) => {
                 if collected == 0
+                    && !sealed_due
                     && (self.v.clock.has_unsettled_seal()
                         || self.v.clock.durable_published() < self.v.clock.published())
                 {
@@ -7674,6 +7738,7 @@ impl Database {
                     c.kept
                         .store(u64::try_from(kept).unwrap_or(u64::MAX), Ordering::Release);
                 }
+                c.update_sealed_undo_threshold(self);
                 c.runs.fetch_add(1, Ordering::Relaxed);
             }
             Err(error) => {
@@ -7839,10 +7904,15 @@ impl Database {
     /// published snapshot watermark.
     pub fn sync_through(&self, ts: Ts) -> Result<()> {
         let _ = self.flush_durable_through(ts)?;
-        if (self.v.versioned_rows() > 0 || self.v.has_pending_drops())
+        if (self.v.versioned_rows() > 0
+            || self.v.has_pending_drops()
+            || self.v.sealed_undo_bytes() > 0)
             && self.v.clock.durable_published() >= self.v.clock.published()
         {
             self.collection.kept.store(0, Ordering::Release);
+            self.collection
+                .sealed_undo_threshold
+                .store(0, Ordering::Release);
             self.collection.owed.fetch_add(1, Ordering::AcqRel);
             let mut d = Descender::new();
             self.collect_if_idle(&mut d);
@@ -14198,6 +14268,119 @@ mod tests {
         }
         drop(inner);
         assert!(db.collections().runs > runs);
+    }
+
+    /// W50-2a: sustained `SyncMode::Async` (`CommitDurability::Deferred` + `record_unflushed_external`)
+    /// overwrites while the durable flusher is busy must wake background collection once sealed
+    /// undo segment bytes grow relative to live active undo bytes, keeping steady-state undo
+    /// memory strictly bounded and returning budget to 0 on drop.
+    #[test]
+    fn w50_2a_sync_async_wakes_bg_collect_and_bounds_undo_slab_memory() {
+        let _global = super::super::memory::test_global_memory_lock();
+        let disk = Arc::new(Simulated::new(256, 1).unwrap());
+        let db = Arc::new(Database::open(disk, 64 << 20, 1, cmp).unwrap());
+        db.enable_background_checkpoint();
+        let bg = Arc::clone(&db.bg_checkpoint.get().unwrap().state);
+        // Hold the durable flusher to simulate an in-flight slow F_FULLFSYNC while SyncMode::Async
+        // writers continuously overwrite rows at high throughput.
+        let flusher = held_flusher(&db);
+        db.v.clock.enter_deferred_writer();
+
+        let mut d = Descender::new();
+        let payload_len = 512usize;
+        let keys: Vec<Vec<u8>> = (0..16u32)
+            .map(|i| format!("async_key_{i:04}").into_bytes())
+            .collect();
+
+        // Seed 16 rows first.
+        for (i, k) in keys.iter().enumerate() {
+            let mut t = db.begin().unwrap();
+            let val = vec![u8::try_from(i & 0xFF).unwrap(); payload_len];
+            db.put(&mut d, &mut t, 0, k, &val).unwrap();
+            let (ts, _, _) = db
+                .commit_opt_with_routed_returning_scratch(
+                    t,
+                    &mut d,
+                    CommitDurability::Deferred,
+                    None::<fn() -> Result<()>>,
+                )
+                .unwrap();
+            db.record_unflushed_external(ts);
+        }
+
+        let runs_before = db.collections().runs;
+        let ckpts_before = db.background_checkpoints();
+        let gen_before = bg.inner.lock().generation;
+        // Represent a live 64 MiB checkpointed dataset so checkpointing is NOT due during the
+        // burst — background collection MUST be woken directly by SyncMode::Async sealed undo
+        // growth rather than piggybacking on a redo checkpoint!
+        db.checkpointed.store(64 << 20, Ordering::Release);
+
+        // Run sustained overwrites creating many sealed undo segments (total undo bytes >> active
+        // segment footprint) while the durable flusher stays held!
+        let rounds = 128usize;
+        for round in 0..rounds {
+            for (i, k) in keys.iter().enumerate() {
+                let mut t = db.begin().unwrap();
+                let byte = u8::try_from((round + i) & 0xFF).unwrap();
+                let val = vec![byte; payload_len];
+                db.put(&mut d, &mut t, 0, k, &val).unwrap();
+                let (ts, _, _) = db
+                    .commit_opt_with_routed_returning_scratch(
+                        t,
+                        &mut d,
+                        CommitDurability::Deferred,
+                        None::<fn() -> Result<()>>,
+                    )
+                    .unwrap();
+                db.record_unflushed_external(ts);
+            }
+        }
+
+        // Wait on bg_checkpoint condvar for at least one background collection woken directly by
+        // SyncMode::Async commits (not the held flusher or a checkpoint!).
+        let mut inner = bg.inner.lock();
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while inner.generation == gen_before {
+            assert!(
+                !bg.done_cv.wait_until(&mut inner, deadline).timed_out(),
+                "SyncMode::Async overwrites failed to wake background collector while flusher held"
+            );
+        }
+        drop(inner);
+
+        assert_eq!(
+            db.background_checkpoints(),
+            ckpts_before,
+            "collector must wake without waiting for a checkpoint"
+        );
+        assert!(
+            db.collections().runs > runs_before,
+            "background collector must run during SyncMode::Async overwrite burst"
+        );
+
+        let total_written_undo_bytes = u64::try_from(
+            rounds * keys.len() * (super::super::undo_slab::RECORD_HEADER_BYTES + payload_len),
+        )
+        .unwrap();
+        let held_after = db.v.clock.budget().held();
+        assert!(
+            held_after < total_written_undo_bytes / 2,
+            "steady-state held budget ({held_after} B) must stay bounded well below total undo written ({total_written_undo_bytes} B)"
+        );
+
+        db.v.clock.leave_deferred_writer();
+        release_flusher(&flusher);
+        db.stop_background_checkpoint();
+        let upstream = Arc::clone(db.v.clock.budget().credit_budget());
+        drop(bg);
+        drop(flusher);
+        drop(db);
+        assert_eq!(
+            upstream.global_used(),
+            0,
+            "dropping Database must return exact 0 held budget bytes"
+        );
     }
 
     /// T-T1.3.1: the commit becomes durable between the registration's first check and its push
