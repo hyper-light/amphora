@@ -2121,6 +2121,15 @@ impl Regroup {
     }
 }
 
+/// Bit layout of [`DurableFlusher::regrouped_us`]: high 16 bits hold the monotonic window
+/// generation and low 48 bits hold either [`REGROUP_US_MASK`] (armed, waiting for `regroup_at`),
+/// `0` when disarmed (`regroup_at == 0`), or the stamped elapsed microseconds in
+/// `0..REGROUP_US_MASK` (~8.9 years before saturating to [`REGROUP_MAX_STAMP_US`]).
+const REGROUP_GEN_SHIFT: u32 = 48;
+const REGROUP_US_MASK: u64 = (1u64 << REGROUP_GEN_SHIFT).saturating_sub(1);
+const REGROUP_GEN_MASK: u64 = (1u64 << (64u32.saturating_sub(REGROUP_GEN_SHIFT))).saturating_sub(1);
+const REGROUP_MAX_STAMP_US: u64 = REGROUP_US_MASK.saturating_sub(1);
+
 /// Built-in event-driven group-commit `F_FULLFSYNC` flusher shared by all synchronous
 /// (`Statement::step`) and async (`Statement::step_with_waker`) SQL callers on a [`Database`]
 /// (`T-T1.3.1`, `event-driven`, `no-shared-writes`).
@@ -2147,8 +2156,9 @@ struct DurableFlusher {
     /// buffered until a durable commit or read, a checkpoint or a close needs it (AC-NS.2.1).
     requested: AtomicU64,
     /// The commit by which as many are asked for as the last flush released ([`Regroup`]), `0`
-    /// before one ends; when it was, in microseconds since `started` (`u64::MAX` until then); and
-    /// whether the flusher holds a flush back for it.
+    /// when disarmed; paired with `regrouped_us` (`(gen << 48) | us`, low 48 bits
+    /// [`REGROUP_US_MASK`] while armed or `0` while disarmed) so stale `request()` calls cannot
+    /// poison a newer window; and whether the flusher holds a flush back for it.
     regroup_at: AtomicU64,
     regrouped_us: AtomicU64,
     holding: AtomicBool,
@@ -2194,7 +2204,7 @@ impl DurableFlusher {
             sync_waiters: AtomicUsize::new(0),
             requested: AtomicU64::new(0),
             regroup_at: AtomicU64::new(0),
-            regrouped_us: AtomicU64::new(u64::MAX),
+            regrouped_us: AtomicU64::new(0),
             holding: AtomicBool::new(false),
             speculative_target: AtomicU64::new(0),
             holding_speculative: AtomicBool::new(false),
@@ -2311,17 +2321,21 @@ impl DurableFlusher {
         if spec != 0 && db.v.clock.committed_commits() >= spec {
             self.wake_if_speculative_holding();
         }
+        let raw = self.regrouped_us.load(Ordering::Acquire);
+        if (raw & REGROUP_US_MASK) != REGROUP_US_MASK {
+            return;
+        }
         let at = self.regroup_at.load(Ordering::Acquire);
-        if at == 0 || self.regrouped_us.load(Ordering::Relaxed) != u64::MAX {
+        if at == 0 || db.v.clock.committed_commits() < at {
             return;
         }
-        if db.v.clock.committed_commits() < at {
-            return;
-        }
-        let now = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let now_u48 = u64::try_from(self.started.elapsed().as_micros())
+            .unwrap_or(REGROUP_MAX_STAMP_US)
+            .min(REGROUP_MAX_STAMP_US);
+        let stamped = (raw & !REGROUP_US_MASK) | now_u48;
         if self
             .regrouped_us
-            .compare_exchange(u64::MAX, now, Ordering::SeqCst, Ordering::Relaxed)
+            .compare_exchange(raw, stamped, Ordering::SeqCst, Ordering::Relaxed)
             .is_ok()
             && self.holding.load(Ordering::SeqCst)
         {
@@ -2415,10 +2429,15 @@ impl DurableFlusher {
     /// clients from the prior flush already cover that window (`committed + released <= prev_at`).
     fn regroup_after(&self, db: &Database, regroup: &mut Regroup, began: Instant, released: u64) {
         let prev_at = self.regroup_at.load(Ordering::Acquire);
-        let us = self.regrouped_us.swap(u64::MAX, Ordering::SeqCst);
-        let back = regroup.last.filter(|_| us != u64::MAX).map(|(ended, _)| {
-            Duration::from_micros(us).saturating_sub(ended.saturating_duration_since(self.started))
-        });
+        let prev_raw = self.regrouped_us.load(Ordering::Acquire);
+        let prev_us = prev_raw & REGROUP_US_MASK;
+        let back = regroup
+            .last
+            .filter(|_| prev_at != 0 && prev_us != REGROUP_US_MASK)
+            .map(|(ended, _)| {
+                Duration::from_micros(prev_us)
+                    .saturating_sub(ended.saturating_duration_since(self.started))
+            });
         let committed = db.v.clock.committed_commits();
         let next_at = committed.saturating_add(released);
         let armed = if released == 0 || (prev_at != 0 && next_at <= prev_at) {
@@ -2427,8 +2446,14 @@ impl DurableFlusher {
             released
         };
         regroup.flushed(Instant::now(), began.elapsed(), armed, back);
+        let next_gen = (prev_raw >> REGROUP_GEN_SHIFT).wrapping_add(1) & REGROUP_GEN_MASK;
+        let next_raw =
+            (next_gen << REGROUP_GEN_SHIFT) | if armed > 0 { REGROUP_US_MASK } else { 0 };
+        // Publish `regroup_at` strictly before the new generation in `regrouped_us`
+        // (paired with `request()` loading `regrouped_us` Acquire before `regroup_at` Acquire).
         self.regroup_at
             .store(if armed > 0 { next_at } else { 0 }, Ordering::SeqCst);
+        self.regrouped_us.store(next_raw, Ordering::SeqCst);
     }
 
     #[cfg(test)]
@@ -15515,7 +15540,9 @@ mod seal_settlement_tests {
         let base_commits = db.v.clock.committed_commits();
         let target_at = base_commits + 32;
         flusher.regroup_at.store(target_at, Ordering::SeqCst);
-        flusher.regrouped_us.store(u64::MAX, Ordering::SeqCst);
+        flusher
+            .regrouped_us
+            .store(super::REGROUP_US_MASK, Ordering::SeqCst);
         // Client #1 arrives before `hold_for_returning` starts (`waiting = 1, missing = 31`).
         let ts1 = parallel_commit(&db, &mut d, b"c00");
         flusher.request(&db, ts1);
@@ -16204,7 +16231,9 @@ mod seal_settlement_tests {
         }
         let target_at = db.v.clock.committed_commits() + 4;
         flusher.regroup_at.store(target_at, Ordering::SeqCst);
-        flusher.regrouped_us.store(u64::MAX, Ordering::SeqCst);
+        flusher
+            .regrouped_us
+            .store(super::REGROUP_US_MASK, Ordering::SeqCst);
 
         let now = Instant::now();
         let mut regroup = super::Regroup::default();
@@ -16248,7 +16277,9 @@ mod seal_settlement_tests {
         // and backoff even if the subsequent `flushed()` timestamp alone looked fast.
         let target_miss = db.v.clock.committed_commits() + 4;
         flusher.regroup_at.store(target_miss, Ordering::SeqCst);
-        flusher.regrouped_us.store(u64::MAX, Ordering::SeqCst);
+        flusher
+            .regrouped_us
+            .store(super::REGROUP_US_MASK, Ordering::SeqCst);
         let mut timeout_regroup = super::Regroup::default();
         let t0 = Instant::now();
         timeout_regroup.flushed(t0, ms(10), 4, None);
@@ -16276,6 +16307,174 @@ mod seal_settlement_tests {
             timeout_regroup.plan_hold(8, 4, t4),
             Some(t4 + ms(10)),
             "after skipping cooldown=1, next eligible two-wave opportunity re-probes"
+        );
+
+        {
+            let mut work = flusher.work.lock();
+            work.held = false;
+            flusher.work_cv.notify_all();
+        }
+    }
+
+    /// W50-FINAL-FIX P2 (`AC-T1.1.1`, `event-driven`, `no-shared-writes`): concurrent `request()`
+    /// calls racing with `DurableFlusher::regroup_after` across a window transition must never
+    /// poison the new window with a stale `prev_at` stamp (preventing both bogus `0 us`
+    /// `ReturnSample::Returned` observations when `committed_commits() < next_at` and lost early
+    /// `work_cv` wakeups in `hold_for_returning`).
+    #[test]
+    fn w50_final_p2_regroup_generation_prevents_stale_window_poisoning_and_lost_wakeup() {
+        let ms = Duration::from_millis;
+        let disk = Arc::new(Simulated::new(59, 2).unwrap());
+        let db = Arc::new(Database::open(disk, 2_000, 1, cmp).unwrap());
+        let flusher = db.durable_flusher();
+        flusher.hold_for_test();
+        let mut d = Descender::new();
+
+        // Seed 4 committed commits so `committed_commits() >= 4`.
+        let mut last_ts = 0u64;
+        for i in 0..4u8 {
+            last_ts = parallel_commit(&db, &mut d, &[b'p', i]);
+            flusher.request(&db, last_ts);
+        }
+        let steady_committed = db.v.clock.committed_commits();
+
+        // Phase 0: Deterministic sequential stale-window CAS proof — simulate a `request()` that
+        // read `(raw_old, prev_at)` right before `regroup_after` arms `next_at` under `next_gen`.
+        let mut det_regroup = super::Regroup::default();
+        flusher.regroup_after(&db, &mut det_regroup, Instant::now(), 4);
+        let raw_old = flusher.regrouped_us.load(Ordering::Acquire);
+        assert_eq!(raw_old & super::REGROUP_US_MASK, super::REGROUP_US_MASK);
+        // Transition to a fresh window with a higher generation.
+        flusher.regroup_at.store(steady_committed, Ordering::SeqCst);
+        flusher.regroup_after(&db, &mut det_regroup, Instant::now(), 8);
+        let raw_new = flusher.regrouped_us.load(Ordering::Acquire);
+        assert_ne!(
+            raw_new >> super::REGROUP_GEN_SHIFT,
+            raw_old >> super::REGROUP_GEN_SHIFT,
+            "regroup_after must advance the window generation"
+        );
+        assert_eq!(raw_new & super::REGROUP_US_MASK, super::REGROUP_US_MASK);
+        // Stale CAS from the prior generation MUST fail and leave `next_gen` armed.
+        let stale_stamped = raw_old & !super::REGROUP_US_MASK;
+        assert!(
+            flusher
+                .regrouped_us
+                .compare_exchange(raw_old, stale_stamped, Ordering::SeqCst, Ordering::Relaxed)
+                .is_err(),
+            "stale CAS from previous generation must fail"
+        );
+        assert_eq!(
+            flusher.regrouped_us.load(Ordering::Acquire),
+            raw_new,
+            "failed stale CAS must leave new generation armed"
+        );
+
+        // Phase 1: Race `regroup_after` (arming `next_at = steady_committed + 8 > steady_committed`)
+        // against a concurrent thread repeatedly calling `request(&db, last_ts)` for an already-
+        // reached stale `prev_at == steady_committed`. Because ZERO new commits occur during this
+        // phase (`committed_commits()` stays strictly below `next_at`), a subsequent `regroup_after`
+        // must NEVER observe a poisoned `ReturnSample::Returned`.
+        let stop_racer = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop_racer);
+        let db_bg = Arc::clone(&db);
+        let flusher_bg = Arc::clone(flusher);
+        let racer = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                flusher_bg.request(&db_bg, last_ts);
+            }
+        });
+
+        let mut regroup = super::Regroup::default();
+        let mut poisoned_samples = 0usize;
+        for _ in 0..512 {
+            // Re-arm a stale `prev_at == steady_committed` window that `racer` can satisfy, then
+            // transition via `regroup_after` to `next_at = steady_committed + 8`.
+            flusher.regroup_at.store(steady_committed, Ordering::SeqCst);
+            let began = Instant::now();
+            flusher.regroup_after(&db, &mut regroup, began, 8);
+            assert_eq!(
+                flusher.regroup_at.load(Ordering::Acquire),
+                steady_committed + 8
+            );
+            // Let `racer` hammer `request()` while `committed == steady_committed < next_at`.
+            std::thread::yield_now();
+            // Advance to the next flush while `committed` is STILL `< next_at`: no client has
+            // returned for `next_at`, so `regroup.back` MUST be `Missed`, NEVER `Returned`!
+            let began2 = Instant::now();
+            flusher.regroup_after(&db, &mut regroup, began2, 8);
+            if matches!(regroup.back, Some(super::ReturnSample::Returned { .. })) {
+                poisoned_samples += 1;
+                break;
+            }
+        }
+        stop_racer.store(true, Ordering::Relaxed);
+        racer.join().unwrap();
+        assert_eq!(
+            poisoned_samples, 0,
+            "stale request() raced regroup_after and poisoned new window with bogus ReturnSample::Returned"
+        );
+
+        // Phase 2: Prove early `hold_for_returning` wakeup works reliably right after
+        // `regroup_after` transitions out of a reached `prev_at`, and records a genuine return
+        // duration (not a stale pre-window timestamp).
+        let mut arm_regroup = super::Regroup::default();
+        flusher
+            .regroup_at
+            .store(db.v.clock.committed_commits(), Ordering::SeqCst);
+        flusher.regroup_after(&db, &mut arm_regroup, Instant::now(), 4);
+        let target_at = flusher.regroup_at.load(Ordering::Acquire);
+        assert_eq!(target_at, db.v.clock.committed_commits() + 4);
+        // Simulate a stale reader that observed the old `prev_at` calling `request()` BEFORE the
+        // 4 new commits land — it must NOT disarm or stamp the new window!
+        flusher.request(&db, last_ts);
+
+        // Commit 1 of 4 so `missing = 3` enters `hold_for_returning`.
+        let ts1 = parallel_commit(&db, &mut d, b"w0");
+        flusher.request(&db, ts1);
+        let committed_now = db.v.clock.committed_commits();
+        let waiting_now = committed_now.saturating_sub(db.v.clock.durable_commits());
+        let now = Instant::now();
+        let mut wake_regroup = super::Regroup::default();
+        wake_regroup.flushed(now, ms(2_000), 4, None);
+        wake_regroup.flushed(now, ms(2_000), 4, Some(ms(5)));
+        assert!(
+            wake_regroup.hold_until(waiting_now, 3).is_some(),
+            "test setup must satisfy single-wave break-even (waiting={waiting_now}, missing=3)"
+        );
+
+        let cancel_feeder = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel_feeder);
+        let db_wake = Arc::clone(&db);
+        let flusher_wake = Arc::clone(flusher);
+        let feeder = std::thread::spawn(move || {
+            let mut bd = Descender::new();
+            while !flusher_wake.holding.load(Ordering::SeqCst) {
+                if cancel_bg.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::yield_now();
+            }
+            for i in 1..4u8 {
+                let ts = parallel_commit(&db_wake, &mut bd, &[b'w', i]);
+                flusher_wake.request(&db_wake, ts);
+            }
+        });
+
+        let held = flusher.hold_for_returning(&db, &mut wake_regroup);
+        cancel_feeder.store(true, Ordering::Relaxed);
+        feeder.join().unwrap();
+        assert!(held, "hold_for_returning must hold while missing=3");
+        assert!(
+            db.v.clock.committed_commits() >= target_at,
+            "hold_for_returning must wake on missing==0"
+        );
+        flusher.regroup_after(&db, &mut wake_regroup, Instant::now(), 4);
+        assert!(
+            matches!(
+                wake_regroup.back,
+                Some(super::ReturnSample::Returned { count: 4, .. })
+            ),
+            "regroup_after must record genuine ReturnSample::Returned for count=4"
         );
 
         {

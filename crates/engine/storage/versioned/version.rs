@@ -6976,6 +6976,15 @@ impl Clock {
         par_max.max(vis)
     }
 
+    /// Raises `min_parallel_ts` to at least `ts` so every subsequent parallel-epoch commit
+    /// receives a commit timestamp `>= ts`.
+    #[inline]
+    pub(super) fn advance_min_parallel_ts(&self, ts: Ts) {
+        if self.min_parallel_ts.load(Ordering::Acquire) < ts {
+            self.min_parallel_ts.fetch_max(ts, Ordering::SeqCst);
+        }
+    }
+
     /// Advances `gc_floor` alone, strictly before dropping validation history no open
     /// transaction began before (`Versioned::let_go_accum`): read-only snapshots don't hold it
     /// back, so it leaves `reclaimed_floor` where version reclamation put it.
@@ -15069,7 +15078,11 @@ impl EscrowReadTree {
                 .rows
                 .get(key)
                 .is_some_and(|a| !a.is_retired() || snap_start < a.quiesced_at()))
-            || (!self.quiesced.is_empty() && self.quiesced.contains_key(key))
+            || (!self.quiesced.is_empty()
+                && self.quiesced.get(key).is_some_and(|cols| {
+                    cols.iter()
+                        .any(|q| snap_start >= q.reg_at && snap_start < q.quiesced_at())
+                }))
     }
 }
 
@@ -15570,13 +15583,35 @@ struct EscrowCol {
 
 /// One retired escrow column retained after quiescing so snapshots with
 /// `reg_at <= snap.start < quiesced_at` still observe exact pre-quiesce deltas until GC passes
-/// `quiesced_at`.
-#[derive(Clone, Copy)]
+/// `quiesced_at`. `quiesced_at` is atomic so Phase 4 of `quiesce_one_escrow_key` stamps the
+/// post-Phase-3 exclusive upper bound in place with zero allocation.
 struct QuiescedEscrowCol {
     col_idx: u16,
     slot_id: EscrowSlotId,
     reg_at: Ts,
-    quiesced_at: Ts,
+    quiesced_at: AtomicU64,
+}
+
+impl QuiescedEscrowCol {
+    #[inline]
+    fn new(col_idx: u16, slot_id: EscrowSlotId, reg_at: Ts, quiesced_at: Ts) -> Self {
+        Self {
+            col_idx,
+            slot_id,
+            reg_at,
+            quiesced_at: AtomicU64::new(quiesced_at),
+        }
+    }
+
+    #[inline]
+    fn quiesced_at(&self) -> Ts {
+        self.quiesced_at.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn clone_snapshot(&self) -> Self {
+        Self::new(self.col_idx, self.slot_id, self.reg_at, self.quiesced_at())
+    }
 }
 
 /// A row's active escrow columns, by column index.
@@ -15607,9 +15642,10 @@ struct ActiveEscrowEntry {
     /// a reader holds a pre-quiesce pinned `EscrowReadTree`, checking `state` + `quiesced_at`
     /// guarantees post-quiesce snapshots never observe stale escrow values over general writes.
     state: AtomicU8,
-    /// Exclusive upper snapshot bound set when retired by `quiesce_one_escrow_key` (`effective_ts`
-    /// when deltas materialized, `0` when none did). Remains `Ts::MAX` while active or retired by
-    /// `retire_escrow_tree` (where `EscrowReadTree::dropped_at` bounds pre-drop snapshots).
+    /// Exclusive upper snapshot bound set when retired by `quiesce_one_escrow_key`
+    /// (`quiesce_upper > max(visible_after_phase3, effective_ts)` when deltas materialized, `0`
+    /// when none did). Remains `Ts::MAX` while active or retired by `retire_escrow_tree` (where
+    /// `EscrowReadTree::dropped_at` bounds pre-drop snapshots).
     quiesced_at: AtomicU64,
 }
 
@@ -21676,7 +21712,7 @@ impl Versioned {
         let (open, visible) = self.clock.open_starts();
         let lwm = open.first().map_or(visible, |&oldest| oldest.min(visible));
         self.clock.advance_gc_floor(lwm);
-        self.forget_escrow_history(lwm)?;
+        self.forget_escrow_history_inner(lwm, open.is_empty())?;
         // Kept commits no open transaction began before validate nothing: given back here as a
         // publish gives them back, so a store that stops committing holds none. Skip acquiring
         // `publish_gate.write()` whenever `recent` is already empty (`let_go_accum(..., 0)` is a
@@ -22692,6 +22728,7 @@ impl Versioned {
         struct PreppedQuiescedEntry {
             key: Arc<[u8]>,
             cols: Arc<QuiescedColumns>,
+            new_start_idx: usize,
             charge_delta: u64,
             shrink_refund: u64,
         }
@@ -22731,12 +22768,12 @@ impl Versioned {
             }
         }
 
-        // Phase 2: pre-allocate and budget-charge BOTH the quiesced history entry (if any open
-        // snapshot can still observe timestamps below `effective_ts`) AND the replacement
+        // Phase 2: pre-allocate and budget-charge BOTH the quiesced history entry (unconditionally
+        // whenever `has_deltas`, because a concurrent lock-free reader can begin before Phase 3
+        // materializes the B-link cell even if `lwm >= effective_ts`) AND the replacement
         // `EscrowReadSnapshot` BEFORE Phase 3 mutates the B-link cell, so Phase 4 publication is
         // 100% infallible with zero OOM/budget loss.
-        let lwm = self.clock.low_watermark();
-        let keep_quiesced = has_deltas && lwm < effective_ts;
+        let keep_quiesced = has_deltas;
         let budget = self.clock.budget.credit_budget();
         let (mut prepped_quiesced, mut prepped_snapshot, phase2_total) = {
             let reg = state.keys.read();
@@ -22754,17 +22791,17 @@ impl Versioned {
                     return Err(LimboError::OutOfMemory);
                 }
                 if let Some(prev) = existing {
-                    for &item in prev.iter() {
-                        merged.push(item);
+                    for item in prev.iter() {
+                        merged.push(item.clone_snapshot());
                     }
                 }
                 for &(col, _, _) in &snapshot_cols {
-                    merged.push(QuiescedEscrowCol {
-                        col_idx: col.col_idx,
-                        slot_id: col.slot_id,
-                        reg_at: col.reg_at,
-                        quiesced_at: effective_ts,
-                    });
+                    merged.push(QuiescedEscrowCol::new(
+                        col.col_idx,
+                        col.slot_id,
+                        col.reg_at,
+                        Ts::MAX,
+                    ));
                 }
                 let before_bytes = if had_key {
                     quiesced_row_bytes(key.len(), existing_cap)?
@@ -22777,6 +22814,7 @@ impl Versioned {
                 Some(PreppedQuiescedEntry {
                     key: Arc::clone(&key_arc),
                     cols: Arc::new(merged),
+                    new_start_idx: existing_len,
                     charge_delta,
                     shrink_refund,
                 })
@@ -22871,15 +22909,32 @@ impl Versioned {
             guard.armed = false;
             let mut removed_active = false;
             let mut added_new_quiesced = false;
+            // Strictly after Phase 3 materialized the row into the B-link tree, stamp an exclusive
+            // upper bound strictly above every timestamp a pre-Phase-3 reader can hold and advance
+            // `min_parallel_ts` so every post-quiesce general write commits at `t_gen >= quiesce_upper`.
+            let quiesce_upper = if has_deltas && !quiesced_dropped_in_phase3 {
+                let upper = self
+                    .clock
+                    .seal_if_dirty()
+                    .max(self.clock.max_assigned_commit_ts())
+                    .max(effective_ts)
+                    .saturating_add(1);
+                self.clock.advance_min_parallel_ts(upper);
+                upper
+            } else {
+                0
+            };
+            if let Some(ref q) = prepped_quiesced {
+                if let Some(new_cols) = q.cols.get(q.new_start_idx..) {
+                    for col in new_cols {
+                        col.quiesced_at.store(quiesce_upper, Ordering::Release);
+                    }
+                }
+            }
             if let Some(escrowed) = reg.by_tree.get_mut(&tree) {
                 if let Some(removed) = escrowed.rows.remove(key) {
                     removed_active = true;
-                    let entry_quiesced_at = if has_deltas && !quiesced_dropped_in_phase3 {
-                        effective_ts
-                    } else {
-                        0
-                    };
-                    removed.mark_quiesced(entry_quiesced_at);
+                    removed.mark_quiesced(quiesce_upper);
                     for col in &removed.columns {
                         if let Ok(slot) = state.table.slot(col.slot_id) {
                             slot.retire();
@@ -23030,8 +23085,11 @@ impl Versioned {
         }
         if !read_tree.quiesced.is_empty() {
             if let Some(quiesced) = read_tree.quiesced.get(key) {
-                for &q in quiesced.iter() {
-                    if snap_start >= q.reg_at && snap_start < q.quiesced_at {
+                for q in quiesced.iter().rev() {
+                    if snap_start >= q.reg_at
+                        && snap_start < q.quiesced_at()
+                        && !matched.iter().any(|&(c, _, _)| c == q.col_idx)
+                    {
                         matched.push((q.col_idx, q.slot_id, false));
                     }
                 }
@@ -23151,13 +23209,9 @@ impl Versioned {
         }
         if found.is_none() && !read_tree.quiesced.is_empty() {
             if let Some(quiesced) = read_tree.quiesced.get(key) {
-                if let Some(q) = quiesced
-                    .iter()
-                    .find(|q| {
-                        q.col_idx == col_idx && snap_start >= q.reg_at && snap_start < q.quiesced_at
-                    })
-                    .copied()
-                {
+                if let Some(q) = quiesced.iter().rev().find(|q| {
+                    q.col_idx == col_idx && snap_start >= q.reg_at && snap_start < q.quiesced_at()
+                }) {
                     found = Some((q.slot_id, false));
                 }
             }
@@ -23391,10 +23445,10 @@ impl Versioned {
             };
             let quiesced_match = || {
                 read_tree.quiesced.get(key).and_then(|cols| {
-                    cols.iter().find_map(|q| {
+                    cols.iter().rev().find_map(|q| {
                         if q.col_idx == col_idx
                             && snap.start >= q.reg_at
-                            && snap.start < q.quiesced_at
+                            && snap.start < q.quiesced_at()
                         {
                             Some(q.slot_id)
                         } else {
@@ -23519,7 +23573,12 @@ impl Versioned {
     /// Forgets the committed escrow deltas at or before `lwm`, the oldest open snapshot,
     /// contracting each slot's history buffer, reclaiming quiesced entries whose `quiesced_at
     /// <= lwm`, republishing [`EscrowReadSnapshot`], and refunding freed bytes to the budget.
+    #[cfg(test)]
     fn forget_escrow_history(&self, lwm: Ts) -> Result<()> {
+        self.forget_escrow_history_inner(lwm, false)
+    }
+
+    fn forget_escrow_history_inner(&self, lwm: Ts, allow_idle_reclaim: bool) -> Result<()> {
         let Some(state) = self.escrow.get() else {
             return Ok(());
         };
@@ -23539,6 +23598,19 @@ impl Versioned {
             }
 
             let _quiesce_serial = state.quiesce_mu.lock();
+            // Serialized after Phase 4 of any concurrent `quiesce_one_escrow_key`: when no
+            // snapshot is open, no reader can hold a pre-Phase-3 B-link leaf, so quiesced entries
+            // stamped at `vis_now + 1` reclaim immediately without waiting for another write.
+            let quiesced_cutoff = if allow_idle_reclaim {
+                let (open_now, vis_now) = self.clock.open_starts();
+                if open_now.is_empty() {
+                    lwm.max(vis_now.saturating_add(1))
+                } else {
+                    lwm
+                }
+            } else {
+                lwm
+            };
             let mut reg = state.keys.write();
             let mut planned: SmallVec<[PlannedTreeShrink; 4]> = SmallVec::new();
             let mut replacements: ShrinkReplacements = SmallVec::new();
@@ -23549,7 +23621,7 @@ impl Versioned {
                 if escrowed
                     .quiesced
                     .values()
-                    .all(|cols| cols.iter().all(|q| q.quiesced_at > lwm))
+                    .all(|cols| cols.iter().all(|q| q.quiesced_at() > quiesced_cutoff))
                 {
                     continue;
                 }
@@ -23559,14 +23631,17 @@ impl Versioned {
                 let mut empty_keys: SmallVec<[Arc<[u8]>; 4]> = SmallVec::new();
                 let mut updated_cols: UpdatedQuiescedCols = SmallVec::new();
                 for (key, cols) in &escrowed.quiesced {
-                    if cols.iter().all(|q| q.quiesced_at > lwm) {
+                    if cols.iter().all(|q| q.quiesced_at() > quiesced_cutoff) {
                         surviving_quiesced = surviving_quiesced
                             .checked_add(1)
                             .ok_or(LimboError::IntegerOverflow)?;
                         continue;
                     }
                     let before_cap = cols.capacity();
-                    let remaining = cols.iter().filter(|q| q.quiesced_at > lwm).count();
+                    let remaining = cols
+                        .iter()
+                        .filter(|q| q.quiesced_at() > quiesced_cutoff)
+                        .count();
                     if remaining == 0 {
                         tree_freed = tree_freed
                             .checked_add(quiesced_row_bytes(key.len(), before_cap)?)
@@ -23584,9 +23659,9 @@ impl Versioned {
                                 .ok_or(LimboError::IntegerOverflow)?;
                             continue;
                         }
-                        for &q in cols.iter() {
-                            if q.quiesced_at > lwm {
-                                next_cols.push(q);
+                        for q in cols.iter() {
+                            if q.quiesced_at() > quiesced_cutoff {
+                                next_cols.push(q.clone_snapshot());
                             }
                         }
                         let before_b = quiesced_row_bytes(key.len(), before_cap)?;
@@ -33538,7 +33613,7 @@ mod kept_write_sets {
         if drain2 > 0 {
             capped.take("drain2", drain2).unwrap();
         }
-        v2.forget_escrow_history(t_d2).unwrap();
+        v2.forget_escrow_history(t_d2.saturating_add(1)).unwrap();
         assert_eq!(st2.quiesced_rows.load(Ordering::Acquire), 1);
         drop(v2);
         if drain2 > 0 {
@@ -33550,6 +33625,296 @@ mod kept_write_sets {
             0,
             "dropping EscrowState while shrink was refused must leak 0 bytes"
         );
+    }
+
+    /// W50-FINAL-FIX P1 (`AC-NS.2.1`, `never-trade-functionality`, `no-shared-writes`):
+    /// concurrent lock-free readers pinned to a pre-quiesce `EscrowReadTree` (or reading via
+    /// unpinned `escrow_overrides_for_snapshot` / `escrow_column_override_at`) with
+    /// `snap.start == effective_ts` OR `snap.start > effective_ts` (from an unrelated commit) must
+    /// still observe committed escrow deltas after `quiesce_escrow_row` completes (both with and
+    /// without an older snapshot open), while post-quiesce general `UPDATE`s at `t_gen >=
+    /// quiesce_upper` are never masked by stale escrow entries, immediate re-registration at
+    /// `visible < quiesce_upper` never drops own uncommitted deltas, and `collect()` reclaims all
+    /// quiesced history and budget bytes to 0 once snapshots close.
+    #[test]
+    fn w50_final_p1_quiesce_concurrent_reader_at_and_above_effective_ts_never_drops_delta() {
+        let make_row = |k: i64, bal: i64| -> Vec<u8> {
+            crate::types::ImmutableRecord::from_values(
+                &[
+                    crate::types::Value::from_i64(k),
+                    crate::types::Value::from_i64(bal),
+                ],
+                2,
+            )
+            .unwrap()
+            .get_payload()
+            .to_vec()
+        };
+        let delta = |n: i64| EscrowDelta {
+            delta: n,
+            min_bound: None,
+            max_bound: None,
+            where_min: None,
+            where_max: None,
+        };
+
+        for with_older_snapshot in [false, true] {
+            let capped = Arc::new(super::memory::Capped::new(64 * 1024 * 1024));
+            let src: Arc<dyn Source> = capped.clone();
+            let v = Versioned::new_in(Pool::shared(src), 1, |_| {
+                Box::new(|a: &[u8], b: &[u8]| a.cmp(b))
+            })
+            .unwrap();
+            let mut d = Descender::new();
+            let k1 = 1i64.to_be_bytes();
+            let k2 = 2i64.to_be_bytes();
+
+            let mut init = v.clock.begin().unwrap();
+            v.tree(0)
+                .unwrap()
+                .put(&v.pool, &mut d, &v.clock, &mut init, &k1, &make_row(1, 100))
+                .unwrap();
+            v.tree(0)
+                .unwrap()
+                .put(&v.pool, &mut d, &v.clock, &mut init, &k2, &make_row(2, 10))
+                .unwrap();
+            let t1 = v.commit(init, &mut d).unwrap();
+
+            v.enable_escrow(8).unwrap();
+            v.register_escrow_column(0, &k1, 1, IntDomain::Int8, Some(100))
+                .unwrap()
+                .unwrap();
+
+            let snap_old = if with_older_snapshot {
+                let s = v.clock.snapshot().unwrap();
+                assert_eq!(s.start, t1);
+                Some(s)
+            } else {
+                None
+            };
+
+            // 1. Escrow commits +50 (`effective_ts = t2`, B-link cell still holds 100).
+            let mut td = v.clock.begin().unwrap();
+            v.escrow_add(&mut td, 0, &k1, 1, delta(50)).unwrap();
+            let t2 = v.commit(td, &mut d).unwrap();
+            let snap_at_eff = v.clock.snapshot().unwrap();
+            assert_eq!(snap_at_eff.start, t2);
+
+            // 2. Unrelated commit on K2 advances `visible = t3 > t2`.
+            let mut other = v.clock.begin().unwrap();
+            v.tree(0)
+                .unwrap()
+                .put(&v.pool, &mut d, &v.clock, &mut other, &k2, &make_row(2, 20))
+                .unwrap();
+            let t3 = v.commit(other, &mut d).unwrap();
+            assert!(t3 > t2);
+            let snap_after_eff = v.clock.snapshot().unwrap();
+            assert_eq!(snap_after_eff.start, t3);
+
+            // 3. Pin pre-quiesce `read_tree` for BOTH `snap_at_eff` and `snap_after_eff`,
+            //    simulating concurrent lock-free readers that already copied pre-Phase-3 B-link
+            //    cell `100` before `quiesce_escrow_row` runs Phases 2..4.
+            let pinned_tree = v.tree_escrow_read_snapshot(0).expect("tree 0 escrowed");
+
+            // 4. Quiesce K1 to completion.
+            assert!(v.quiesce_escrow_row(&mut d, 0, &k1).unwrap());
+
+            // 5. BOTH pinned AND unpinned readers at `t2` (`== effective_ts`) and `t3` (`> effective_ts`)
+            //    MUST observe committed `150` (never stale `100` / empty override).
+            for (label, snap_ts) in [
+                ("snap_at_eff", snap_at_eff.start),
+                ("snap_after_eff", snap_after_eff.start),
+            ] {
+                assert!(
+                    pinned_tree.row_has_escrow_at(&k1, snap_ts),
+                    "with_older={with_older_snapshot} {label}: pinned pre-quiesce read_tree must still flag row escrowed at ts={snap_ts}"
+                );
+                let ov_pinned = v
+                    .escrow_overrides_from_tree(&pinned_tree, 0, &k1, snap_ts, None, |_| {
+                        LimboError::IntegerOverflow
+                    })
+                    .unwrap();
+                assert_eq!(
+                    ov_pinned.as_slice(),
+                    &[(1, 150)],
+                    "with_older={with_older_snapshot} {label}: pinned reader dropped committed delta"
+                );
+                let ov_unpinned = v
+                    .escrow_overrides_for_snapshot(0, &k1, snap_ts, None, |_| {
+                        LimboError::IntegerOverflow
+                    })
+                    .unwrap();
+                assert_eq!(
+                    ov_unpinned.as_slice(),
+                    &[(1, 150)],
+                    "with_older={with_older_snapshot} {label}: unpinned reader dropped committed delta"
+                );
+                let col_ov = v
+                    .escrow_column_override_at(0, &k1, 1, snap_ts, None, |_| {
+                        LimboError::IntegerOverflow
+                    })
+                    .unwrap();
+                assert_eq!(
+                    col_ov,
+                    Some(150),
+                    "with_older={with_older_snapshot} {label}: column override dropped committed delta"
+                );
+            }
+            if let Some(ref old) = snap_old {
+                assert_eq!(
+                    v.escrow_overrides_from_tree(&pinned_tree, 0, &k1, old.start, None, |_| {
+                        LimboError::IntegerOverflow
+                    })
+                    .unwrap()
+                    .as_slice(),
+                    &[(1, 100)]
+                );
+                assert_eq!(
+                    v.escrow_overrides_for_snapshot(0, &k1, old.start, None, |_| {
+                        LimboError::IntegerOverflow
+                    })
+                    .unwrap()
+                    .as_slice(),
+                    &[(1, 100)]
+                );
+            }
+
+            // 6. Post-quiesce general UPDATE sets bal = 999 at `t_gen >= quiesce_upper`:
+            //    snapshot at `t_gen` must receive NO stale escrow override, while `snap_at_eff`
+            //    and `snap_after_eff` still observe `150`.
+            let mut gen_upd = v.clock.begin().unwrap();
+            v.tree(0)
+                .unwrap()
+                .put(
+                    &v.pool,
+                    &mut d,
+                    &v.clock,
+                    &mut gen_upd,
+                    &k1,
+                    &make_row(1, 999),
+                )
+                .unwrap();
+            let t_gen = v.commit(gen_upd, &mut d).unwrap();
+            assert!(t_gen > t3);
+            let snap_post = v.clock.snapshot().unwrap();
+            assert_eq!(snap_post.start, t_gen);
+
+            assert!(
+                !pinned_tree.row_has_escrow_at(&k1, snap_post.start),
+                "post-quiesce snapshot at t_gen must not trigger retired active override"
+            );
+            assert!(
+                v.escrow_overrides_from_tree(&pinned_tree, 0, &k1, snap_post.start, None, |_| {
+                    LimboError::IntegerOverflow
+                })
+                .unwrap()
+                .is_empty(),
+                "post-quiesce pinned reader at t_gen must not mask general UPDATE 999"
+            );
+            assert!(
+                v.escrow_overrides_for_snapshot(0, &k1, snap_post.start, None, |_| {
+                    LimboError::IntegerOverflow
+                })
+                .unwrap()
+                .is_empty(),
+                "post-quiesce unpinned reader at t_gen must not mask general UPDATE 999"
+            );
+            for snap_ts in [snap_at_eff.start, snap_after_eff.start] {
+                assert_eq!(
+                    v.escrow_overrides_from_tree(&pinned_tree, 0, &k1, snap_ts, None, |_| {
+                        LimboError::IntegerOverflow
+                    })
+                    .unwrap()
+                    .as_slice(),
+                    &[(1, 150)]
+                );
+                assert_eq!(
+                    v.escrow_overrides_for_snapshot(0, &k1, snap_ts, None, |_| {
+                        LimboError::IntegerOverflow
+                    })
+                    .unwrap()
+                    .as_slice(),
+                    &[(1, 150)]
+                );
+            }
+
+            // 7. Close all snapshots, run `collect()`, assert complete idle reclamation and 0 leaks.
+            v.clock.close(snap_post.start);
+            v.clock.close(snap_after_eff.start);
+            v.clock.close(snap_at_eff.start);
+            if let Some(old) = snap_old {
+                v.clock.close(old.start);
+            }
+            drop(pinned_tree);
+            v.collect(&mut d).unwrap();
+            let state = v.escrow.get().unwrap();
+            assert_eq!(
+                state.quiesced_rows.load(Ordering::Acquire),
+                0,
+                "with_older={with_older_snapshot}: idle collect must reclaim quiesced_rows to 0"
+            );
+            assert_eq!(
+                state.lookup_charged_bytes.load(Ordering::Acquire),
+                0,
+                "with_older={with_older_snapshot}: idle collect must reclaim lookup_charged_bytes to 0"
+            );
+            drop(v);
+            super::memory::reclaim_idle_credits();
+            assert_eq!(
+                capped.held(),
+                0,
+                "with_older={with_older_snapshot}: dropping Versioned must return budget.held() to 0"
+            );
+        }
+
+        // Subcase C: immediate re-registration after quiesce at `seeded_at == visible < quiesce_upper`
+        // must never emit duplicate overrides or let the older quiesced entry overwrite own
+        // uncommitted deltas on the newly registered active slot.
+        let capped = Arc::new(super::memory::Capped::new(64 * 1024 * 1024));
+        let src: Arc<dyn Source> = capped.clone();
+        let v = Versioned::new_in(Pool::shared(src), 1, |_| {
+            Box::new(|a: &[u8], b: &[u8]| a.cmp(b))
+        })
+        .unwrap();
+        let mut d = Descender::new();
+        let k1 = 1i64.to_be_bytes();
+        let mut init = v.clock.begin().unwrap();
+        v.tree(0)
+            .unwrap()
+            .put(&v.pool, &mut d, &v.clock, &mut init, &k1, &make_row(1, 100))
+            .unwrap();
+        v.commit(init, &mut d).unwrap();
+        v.enable_escrow(8).unwrap();
+        v.register_escrow_column(0, &k1, 1, IntDomain::Int8, Some(100))
+            .unwrap()
+            .unwrap();
+        let mut td = v.clock.begin().unwrap();
+        v.escrow_add(&mut td, 0, &k1, 1, delta(50)).unwrap();
+        let t_q = v.commit(td, &mut d).unwrap();
+        assert!(v.quiesce_escrow_row(&mut d, 0, &k1).unwrap());
+        // Re-register immediately before any new commit advances `visible` (`seeded_at == t_q`).
+        v.register_escrow_column(0, &k1, 1, IntDomain::Int8, Some(150))
+            .unwrap()
+            .unwrap();
+        let mut own = v.clock.begin().unwrap();
+        assert_eq!(own.start, t_q);
+        v.escrow_add(&mut own, 0, &k1, 1, delta(20)).unwrap();
+        let own_ov = v
+            .escrow_overrides_for_snapshot(0, &k1, own.start, Some(&mut own), |_| {
+                LimboError::IntegerOverflow
+            })
+            .unwrap();
+        assert_eq!(
+            own_ov.as_slice(),
+            &[(1, 170)],
+            "immediate re-registration at visible < quiesce_upper must preserve single active override + own delta"
+        );
+        v.abort(own, &mut d).unwrap();
+        assert!(v.quiesce_escrow_row(&mut d, 0, &k1).unwrap());
+        v.collect(&mut d).unwrap();
+        drop(v);
+        super::memory::reclaim_idle_credits();
+        assert_eq!(capped.held(), 0);
     }
 }
 
