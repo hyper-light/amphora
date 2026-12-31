@@ -3145,45 +3145,101 @@ impl BambooCoordinator {
 #[cfg(test)]
 mod w50_1_seqlock_tests {
     use super::*;
-    use std::sync::atomic::AtomicU64;
+    use std::sync::Barrier;
 
-    /// W50-1 (`no-shared-writes`): multi-thread stress test racing `commit_held` and
-    /// `forget_through` against lock-free `EscrowSlot::value_at` readers, verifying monotonic
-    /// linearizable latest reads and exact historical reads with zero torn `(value, newest_ts)`
+    /// Releases a reader's MVCC snapshot pin on scope exit (including panic unwind) so the
+    /// writer's LWM scan never stalls if an assertion fails.
+    struct SnapshotPinGuard<'a>(&'a AtomicU64);
+
+    impl Drop for SnapshotPinGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(u64::MAX, Ordering::Release);
+        }
+    }
+
+    fn active_reader_lwm(pins: &[CachePadded<AtomicU64>], committed: u64) -> u64 {
+        let mut lwm = committed;
+        for pin in pins {
+            lwm = lwm.min(pin.load(Ordering::SeqCst));
+        }
+        lwm
+    }
+
+    /// W50-1 (`no-shared-writes`): multi-thread stress test racing `commit_held` and LWM-safe
+    /// `forget_through` against lock-free `EscrowSlot::value_at` readers, verifying exact MVCC
+    /// linearizable snapshot reads, monotonic latest reads, and zero torn `(value, newest_ts)`
     /// observations.
     #[test]
     fn w50_1_value_at_seqlock_concurrent_commits_and_forgets_linearizable() {
+        const READERS: usize = 4;
+        const INITIAL: i64 = 1000;
+        const COMMITS: u64 = 2000;
+        const FORGET_CADENCE: u64 = 64;
+        const FORGET_WINDOW: u64 = 128;
+
         let table = Arc::new(EscrowTable::new(1));
-        let slot_id = table.claim_seeded(1000, IntDomain::Int8, 0).unwrap();
+        let slot_id = table.claim_seeded(INITIAL, IntDomain::Int8, 0).unwrap();
         let budget = Arc::new(HierarchicalBudget::new(64 * 1024 * 1024, 16));
         let history_bytes = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let committed_ts = Arc::new(AtomicU64::new(0));
+        let reader_pins: Arc<[CachePadded<AtomicU64>; READERS]> =
+            Arc::new(std::array::from_fn(|_| {
+                CachePadded(AtomicU64::new(u64::MAX))
+            }));
+        let start_barrier = Arc::new(Barrier::new(READERS + 1));
 
-        std::thread::scope(|s| {
-            for _ in 0..4 {
+        let mut total_forgot = 0usize;
+        let total_reads = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(READERS);
+            for reader_idx in 0..READERS {
                 let table = Arc::clone(&table);
                 let stop = Arc::clone(&stop);
                 let committed_ts = Arc::clone(&committed_ts);
-                s.spawn(move || {
+                let reader_pins = Arc::clone(&reader_pins);
+                let start_barrier = Arc::clone(&start_barrier);
+                handles.push(s.spawn(move || {
                     let slot = table.slot(slot_id).unwrap();
-                    let mut prev_val = 1000i64;
-                    while !stop.load(Ordering::Acquire) {
-                        let ts = committed_ts.load(Ordering::Acquire);
+                    let my_pin = &reader_pins[reader_idx];
+                    let mut prev_val = INITIAL;
+                    let mut reads = 0u64;
+                    start_barrier.wait();
+                    loop {
+                        // Dekker store/load against the writer's `committed_ts` store + pin scan
+                        // so `ts >= history.floor` holds until `pin_guard` drops.
+                        let pin_guard = SnapshotPinGuard(my_pin);
+                        let ts = loop {
+                            let latest_ts = committed_ts.load(Ordering::Acquire);
+                            let candidate = if reads.is_multiple_of(2) {
+                                latest_ts
+                            } else {
+                                latest_ts.saturating_sub(FORGET_CADENCE / 2)
+                            };
+                            my_pin.store(candidate, Ordering::SeqCst);
+                            let observed = committed_ts.load(Ordering::SeqCst);
+                            if observed.saturating_sub(FORGET_WINDOW) <= candidate {
+                                break candidate;
+                            }
+                        };
                         let val = slot.value_at(ts).unwrap();
-                        assert!(
-                            val >= 1000 + i64::try_from(ts).unwrap(),
-                            "value_at({ts}) returned torn value {val}"
+                        drop(pin_guard);
+                        let expected = INITIAL + i64::try_from(ts).unwrap();
+                        assert_eq!(
+                            val, expected,
+                            "value_at({ts}) returned non-linearizable value {val} (expected {expected})"
                         );
-                        // Reading at u64::MAX must always be monotonically non-decreasing.
                         let latest = slot.value_at(u64::MAX).unwrap();
                         assert!(
-                            latest >= prev_val,
-                            "latest value_at regressed from {prev_val} to {latest}"
+                            latest >= prev_val && latest >= expected,
+                            "latest value_at regressed: latest={latest}, prev={prev_val}, expected>={expected}"
                         );
                         prev_val = latest;
+                        reads = reads.wrapping_add(1);
+                        if stop.load(Ordering::Acquire) {
+                            break reads;
+                        }
                     }
-                });
+                }));
             }
 
             let slot = table.slot(slot_id).unwrap();
@@ -3194,21 +3250,47 @@ mod w50_1_seqlock_tests {
                 where_min: None,
                 where_max: None,
             };
-            for ts in 1..=2000u64 {
+            let mut last_floor = 0u64;
+            start_barrier.wait();
+            for ts in 1..=COMMITS {
                 let (d, shard, _) = slot.reserve_held(delta, &budget, &history_bytes).unwrap();
                 let after = slot.commit_held(d, shard, ts).unwrap();
-                assert_eq!(after, 1000 + i64::try_from(ts).unwrap());
-                committed_ts.store(ts, Ordering::Release);
-                if ts % 64 == 0 && ts >= 128 {
-                    let _ = slot
-                        .forget_through(ts - 128, &budget, &history_bytes)
-                        .unwrap();
+                assert_eq!(after, INITIAL + i64::try_from(ts).unwrap());
+                committed_ts.store(ts, Ordering::SeqCst);
+                if ts.is_multiple_of(FORGET_CADENCE) && ts >= FORGET_WINDOW {
+                    let target = ts.saturating_sub(FORGET_WINDOW);
+                    loop {
+                        let lwm = active_reader_lwm(reader_pins.as_slice(), ts);
+                        let floor = target.min(lwm);
+                        if floor > last_floor {
+                            total_forgot +=
+                                slot.forget_through(floor, &budget, &history_bytes).unwrap();
+                            last_floor = floor;
+                        }
+                        if last_floor >= target {
+                            break;
+                        }
+                        std::thread::yield_now();
+                    }
                 }
             }
             stop.store(true, Ordering::Release);
+            handles.into_iter().map(|h| h.join().unwrap()).sum::<u64>()
         });
 
+        assert!(total_reads >= u64::try_from(READERS).unwrap());
+        let expected_forgot =
+            usize::try_from((COMMITS - (COMMITS % FORGET_CADENCE)).saturating_sub(FORGET_WINDOW))
+                .unwrap();
+        assert_eq!(
+            total_forgot, expected_forgot,
+            "forget_through should prune {expected_forgot} deltas concurrently during the run"
+        );
         let slot = table.slot(slot_id).unwrap();
+        assert_eq!(
+            slot.kept_deltas(),
+            usize::try_from(COMMITS).unwrap() - expected_forgot
+        );
         assert_eq!(slot.value_at(2000).unwrap(), 3000);
         assert_eq!(slot.value_at(1999).unwrap(), 2999);
         assert!(matches!(
