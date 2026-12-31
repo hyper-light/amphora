@@ -3939,104 +3939,113 @@ impl Executor {
             if let Err(err) = header_res {
                 out.truncate(unit_start);
                 FastOutcome::Failed(err)
-            } else if let Some(col_oid) = spec.single_int_col_oid
-                && formats.is_all_text()
-            {
-                let mut need_fallback = false;
-                let streamed = compiled
-                    .statement
-                    .try_stream_point_key_fast(key, |at, value| {
-                        if at != 0 {
-                            need_fallback = true;
-                            return Ok(());
-                        }
-                        match value {
-                            ValueRef::Numeric(Numeric::Integer(v))
-                                if col_oid == type_oid::INT8 || i32::try_from(v).is_ok() =>
-                            {
-                                wire::write_single_i64_text_row(out, v, with_sync);
-                                Ok(())
-                            }
-                            ValueRef::Null => {
-                                out.extend_from_slice(&wire::DATA_ROW_SINGLE_NULL);
-                                out.extend_from_slice(complete_1);
-                                Ok(())
-                            }
-                            _ => {
-                                need_fallback = true;
-                                Ok(())
-                            }
-                        }
-                    });
-                match streamed {
-                    Ok(Some(true)) if !need_fallback => finish_done(kept_portal_lease),
-                    Ok(Some(false)) => {
-                        out.extend_from_slice(complete_0);
-                        finish_done(kept_portal_lease)
-                    }
-                    Ok(Some(_) | None) => {
-                        out.truncate(unit_start);
-                        FastOutcome::Fallback
-                    }
-                    Err(err) => {
-                        out.truncate(unit_start);
-                        let _dropped = compiled_slot.take();
-                        FastOutcome::Failed(engine(err))
-                    }
-                }
             } else {
-                let row_start = out.len();
-                out.push(b'D');
-                out.extend_from_slice(&[0; 6]);
-                let session = self.analysis(None);
-                let mut written = 0usize;
-                let mut refused = None;
-                let streamed = compiled
-                    .statement
-                    .try_stream_point_key_fast(key, |at, value| {
-                        let Some(field) = columns.get(at) else {
-                            return Ok(());
-                        };
-                        match self.write_column(field, formats.of(at), value, &session, out) {
-                            Ok(()) => {
-                                written = written.saturating_add(1);
-                                Ok(())
-                            }
-                            Err(error) => {
-                                refused = Some(error);
-                                Err(LimboError::InternalError("a column was refused".to_owned()))
-                            }
-                        }
-                    });
-                match (streamed, refused) {
-                    (_, Some(err)) => {
-                        out.truncate(unit_start);
-                        let _dropped = compiled_slot.take();
-                        FastOutcome::Failed(err)
-                    }
-                    (Err(err), None) => {
-                        out.truncate(unit_start);
-                        let _dropped = compiled_slot.take();
-                        FastOutcome::Failed(engine(err))
-                    }
-                    (Ok(Some(true)), None) => match frame_row(out, row_start, written) {
-                        Ok(()) => {
-                            out.extend_from_slice(complete_1);
+                let header_end = out.len();
+                if let Some(col_oid) = spec.single_int_col_oid
+                    && formats.is_all_text()
+                {
+                    let mut need_fallback = false;
+                    let streamed =
+                        compiled
+                            .statement
+                            .try_stream_point_key_fast(key, |at, value| {
+                                if at != 0 {
+                                    need_fallback = true;
+                                    return Ok(());
+                                }
+                                match value {
+                                    ValueRef::Numeric(Numeric::Integer(v))
+                                        if col_oid == type_oid::INT8
+                                            || i32::try_from(v).is_ok() =>
+                                    {
+                                        wire::write_single_i64_text_row(out, v, with_sync);
+                                        Ok(())
+                                    }
+                                    ValueRef::Null => {
+                                        out.extend_from_slice(&wire::DATA_ROW_SINGLE_NULL);
+                                        out.extend_from_slice(complete_1);
+                                        Ok(())
+                                    }
+                                    _ => {
+                                        need_fallback = true;
+                                        Ok(())
+                                    }
+                                }
+                            });
+                    match streamed {
+                        Ok(Some(true)) if !need_fallback => finish_done(kept_portal_lease),
+                        Ok(Some(false)) => {
+                            out.extend_from_slice(complete_0);
                             finish_done(kept_portal_lease)
                         }
-                        Err(err) => {
+                        Ok(Some(_) | None) => {
                             out.truncate(unit_start);
+                            FastOutcome::Fallback
+                        }
+                        Err(err) => {
+                            out.truncate(header_end);
+                            let _dropped = compiled_slot.take();
+                            FastOutcome::Failed(engine(err))
+                        }
+                    }
+                } else {
+                    let row_start = out.len();
+                    out.push(b'D');
+                    out.extend_from_slice(&[0; 6]);
+                    let session = self.analysis(None);
+                    let mut written = 0usize;
+                    let mut refused = None;
+                    let streamed =
+                        compiled
+                            .statement
+                            .try_stream_point_key_fast(key, |at, value| {
+                                let Some(field) = columns.get(at) else {
+                                    return Ok(());
+                                };
+                                match self.write_column(field, formats.of(at), value, &session, out)
+                                {
+                                    Ok(()) => {
+                                        written = written.saturating_add(1);
+                                        Ok(())
+                                    }
+                                    Err(error) => {
+                                        refused = Some(error);
+                                        Err(LimboError::InternalError(
+                                            "a column was refused".to_owned(),
+                                        ))
+                                    }
+                                }
+                            });
+                    match (streamed, refused) {
+                        (_, Some(err)) => {
+                            out.truncate(header_end);
+                            let _dropped = compiled_slot.take();
                             FastOutcome::Failed(err)
                         }
-                    },
-                    (Ok(Some(false)), None) => {
-                        out.truncate(row_start);
-                        out.extend_from_slice(complete_0);
-                        finish_done(kept_portal_lease)
-                    }
-                    (Ok(None), None) => {
-                        out.truncate(unit_start);
-                        FastOutcome::Fallback
+                        (Err(err), None) => {
+                            out.truncate(header_end);
+                            let _dropped = compiled_slot.take();
+                            FastOutcome::Failed(engine(err))
+                        }
+                        (Ok(Some(true)), None) => match frame_row(out, row_start, written) {
+                            Ok(()) => {
+                                out.extend_from_slice(complete_1);
+                                finish_done(kept_portal_lease)
+                            }
+                            Err(err) => {
+                                out.truncate(header_end);
+                                FastOutcome::Failed(err)
+                            }
+                        },
+                        (Ok(Some(false)), None) => {
+                            out.truncate(row_start);
+                            out.extend_from_slice(complete_0);
+                            finish_done(kept_portal_lease)
+                        }
+                        (Ok(None), None) => {
+                            out.truncate(unit_start);
+                            FastOutcome::Fallback
+                        }
                     }
                 }
             }
@@ -4049,8 +4058,13 @@ impl Executor {
                     SingleFastMode::SyncedFromIdle => {}
                     SingleFastMode::ReadCommittedPipeline { with_sync: true } => {
                         if self.block == Block::Started {
-                            let _ = self.commit_block();
+                            let commit_res = self.commit_block();
                             self.pipelining = false;
+                            if let Err(err) = commit_res {
+                                out.truncate(unit_start);
+                                pipeline.extra_consumed.set(0);
+                                return self.finish_extended_unit(Err(err), out).map(Some);
+                            }
                         } else if !self.portals.is_empty() {
                             self.close_portal("");
                         }
@@ -8285,7 +8299,11 @@ impl Executor {
                 && held_portal_charge.is_empty()
             {
                 if op_idx == 0 {
-                    self.close_portal("");
+                    if self.block == Block::Explicit {
+                        self.insert_portal("", Portal::undefined());
+                    } else {
+                        self.close_portal("");
+                    }
                 }
                 match self.lease_charge(std::mem::size_of::<Portal>()) {
                     Ok(charge) => held_portal_charge = charge,
@@ -8341,7 +8359,11 @@ impl Executor {
             let in_block = match mode {
                 DmlBatchMode::UnsyncedPipeline => {
                     if op_idx == 0 {
-                        self.close_portal("");
+                        if self.block == Block::Explicit {
+                            self.insert_portal("", Portal::undefined());
+                        } else {
+                            self.close_portal("");
+                        }
                     }
                     if op_idx == 0 && self.block == Block::None {
                         self.block = Block::Started;
@@ -11249,6 +11271,173 @@ mod tests {
                 select_i32(&mut sess, &roles, "SELECT count(*) FROM ins"),
                 16
             );
+        }
+
+        /// W50-2c P3 #5 (`CLAUDE.md §3`, PG 19 protocol parity): in `try_bind_paired_dml_batch`
+        /// Mode A inside `Block::Explicit`, when `op_idx >= 1` fails (execution constraint error or
+        /// bind parameter error), the unnamed portal `""` MUST remain installed as
+        /// `Portal::undefined()` (matching `bind_paired_dml`), so a post-`Sync` `Describe(Portal
+        /// "")` in `Block::Failed` returns `NoData` (`'n'`) instead of `34000`.
+        #[test]
+        fn w50_2c_p3_dml_batch_explicit_error_keeps_undefined_portal_for_describe() {
+            let (_dir_p, db_p) = open_test_db("dml_exp_pipe.db");
+            let (_dir_o, db_o) = open_test_db("dml_exp_oracle.db");
+            let setup = [
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, v INT NOT NULL)",
+                "INSERT INTO t VALUES (10, 100)",
+            ];
+            exec_setup(&db_p, &setup);
+            exec_setup(&db_o, &setup);
+            let (mut pipe, pipe_ex, roles) = open_session(&db_p, 1);
+            let (mut oracle, _, _) = open_session(&db_o, 2);
+
+            let prep = [
+                parse_msg("upd", "UPDATE t SET v = $1 WHERE id = $2", &[23, 23]),
+                parse_msg("ins", "INSERT INTO t VALUES ($1, $2)", &[23, 23]),
+                sync_msg(),
+            ]
+            .concat();
+            assert_eq!(
+                step_buffered(&mut pipe, &roles, &prep),
+                step_serial(&mut oracle, &roles, &prep)
+            );
+
+            // Case 1: Mode A batch in Block::Explicit where op_idx == 0 succeeds and op_idx == 1
+            // fails during execution (PK violation 23505), followed by post-Sync Describe(Portal "").
+            let begin = query_msg("BEGIN");
+            assert_eq!(
+                step_buffered(&mut pipe, &roles, &begin),
+                step_serial(&mut oracle, &roles, &begin)
+            );
+            let before_batches = pipe_ex.0.lock().unwrap().dml_batches();
+            // Use Bind+Describe+Execute so INSERT routes through `try_bind_paired_dml_batch`
+            // (Mode A) rather than FusedBatch.
+            let batch_exec_err = [
+                bind_msg("", "ins", &[0], &[Some(b"1"), Some(b"10")], &[]),
+                describe_portal_msg(""),
+                exec_msg("", 0),
+                bind_msg("", "ins", &[0], &[Some(b"10"), Some(b"200")], &[]),
+                describe_portal_msg(""),
+                exec_msg("", 0),
+                sync_msg(),
+            ]
+            .concat();
+            let out_p = step_buffered(&mut pipe, &roles, &batch_exec_err);
+            let out_o = step_serial(&mut oracle, &roles, &batch_exec_err);
+            assert_eq!(error_sqlstates(&out_p), vec!["23505"]);
+            assert_eq!(out_p, out_o, "Mode A batch exec error must match oracle");
+            assert!(
+                pipe_ex.0.lock().unwrap().dml_batches() > before_batches,
+                "expected Mode A try_bind_paired_dml_batch to execute"
+            );
+
+            let desc_after_fail = [describe_portal_msg(""), sync_msg()].concat();
+            let desc_p = step_buffered(&mut pipe, &roles, &desc_after_fail);
+            let desc_o = step_serial(&mut oracle, &roles, &desc_after_fail);
+            assert_eq!(
+                error_sqlstates(&desc_p),
+                Vec::<String>::new(),
+                "Describe(Portal \"\") in Block::Failed after Mode A error must return NoData, not 34000"
+            );
+            assert_eq!(
+                wire_frames(&desc_p)
+                    .iter()
+                    .map(|(t, _)| *t)
+                    .collect::<Vec<_>>(),
+                vec![b'n', b'Z']
+            );
+            assert_eq!(desc_p, desc_o);
+
+            let rb = query_msg("ROLLBACK");
+            assert_eq!(
+                step_buffered(&mut pipe, &roles, &rb),
+                step_serial(&mut oracle, &roles, &rb)
+            );
+
+            // Case 2: Mode A batch in Block::Explicit where op_idx == 0 succeeds and op_idx == 1
+            // fails during bind parameter decode (22P02), followed by Describe(Portal "").
+            assert_eq!(
+                step_buffered(&mut pipe, &roles, &begin),
+                step_serial(&mut oracle, &roles, &begin)
+            );
+            let before_batches2 = pipe_ex.0.lock().unwrap().dml_batches();
+            let batch_bind_err = [
+                bind_msg("", "upd", &[0], &[Some(b"111"), Some(b"10")], &[]),
+                exec_msg("", 0),
+                bind_msg("", "upd", &[0], &[Some(b"not_an_int"), Some(b"10")], &[]),
+                exec_msg("", 0),
+                sync_msg(),
+            ]
+            .concat();
+            let out_p2 = step_buffered(&mut pipe, &roles, &batch_bind_err);
+            let out_o2 = step_serial(&mut oracle, &roles, &batch_bind_err);
+            assert_eq!(error_sqlstates(&out_p2), vec!["22P02"]);
+            assert_eq!(out_p2, out_o2, "Mode A batch bind error must match oracle");
+            assert!(pipe_ex.0.lock().unwrap().dml_batches() > before_batches2);
+
+            let desc_p2 = step_buffered(&mut pipe, &roles, &desc_after_fail);
+            let desc_o2 = step_serial(&mut oracle, &roles, &desc_after_fail);
+            assert_eq!(
+                error_sqlstates(&desc_p2),
+                Vec::<String>::new(),
+                "Describe(Portal \"\") after Mode A op_idx>=1 bind error must return NoData"
+            );
+            assert_eq!(desc_p2, desc_o2);
+        }
+
+        /// W50-2c P3 #6 (`CLAUDE.md §3`): when `try_bind_paired_select_single_fast` fails during
+        /// `Execute` (after `Bind` + optional `Describe` already succeeded), it must preserve
+        /// `BindComplete` (+ `RowDescription`) before `ErrorResponse` to match `bind_paired_select`
+        /// and PostgreSQL 19 Extended Query Protocol framing byte-for-byte.
+        #[test]
+        fn w50_2c_p3_single_fast_execute_error_preserves_bind_complete_and_row_description() {
+            let (_dir_p, db_p) = open_test_db("sf_err_pipe.db");
+            let (_dir_o, db_o) = open_test_db("sf_err_oracle.db");
+            // Row 2 stores an out-of-INT4-range integer directly in SQLite storage so binary
+            // INT4 wire encoding fails during Execute in `write_column` (after BindComplete +
+            // RowDescription have already been emitted).
+            let setup = [
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, v INT4)",
+                "INSERT INTO t VALUES (1, 10), (2, 3000000000)",
+            ];
+            exec_setup(&db_p, &setup);
+            exec_setup(&db_o, &setup);
+            let (mut pipe, _, roles) = open_session(&db_p, 1);
+            let (mut oracle, _, _) = open_session(&db_o, 2);
+
+            // Warm up prepared statement `s1` so `compiled` template cache is populated.
+            let warm = [
+                parse_msg("s1", "SELECT v FROM t WHERE id = $1", &[23]),
+                bind_msg("", "s1", &[0], &[Some(b"1")], &[0]),
+                exec_msg("", 0),
+                sync_msg(),
+            ]
+            .concat();
+            assert_eq!(
+                step_buffered(&mut pipe, &roles, &warm),
+                step_serial(&mut oracle, &roles, &warm)
+            );
+
+            // Execute `id = 2` with binary result format (&[1]) + Describe + Sync: hits
+            // `try_bind_paired_select_single_fast` else-branch and fails inside `write_column`.
+            let fail_unit = [
+                bind_msg("", "s1", &[0], &[Some(b"2")], &[1]),
+                describe_portal_msg(""),
+                exec_msg("", 0),
+                sync_msg(),
+            ]
+            .concat();
+            let out_p = step_buffered(&mut pipe, &roles, &fail_unit);
+            let out_o = step_serial(&mut oracle, &roles, &fail_unit);
+            let tags_p: Vec<u8> = wire_frames(&out_p).iter().map(|(t, _)| *t).collect();
+            let tags_o: Vec<u8> = wire_frames(&out_o).iter().map(|(t, _)| *t).collect();
+            assert_eq!(
+                tags_p,
+                vec![b'2', b'T', b'E', b'Z'],
+                "single_fast Execute failure must preserve BindComplete + RowDescription before ErrorResponse"
+            );
+            assert_eq!(tags_p, tags_o);
+            assert_eq!(out_p, out_o);
         }
     }
 }
