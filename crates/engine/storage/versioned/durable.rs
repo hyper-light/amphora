@@ -6714,6 +6714,7 @@ impl Database {
                         commit_sec: None,
                         raft_index: Some(raft_index),
                     });
+                    let in_open_epoch = self.v.clock.has_pending_seal();
                     let ready = if let Some(ref suffix) = hdr_op_buf {
                         let op_count = total_op_count.checked_add(1).ok_or(LimboError::TooBig)?;
                         changes = usize::try_from(op_count)
@@ -6724,6 +6725,11 @@ impl Database {
                             suffix.as_slice(),
                             op_count,
                         )?;
+                        let synth_frame = if in_open_epoch {
+                            synth_frame.with_epoch_member()
+                        } else {
+                            synth_frame
+                        };
                         self.redo.ready_framed_with_suffix_and_meta(
                             lane,
                             ts,
@@ -6739,10 +6745,15 @@ impl Database {
                         let payload = compressed
                             .as_ref()
                             .map_or(raw_slice, Lz4ScratchGuard::as_slice);
+                        let effective_frame = if in_open_epoch {
+                            frame.with_epoch_member()
+                        } else {
+                            frame
+                        };
                         self.redo.ready_framed_with_meta(
                             lane,
                             ts,
-                            &frame,
+                            &effective_frame,
                             payload,
                             explicit_meta,
                         )?
@@ -6783,8 +6794,7 @@ impl Database {
                     if let Some(with) = with {
                         with()?;
                     }
-                    self.redo
-                        .push_framed_serial(ready, self.v.clock.has_pending_seal())?;
+                    self.redo.push_framed_serial(ready, in_open_epoch)?;
                     if let Some(raft_idx) = opts.raft_index {
                         self.raft_index.record_reserved(ts, raft_idx, &self.v.clock);
                     }
@@ -17400,6 +17410,375 @@ mod seal_settlement_tests {
             // Verify all 11 rows survived intact.
             let final_rows = rows(&db);
             assert_eq!(final_rows.len(), 11);
+        }
+    }
+
+    /// Disk wrapper counting redo `write_sync` vs `write_vectored_sync` invocations while
+    /// forwarding `power_cut()` cleanly (`T-T1.3.1`).
+    struct W50VectoredCountingDisk {
+        inner: Simulated,
+        redo_write_sync: AtomicU64,
+        redo_write_vectored_sync: AtomicU64,
+    }
+
+    impl W50VectoredCountingDisk {
+        fn new(seed: u64, lanes: usize) -> Self {
+            Self {
+                inner: Simulated::new(seed, lanes).unwrap(),
+                redo_write_sync: AtomicU64::new(0),
+                redo_write_vectored_sync: AtomicU64::new(0),
+            }
+        }
+
+        fn reset_counts(&self) {
+            self.redo_write_sync.store(0, Ordering::Release);
+            self.redo_write_vectored_sync.store(0, Ordering::Release);
+        }
+
+        fn write_sync_count(&self) -> u64 {
+            self.redo_write_sync.load(Ordering::Acquire)
+        }
+
+        fn write_vectored_sync_count(&self) -> u64 {
+            self.redo_write_vectored_sync.load(Ordering::Acquire)
+        }
+
+        fn power_cut(&self) -> Result<()> {
+            self.inner.power_cut()
+        }
+    }
+
+    impl Disk for W50VectoredCountingDisk {
+        fn lanes(&self) -> usize {
+            self.inner.lanes()
+        }
+
+        fn read_at(&self, file: File, offset: u64, buf: &mut [u8]) -> Result<usize> {
+            self.inner.read_at(file, offset, buf)
+        }
+
+        fn write_at(&self, file: File, offset: u64, data: &[u8]) -> Result<()> {
+            self.inner.write_at(file, offset, data)
+        }
+
+        fn sync(&self, file: File) -> Result<()> {
+            self.inner.sync(file)
+        }
+
+        fn write_sync(&self, file: File, offset: u64, data: &[u8]) -> Result<()> {
+            if matches!(file, File::Redo { .. }) {
+                self.redo_write_sync.fetch_add(1, Ordering::AcqRel);
+            }
+            self.inner.write_sync(file, offset, data)
+        }
+
+        fn write_vectored_sync(&self, file: File, offset: u64, slices: &[&[u8]]) -> Result<()> {
+            if matches!(file, File::Redo { .. }) {
+                self.redo_write_vectored_sync.fetch_add(1, Ordering::AcqRel);
+            }
+            self.inner.write_vectored_sync(file, offset, slices)
+        }
+
+        fn len(&self, file: File) -> Result<u64> {
+            self.inner.len(file)
+        }
+
+        fn truncate(&self, file: File, len: u64) -> Result<()> {
+            self.inner.truncate(file, len)
+        }
+    }
+
+    fn read_all_redo_records_with_flags(disk: &dyn Disk) -> Vec<(redo::Record, u8)> {
+        let mut out = Vec::new();
+        for lane in 0..disk.lanes() {
+            for turn in 0..2 {
+                let file = File::Redo { lane, turn };
+                let len = usize::try_from(disk.len(file).unwrap()).unwrap();
+                if len == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u8; len];
+                let n = disk.read_at(file, 0, &mut buf).unwrap();
+                buf.truncate(n);
+                for (rec, _, flags, _) in redo::decode_spans_with_meta(&buf).unwrap() {
+                    out.push((rec, flags));
+                }
+            }
+        }
+        out
+    }
+
+    /// W50-3 (`T-T1.3.1`): `!in_open_epoch` serial commits on BOTH the flat combiner AND the
+    /// `commit_logged_in_place` slow path NEVER receive `FLAG_EPOCH_MEMBER`, emit zero
+    /// `Op::EpochSeal` markers, and survive crash recovery standalone.
+    #[test]
+    fn w50_3_non_open_epoch_serial_combiner_never_sets_epoch_member_and_recovers_without_seal() {
+        let counting = Arc::new(W50VectoredCountingDisk::new(307, 1));
+        let disk: Arc<dyn Disk> = counting.clone();
+        let (ts_combiner, ts_slow);
+        {
+            let db = Database::open(Arc::clone(&disk), 4_096, 1, cmp).unwrap();
+            let mut d = Descender::new();
+            assert!(
+                !db.v.clock.has_pending_seal(),
+                "non-vacuity: no parallel epoch open initially"
+            );
+
+            // 1. Flat-combiner serial commit (`defer_visible = false`, `in_open_epoch = false`).
+            let mut t1 = db.begin().unwrap();
+            db.put(&mut d, &mut t1, 0, b"serial-comb", b"v-comb")
+                .unwrap();
+            ts_combiner = db.commit(t1, &mut d, LaneId::zero(), false).unwrap();
+
+            // 2. Slow-path `commit_logged_in_place` serial commit (`with = Some(...)`,
+            //    `in_open_epoch = false`).
+            let mut t2 = db.begin().unwrap();
+            db.put(&mut d, &mut t2, 0, b"serial-slow", b"v-slow")
+                .unwrap();
+            let (ts2, _, _) = db
+                .commit_opt_with_routed_returning_scratch(
+                    t2,
+                    &mut d,
+                    CommitDurability::Deferred,
+                    Some(|| Ok(())),
+                )
+                .unwrap();
+            ts_slow = ts2;
+            assert!(
+                !db.v.clock.has_pending_seal(),
+                "non-vacuity: serial commits must not open a parallel epoch"
+            );
+
+            db.sync_through(ts_slow).unwrap();
+
+            let mut saw_combiner = false;
+            let mut saw_slow = false;
+            for (rec, flags) in read_all_redo_records_with_flags(&*disk) {
+                assert!(
+                    !rec.ops
+                        .iter()
+                        .any(|op| matches!(op, redo::Op::EpochSeal { .. })),
+                    "standalone !in_open_epoch serial commits must emit zero Op::EpochSeal records"
+                );
+                if rec.ts == ts_combiner {
+                    saw_combiner = true;
+                    assert_eq!(
+                        flags & redo::FLAG_EPOCH_MEMBER,
+                        0,
+                        "!in_open_epoch flat combiner commit must NEVER carry FLAG_EPOCH_MEMBER"
+                    );
+                }
+                if rec.ts == ts_slow {
+                    saw_slow = true;
+                    assert_eq!(
+                        flags & redo::FLAG_EPOCH_MEMBER,
+                        0,
+                        "!in_open_epoch slow-path commit must NEVER carry FLAG_EPOCH_MEMBER"
+                    );
+                }
+            }
+            assert!(saw_combiner && saw_slow);
+
+            counting.power_cut().unwrap();
+            std::mem::forget(db);
+        }
+
+        let reopened = Database::open(disk, 4_096, 1, cmp).unwrap();
+        let got = rows(&reopened);
+        assert_eq!(
+            got.get(b"serial-comb".as_slice()).map(Vec::as_slice),
+            Some(b"v-comb".as_slice()),
+            "!in_open_epoch flat combiner commit must survive crash without Op::EpochSeal"
+        );
+        assert_eq!(
+            got.get(b"serial-slow".as_slice()).map(Vec::as_slice),
+            Some(b"v-slow".as_slice()),
+            "!in_open_epoch slow-path commit must survive crash without Op::EpochSeal"
+        );
+    }
+
+    /// W50-3 (`T-T1.3.1`): when `in_open_epoch == true`, BOTH flat-combiner commits AND
+    /// `commit_logged_in_place` slow-path commits carry `FLAG_EPOCH_MEMBER`, keep multi-stripe
+    /// flushes on `vectored_epoch_fast` (`write_vectored_sync` increments, `write_sync` does not),
+    /// recover atomically when sealed by `Op::EpochSeal`, and are cleanly discarded on crash when
+    /// unsealed.
+    #[test]
+    fn w50_3_open_epoch_combiner_and_slow_commits_carry_epoch_member_vectored_fast_and_crash_atomically(
+    ) {
+        enum SecondCommitKind {
+            FlatCombiner,
+            SlowCustom,
+            SlowHeader,
+        }
+
+        for (case_idx, (kind, seal_before_cut)) in [
+            (SecondCommitKind::FlatCombiner, false),
+            (SecondCommitKind::FlatCombiner, true),
+            (SecondCommitKind::SlowCustom, false),
+            (SecondCommitKind::SlowCustom, true),
+            (SecondCommitKind::SlowHeader, false),
+            (SecondCommitKind::SlowHeader, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let counting = Arc::new(W50VectoredCountingDisk::new(311 + case_idx as u64, 1));
+            let disk: Arc<dyn Disk> = counting.clone();
+            let (ts_par, ts_second);
+            {
+                let db = Arc::new(Database::open(Arc::clone(&disk), 4_096, 1, cmp).unwrap());
+
+                // Thread 1 opens a parallel epoch (`FLAG_EPOCH_MEMBER`, `has_pending_seal() == true`)
+                // on its own thread-local append stripe.
+                let db_t1 = Arc::clone(&db);
+                ts_par = std::thread::spawn(move || {
+                    let mut d = Descender::new();
+                    let mut t = db_t1.begin().unwrap();
+                    db_t1.put(&mut d, &mut t, 0, b"k-par", b"v-par").unwrap();
+                    let (ts, _, _) = db_t1
+                        .commit_opt_with_routed_returning_scratch(
+                            t,
+                            &mut d,
+                            CommitDurability::GroupFlusher,
+                            None::<fn() -> Result<()>>,
+                        )
+                        .unwrap();
+                    ts
+                })
+                .join()
+                .unwrap();
+                assert!(
+                    db.v.clock.has_pending_seal(),
+                    "non-vacuity: thread 1 parallel commit must open an epoch"
+                );
+
+                // Thread 2 commits via flat combiner or `commit_logged_in_place` while
+                // `in_open_epoch == true` onto a second thread-local append stripe.
+                let db_t2 = Arc::clone(&db);
+                ts_second = std::thread::spawn(move || {
+                    let mut d = Descender::new();
+                    let mut t = db_t2.begin().unwrap();
+                    db_t2
+                        .put(&mut d, &mut t, 0, b"k-second", b"v-second")
+                        .unwrap();
+                    match kind {
+                        SecondCommitKind::FlatCombiner => {
+                            db_t2.commit(t, &mut d, LaneId::zero(), false).unwrap()
+                        }
+                        SecondCommitKind::SlowCustom => {
+                            let (ts, _, _) = db_t2
+                                .commit_opt_with_routed_returning_scratch(
+                                    t,
+                                    &mut d,
+                                    CommitDurability::Deferred,
+                                    Some(|| Ok(())),
+                                )
+                                .unwrap();
+                            ts
+                        }
+                        SecondCommitKind::SlowHeader => {
+                            let mut meta = db_t2.header_metadata();
+                            meta.schema_cookie = meta.schema_cookie.wrapping_add(1);
+                            db_t2
+                                .set_header_delta(&mut t, HeaderDelta::from_full(meta))
+                                .unwrap();
+                            let (ts, _, _) = db_t2
+                                .commit_opt_with_routed_returning_scratch(
+                                    t,
+                                    &mut d,
+                                    CommitDurability::Deferred,
+                                    None::<fn() -> Result<()>>,
+                                )
+                                .unwrap();
+                            ts
+                        }
+                    }
+                })
+                .join()
+                .unwrap();
+                assert!(ts_second > ts_par);
+
+                counting.reset_counts();
+                if seal_before_cut {
+                    let durable = db.flush_durable_through(ts_second).unwrap();
+                    assert!(durable >= ts_second);
+                } else {
+                    // Flush redo bytes directly without emitting `Op::EpochSeal` to simulate a
+                    // power cut after data stripe flush and before seal settlement.
+                    db.redo.sync_all_arc(&db.disk, ts_second).unwrap();
+                }
+
+                assert_eq!(
+                    counting.write_vectored_sync_count(),
+                    1,
+                    "case {case_idx}: open-epoch multi-stripe flush must use write_vectored_sync"
+                );
+                assert_eq!(
+                    counting.write_sync_count(),
+                    0,
+                    "case {case_idx}: open-epoch multi-stripe flush must NOT fall back to write_sync"
+                );
+
+                let mut saw_par = false;
+                let mut saw_second = false;
+                let mut saw_seal = false;
+                for (rec, flags) in read_all_redo_records_with_flags(&*disk) {
+                    if rec
+                        .ops
+                        .iter()
+                        .any(|op| matches!(op, redo::Op::EpochSeal { .. }))
+                    {
+                        saw_seal = true;
+                    }
+                    if rec.ts == ts_par {
+                        saw_par = true;
+                        assert_ne!(
+                            flags & redo::FLAG_EPOCH_MEMBER,
+                            0,
+                            "case {case_idx}: parallel commit must carry FLAG_EPOCH_MEMBER"
+                        );
+                    }
+                    if rec.ts == ts_second {
+                        saw_second = true;
+                        assert_ne!(
+                            flags & redo::FLAG_EPOCH_MEMBER,
+                            0,
+                            "case {case_idx}: in_open_epoch commit must carry FLAG_EPOCH_MEMBER"
+                        );
+                    }
+                }
+                assert!(saw_par && saw_second);
+                assert_eq!(saw_seal, seal_before_cut);
+
+                counting.power_cut().unwrap();
+                std::mem::forget(db);
+            }
+
+            let reopened = Database::open(disk, 4_096, 1, cmp).unwrap();
+            let got = rows(&reopened);
+            if seal_before_cut {
+                assert_eq!(
+                    got.get(b"k-par".as_slice()).map(Vec::as_slice),
+                    Some(b"v-par".as_slice()),
+                    "case {case_idx}: sealed parallel commit must survive crash"
+                );
+                assert_eq!(
+                    got.get(b"k-second".as_slice()).map(Vec::as_slice),
+                    Some(b"v-second".as_slice()),
+                    "case {case_idx}: sealed in_open_epoch commit must survive crash atomically"
+                );
+            } else {
+                assert_eq!(
+                    got.get(b"k-par".as_slice()),
+                    None,
+                    "case {case_idx}: unsealed parallel commit must be discarded on crash"
+                );
+                assert_eq!(
+                    got.get(b"k-second".as_slice()),
+                    None,
+                    "case {case_idx}: unsealed in_open_epoch commit must be discarded on crash"
+                );
+            }
         }
     }
 }

@@ -1845,18 +1845,47 @@ impl StripeTurn {
             let cut_off = usize::try_from(cut_off_u32).unwrap_or(self.bytes.len());
             let mut kept_first = u64::MAX;
             let mut kept_last = 0u64;
+            let mut kept_all_epoch_member = self.all_epoch_member;
+            let mut prefix_all_epoch_member = self.all_epoch_member;
             if let Some(tail_index) = self.index.get(split..) {
                 if let Some(tail_bytes) = self.bytes.get(cut_off..) {
                     spare.bytes.extend_from_slice(tail_bytes);
                 }
                 spare.index.reserve(tail_index.len());
+                if !self.all_epoch_member {
+                    kept_all_epoch_member = true;
+                }
                 for &(rec_ts, off, len) in tail_index {
                     let rel_off = off.saturating_sub(cut_off_u32);
+                    if !self.all_epoch_member && kept_all_epoch_member {
+                        let flag_idx = usize::try_from(rel_off).ok().and_then(|o| o.checked_add(4));
+                        let rec_epoch_member = flag_idx
+                            .and_then(|idx| spare.bytes.get(idx))
+                            .is_some_and(|&f| (f & FLAG_EPOCH_MEMBER) != 0);
+                        if !rec_epoch_member {
+                            kept_all_epoch_member = false;
+                        }
+                    }
                     if kept_first == u64::MAX {
                         kept_first = rec_ts;
                     }
                     kept_last = rec_ts;
                     spare.index.push((rec_ts, rel_off, len));
+                }
+            }
+            if !self.all_epoch_member {
+                prefix_all_epoch_member = true;
+                if let Some(prefix_index) = self.index.get(..split) {
+                    for &(_, off, _) in prefix_index {
+                        let flag_idx = usize::try_from(off).ok().and_then(|o| o.checked_add(4));
+                        let rec_epoch_member = flag_idx
+                            .and_then(|idx| self.bytes.get(idx))
+                            .is_some_and(|&f| (f & FLAG_EPOCH_MEMBER) != 0);
+                        if !rec_epoch_member {
+                            prefix_all_epoch_member = false;
+                            break;
+                        }
+                    }
                 }
             }
             let prefix_last = self
@@ -1866,6 +1895,7 @@ impl StripeTurn {
             self.bytes.truncate(cut_off);
             self.index.truncate(split);
             self.last_ts = prefix_last;
+            self.all_epoch_member = prefix_all_epoch_member;
             spare.first_ts = if spare.index.is_empty() {
                 0
             } else {
@@ -1873,7 +1903,7 @@ impl StripeTurn {
             };
             spare.last_ts = kept_last;
             spare.sorted = true;
-            spare.all_epoch_member = self.all_epoch_member;
+            spare.all_epoch_member = kept_all_epoch_member;
             std::mem::swap(self, spare);
             return !spare.index.is_empty();
         }
@@ -1967,6 +1997,60 @@ impl StripeTurn {
             .iter()
             .filter_map(|&(ts, _, _)| if ts > lane_durable { Some(ts) } else { None })
             .min()
+    }
+}
+
+/// Summary of the drained stripes belonging to a single epoch parity (`closed_parity` or
+/// `active_parity`) within one flush pass, used to evaluate `straddles_boundary` per parity
+/// partition rather than across the already-ordered parity seam (`T-T1.3.1`).
+#[derive(Clone, Copy)]
+struct ParityDrainSpan {
+    count: usize,
+    first_ts: u64,
+    last_ts: u64,
+    all_epoch_member: bool,
+    single_sorted: bool,
+}
+
+impl ParityDrainSpan {
+    const fn empty() -> Self {
+        Self {
+            count: 0,
+            first_ts: u64::MAX,
+            last_ts: 0,
+            all_epoch_member: true,
+            single_sorted: true,
+        }
+    }
+
+    fn record(&mut self, st: &StripeTurn) {
+        if self.count == 0 {
+            self.first_ts = st.first_ts;
+            self.last_ts = st.last_ts;
+            self.all_epoch_member = st.all_epoch_member;
+            self.single_sorted = st.sorted;
+        } else {
+            self.first_ts = self.first_ts.min(st.first_ts);
+            self.last_ts = self.last_ts.max(st.last_ts);
+            self.all_epoch_member &= st.all_epoch_member;
+            self.single_sorted = false;
+        }
+        self.count = self.count.saturating_add(1);
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    fn vectored_ok(&self, redo: &Redo) -> bool {
+        if self.count == 0 {
+            return true;
+        }
+        if !self.all_epoch_member {
+            return false;
+        }
+        (self.count == 1 && self.single_sorted)
+            || !redo.straddles_boundary(self.first_ts, self.last_ts)
     }
 }
 
@@ -4513,10 +4597,12 @@ impl Redo {
         self.push_framed_inner(ready, turn, parity, true, EpochTally::Member)
     }
 
-    /// Appends a serial (`!FLAG_EPOCH_MEMBER`) commit under `Clock::publish_gate.write()`.
+    /// Appends a commit under `Clock::publish_gate.write()`.
     /// When `in_open_epoch` is `false` (no parallel epoch currently unsealed on `current_parity()`),
     /// advances the open parity's floor past `ready.ts` without tallying it into the next
-    /// `Op::EpochSeal`'s [`EpochMembers`].
+    /// `Op::EpochSeal`'s [`EpochMembers`]; callers must leave `FLAG_EPOCH_MEMBER` clear so the
+    /// commit survives crash recovery standalone. When `in_open_epoch` is `true`, tallies the
+    /// record into the open epoch's [`EpochMembers`].
     pub(crate) fn push_framed_serial(
         &self,
         ready: ReadyFrame<'_>,
@@ -5278,7 +5364,6 @@ impl Redo {
             // after this pass, and no seal goes ahead of it.
             let mut other_below_ceiling = false;
             let mut records = 0u64;
-            let mut drained_first = u64::MAX;
             let mut drained_last = 0u64;
             let mut total_bytes = 0usize;
             let mut folded_logged = 0u64;
@@ -5288,8 +5373,9 @@ impl Redo {
             // lock-free without ever contending with concurrent new-epoch writers.
             let closed_parity = self.current_parity() ^ 1;
             let parity_order = [closed_parity, closed_parity ^ 1];
+            let mut parity_spans = [ParityDrainSpan::empty(), ParityDrainSpan::empty()];
 
-            for parity in parity_order {
+            for (part_idx, parity) in parity_order.into_iter().enumerate() {
                 for stripe in lane.stripes() {
                     let Some(bucket) = stripe.buckets.get(parity) else {
                         continue;
@@ -5357,9 +5443,11 @@ impl Redo {
                     if taken_any {
                         records = records
                             .saturating_add(u64::try_from(spare.index.len()).unwrap_or(u64::MAX));
-                        drained_first = drained_first.min(spare.first_ts);
                         drained_last = drained_last.max(spare.last_ts);
                         total_bytes = total_bytes.saturating_add(spare.bytes.len());
+                        if let Some(span) = parity_spans.get_mut(part_idx) {
+                            span.record(&spare);
+                        }
                         drained.push(spare);
                     } else {
                         ends.reusable_stripes.push(spare);
@@ -5399,10 +5487,18 @@ impl Redo {
                 None => None,
             };
             let wrote_seal = seal_to_append.is_some();
+            // `drained` already holds all `closed_parity` slices strictly before `active_parity`
+            // slices; checking `straddles_boundary` per parity partition plus the strict seam
+            // bound (`closed_span.last_ts < active_span.first_ts`) keeps cross-parity flushes on
+            // `write_vectored_sync` while still sorting any genuine intra-partition straddle.
+            let [closed_span, active_span] = parity_spans;
+            let seam_ordered = closed_span.is_empty()
+                || active_span.is_empty()
+                || closed_span.last_ts < active_span.first_ts;
             let vectored_epoch_fast = !drained.is_empty()
-                && drained.iter().all(|st| st.all_epoch_member)
-                && ((drained.len() == 1 && drained.first().is_some_and(|st| st.sorted))
-                    || !self.straddles_boundary(drained_first, drained_last));
+                && seam_ordered
+                && closed_span.vectored_ok(self)
+                && active_span.vectored_ok(self);
             if vectored_epoch_fast {
                 let seal_buf = seal_to_append.map(|(from_ts, seal_ts, members)| {
                     encode_epoch_seal_record(from_ts, seal_ts, members)
@@ -9354,5 +9450,332 @@ mod tests {
                 "unexpected bg panic error: {err:?}"
             );
         }
+    }
+
+    /// Disk wrapper that counts `write_sync` vs `write_vectored_sync` calls on redo files
+    /// separately so tests prove which flush path executed (`T-T1.3.1`).
+    struct VectoredCountingDisk {
+        inner: Simulated,
+        redo_write_sync: AtomicU64,
+        redo_write_vectored_sync: AtomicU64,
+    }
+
+    impl VectoredCountingDisk {
+        fn new(seed: u64, lanes: usize) -> Self {
+            Self {
+                inner: Simulated::new(seed, lanes).unwrap(),
+                redo_write_sync: AtomicU64::new(0),
+                redo_write_vectored_sync: AtomicU64::new(0),
+            }
+        }
+
+        fn reset_counts(&self) {
+            self.redo_write_sync.store(0, Ordering::Release);
+            self.redo_write_vectored_sync.store(0, Ordering::Release);
+        }
+
+        fn write_sync_count(&self) -> u64 {
+            self.redo_write_sync.load(Ordering::Acquire)
+        }
+
+        fn write_vectored_sync_count(&self) -> u64 {
+            self.redo_write_vectored_sync.load(Ordering::Acquire)
+        }
+    }
+
+    impl Disk for VectoredCountingDisk {
+        fn lanes(&self) -> usize {
+            self.inner.lanes()
+        }
+
+        fn read_at(&self, file: File, offset: u64, buf: &mut [u8]) -> Result<usize> {
+            self.inner.read_at(file, offset, buf)
+        }
+
+        fn write_at(&self, file: File, offset: u64, data: &[u8]) -> Result<()> {
+            self.inner.write_at(file, offset, data)
+        }
+
+        fn sync(&self, file: File) -> Result<()> {
+            self.inner.sync(file)
+        }
+
+        fn write_sync(&self, file: File, offset: u64, data: &[u8]) -> Result<()> {
+            if matches!(file, File::Redo { .. }) {
+                self.redo_write_sync.fetch_add(1, Ordering::AcqRel);
+            }
+            self.inner.write_sync(file, offset, data)
+        }
+
+        fn write_vectored_sync(&self, file: File, offset: u64, slices: &[&[u8]]) -> Result<()> {
+            if matches!(file, File::Redo { .. }) {
+                self.redo_write_vectored_sync.fetch_add(1, Ordering::AcqRel);
+            }
+            self.inner.write_vectored_sync(file, offset, slices)
+        }
+
+        fn len(&self, file: File) -> Result<u64> {
+            self.inner.len(file)
+        }
+
+        fn truncate(&self, file: File, len: u64) -> Result<()> {
+            self.inner.truncate(file, len)
+        }
+    }
+
+    /// W50-3 (`T-T1.3.1`, `AC-T1.12.1`):
+    /// 1. Parity-partitioned drain where `closed_parity` (`[11, 12]`) and `active_parity`
+    ///    (`[16, 17]`) both hold multi-stripe `FLAG_EPOCH_MEMBER` records across
+    ///    `turn_sealed_max_ts = 12` / `opened_at = 13` stays on `write_vectored_sync` (emitting
+    ///    `closed_parity` strictly before `active_parity`, `write_sync == 0`) so crash recovery
+    ///    `take_while(|r| r.ts > 12)` drops zero commits.
+    /// 2. A multi-stripe batch that genuinely straddles `split_ts` or `checkpoint_durable` INSIDE
+    ///    a single parity partition STILL sorts `<= b` before `> b` (`write_sync == 1`) so crash
+    ///    recovery `take_while` drops zero commits.
+    /// 3. Splitting a sorted stripe via `take_through_reusing` past an earlier `!FLAG_EPOCH_MEMBER`
+    ///    serial record accurately restores `all_epoch_member = true` for the remaining
+    ///    `FLAG_EPOCH_MEMBER` tail so the subsequent epoch stays on `write_vectored_sync`.
+    #[test]
+    fn w50_3_parity_partitioned_vectored_flush_and_intra_partition_boundary_sort() {
+        let counting = Arc::new(VectoredCountingDisk::new(293, 1));
+        let disk: Arc<dyn Disk> = counting.clone();
+        let redo = Arc::new(Redo::new(vec![[0, 0]; 1], 0, 0, 0).unwrap());
+
+        // Pin turn 0 (`held(0) > 0`) so active turn stays 1 across `switch(12)`.
+        parallel(&redo, 0, 1, 0);
+        let _ = redo.flip_epoch_parity(2);
+        redo.sync_all_arc_with_seal(&disk, 2, Some((0, 2))).unwrap();
+        assert_eq!(redo.switch(2).unwrap(), 0);
+        assert_eq!(redo.current_turn(), 1);
+        assert!(redo.held(0) > 0);
+
+        let spawn_writer = |redo: Arc<Redo>| {
+            let (tx, rx) = std::sync::mpsc::channel::<Option<(u64, usize, usize)>>();
+            let (tx_done, rx_done) = std::sync::mpsc::channel::<()>();
+            let handle = std::thread::spawn(move || {
+                while let Ok(Some((ts, turn, parity))) = rx.recv() {
+                    let o = ops(u8::try_from(ts).unwrap());
+                    let mut raw = Vec::new();
+                    for op in &o {
+                        encode_op_into(&mut raw, op).unwrap();
+                    }
+                    let frame = PreparedFrame::prepare_raw(&raw, u32::try_from(o.len()).unwrap())
+                        .unwrap()
+                        .with_epoch_member();
+                    let ready = redo.ready_framed(LaneId(0), ts, &frame, &raw).unwrap();
+                    redo.push_framed_parallel_parity(ready, turn, parity)
+                        .unwrap();
+                    tx_done.send(()).unwrap();
+                }
+            });
+            (tx, rx_done, handle)
+        };
+        let (tx_a, rx_a, th_a) = spawn_writer(Arc::clone(&redo));
+        let (tx_b, rx_b, th_b) = spawn_writer(Arc::clone(&redo));
+
+        // Part 1: `closed_parity` holds multi-stripe `[11, 12]`, `switch(12)` sets
+        // `turn_sealed_max_ts[0] = 12` & `split_ts = 12`, `flip_epoch_parity(12)` opens
+        // `active_parity` at `12`, and `active_parity` holds multi-stripe `[16, 17]`.
+        let p_closed = redo.current_parity();
+        tx_a.send(Some((11, 1, p_closed))).unwrap();
+        rx_a.recv().unwrap();
+        tx_b.send(Some((12, 1, p_closed))).unwrap();
+        rx_b.recv().unwrap();
+        assert_eq!(redo.switch(12).unwrap(), 0);
+        assert_eq!(redo.current_turn(), 1);
+        let _ = redo.flip_epoch_parity(12);
+        let p_active = redo.current_parity();
+        assert_ne!(p_closed, p_active);
+        tx_a.send(Some((16, 1, p_active))).unwrap();
+        rx_a.recv().unwrap();
+        tx_b.send(Some((17, 1, p_active))).unwrap();
+        rx_b.recv().unwrap();
+
+        counting.reset_counts();
+        redo.sync_all_arc(&disk, 17).unwrap();
+        assert_eq!(
+            counting.write_vectored_sync_count(),
+            1,
+            "parity-partitioned drain across turn_sealed_max_ts/opened_at seam must stay on write_vectored_sync"
+        );
+        assert_eq!(
+            counting.write_sync_count(),
+            0,
+            "parity-partitioned drain must not fall back to write_sync"
+        );
+
+        let on_disk_p1 = held(&*disk, 0, 1);
+        assert_eq!(on_disk_p1.len(), 4);
+        assert!(
+            on_disk_p1[..2].iter().all(|&ts| ts <= 12),
+            "closed_parity records must be emitted strictly before active_parity: {on_disk_p1:?}"
+        );
+        assert!(
+            on_disk_p1[2..].iter().all(|&ts| ts > 12),
+            "active_parity records must follow closed_parity strictly: {on_disk_p1:?}"
+        );
+
+        // Seal `(12, 18)` (covering `[16, 17]` after durable checkpoint `12`) and verify recovery
+        // from `t = 12` drops zero commits.
+        redo.held_by_checkpoint(12);
+        let _ = redo.flip_epoch_parity(18);
+        redo.sync_all_arc_with_seal(&disk, 18, Some((12, 18)))
+            .unwrap();
+        let replay_p1 = merge(read(&*disk).unwrap(), 1, 12).unwrap();
+        assert_eq!(replay_p1.newest, 18);
+        assert_eq!(
+            replay_p1.records.iter().map(|r| r.ts).collect::<Vec<_>>(),
+            vec![16, 17]
+        );
+
+        // Part 2a: Genuine intra-partition straddle across `split_ts = 22` INSIDE one parity
+        // MUST fall back to sorted merge (`write_sync == 1`) so `<= 22` precedes `> 22`.
+        let p_same = redo.current_parity();
+        tx_a.send(Some((21, 1, p_same))).unwrap();
+        rx_a.recv().unwrap();
+        tx_b.send(Some((22, 1, p_same))).unwrap();
+        rx_b.recv().unwrap();
+        assert_eq!(redo.switch(22).unwrap(), 0);
+        tx_a.send(Some((26, 1, p_same))).unwrap();
+        rx_a.recv().unwrap();
+        tx_b.send(Some((27, 1, p_same))).unwrap();
+        rx_b.recv().unwrap();
+
+        let _ = redo.flip_epoch_parity(28);
+        counting.reset_counts();
+        redo.sync_all_arc_with_seal(&disk, 28, Some((18, 28)))
+            .unwrap();
+        assert_eq!(
+            counting.write_sync_count(),
+            1,
+            "intra-partition split_ts straddle across stripes must sort via write_sync"
+        );
+        assert_eq!(counting.write_vectored_sync_count(), 0);
+        let on_disk_p2a = held(&*disk, 0, 1);
+        assert_eq!(&on_disk_p2a[5..10], &[21, 22, 26, 27, 28]);
+        let replay_p2a = merge(read(&*disk).unwrap(), 1, 22).unwrap();
+        assert_eq!(replay_p2a.newest, 28);
+        assert_eq!(
+            replay_p2a.records.iter().map(|r| r.ts).collect::<Vec<_>>(),
+            vec![26, 27]
+        );
+
+        // Part 2b: Genuine intra-partition straddle across `checkpoint_durable = 32` ALONE
+        // (`split_ts == 28`, `floor == 28`, `turn_sealed_max_ts <= 22`) INSIDE one parity MUST
+        // fall back to sorted merge (`write_sync == 1`) so `<= 32` strictly precedes `> 32` and
+        // `skip_while(<= 32).take_while(> 32)` drops zero commits.
+        redo.held_by_checkpoint(22);
+        let p_ckpt = redo.current_parity();
+        tx_a.send(Some((31, 1, p_ckpt))).unwrap();
+        rx_a.recv().unwrap();
+        tx_b.send(Some((32, 1, p_ckpt))).unwrap();
+        rx_b.recv().unwrap();
+        redo.checkpoint_durable.store(32, Ordering::Release);
+        tx_a.send(Some((36, 1, p_ckpt))).unwrap();
+        rx_a.recv().unwrap();
+        tx_b.send(Some((37, 1, p_ckpt))).unwrap();
+        rx_b.recv().unwrap();
+
+        let _ = redo.flip_epoch_parity(38);
+        counting.reset_counts();
+        redo.sync_all_arc_with_seal(&disk, 38, Some((28, 38)))
+            .unwrap();
+        assert_eq!(
+            counting.write_sync_count(),
+            1,
+            "intra-partition checkpoint_durable straddle must sort via write_sync"
+        );
+        assert_eq!(counting.write_vectored_sync_count(), 0);
+        let on_disk_p2b = held(&*disk, 0, 1);
+        assert_eq!(&on_disk_p2b[10..15], &[31, 32, 36, 37, 38]);
+        let post_32: Vec<u64> = on_disk_p2b
+            .iter()
+            .copied()
+            .skip_while(|&ts| ts <= 32)
+            .take_while(|&ts| ts > 32)
+            .collect();
+        assert_eq!(post_32, vec![36, 37, 38]);
+        let replay_p2b = merge(read(&*disk).unwrap(), 1, 28).unwrap();
+        assert_eq!(replay_p2b.newest, 38);
+        assert_eq!(
+            replay_p2b.records.iter().map(|r| r.ts).collect::<Vec<_>>(),
+            vec![31, 32, 36, 37]
+        );
+
+        tx_a.send(None).unwrap();
+        tx_b.send(None).unwrap();
+        th_a.join().unwrap();
+        th_b.join().unwrap();
+
+        // Part 3: Sorted `take_through_reusing` past a `!FLAG_EPOCH_MEMBER` serial record clears
+        // sticky `all_epoch_member = false` on the remaining `FLAG_EPOCH_MEMBER` tail.
+        let c3 = Arc::new(VectoredCountingDisk::new(299, 1));
+        let d3: Arc<dyn Disk> = c3.clone();
+        let r3 = Arc::new(Redo::new(vec![[0, 0]; 1], 0, 0, 0).unwrap());
+        let o1 = ops(1);
+        let mut raw1 = Vec::new();
+        for op in &o1 {
+            encode_op_into(&mut raw1, op).unwrap();
+        }
+        let f1 = PreparedFrame::prepare_raw(&raw1, u32::try_from(o1.len()).unwrap()).unwrap();
+        r3.push_framed_serial(r3.ready_framed(LaneId(0), 1, &f1, &raw1).unwrap(), false)
+            .unwrap();
+        // Same thread pushes `FLAG_EPOCH_MEMBER` ts=3 into the same sorted stripe.
+        parallel(&r3, 0, 3, 0);
+        // Flush strictly through `1`: splits `[1, 3]` keeping `[3]` in the stripe.
+        r3.sync_all_arc(&d3, 1).unwrap();
+        // Another thread pushes `FLAG_EPOCH_MEMBER` ts=4 onto a second stripe, then seal at 5.
+        let r3_bg = Arc::clone(&r3);
+        std::thread::spawn(move || parallel(&r3_bg, 0, 4, 0))
+            .join()
+            .unwrap();
+        let _ = r3.flip_epoch_parity(5);
+        c3.reset_counts();
+        r3.sync_all_arc_with_seal(&d3, 5, Some((1, 5))).unwrap();
+        assert_eq!(
+            c3.write_vectored_sync_count(),
+            1,
+            "remaining FLAG_EPOCH_MEMBER tail after sorted split must stay on write_vectored_sync"
+        );
+        assert_eq!(c3.write_sync_count(), 0);
+        let replay_p3 = merge(read(&*d3).unwrap(), 1, 0).unwrap();
+        assert_eq!(replay_p3.newest, 5);
+        assert_eq!(
+            replay_p3.records.iter().map(|r| r.ts).collect::<Vec<_>>(),
+            vec![1, 3, 4]
+        );
+
+        // Part 4: Overlapping/inverted parity seam (`closed_span.last_ts >= active_span.first_ts`)
+        // MUST fail closed to sorted `write_sync` instead of emitting out-of-order records across
+        // the parity seam.
+        let c4 = Arc::new(VectoredCountingDisk::new(303, 1));
+        let d4: Arc<dyn Disk> = c4.clone();
+        let r4 = Arc::new(Redo::new(vec![[0, 0]; 1], 0, 0, 0).unwrap());
+        let p_old = r4.current_parity();
+        let _ = r4.flip_epoch_parity(0);
+        let p_new = r4.current_parity();
+        let push_parity = |ts: u64, parity: usize| {
+            let o = ops(u8::try_from(ts).unwrap());
+            let mut raw = Vec::new();
+            for op in &o {
+                encode_op_into(&mut raw, op).unwrap();
+            }
+            let frame = PreparedFrame::prepare_raw(&raw, u32::try_from(o.len()).unwrap())
+                .unwrap()
+                .with_epoch_member();
+            let ready = r4.ready_framed(LaneId(0), ts, &frame, &raw).unwrap();
+            r4.push_framed_parallel_parity(ready, 0, parity).unwrap();
+        };
+        push_parity(10, p_old);
+        push_parity(8, p_new);
+        c4.reset_counts();
+        r4.sync_all_arc(&d4, 10).unwrap();
+        assert_eq!(
+            c4.write_sync_count(),
+            1,
+            "inverted parity seam (closed_last >= active_first) must fall back to sorted write_sync"
+        );
+        assert_eq!(c4.write_vectored_sync_count(), 0);
+        assert_eq!(held(&*d4, 0, 0), vec![8, 10]);
     }
 }

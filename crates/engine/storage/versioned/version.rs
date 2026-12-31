@@ -19588,10 +19588,21 @@ impl Versioned {
                                     slot_idx: claimed_slot,
                                     ts,
                                 };
-                                redo.ready_framed_with_meta(lane, ts, &frame, slice, Some(meta))
-                                    .and_then(|ready| {
-                                        redo.push_framed_parallel(ready, turn, in_open_epoch)
-                                    })
+                                let effective_frame = if in_open_epoch {
+                                    frame.with_epoch_member()
+                                } else {
+                                    frame
+                                };
+                                redo.ready_framed_with_meta(
+                                    lane,
+                                    ts,
+                                    &effective_frame,
+                                    slice,
+                                    Some(meta),
+                                )
+                                .and_then(|ready| {
+                                    redo.push_framed_parallel(ready, turn, in_open_epoch)
+                                })
                             };
                             if let Some(slot_idx) = claimed_slot {
                                 if let Some(slot) = self.combiner.slots.get(slot_idx) {
@@ -19698,14 +19709,20 @@ impl Versioned {
                                             raft_index: None,
                                         },
                                     };
+                                    let in_open_epoch = self.clock.has_pending_seal();
+                                    let effective_frame = if in_open_epoch {
+                                        frame.with_epoch_member()
+                                    } else {
+                                        frame
+                                    };
                                     let ready = redo.ready_framed_with_meta(
                                         lane,
                                         ts,
-                                        &frame,
+                                        &effective_frame,
                                         slice,
                                         Some(meta),
                                     )?;
-                                    redo.push_framed_serial(ready, self.clock.has_pending_seal())?;
+                                    redo.push_framed_serial(ready, in_open_epoch)?;
                                     if let (Some(idx), Some(hist)) = (raft_index, raft_history) {
                                         hist.record_reserved(ts, idx, &self.clock);
                                     }
